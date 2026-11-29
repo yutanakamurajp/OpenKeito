@@ -3,6 +3,19 @@
 OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもとに書き、バージョンは SemVer 2.0.0 に従う。
 バージョンの正は `Cargo.toml` の `[workspace.package]` の `version`。手順は `AGENTS.md` の「Versions and releases」を参照。
 
+## 0.16.1 (2026-11-29)
+
+文書と著者の表記だけを直した版。コードは 0.16.0 と同じで、計算の結果は変わらない（既存の 27 例の `result.csv`・`events.csv` は 0.16.0 とバイト単位で同じ）。
+
+### Documentation & Paper
+
+* **docs:** 著者・著作権者の表記を「The OpenKeito contributors」から作者の名前にそろえた（`CITATION.cff`・`.zenodo.json` は姓が先）: `LICENSE-MIT`、`README.md`、`CITATION.cff`（ORCID 付き）、`Cargo.toml` と `pyproject.toml` の `authors`。`.zenodo.json` にデュアルライセンス（MIT OR Apache-2.0）を明記した（#74）
+* **docs:** `README.md` を公開版向けに書き直した（何ができるか、特徴、始め方、引用、ライセンス。ほかのツールとの比較は入れない）。部品の一覧・例の表・制約・Roadmap は新しい `docs/capabilities.md` に移した: できることの各行に確かめているテストか例へのリンクを付け、まだできないことを表にした。`AGENTS.md` の未決の参照先も `docs/capabilities.md` に替えた。`docs/numerical-method.md` の WebAssembly の差の段落に、`events.csv` で測った差（1.6e-8）と表への参照を足した（#89）
+
+### Tests
+
+* **py:** 公開前の検査（`scripts/check_public_manifest.py`）で、著者の名前を書くと決めた行だけを許し、ほかの行の名前（手元のパスなど）は今までどおり止める（#74）
+
 ## 0.16.0 (2026-11-28)
 
 issue #68: 同じ刻みのうちに効く従属電源 `vcvs`・`vccs`・`cccs`・`ccvs` とモデル形式 `0.10` を足し、形式 `0.10` 以上のモデルの `simulation.switching` の既定を `interpolated` にした。`0.1`〜`0.9` の既存モデルはそのまま読め、既定も `grid` のまま。

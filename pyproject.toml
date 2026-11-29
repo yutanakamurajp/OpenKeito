@@ -11,7 +11,7 @@ readme = "crates/openkeito-py/README.md"
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
-authors = [{ name = "The OpenKeito contributors" }]
+authors = [{ name = "Yuta Nakamura", email = "yutanakamurajp@users.noreply.github.com" }]
 keywords = ["power systems", "electromagnetic transients", "EMT", "simulation", "pandapower", "CGMES", "MCP"]
 dynamic = ["version"]
 dependencies = ["numpy>=1.24"]

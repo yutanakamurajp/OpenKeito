@@ -8,7 +8,8 @@
     }
   ],
   "license": "mit",
-  "description": "OpenKeito (Keito, 系統 = \"power system\" in Japanese): a free electromagnetic transient (EMT) simulator for power systems, for people and AI agents. Models are JSON documents; networks of pandapower and PowSyBl (CIM / CGMES) convert into models that start from their power flow; the solver is verified against closed-form solutions; it runs as a command, a Python package, an MCP server and a WebAssembly browser page. Dual-licensed under Apache-2.0 or MIT.",
+  "description": "OpenKeito (Keito, 系統 = \"power system\" in Japanese): a free electromagnetic transient (EMT) simulator for power systems, for people and AI agents. Models are JSON documents; networks of pandapower and PowSyBl (CIM / CGMES) convert into models that start from their power flow; the solver is verified against closed-form solutions; it runs as a command, a Python package, an MCP server and a WebAssembly browser page. Dual-licensed under the MIT License or the Apache License 2.0 at the user's option (SPDX: MIT OR Apache-2.0); both texts are in the archive (LICENSE-MIT, LICENSE-APACHE).",
+  "notes": "Licensed under either of the MIT License (LICENSE-MIT) or the Apache License, Version 2.0 (LICENSE-APACHE), at the user's option (SPDX: MIT OR Apache-2.0). The license field of this record shows MIT only because the license key of the .zenodo.json file that GitHub releases send to Zenodo holds a single license identifier; the Apache-2.0 option applies equally.",
   "keywords": [
     "power systems",
     "electromagnetic transients",

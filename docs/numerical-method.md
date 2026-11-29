@@ -2109,9 +2109,11 @@ output, and the run stays in the steady state.
 Node and with the command. The arithmetic of the solver gives the same bits in both: the
 examples that call no elementary function (`buck`, `buck_interpolated`, `buck_pi`,
 `current_control`, `rlc`) give the same files byte for byte. The others differ from the
-last digit on, by about 2e-9 of a column's largest value at most, because `sin`, `exp`, `atan2`
-and the like are Rust's own in the module and those of the system's C library in the
-command; the test allows 1e-6 there. For the same reason the last digits of these models
+last digit on, by at most 2e-9 of a column's largest value in the result files measured
+(1.6e-8 for a current near zero interrupted at a turn-off in `events.csv`; the table is in
+[crates/openkeito-wasm/README.md](../crates/openkeito-wasm/README.md#where-the-results-are-the-same-and-where-not)),
+because `sin`, `exp`, `atan2` and the like are Rust's own in the module and those of the
+system's C library in the command; the test allows 1e-6 there. For the same reason the last digits of these models
 can differ between operating systems.
 
 ## References
