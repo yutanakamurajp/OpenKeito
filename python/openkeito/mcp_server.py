@@ -36,6 +36,7 @@ import math
 import os
 import sys
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Iterator
 
 import openkeito
@@ -100,6 +101,28 @@ def _tool_error(message: str) -> Exception:
     from mcp.server.mcpserver.exceptions import ToolError
 
     return ToolError(message)
+
+
+def _dll_refusal(source: Any) -> list[dict[str, Any]]:
+    """E321 for every control block of type "dll" of a model (a dict or JSON
+    text): the server never loads a DLL, which would run as code of the
+    server, whatever the build of the package."""
+    try:
+        data = json.loads(source) if isinstance(source, str) else source
+    except ValueError:
+        return []
+    controls = data.get("controls") if isinstance(data, Mapping) else None
+    if not isinstance(controls, list):
+        return []
+    return [
+        {"code": "E321", "severity": "error", "path": f"controls[{i}]",
+         "message": f"\"{c.get('name', '')}\" is a dll block, and the MCP server does not load control DLLs",
+         "hint": "A control DLL runs as code of the program that loads it. Run models with dll blocks "
+                 "yourself with `openkeito run` built with the feature dll (Windows x64), not through "
+                 "the MCP server."}
+        for i, c in enumerate(controls)
+        if isinstance(c, Mapping) and c.get("type") == "dll"
+    ]
 
 
 def _reason(e: BaseException) -> str:
@@ -657,6 +680,10 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         """Checks a model (the JSON document, or a file path) without running it. Returns valid,
         errors and warnings; each diagnostic has code, path, message and a hint saying what to change."""
         source = _model(model, path, paths)
+        refused = _dll_refusal(source)
+        if refused:
+            return {"tool": "openkeito", "version": openkeito.__version__, "model": {"path": path or "<inline>"},
+                    "errors": refused, "warnings": [], "valid": False}
         if isinstance(source, str) and not source.lstrip().startswith("{"):
             return json.loads(openkeito._native.validate(source))
         return openkeito.validate(source)
@@ -681,6 +708,10 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         result.column_names lists the columns. Read values with query_results."""
         directory = paths.folder(out, "out")
         source = _model(model, path, paths)
+        refused = _dll_refusal(source)
+        if refused:
+            return {"tool": "openkeito", "version": openkeito.__version__, "model": {"path": path or "<inline>"},
+                    "errors": refused, "warnings": [], "status": "failed"}
         try:
             if isinstance(source, str) and not source.lstrip().startswith("{"):
                 result = openkeito.Result(openkeito._native.run(source, str(directory), force))

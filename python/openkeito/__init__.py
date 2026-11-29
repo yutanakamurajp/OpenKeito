@@ -72,6 +72,16 @@ def _model_text(model: ModelLike) -> str:
     return Path(text).read_text(encoding="utf-8")
 
 
+def _model_dir(model: ModelLike) -> str | None:
+    """The folder of a model given as a file path, which the paths of its dll
+    blocks are relative to; None (the current directory) for a dict or text."""
+    if isinstance(model, Mapping):
+        return None
+    if not isinstance(model, os.PathLike) and str(model).lstrip().startswith("{"):
+        return None
+    return os.fspath(Path(model).parent)
+
+
 def _out(out: str | os.PathLike | None) -> str | None:
     return None if out is None else os.fspath(out)
 
@@ -163,7 +173,7 @@ class BatchResult:
 
 def validate(model: ModelLike) -> dict[str, Any]:
     """The document of `openkeito validate`: valid, errors, warnings."""
-    return json.loads(_native.validate(_model_text(model)))
+    return json.loads(_native.validate(_model_text(model), _model_dir(model)))
 
 
 def topology(model: ModelLike) -> dict[str, Any]:
@@ -205,7 +215,9 @@ def run(
     if controller is None:
         if control_period_s is not None or control_interval_steps is not None:
             raise ValueError("control_period_s and control_interval_steps require a controller")
-        result = Result(_native.run(_model_text(model), _out(out), force, threads))
+        result = Result(
+            _native.run(_model_text(model), _out(out), force, threads, _model_dir(model))
+        )
         return result.raise_for_status() if check else result
 
     if not callable(controller):
@@ -241,6 +253,7 @@ def run(
             threads,
             period_s,
             interval_steps,
+            _model_dir(model),
         )
     )
     return result.raise_for_status() if check else result

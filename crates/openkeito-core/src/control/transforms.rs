@@ -127,6 +127,11 @@ impl Block for Dq0ToAbc {
 /// solved by Newton's method with de/dtheta = -d / rated amplitude. The
 /// result is that of the loop built from the blocks abc_to_dq0, pi and
 /// integrator.
+///
+/// Within a step (`preview`) the angle advances at the frequency of the last
+/// grid point, theta_k + omega_k (t - t_k), while the frequency, d and q hold:
+/// a gate made from the angle then switches within the step as one made from
+/// a sine wave does.
 pub(super) struct Pll {
     inputs: [usize; 3],
     omega0: f64,
@@ -140,6 +145,8 @@ pub(super) struct Pll {
     integral: f64,
     e_prev: f64,
     omega_prev: f64,
+    /// Time of the last grid point (for `preview`).
+    t_prev: f64,
     /// The same at the grid point being evaluated.
     next: [f64; 4],
 }
@@ -161,6 +168,7 @@ impl Pll {
             integral: 0.0,
             e_prev: 0.0,
             omega_prev: 0.0,
+            t_prev: 0.0,
             next: [0.0; 4],
         }
     }
@@ -221,8 +229,15 @@ impl Block for Pll {
     fn has_state(&self) -> bool {
         true
     }
-    fn commit(&mut self, _ctx: &Context, _signals: &[f64]) {
+    fn commit(&mut self, ctx: &Context, _signals: &[f64]) {
         [self.theta, self.integral, self.e_prev, self.omega_prev] = self.next;
+        self.t_prev = ctx.t;
+    }
+    fn preview(&self, t: f64, _signals: &[f64], out: &mut [f64]) {
+        // out holds the outputs of the last grid point: advance the angle
+        // only (the measured inputs, and with them d, q and the frequency,
+        // hold over the step).
+        out[0] = wrapped(self.theta + self.omega_prev * (t - self.t_prev), 2.0 * PI);
     }
 }
 

@@ -8,6 +8,7 @@
 
 pub mod clock;
 mod control;
+pub mod dll;
 mod element;
 mod linalg;
 mod netlist;

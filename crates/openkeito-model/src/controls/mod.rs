@@ -9,6 +9,7 @@
 //! gives the signals `<name>.<output>` (`ControlSpec::outputs`).
 
 mod blocks;
+mod dll;
 mod dynamic;
 mod expression;
 mod measurement;
@@ -23,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use blocks::*;
+pub use dll::*;
 pub use dynamic::*;
 pub use expression::*;
 pub use measurement::*;
@@ -70,7 +72,7 @@ pub(crate) trait ControlSpec {
     /// Names of the outputs of a block with several outputs: its signals are
     /// `<name>.<output>`. Empty for a block with one output, whose signal is
     /// `<name>`.
-    fn outputs(&self) -> Vec<&'static str> {
+    fn outputs(&self) -> Vec<&str> {
         Vec::new()
     }
 
@@ -269,6 +271,7 @@ control_types! {
     ThreePhaseMeasurement,
     DqLimiter,
     PiDq,
+    Dll,
 }
 
 impl Control {
@@ -287,7 +290,7 @@ impl Control {
 
     /// Names of the outputs of a block with several; empty for a block with
     /// one output.
-    pub fn outputs(&self) -> Vec<&'static str> {
+    pub fn outputs(&self) -> Vec<&str> {
         self.spec().outputs()
     }
 

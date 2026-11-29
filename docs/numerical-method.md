@@ -619,6 +619,101 @@ step the same run departs by ωh = 1.6e-2 of the injected current.
 The control blocks are not part of the phasor solution (W183): they start from their own
 initial values, evaluated on the circuit's steady state at t = 0.
 
+### Control DLLs
+
+A `dll` block ([model.md](model.md#control-dlls)) calls a control DLL with the IEEE/Cigre DLL
+interface [CIGRE TB 958]. OpenKeito follows what the public description of the interface
+gives and decides the rest itself. The interface was checked against what is public: the
+summary of TB 958, the project page of IEEE P3597, and the open-source examples and
+documents of EMTHub (checked in November 2026). The text of TB 958 (its specification and
+its chapter on the timing and order of the calls) and the documents of P3597 were not read.
+
+What the public description gives, and OpenKeito uses:
+
+- The functions `Model_GetInfo` (no argument, the model information), `Model_FirstCall`,
+  `Model_CheckParameters`, `Model_Initialize`, `Model_Outputs`, `Model_Iterate` and
+  `Model_Terminate` (an instance, an `int32_T` back) and `Model_PrintInfo`, with the C
+  calling convention (`__cdecl`; on x64 Windows there is one), and the return values 0
+  (OK), 1 (message) and 2 (error).
+- The fields of the model information in their order (the interface version as four bytes,
+  ten strings, `FixedStepBaseSampleTime`, `EMT_RMS_Mode`, then the number and the
+  descriptions of the input ports, the output ports and the parameters, and the numbers of
+  `int32_T`, `real32_T` and `real64_T` states), of a port (name, description, unit, data
+  type, width), of a parameter (name, group, description, unit, data type, a flag for a
+  value fixed during the run, the default, the minimum and the maximum, the last three as
+  unions of the numeric types and, for the default, a string) and of an instance (the
+  pointers to the inputs, the outputs and the parameters, `Time`, `SimTool_EMT_RMS_Mode`,
+  `LastErrorMessage`, `LastGeneralMessage`, the three state arrays). The data types are
+  numbered 1 (`char_T`) to 9 (`real64_T`) and 10 (`c_string_T`). OpenKeito declares these
+  structures with `#[repr(C)]` from that order; a test checks their offsets on x64.
+- The DLL casts the inputs, the outputs and the parameters to C structures whose fields
+  are the ports and parameters in their order. The examples keep every state of the model
+  in the state arrays of its instance, and their integrators step by
+  `FixedStepBaseSampleTime`. The interface version of the examples is 1.1.0.0. The examples
+  are built for Windows (x64 and 32-bit); the documents say that they do not run on Linux or
+  macOS.
+
+What it leaves open, and the rule that OpenKeito sets (none of these is taken from TB 958,
+which was not read; a DLL that relies on another rule behaves differently here):
+
+- **Order of the calls.** `Model_GetInfo` once when the model is validated and again when
+  the run is built; at the first grid point of the run `Model_FirstCall` (when the DLL
+  exports it), `Model_CheckParameters` and `Model_Initialize`; `Model_Outputs` at the grid
+  points of the sample time; `Model_Terminate` once at the end, also after a failure (not
+  when the run stopped before the DLL was initialized). `Model_Iterate` and
+  `Model_PrintInfo` are not called: their use is not public.
+- **The sample time.** `Model_Outputs` is called at t = 0 and every
+  `FixedStepBaseSampleTime`, which must be an integer multiple m of `time_step_s` (the ratio
+  within 1e-9 of an integer, E327); a run of N steps calls it 1 + N/m times. Between calls
+  the outputs are held (zero-order hold); OpenKeito does not interpolate them. This is the
+  rule of `control_period_s` of the Python controller callbacks
+  ([python.md](python.md#controller-callbacks)). A DLL whose sample time is not a multiple
+  of the time step, or is shorter than it, is refused rather than resampled.
+- **Time.** `Time` is the time of the grid point of the call, set before `Model_Outputs`.
+- **Inputs and outputs.** The inputs of a call are the signals at its grid point; its
+  outputs act on the circuit from that grid point on, one time step late as every control
+  signal ([Controlled sources](#controlled-sources)). Before `Model_Initialize` the outputs
+  are 0 (the interface leaves their initial values to the host).
+- **Layout.** The structures of the ports and the parameters are laid out by the rules of a
+  C compiler for x64: every field at a multiple of the size of its type, a port of width w
+  as an array of w values, the structure padded to a multiple of its largest field. A test
+  DLL with a `uint8_T` port between two `real64_T` arrays checks it. The host allocates the
+  instance, the three buffers and the state arrays (zeroed); a state array of length 0 is a
+  null pointer. A string parameter passes the pointer of its default.
+- **Conversions.** A signal for an integer port is rounded to the nearest integer and
+  clamped to the range of the type; `real32_T` is rounded to single precision.
+- **Return values.** 1 counts as a message (W320 with the first `LastGeneralMessage`), 2
+  and any value that the interface does not define stop the run (E328 with
+  `LastErrorMessage`). The examples' own host ignores the return values; OpenKeito does not.
+- **Version and mode.** The first number of the interface version must be 1; an
+  `EMT_RMS_Mode` of 2 (RMS only) is refused, 0 (not set), 1 and 3 are accepted.
+  `SimTool_EMT_RMS_Mode` is 1 (EMT).
+- **A grid point evaluated twice.** A run with a controller callback evaluates the blocks
+  of a grid point before and after the callback. The DLL is called once when its inputs are
+  the same both times; otherwise its state arrays are set back to those after the last call
+  and it is called again. A DLL that keeps states outside its arrays is then off. A `dll`
+  block in a loop of blocks, which would be evaluated many times at a grid point, is
+  refused (E329).
+- **Several instances.** Every `dll` block has its own instance, buffers and state arrays,
+  also when two blocks name the same file; Windows loads the file once per process. The
+  cases of a batch run side by side on threads, each with its own instances. A DLL that
+  keeps states in static variables instead of its arrays is therefore right only for one
+  instance at a time (`openkeito batch --jobs 1`).
+
+The test DLL (`crates/openkeito-test-dll`, a Rust `cdylib`) holds a PLL and a current
+control in the rotating frame written with the arithmetic of the blocks `pll`,
+`abc_to_dq0`, `sum`, `gain`, `pi_dq` and `dq0_to_abc`. In a closed loop (a controlled voltage
+source behind a 0.15 pu filter on a 6.6 kV grid of short-circuit ratio 3, X/R 10; 50 µs, 2 s,
+a step of the d current from 0.5 to 1 pu and a three-phase fault of 3 Ω from 1.0 s to
+1.15 s) the phase currents of the run with the DLL equal those of the same control built
+from the blocks to the last bit (difference 0, criterion 1e-9 of the rated peak current).
+With the sample time of the DLL at 4 time steps the DLL is called 1 + 40000/4 = 10001 times,
+and the run equals the same control (the Rust code of the DLL) called by the controller
+callback every 4 steps, which holds its outputs (difference 0). Equal to the bit needs the
+same parameters: the gains are read from the model text in both, as a decimal number can
+be read 1 unit in the last place away from the literal of a program
+(`crates/openkeito-core/tests/dll.rs`).
+
 ### Averaged converter
 
 `grid_following_converter` is a three-phase voltage source behind its reactor (one
@@ -628,7 +723,8 @@ component, and the solver runs them with the blocks of the model: nothing in the
 knows of converters. The switching of the bridge is averaged away: the source has the
 voltage that the modulation would give over a carrier period [Yazdani, Iravani; Mohan,
 Undeland, Robbins], and the dc voltage enters only as the largest voltage the source can
-have.
+have: a constant, or (with `dc_nodes`) the voltage of two nodes of the circuit, which the
+converter then draws its power from (below).
 
 The control works in per unit of the ratings, in the frame of a phase-locked loop on the
 terminal voltage [Kaura, Blasko; Chung], whose d axis is the voltage:
@@ -717,6 +813,28 @@ integrals take up within L/R: for short-circuit ratios of 20 and 3 the powers st
 
 The reactor has 1000 times its impedance for the zero sequence: a converter with three
 wires carries none.
+
+**Dc side.** With `dc_nodes` the bridge keeps its power balance: the power of the source,
+p_dc = e_d i_d + e_q i_q (per unit, in the frame of the loop; e·i is the same in every
+frame), is drawn from the dc nodes as the current i_dc = p_dc S / max(V_dc, V_dc,rated/10),
+and the limit of (e_d, e_q) is m V_dc/2 with the V_dc of the grid point (a `pi_dq` whose
+`output_max` is a signal). The current is a source between the dc nodes that follows its
+signal one step late, like the ac source; it has no phasor and takes no value from the
+steady state, so over the first step it carries the signal at t = 0. The dc current is
+made of the voltage reference and the current of one grid point, e(t_n)·i(t_n), while the
+source carries that voltage with the current of the next, e(t_n)·i(t_n+1): the two differ by
+one step of the current while it changes. In a steady state they are the same, and the dc
+power is the power at the bus plus r |i|² of the reactor: 2.9e-10 of the rating with the trapezoidal rule at
+50 µs. With `2s-dirk` it is 1.4e-5: the method, L-stable, damps the energy that the
+reactance exchanges within the period a little, which shows as a loss of the order of
+(ω h)² of the reactive power of the reactor
+(`the_dc_side_gives_the_power_of_the_ac_side_and_the_losses_of_the_reactor`). A dc link
+with its capacitor and a PI of its voltage gives the same voltage, within 1e-9, as the
+same dc side built from blocks and a `controlled_current_source`
+(`dc_nodes_match_the_same_dc_side_built_from_blocks`); a dc voltage that drops from 12 to
+9 kV takes the limit from 1.286 to 0.964 per unit, below the voltage of the bus, and the
+active current of 1 per unit is no longer reached (with a constant dc voltage it is)
+(`the_limit_of_the_voltage_follows_the_dc_voltage`).
 
 **Against a switching bridge.** The same blocks drive a two-level bridge of six
 `controlled_switch` elements with a carrier of 5 kHz, with the switching instants within
@@ -1620,7 +1738,23 @@ Where the instants come from:
   time series) or of its inputs alone (gain, sum, comparator, product, quotient, function,
   limiter, dead band, selector, piecewise linear, expression, the transformations to and from
   the rotating frame) is evaluated at the previewed time, every other block (those with a
-  state, the measurements) holds its output. The blocks of a loop are previewed once, in
+  state, the measurements) holds its output, except the angle of a `pll`, which advances at
+  the frequency of t_k, θ_k + ω_k (t − t_k) (its frequency, d and q hold): a gate made from
+  the angle of a loop then switches within the step as one made from a sine wave does. This
+  holds for firing pulses (the firing instants of a six-pulse bridge with gates from a
+  `pll` on its source agree with the textbook ones to within 6e-17 s at h = 20 µs, against
+  up to 6.7 µs when the angle held; `crates/openkeito-core/tests/thyristor.rs`) and for a
+  PWM whose modulating wave is a phase of `dq0_to_abc` at the angle (a half bridge with a
+  carrier of 1 kHz at h = 50 µs switches at the instants of the same wave made by a
+  `sine_wave` to within 5e-17 s, and its current agrees to 5e-12 A; with the angle held it
+  gave 421 events instead of 401, extra short pulses at grid points, and the current
+  departed by 0.59 A; `crates/openkeito-core/tests/pll_gates.rs`). While the frequency of
+  the loop moves, the angle at the next grid point is the trapezoidal θ_k + h/2 (ω_k +
+  ω_{k+1}), and the previewed one differs from the straight line between the grid angles by
+  at most h/2 |ω_{k+1} − ω_k| ≈ h²/2 |dω/dt|: for a loop that pulls in from 50 Hz to inputs
+  of 55 Hz (h = 50 µs, |dω/dt| up to 5.6e3 rad/s²) the instants lie within 4e-9 s of that
+  line (bound 2.8e-8 s) and every edge switches once, without pulses of a step. The blocks
+  of a loop are previewed once, in
   their order. An `expression` with comparisons or logical operators (format 0.10) is
   previewed like a `comparator`: a gate written as `(x > 0.3) && (x < 0.8)` switches at the
   same instants as two comparators and a product (`examples/expression_logic.json`, where
@@ -2171,6 +2305,11 @@ checked against the books and standards themselves.
   specifications of the generic models REGC_A and REEC_A of the WECC Renewable Energy
   Modeling Task Force (current limit logic with priority of the active or reactive
   current, filtered terminal voltage).
+- CIGRE JWG B4.82/IEEE, *Guidelines for use of real-code in EMT models for HVDC, FACTS and
+  inverter based generators in power systems analysis*, CIGRE Technical Brochure 958, 2025
+  (the IEEE/CIGRE DLL interface; its summary only was read). IEEE P3597, *Standard for
+  Interfacing of Controls and Protection to Power System Simulation Tools* (project page).
+  EMTHub, open-source examples and documents of the interface (Apache-2.0), 2024–2026.
 - R. Tarjan, "Depth-first search and linear graph algorithms," SIAM J. Computing, vol. 1,
   no. 2, pp. 146–160, 1972, doi:10.1137/0201010 (strongly connected components, for the
   loops of control blocks).

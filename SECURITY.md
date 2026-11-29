@@ -26,9 +26,27 @@ server talks to its client over standard input and output.
 - **The MCP server** hands these functions to an AI agent, which is why it limits the
   paths. The next section says how far.
 
-A model is data: there is no expression or script in it that would be executed. A very
-large model, a very small time step or a long run can use much processor time, memory and
-disk space; none of the parts limits that.
+A model is data: there is no expression or script in it that would be executed, with one
+exception below. A very large model, a very small time step or a long run can use much
+processor time, memory and disk space; none of the parts limits that.
+
+## Control DLLs
+
+A model with a `dll` block ([docs/model.md](docs/model.md#control-dlls)) names a DLL that a
+build with the feature `dll` (Windows x64, off by default) loads and calls: **the DLL runs
+as code of the program, with the rights of the user**, and can do anything that the user
+can. OpenKeito does not check what a DLL does, and a DLL that crashes ends the program.
+Load only DLLs that you trust, from their supplier, and keep the models that name them as
+you keep programs. The path of the DLL must be relative to the folder of the model file
+and may not go up with `..`, so by its path a model does not reach a DLL elsewhere on the
+disk. The path is not resolved further: a symbolic link or a junction in the folder of the
+model (or in a folder below it) is followed and can lead anywhere, and a DLL can load
+others. Windows also looks for the DLLs that it needs beside it and on the
+`PATH`.
+
+The default builds (the command, the Python package from `pip install .`) and the
+WebAssembly module never load a DLL and refuse the block (E321). The MCP server refuses it
+too, whatever the build of the package: an agent cannot make it run code.
 
 ## The MCP server
 

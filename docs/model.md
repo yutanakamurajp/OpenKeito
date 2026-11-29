@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.10"` is the current version;
-`"0.1"` to `"0.9"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.11"` is the current version;
+`"0.1"` to `"0.10"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -68,7 +68,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.10"` is the cur
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (31 components and 32 control blocks in format version `"0.10"`).
+complete list (31 components and 33 control blocks in format version `"0.11"`).
 
 ## Results of a run
 
@@ -326,11 +326,13 @@ only, and has neither a path nor a time in it.
   `piecewise_linear` control block, signal-name limits on `integrator`, `lag`, `pi` and
   `limiter`, `anti_windup` (`"conditional"` or `"state"`) on `pi`, and
   `"initialization": "exclude"` on circuit components; `"0.8"` adds the `expression`
-  control block; `"0.9"` adds the `thyristor`; `"0.10"` (the current version) adds the
+  control block; `"0.9"` adds the `thyristor`; `"0.10"` adds the
   [dependent sources](#dependent-sources) `vcvs`, `vccs`, `cccs` and `ccvs`, the comparison
   and logical operators and the functions `acos`, `asin`, `floor`, `ceil`, `round` and
   `trunc` of [`expression`](#controls), and from it on `simulation.switching` defaults to
-  `interpolated`. Models of an older version are read as before (in them, the names of the
+  `interpolated`; `"0.11"` (the current version) adds `dc_nodes` on
+  [`grid_following_converter`](#grid-following-converter), a signal name as `output_max`
+  of `pi_dq` and the control block [`dll`](#control-dlls). Models of an older version are read as before (in them, the names of the
   six functions stay free for signals and variables of an `expression`).
 
 ## Dependent sources
@@ -547,7 +549,10 @@ branches connected to `gnd` (for example, a separate magnetizing branch to `gnd`
 `summary.json` then has an `initialization` block: the frequency, the time up to which the
 waveforms were compared with the steady state (the first switching action or the end), and
 the largest departure of the node voltages and the recorded currents from it, absolute and
-relative to the largest amplitude. It is of the size of the integration error,
+relative to the largest amplitude. Only what the phasor solution determines is compared: a
+node that no included component holds (one that only excluded components, or the dc side of
+a converter, are at) and the current of an excluded component start from their own initial
+values and are left out. It is of the size of the integration error,
 (2πf·time_step_s)² or less; above 1e-3 a warning W220 is given. `phasors.csv` lists the
 phasors (rms, angle with cosine reference, real and imaginary parts) of every node voltage
 and every recorded quantity.
@@ -575,14 +580,24 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, and
 | `step`, `ramp`, `sine_wave`, `triangle_wave`, `time_series` | functions of time. `time_series` holds each value until the next time (`"interpolation": "step"`, default) or joins them by straight lines (`"linear"`) |
 | `integrator`, `lag`, `lead_lag`, `transfer_function`, `pi`, `delay`, `rate_limiter`, `initial_value` | with a state, integrated with the trapezoidal rule. `transfer_function` has `numerator` and `denominator` in descending powers of s (`[1, 2]` over `[1, 3, 2]` is (s + 2)/(s² + 3s + 2)) |
 | `abc_to_dq0`, `dq0_to_abc`, `pll` | the rotating frame and the phase-locked loop |
-| `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude with a priority (`"d"`, `"q"` or `"proportional"`), and two PI controllers with feedforward and a common limit of their output, which holds the integrals at the limit |
+| `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude with a priority (`"d"`, `"q"` or `"proportional"`), and two PI controllers with feedforward and a common limit of their output (a number, or from `"0.11"` the name of a signal; below 0 it acts as 0), which holds the integrals at the limit |
 | `measurement`, `three_phase_measurement` | circuit quantities |
+| `dll` | a control DLL with the IEEE/Cigre DLL interface (`"0.11"`, Windows x64, a build with the feature `dll`; see [Control DLLs](#control-dlls)) |
 
 - **Signals.** A block with one output gives the signal `<name>`. `abc_to_dq0` gives
   `<name>.d`, `<name>.q` and `<name>.zero`; `dq0_to_abc` and `three_phase_measurement` give
   `<name>.a`, `<name>.b` and `<name>.c`; `pll` gives `<name>.theta` (rad, in [0, 2π)),
   `<name>.frequency_hz`, `<name>.d` and `<name>.q`. An input, a `gate` or an output names
   one of them: `{"type": "signal", "signal": "pll.theta"}` gives the column `S(pll.theta)`.
+  Under `"switching": "interpolated"` the angle of a `pll` advances within a step at the
+  frequency of the last grid point, so that every gate made from it through blocks without
+  a state switches within the step: firing pulses (an `expression` with `floor`, as for the
+  gates of a thyristor bridge) and a PWM whose modulating wave comes from the angle (the
+  phases of `dq0_to_abc` against a `triangle_wave` in a `comparator`). Before 0.17.0 the
+  angle held over the step: such gates switched at grid points only, a PWM gained extra
+  short pulses there, and a model of version `"0.10"` or later (or one that sets
+  `interpolated`) gives different results from 0.17.0 on (see
+  [numerical-method.md](numerical-method.md#switching-instants-within-a-step)).
 - **Loops.** Blocks may form a loop when it passes through a block whose output does not
   depend on its input at the same instant: an `integrator`, a `lag`, a `transfer_function`
   whose numerator has a lower order than its denominator, a `delay` of at least one time
@@ -732,6 +747,64 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, and
   `{"type": "branch_current", "component": "LINE1", "terminal": 1}`. A choice that names no
   column is an error that lists the columns of the component (E173).
 
+### Control DLLs
+
+```json
+{"type": "dll", "name": "ctl", "path": "controls/current_control.dll",
+ "inputs": ["v.a", "v.b", "v.c", "enable", "i.a", "i.b", "i.c", "id_ref", "iq_ref"],
+ "outputs": ["ea", "eb", "ec", "theta", "calls"],
+ "parameters": {"Kp": 9.8, "Ki": 2000.0}}
+```
+
+The block `dll` (format `"0.11"`) runs a control from a DLL with the IEEE/Cigre DLL
+interface, the real-code interface of CIGRE TB 958 (V1.1): the DLL holds the control, and the
+circuit is built from the components of the model. Only Windows x64 loads DLLs, and only a
+build with the feature `dll` (off by default; `cargo build --release -p openkeito-cli
+--features dll`). Every other build, the browser page and the MCP server refuse the block
+(E321). A DLL runs as code of the program that loads it: load only DLLs that you trust
+([SECURITY.md](../SECURITY.md)).
+
+- **`path`** is relative to the folder of the model file (for a model given as text, to the
+  current directory), with `/` or `\` between folders. An absolute path, `..` and a name that
+  does not end with `.dll` are refused (E320). A symbolic link or a junction on the way is
+  followed.
+- **`inputs`** gives one signal for every value of the input ports of the DLL, in the order of
+  the ports and, within a port of width w, of its w values; **`outputs`** gives one name for
+  every value of the output ports in the same way, and the signals are `<name>.<output>`
+  (E322 for none, a name listed twice, or a character other than a letter, a digit or `_`).
+  A value of an integer port is rounded to the nearest integer and clamped to the range of
+  its type.
+- **`parameters`** sets parameters of the DLL by their names; the others keep the default of
+  the DLL. An integer type takes an integer, and a value must lie within the minimum and the
+  maximum of the DLL where it gives a range (minimum below maximum). A string parameter
+  keeps its default.
+- **Calls.** The DLL is initialized at t = 0 (`Model_FirstCall` when it has it,
+  `Model_CheckParameters`, `Model_Initialize`, with its outputs at 0) and `Model_Outputs`
+  is called at t = 0 and every `FixedStepBaseSampleTime` of the DLL, with the input signals
+  of that grid point and `Time` set to it. The sample time must be `time_step_s` times an
+  integer (E327); the outputs are held in between (zero-order hold) and act on the circuit
+  over the next time step, as those of every block. `Model_Terminate` ends the run, also
+  after a failure. The order and the rules that the public description of the interface
+  leaves open are in [numerical-method.md](numerical-method.md#control-dlls).
+- **Validation.** `openkeito validate` (and `run` before it starts) loads the DLL, reads
+  `Model_GetInfo` and compares it with the block: a file that cannot be loaded or lacks
+  one of `Model_GetInfo`, `Model_CheckParameters`, `Model_Initialize`, `Model_Outputs` and
+  `Model_Terminate` (E323), another interface version than 1 or a model for RMS only
+  (E324), numbers of inputs or outputs that differ from the widths of the ports, or a port
+  that is not a number (E325), parameters (E326; also a parameter of the DLL of a data type
+  that the interface does not define, whether the block gives it or not), the sample time
+  (E327). The message of
+  E325 lists the ports with their widths.
+- **During the run.** An error that the DLL returns (return value 2) stops the run with its
+  `LastErrorMessage` (E328, with the function and the time); rows written before it stay in
+  `result.csv`. A message (return value 1) is counted and the first `LastGeneralMessage` is
+  the warning W320. `summary.json` has `control_dlls`: per block the DLL's `model_name`,
+  `model_version`, `interface_version`, `sample_time_s`, `every_steps`, `calls`, `messages`,
+  `first_message` and `terminate_error`.
+- A `dll` block may not be part of a loop of control blocks (E329): the blocks of a loop are
+  evaluated again and again at a grid point, and a DLL is called once for an instant. Close
+  the feedback in the DLL or through the circuit.
+
 ### Controlled sources
 
 ```json
@@ -768,10 +841,11 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, and
  "operating_point": {"active_power_mw": 1.5, "reactive_power_mvar": 0.0, "voltage_kv": 6.53, "angle_deg": 1.6}}
 ```
 
-The averaged model of an inverter of a photovoltaic plant, a battery or a wind turbine: a
-three-phase voltage source behind its reactor, with the control that makes it a current
-source to the grid. The switching is not represented, and the dc side is a constant voltage
-that only limits the voltage of the source. The phase currents `I(PV1.a)` ... flow from the
+The averaged model of an inverter of a photovoltaic plant, a battery or a wind turbine (or
+of a PWM rectifier): a three-phase voltage source behind its reactor, with the control that
+makes it a current source to the grid. The switching is not represented. The dc side is a
+constant voltage that only limits the voltage of the source, or (format `"0.11"`) two nodes
+of the circuit, `dc_nodes`, which the converter draws its power from (below). The phase currents `I(PV1.a)` ... flow from the
 converter into the bus, as those of a `three_phase_current_source`; the converter carries no
 zero-sequence current (its reactor has 1000 times the impedance for it).
 
@@ -801,6 +875,31 @@ zero-sequence current (its reactor has 1000 times the impedance for it).
   to `modulation_limit`·`dc_voltage_kv`/2 (1.2 per unit when `dc_voltage_kv` is omitted;
   `modulation_limit` is 1, or 1.155 with third-harmonic injection), and the integrals are
   held while the limit acts.
+- **Dc side (`dc_nodes`, format `"0.11"`).** With `"dc_nodes": ["dcp", "dcn"]` the converter
+  draws the current i_dc = P/V_dc from `dcp` through itself to `dcn` (column `I(PV1.dc)`), P
+  being the power of its source, p_dc = e_d·i_d + e_q·i_q, and V_dc = V(dcp) − V(dcn); a
+  rectifier (P < 0) charges the dc side. The limit of the voltage of the source is then
+  `modulation_limit`·V_dc/2 at each grid point instead of the constant one, so a dc voltage
+  that falls below what the bus needs stops the current from following its reference.
+  `dc_voltage_kv` is the rated dc voltage: V_dc is taken at least as a tenth of it in the
+  division, below which the dc power no longer balances that of the source (and W293 looks
+  at it). When `dc_voltage_kv` is omitted, the rated dc voltage is 2.4 times the rated peak
+  phase voltage (the voltage that gives the default limit of 1.2 per unit at a
+  `modulation_limit` of 1). The signals `PV1.v_dc` (V), `PV1.e_max` (the limit, per
+  unit), `PV1.p_dc` (per unit) and `PV1.i_dc` (A) can be read like the others. Like the
+  source, the dc current follows its signal one time step late: it is a current source
+  between the dc nodes, which something else must hold (a capacitor, a voltage source; else
+  E143). In the steady-state initialization the dc side carries no phasor, so its
+  components need `"initialization": "exclude"` and their initial values (a capacitor's
+  `initial_voltage_v`): the phasor solution knows no direct current. The dc nodes are then
+  left out of the phasor solution and of the comparison with it (no W220 for their direct
+  voltage). A dc component left included puts the dc nodes at 0 V in the phasor solution:
+  the converter then starts without voltage and its dc side never charges, which warning
+  W294 reports (a nonzero dc source left included is E180). In the steady state the dc power equals the power at the bus plus
+  R·|i|² of the reactor within 2.9e-10 of the rating with the trapezoidal rule (the
+  L-stable `2s-dirk` damps the energy of the reactor slightly: 1.4e-5 at 50 µs);
+  built from blocks and a `controlled_current_source` the same dc side gives the same dc
+  voltage within 1e-9 (`crates/openkeito-core/tests/converter_dc.rs`).
 - **References.** `{"type": "power", "active_power_mw": .., "reactive_power_mvar": ..}` or
   `{"type": "current", "d_pu": .., "q_pu": ..}`; each value is a number or the name of a
   signal. With signals, an outer loop is a few control blocks: a voltage control, a frequency
@@ -836,8 +935,10 @@ zero-sequence current (its reactor has 1000 times the impedance for it).
   departure from the phasor solution, W220). Without `operating_point` the references are
   taken at the rated voltage and the angle 0; when they are signals, the converter injects
   nothing in the phasor solution (W291). In a frequency scan the converter is an open circuit.
-- **Cost.** One converter is 38 control blocks and 6 unknowns: 0.3 to 0.4 µs per time step
-  (a `three_phase_current_source` in its place: 0.1 µs).
+- **Cost.** One converter is 38 control blocks (10 more with `dc_nodes`, or 11 when neither
+  dc node is `gnd`) and 6 unknowns: 0.3 to 0.4 µs per time step without `dc_nodes` (a
+  `three_phase_current_source` in its place: 0.1 µs). With `dc_nodes` it has not been
+  measured.
 
 ## Frequency scan
 
@@ -1002,9 +1103,10 @@ errors, with W warnings.
 | E260–E264, W260, W261 | validation, run | nonlinear characteristics and saturation |
 | W270, W271 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
-| E290, W290–W293 | validation | grid-following converters: names of their signals, time step against the current control, operating point and references, dc voltage |
+| E290, W290–W294 | validation | grid-following converters: names of their signals, time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
+| E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |
 | E400–E403 | validation | batch files |
 | E500–E507 | validation | schedule files (see [python.md](python.md#schedules-and-time-slices)) |
 | E510–E517 | Python | requirement files of grid-connection tests, checked by `openkeito.requirements` (see [python.md](python.md#requirement-files)) |

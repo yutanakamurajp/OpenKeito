@@ -40,6 +40,7 @@ with `openkeito run`. The numbers come from those tests or from the pages they l
 | A six-pulse diode rectifier with commutation overlap against the textbook average voltage | [switching.rs](../crates/openkeito-core/tests/switching.rs) (`six_pulse_rectifier_has_the_textbook_average_with_commutation_overlap`) |
 | Thyristors fired by a gate signal: a six-pulse phase-controlled converter as rectifier and inverter (α = 15° to 150°), average dc voltage within 1.3e-4 (relative) of the textbook formula | [thyristor.rs](../crates/openkeito-core/tests/thyristor.rs); [thyristor_rectifier.json](../examples/thyristor_rectifier.json) |
 | A three-phase two-level PWM inverter (six switches and six diodes) at 20 µs: the carrier-period average of the phase current within about 1e-4 of the rated peak of a 0.25 µs solution, with and without dead time (the table of its ignored test, [numerical-method.md](numerical-method.md#a-three-phase-pwm-inverter-at-large-steps); the test that always runs bounds it against a 1 µs solution) | [pwm_inverter.rs](../crates/openkeito-core/tests/pwm_inverter.rs) |
+| Gates made from the angle of a phase-locked loop (firing pulses, PWM) switch within the step: the same 401 events as the PWM made from a sine wave, at instants 4.9e-17 s apart (from 0.17.0) | [pll_gates.rs](../crates/openkeito-core/tests/pll_gates.rs), [thyristor.rs](../crates/openkeito-core/tests/thyristor.rs) |
 | Gates written as logical expressions, switching at the closed-form instants within 1e-12 s | [expression_logic.rs (cli)](../crates/openkeito-cli/tests/expression_logic.rs); [expression_logic.json](../examples/expression_logic.json) |
 
 ### Three-phase networks
@@ -63,18 +64,20 @@ with `openkeito run`. The numbers come from those tests or from the pages they l
 | Excitation systems, governors and power system stabilizers on machines: a load step and a stabilizer step against their transfer functions, the swing against the eigenvalue of the linearized system | [test_pss.py](../python/tests/test_pss.py), [test_transition.py](../python/tests/test_transition.py); [machine_avr_governor.json](../examples/machine_avr_governor.json) |
 | An averaged grid-following converter with phase-locked loop, current control, current limit and priority: a fault at its terminals holds the current at its limit | [converter.rs](../crates/openkeito-core/tests/converter.rs) (`a_fault_at_the_terminals_holds_the_current_at_its_limit`); [converter.json](../examples/converter.json), [converter_voltage_support.json](../examples/converter_voltage_support.json) |
 | The averaged converter gives the fundamental of a switching bridge under the same control | [converter.rs](../crates/openkeito-core/tests/converter.rs) (`the_averaged_model_gives_the_fundamental_of_a_switching_bridge`) |
+| A dc side for the converter (`dc_nodes`, format `"0.11"`): the dc power is the ac power and the losses of the reactor (2.9e-10 of the rating with the trapezoidal rule, 1.4e-5 with 2S-DIRK), and the voltage limit follows the dc voltage (from 0.17.0) | [converter_dc.rs](../crates/openkeito-core/tests/converter_dc.rs) |
 | Generic controls of inverter-based resources (REPCA1, REECA1, REGCA1) built from blocks, starting in the steady state and riding through a fault | [wecc_ibr.json](../examples/wecc_ibr.json); [test_paper_figures.py](../python/tests/test_paper_figures.py) (`test_controls_v07_and_wecc_ibr`) |
 
 ### Controls
 
 | Capability | Checked by |
 |---|---|
-| 32 control blocks: lags, lead-lags, transfer functions, integrators, PI, delays, limiters, rate limiters and more, against their step responses (second order) | [controls.rs](../crates/openkeito-core/tests/controls.rs); [control_blocks.json](../examples/control_blocks.json), [current_control.json](../examples/current_control.json) |
+| 33 control blocks: lags, lead-lags, transfer functions, integrators, PI, delays, limiters, rate limiters and more, against their step responses (second order) | [controls.rs](../crates/openkeito-core/tests/controls.rs); [control_blocks.json](../examples/control_blocks.json), [current_control.json](../examples/current_control.json) |
 | The rotating frame (abc/dq0) and a phase-locked loop, against the phasor and the linear model of the loop | [controls.rs](../crates/openkeito-core/tests/controls.rs); [pll.json](../examples/pll.json) |
 | Piecewise-linear tables, limits given by signals, and anti-windup of the PI block | [controls.rs](../crates/openkeito-core/tests/controls.rs) |
 | Mathematical expressions as a block, with 20 functions and the comparison and logical operators | [controls.rs](../crates/openkeito-core/tests/controls.rs), [expression_logic.rs (model)](../crates/openkeito-model/tests/expression_logic.rs), [expression_logic.rs (cli)](../crates/openkeito-cli/tests/expression_logic.rs); [expression_control.json](../examples/expression_control.json) |
 | Controlled voltage and current sources, single- and three-phase, that follow a signal one time step late | [controls.rs](../crates/openkeito-core/tests/controls.rs) |
 | A Python function as the controller, called every step or at a control period, matching the built-in blocks to rounding; errors in it stop the run with a diagnostic | [test_ai_control.py](../python/tests/test_ai_control.py) |
+| Compiled control code through the public IEEE / CIGRE DLL interface (Windows x64, a build with the feature `dll`): called at its sample time and held, matching the same control built from blocks and the same code called every 4 steps to the bit; ports, parameters, sample time and version compared with the DLL when it is validated, and an error of the DLL stops the run with its message | [dll.rs (core)](../crates/openkeito-core/tests/dll.rs), [dll.rs (cli)](../crates/openkeito-cli/tests/dll.rs), [dll.rs (model)](../crates/openkeito-model/tests/dll.rs) |
 
 ### From the planning tools
 
@@ -130,12 +133,10 @@ so.
 |---|---|
 | Lines whose parameters depend on frequency | Pi lines and travelling-wave lines with constant parameters |
 | Grid-forming converters (droop, virtual synchronous machine) with their current limit in a fault and the return afterwards | The averaged grid-following converter only |
-| A dc side for the averaged converter (its dc current drawn from a dc circuit, and a voltage limit that follows the dc voltage) | The dc side is a constant voltage (`dc_voltage_kv`), which sets the voltage limit |
-| Gates made from the angle of a phase-locked loop placed within the time step (the angle is held through the step, so such gates change only at grid points) | Gates made from a `sine_wave` or a carrier of fixed frequency switch within the step |
 | Ride-through functions of the grid-following converter given by signals (priority and current limit from a signal, freezing its phase-locked loop) | Constant priority and current limit |
 | A two-level three-phase bridge as one component | Built from six controlled switches and six diodes, with the gate logic as blocks |
 | Switching models of converters beside the averaged one, as ready-made components | Built from switches, diodes and blocks, as in the PWM inverter test |
-| Loading compiled control code through the public IEEE / CIGRE DLL interface | Controls as blocks, expressions or a Python function |
+| Control DLLs on Linux and macOS (shared libraries), DLLs whose sample time is not a multiple of the time step, and `Model_Iterate` | Windows x64, a sample time of an integer number of steps |
 | Solving the time steps with switching actions, and the steps divided at switching instants, part by part in parallel | Those steps are solved for the whole circuit in sequence; the other steps of a divided network run in parallel |
 | Dividing a network where it has no travelling-wave line (an artificial line of one step's travel time at chosen places) | Division only at travelling-wave lines whose travel time is at least one step |
 | Impedances of converters with their controls over frequency, from small perturbations in the time domain | `openkeito scan` treats converters as open and diodes and switches as off |

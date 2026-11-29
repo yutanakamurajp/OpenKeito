@@ -304,7 +304,7 @@ impl ControlSpec for ThreePhaseMeasurement {
     fn since(&self) -> &'static str {
         "0.5"
     }
-    fn outputs(&self) -> Vec<&'static str> {
+    fn outputs(&self) -> Vec<&str> {
         vec!["a", "b", "c"]
     }
     fn check(&self, p: &str, scope: &Scope, d: &mut Vec<Diagnostic>) {

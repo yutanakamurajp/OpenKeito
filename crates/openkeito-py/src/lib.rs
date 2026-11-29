@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use numpy::{PyArray1, PyArray2};
 use openkeito_cli::{
     batch, clear_stale_results, load_text, request_error, run_loaded, run_loaded_with_controller,
-    scan_loaded, validate_report, RunOptions, RunOutput,
+    scan_loaded, validate_report, validate_report_in, RunOptions, RunOutput,
 };
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
@@ -24,8 +24,11 @@ fn version() -> &'static str {
 }
 
 /// The document of `openkeito validate` for a model given as JSON text.
+/// The paths of dll blocks are relative to `model_dir` (the folder of the
+/// model file), or to the current directory.
 #[pyfunction]
-fn validate(model: &str) -> String {
+#[pyo3(signature = (model, model_dir=None))]
+fn validate(model: &str, model_dir: Option<PathBuf>) -> String {
     if openkeito_model::document_format(model).as_deref() == Some(openkeito_model::SCHEDULE_FORMAT)
     {
         return validate_report(
@@ -39,7 +42,10 @@ fn validate(model: &str) -> String {
         .0
         .to_string();
     }
-    validate_report("<inline>", load_text(model)).0.to_string()
+    let dir = model_dir.unwrap_or_default();
+    validate_report_in("<inline>", load_text(model), &dir)
+        .0
+        .to_string()
 }
 
 /// The document of `openkeito validate` for a schedule given as JSON text.
@@ -120,6 +126,7 @@ fn run_or_scan<'py>(
     force: bool,
     threads: Option<usize>,
     scan: bool,
+    model_dir: Option<PathBuf>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let model = model.to_string();
     // The run does not touch Python objects: let other Python threads run.
@@ -130,6 +137,7 @@ fn run_or_scan<'py>(
                 force,
                 keep_rows: true,
                 threads,
+                model_dir,
             };
             if scan {
                 scan_loaded("<inline>", &loaded, &sha256, &opts)
@@ -152,17 +160,19 @@ fn run_or_scan<'py>(
 }
 
 /// Runs a model (JSON text). With `out`, also writes the files of
-/// `openkeito run` there.
+/// `openkeito run` there. The paths of dll blocks are relative to
+/// `model_dir`, or to the current directory.
 #[pyfunction]
-#[pyo3(signature = (model, out=None, force=false, threads=None))]
+#[pyo3(signature = (model, out=None, force=false, threads=None, model_dir=None))]
 fn run<'py>(
     py: Python<'py>,
     model: &str,
     out: Option<PathBuf>,
     force: bool,
     threads: Option<usize>,
+    model_dir: Option<PathBuf>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    run_or_scan(py, model, out, force, threads, false)
+    run_or_scan(py, model, out, force, threads, false, model_dir)
 }
 
 struct PyControllerCache {
@@ -288,7 +298,7 @@ impl PyControllerRunner {
 
 /// Runs a model (JSON text) with a Python controller callback.
 #[pyfunction]
-#[pyo3(signature = (model, controller, out=None, force=false, threads=None, control_period_s=None, control_interval_steps=None))]
+#[pyo3(signature = (model, controller, out=None, force=false, threads=None, control_period_s=None, control_interval_steps=None, model_dir=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_with_controller<'py>(
     py: Python<'py>,
@@ -299,6 +309,7 @@ fn run_with_controller<'py>(
     threads: Option<usize>,
     control_period_s: Option<f64>,
     control_interval_steps: Option<u64>,
+    model_dir: Option<PathBuf>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !controller.bind(py).is_callable() {
         return Err(PyValueError::new_err("controller must be callable"));
@@ -347,6 +358,7 @@ fn run_with_controller<'py>(
                     force,
                     keep_rows: true,
                     threads,
+                    model_dir,
                 };
                 let mut runner = PyControllerRunner {
                     controller,
@@ -396,7 +408,7 @@ fn scan<'py>(
     out: Option<PathBuf>,
     force: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    run_or_scan(py, model, out, force, None, true)
+    run_or_scan(py, model, out, force, None, true, None)
 }
 
 /// Runs cases [(name, model JSON text)] on `jobs` threads. Returns a dict

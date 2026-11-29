@@ -114,6 +114,8 @@ pub struct RunStats {
     pub initialization: Option<SteadyStateReport>,
     /// Warnings found during the run.
     pub warnings: Vec<Diagnostic>,
+    /// The control DLLs of the dll blocks.
+    pub dlls: Vec<crate::dll::DllReport>,
 }
 
 /// The phasor of a recorded quantity.

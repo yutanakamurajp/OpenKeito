@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{input_list, ControlSpec, Scope, StartValue};
+use super::{input_list, ControlSpec, LimitValue, Scope, StartValue};
 use crate::catalog::{control, p, ComponentInfo};
 use crate::check::{finite, positive, range_error};
 use crate::diagnostic::Diagnostic;
@@ -75,7 +75,7 @@ impl ControlSpec for DqLimiter {
             ("q".to_string(), self.q.as_str()),
         ]
     }
-    fn outputs(&self) -> Vec<&'static str> {
+    fn outputs(&self) -> Vec<&str> {
         vec!["d", "q"]
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
@@ -140,9 +140,11 @@ pub struct PiDq {
     /// of a signal whose value at t = 0 is taken. Default [0, 0].
     #[serde(default)]
     pub initial_integral: [StartValue; 2],
-    /// Largest magnitude of the output vector. No limit when omitted.
+    /// Largest magnitude of the output vector: a number, or (from version
+    /// 0.11) the name of a control signal giving it at each grid point (a
+    /// value below 0 acts as 0). No limit when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_max: Option<f64>,
+    pub output_max: Option<LimitValue>,
 }
 
 impl ControlSpec for PiDq {
@@ -153,7 +155,16 @@ impl ControlSpec for PiDq {
         "pi_dq"
     }
     fn since(&self) -> &'static str {
-        "0.5"
+        if self
+            .output_max
+            .as_ref()
+            .and_then(LimitValue::signal)
+            .is_some()
+        {
+            "0.11"
+        } else {
+            "0.5"
+        }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         let mut v = input_list(&self.inputs);
@@ -166,9 +177,12 @@ impl ControlSpec for PiDq {
                 v.push((format!("initial_integral[{k}]"), s));
             }
         }
+        if let Some(s) = self.output_max.as_ref().and_then(LimitValue::signal) {
+            v.push(("output_max".to_string(), s));
+        }
         v
     }
-    fn outputs(&self) -> Vec<&'static str> {
+    fn outputs(&self) -> Vec<&str> {
         vec!["d", "q"]
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
@@ -178,7 +192,7 @@ impl ControlSpec for PiDq {
         for (k, start) in self.initial_integral.iter().enumerate() {
             start.check(d, p, name, &format!("initial_integral[{k}]"));
         }
-        if let Some(m) = self.output_max {
+        if let Some(m) = self.output_max.as_ref().and_then(LimitValue::value) {
             if !positive(m) {
                 range_error(
                     d,
@@ -186,7 +200,7 @@ impl ControlSpec for PiDq {
                     name,
                     "output_max",
                     m,
-                    "The largest magnitude of the output must be > 0; omit the field for no limit.",
+                    "The largest magnitude of the output must be > 0 (or the name of a control signal); omit the field for no limit.",
                 );
             }
         }
@@ -203,7 +217,7 @@ impl ControlSpec for PiDq {
                 p("proportional_gain", "", true, "Proportional gain of both axes."),
                 p("integral_gain_per_s", "1/s", true, "Integral gain of both axes."),
                 p("initial_integral", "", false, "Integrals [d, q] at t = 0: each a number or the name of a signal whose value at t = 0 is taken. Default [0, 0]."),
-                p("output_max", "", false, "Largest magnitude of the output vector, > 0. None when omitted."),
+                p("output_max", "", false, "Largest magnitude of the output vector: a number > 0, or the name of a control signal (version 0.11; a value below 0 acts as 0). None when omitted."),
             ]),
             example: json!({"type": "pi_dq", "name": "e_ref", "inputs": ["i_error_d", "i_error_q"], "feedforward": ["ff_d", "ff_q"], "proportional_gain": 0.48, "integral_gain_per_s": 5.0, "initial_integral": ["r_i_d", 0.0], "output_max": 1.2}),
         }

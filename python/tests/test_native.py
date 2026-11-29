@@ -198,3 +198,28 @@ def test_run_threads_argument_and_schedule_validate_hint():
     report = openkeito.validate(sched)
     assert report["valid"] is False
     assert "validate_schedule" in report["errors"][0]["hint"]
+
+
+def test_a_package_without_the_feature_dll_refuses_a_dll_block(tmp_path):
+    model = {
+        "format": "openkeito-model", "version": "0.11",
+        "simulation": {"time_step_s": 5e-5, "end_time_s": 1e-3},
+        "components": [
+            {"type": "voltage_source", "name": "V1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+            {"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 10.0},
+        ],
+        "controls": [
+            {"type": "measurement", "name": "v", "quantity": {"type": "node_voltage", "node": "n1"}},
+            {"type": "dll", "name": "ctl", "path": "controls/ctl.dll", "inputs": ["v"], "outputs": ["y"]},
+        ],
+    }
+    file = tmp_path / "m.json"
+    file.write_text(json.dumps(model), encoding="utf-8")
+    for given in (model, file, str(file)):
+        report = openkeito.validate(given)
+        assert not report["valid"] and [d["code"] for d in report["errors"]] == ["E321"]
+        result = openkeito.run(given, check=False)
+        assert result.status == "failed" and [d["code"] for d in result.summary["errors"]] == ["E321"]
+    # The folder of a model given as a path is the base of its dll paths.
+    assert openkeito._model_dir(file) == str(tmp_path)
+    assert openkeito._model_dir(model) is None and openkeito._model_dir(json.dumps(model)) is None

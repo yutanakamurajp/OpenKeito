@@ -48,7 +48,8 @@ def test_every_item_wrote_its_files(out):
     for name in ("integration_order", "numerical_oscillation", "buck_switching", "diode_bridge", "pwm_accuracy",
                  "thyristor_rectifier", "fault_currents",
                  "steady_state", "line_models", "machine_short_circuit", "converter_response", "controls_v07",
-                 "expression_control", "ai_control", "wecc_ibr", "grid_tests", "ieee39_diagram", "performance"):
+                 "expression_control", "ai_control", "dll_control", "wecc_ibr", "grid_tests", "ieee39_diagram",
+                 "performance"):
         for suffix in ("pdf", "png"):
             assert (out / f"{name}.{suffix}").stat().st_size > 1000, name
     for name in ("fault_currents_table", "controls_v07_table", "diagnostics_table", "grid_tests_table"):
@@ -202,6 +203,19 @@ def test_ai_control_figure(out):
     assert numbers["periodic_zoh"]["1"]["calls"] == 1 + 400
     assert numbers["periodic_zoh"]["10"]["calls"] == 1 + 400 // 10
     assert numbers["periodic_zoh"]["25"]["calls"] == 1 + 400 // 25
+
+
+def test_dll_control_figure(out):
+    numbers = json.loads((out / "numbers.json").read_text(encoding="utf-8"))["dll_control"]
+    # The closed loop of the blocks follows its reference: 0.5 pu, then 1 pu.
+    assert abs(numbers["peak_before_step_pu"] - 0.5) < 0.01
+    assert abs(numbers["rated_peak_current_a"] - 247.423) < 1e-3
+    recorded = numbers["recorded"]
+    assert [r["calls"] for r in recorded.values()] == [40001, 10001]
+    assert all(r["max_difference_a"] == 0.0 for r in recorded.values())
+    assert rows(out / "dll_control.csv")
+    # The header and the two recorded comparisons.
+    assert (out / "dll_control.tex").read_text(encoding="utf-8").count("\\\\") == 3
 
 
 def test_ieee39_diagram(out):

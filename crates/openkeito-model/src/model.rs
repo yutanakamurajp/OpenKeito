@@ -8,11 +8,11 @@ pub use crate::controls::*;
 pub const FORMAT: &str = "openkeito-model";
 /// Current value of the `version` field. What a model of this version may
 /// use beyond the previous one is listed in `VERSION_ADDITIONS` (validation).
-pub const VERSION: &str = "0.10";
+pub const VERSION: &str = "0.11";
 /// Every `version` this crate reads. A model of an older version is also a
 /// valid model of every newer one.
-pub const SUPPORTED_VERSIONS: [&str; 10] = [
-    "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10",
+pub const SUPPORTED_VERSIONS: [&str; 11] = [
+    "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11",
 ];
 /// The first version whose models have "switching": "interpolated" when
 /// `simulation.switching` is not given.
@@ -33,7 +33,9 @@ pub const GROUND: &str = "gnd";
 pub struct Model {
     /// Must be "openkeito-model".
     pub format: String,
-    /// Format version: "0.10"; "0.9" for a model without the additions of
+    /// Format version: "0.11"; "0.10" for a model without the additions of
+    /// 0.11 (dc_nodes on grid_following_converter, a signal as output_max of
+    /// pi_dq, the control block dll); "0.9" for a model without the additions of
     /// 0.10 (vcvs, vccs, cccs, ccvs, the comparison and logical operators and
     /// the functions acos, asin, floor, ceil, round and trunc of expression;
     /// from 0.10 on, simulation.switching defaults to "interpolated"); "0.8"

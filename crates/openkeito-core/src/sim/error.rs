@@ -49,6 +49,13 @@ pub enum SimError {
     },
     /// A user-supplied controller failed or produced an invalid value.
     Controller { time_s: f64, message: String },
+    /// The DLL of a dll block returned an error.
+    Dll {
+        time_s: f64,
+        block: String,
+        function: &'static str,
+        message: String,
+    },
     /// The output sink failed.
     Output(std::io::Error),
 }
@@ -209,6 +216,23 @@ impl SimError {
                 "Check that the controller callback returns finite numbers for existing control \
                  signals and does not raise an exception. Rows written before this time are kept.",
             ),
+            SimError::Dll {
+                time_s,
+                block,
+                function,
+                message,
+            } => Diagnostic::error(
+                "E328",
+                block.clone(),
+                format!(
+                    "the DLL of \"{block}\" returned an error from {function} at t = {time_s:e} \
+                     s: {message}"
+                ),
+                "The message comes from the DLL: check the values of its parameters (parameters \
+                 of the block, and the defaults of the DLL), its inputs, and what its \
+                 documentation asks of the simulation (sample time, initial values). Rows written \
+                 before this time are kept.",
+            ),
             SimError::Output(e) => Diagnostic::error(
                 "E210",
                 "output",
@@ -276,6 +300,12 @@ mod tests {
             SimError::Controller {
                 time_s: 1e-4,
                 message: "callback raised an error".to_string(),
+            },
+            SimError::Dll {
+                time_s: 0.0,
+                block: "ctl".to_string(),
+                function: "Model_Initialize",
+                message: "bad parameter".to_string(),
             },
             SimError::Output(std::io::Error::other("disk full")),
         ];

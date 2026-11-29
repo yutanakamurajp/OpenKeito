@@ -307,7 +307,8 @@ fn schema_and_components_are_machine_readable() {
             "pll",
             "three_phase_measurement",
             "dq_limiter",
-            "pi_dq"
+            "pi_dq",
+            "dll"
         ]
     );
 }

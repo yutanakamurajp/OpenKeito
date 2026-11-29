@@ -400,7 +400,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 9] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 10] = [
     (
         "0.2",
         &[
@@ -505,6 +505,14 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 9] = [
             "ccvs",
             "the comparison and logical operators of expression",
             "the functions acos, asin, floor, ceil, round and trunc of expression",
+        ],
+    ),
+    (
+        "0.11",
+        &[
+            "dc_nodes on grid_following_converter",
+            "a signal as output_max of pi_dq",
+            "dll",
         ],
     ),
 ];
@@ -765,7 +773,34 @@ fn check_converter_prefix(model: &Model, i: usize, d: &mut Vec<Diagnostic>) {
 /// Control blocks are evaluated in the order of their inputs. A loop of
 /// blocks has such an order only when it passes through a state.
 fn check_algebraic_loops(model: &Model, d: &mut Vec<Diagnostic>) {
-    if let Err(cycle) = evaluation_plan(&model.controls, model.simulation.time_step_s) {
+    let plan = evaluation_plan(&model.controls, model.simulation.time_step_s);
+    // A loop of blocks is evaluated again and again at a grid point; a DLL
+    // would be called as often, and its calls change its state.
+    for group in plan.iter().flatten().filter(|g| g.iterate) {
+        let names: Vec<&str> = group
+            .blocks
+            .iter()
+            .map(|&i| model.controls[i].name())
+            .collect();
+        for &i in &group.blocks {
+            if let Control::Dll(c) = &model.controls[i] {
+                d.push(Diagnostic::error(
+                    "E329",
+                    format!("controls[{i}]"),
+                    format!(
+                        "the dll block \"{}\" is part of the loop of control blocks {}",
+                        c.name,
+                        names.join(" -> ")
+                    ),
+                    "The blocks of a loop are evaluated again and again at every grid point until \
+                     they agree, and a DLL is called once for an instant. Close the feedback \
+                     within the DLL, or through the circuit (a measurement of what the outputs \
+                     act on).",
+                ));
+            }
+        }
+    }
+    if let Err(cycle) = plan {
         let names: Vec<&str> = cycle.iter().map(|&i| model.controls[i].name()).collect();
         d.push(Diagnostic::error(
             "E171",
@@ -1424,6 +1459,7 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
     if has_excluded {
         check_included_subcircuit(model, d);
     }
+    check_converter_dc_sides(model, d);
     if !model.controls.is_empty() {
         d.push(Diagnostic::warning(
             "W183",
@@ -1437,6 +1473,85 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
              as the value at t = 0 with an initial_value block; a pll starts locked. A \
              controlled source needs its phasor in steady_state.",
         ));
+    }
+}
+
+/// W294: a converter whose dc nodes an included component holds starts with
+/// the dc voltage of the phasor solution, 0 V: the limit of its voltage is
+/// then 0 and the dc side never charges.
+fn check_converter_dc_sides(model: &Model, d: &mut Vec<Diagnostic>) {
+    for (i, c) in model.components.iter().enumerate() {
+        let Component::GridFollowingConverter(g) = c else {
+            continue;
+        };
+        let Some(dc) = &g.dc_nodes else {
+            continue;
+        };
+        if c.initialization() == ComponentInitialization::Exclude {
+            continue;
+        }
+        // A dc node on the ac side is E123 already.
+        let ac = crate::components::bus_and_neutral(&g.bus, &g.neutral);
+        if dc.iter().any(|n| n != GROUND && ac.contains(n)) {
+            continue;
+        }
+        let holders: Vec<&str> = model
+            .components
+            .iter()
+            .enumerate()
+            .filter(|(k, o)| {
+                *k != i
+                    && o.initialization() == ComponentInitialization::Include
+                    && phasor_node_names(o)
+                        .iter()
+                        .any(|n| n != GROUND && dc.contains(n))
+            })
+            .map(|(_, o)| o.name())
+            .collect();
+        if holders.is_empty() {
+            continue;
+        }
+        d.push(
+            Diagnostic::warning(
+                "W294",
+                format!("components[{i}].dc_nodes"),
+                format!(
+                    "the dc nodes of \"{}\" are in the steady-state phasor solution through {}: \
+                     they start at 0 V there, which leaves the converter without voltage and its \
+                     dc side uncharged",
+                    g.name,
+                    holders
+                        .iter()
+                        .map(|n| format!("\"{n}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "The phasor solution knows no direct current. Give the components of the dc side \
+                 \"initialization\": \"exclude\" and their initial values (initial_voltage_v of \
+                 a capacitor, initial_current_a of an inductor), or set \"initialization\": \
+                 \"none\" in simulation.",
+            )
+            .about_components(holders.iter().map(|s| s.to_string())),
+        );
+    }
+}
+
+/// The nodes of a component in the steady-state phasor solution: all of
+/// them, but the dc nodes of a converter, whose current has no phasor (the
+/// solver leaves a node that nothing else holds at 0).
+fn phasor_node_names(c: &Component) -> Vec<String> {
+    let all = c.node_names();
+    match c {
+        Component::GridFollowingConverter(g) => match &g.dc_nodes {
+            Some(dc) => {
+                let ac = crate::components::bus_and_neutral(&g.bus, &g.neutral);
+                all.into_iter()
+                    .filter(|n| ac.contains(n) || !dc.contains(n))
+                    .collect()
+            }
+            None => all,
+        },
+        _ => all,
     }
 }
 
@@ -1473,7 +1588,7 @@ fn check_included_subcircuit(model: &Model, d: &mut Vec<Diagnostic>) {
 
     let mut included_nodes: BTreeSet<String> = BTreeSet::new();
     for &(_, c) in &included {
-        for n in c.node_names() {
+        for n in phasor_node_names(c) {
             included_nodes.insert(n);
         }
     }
@@ -1854,13 +1969,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.11"));
+        let d = validate(&model("0.12"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.10\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.11\""), "{}", d[0].hint);
         assert!(
             d[0].hint
-                .contains("0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10"),
+                .contains("0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11"),
             "{}",
             d[0].hint
         );

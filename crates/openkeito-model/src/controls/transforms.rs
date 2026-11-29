@@ -52,7 +52,7 @@ impl ControlSpec for AbcToDq0 {
         v.push(("angle".to_string(), self.angle.as_str()));
         v
     }
-    fn outputs(&self) -> Vec<&'static str> {
+    fn outputs(&self) -> Vec<&str> {
         vec!["d", "q", "zero"]
     }
     fn check(&self, _p: &str, _scope: &Scope, _d: &mut Vec<Diagnostic>) {}
@@ -109,7 +109,7 @@ impl ControlSpec for Dq0ToAbc {
         v.push(("angle".to_string(), self.angle.as_str()));
         v
     }
-    fn outputs(&self) -> Vec<&'static str> {
+    fn outputs(&self) -> Vec<&str> {
         vec!["a", "b", "c"]
     }
     fn check(&self, _p: &str, _scope: &Scope, _d: &mut Vec<Diagnostic>) {}
@@ -181,7 +181,7 @@ impl ControlSpec for Pll {
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)
     }
-    fn outputs(&self) -> Vec<&'static str> {
+    fn outputs(&self) -> Vec<&str> {
         vec!["theta", "frequency_hz", "d", "q"]
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {

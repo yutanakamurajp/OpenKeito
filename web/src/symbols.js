@@ -304,6 +304,7 @@ export const CONTROL = {
   dq_limiter: mark("|dq| lim", 8),
   pi_dq: mark("PI dq", 8.5),
   expression: mark("expr", 8.5),
+  dll: mark("DLL", 9),
 };
 
 /// The types of the catalog (`openkeito components`) that have no symbol:

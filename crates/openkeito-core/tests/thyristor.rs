@@ -277,6 +277,75 @@ fn thyristors_that_are_always_fired_are_diodes() {
     }
 }
 
+/// Gates made from the angle of a `pll` on the phases of the source (sine
+/// waves, so that the loop stays locked): thyristor k fires while the angle
+/// theta of the phase-a cosine lies in [-60 + alpha + 60 (k - 1), + 120)
+/// deg, written with `floor` (format 0.10).
+fn pll_gates(alpha_deg: f64) -> Vec<Value> {
+    let amplitude = (2.0f64 / 3.0).sqrt() * V_LL;
+    // Phase a of the source is sin(w t) = cos(w t - 90 deg).
+    let mut c = vec![
+        json!({"type": "sine_wave", "name": "va", "amplitude": amplitude, "frequency_hz": F, "phase_deg": 0.0}),
+        json!({"type": "sine_wave", "name": "vb", "amplitude": amplitude, "frequency_hz": F, "phase_deg": -120.0}),
+        json!({"type": "sine_wave", "name": "vc", "amplitude": amplitude, "frequency_hz": F, "phase_deg": 120.0}),
+        json!({"type": "pll", "name": "pll", "inputs": ["va", "vb", "vc"], "nominal_frequency_hz": F,
+        "rated_amplitude": amplitude, "proportional_gain": 180.0, "integral_gain_per_s": 15800.0}),
+    ];
+    for k in 0..6 {
+        let off = (-60.0 + alpha_deg + 60.0 * k as f64).to_radians();
+        c.push(
+            json!({"type": "expression", "name": format!("g{}", k + 1), "inputs": [],
+        "variables": {"th": "pll.theta"},
+        "expression": format!("(th - ({off}) - 2*pi*floor((th - ({off}))/(2*pi))) < 2*pi/3")}),
+        );
+    }
+    c
+}
+
+#[test]
+fn pulses_from_the_angle_of_a_pll_fire_within_the_step() {
+    // Within a step the angle of the pll advances at its frequency, so that
+    // the gates made from it switch where those made from sine waves do: the
+    // firing instants are exact, not moved to grid points (a delay of up to
+    // one step, 20 us here).
+    let h = 2e-5;
+    let alpha = 30.0;
+    let (rd, e) = load(alpha);
+    let mut model = converter(
+        h,
+        T1,
+        rd,
+        e,
+        Gates::Pulses { alpha_deg: alpha },
+        "interpolated",
+    );
+    model["version"] = json!("0.10");
+    model["controls"] = Value::Array(pll_gates(alpha));
+    let out = run_model(&model);
+    let period = 1.0 / F;
+    let fire = (30.0 + alpha) / 360.0 * period;
+    let firing: Vec<f64> = out
+        .stats
+        .events
+        .iter()
+        .filter(|e| e.component == "T1" && e.action == "close" && e.time_s > 0.5 * period)
+        .map(|e| {
+            let k = ((e.time_s - fire) / period).round();
+            e.time_s - fire - k * period
+        })
+        .collect();
+    let firing_error = firing.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    let (u, i) = average(&out, rd, e);
+    let f = formula(alpha, i);
+    println!(
+        "pll gates: firing of T1 off by {firing_error:.1e} s over {}; U_d {u:.4} V, formula {f:.4} V",
+        firing.len()
+    );
+    assert!(firing.len() >= 2);
+    assert!(firing_error < 1e-9, "{firing:?}");
+    assert!((u - f).abs() < 1e-3 * f.abs(), "{u} vs {f}");
+}
+
 #[test]
 fn at_grid_points_the_firing_waits_for_the_next_grid_point() {
     // With switching at grid points the firing moves to the first grid

@@ -11,7 +11,9 @@
   `ai_control` の数字は 2026-11-25 に OpenKeito 0.13.0、モデル形式 0.8、Python 3.11 で出した値、M11 段 1 で追加した
   `pwm_accuracy`・`thyristor_rectifier` の数字は 2026-11-26 に OpenKeito 0.13.0 (M11 段 1 の作業中の版)、モデル形式 0.9、
   Python 3.11 で出した値 (`pwm_accuracy` の 25 µs は 2026-11-27 に 0.14.0 の上で刻みの中の頂点を見るように直した版で出し直した)、M11 段 2 で追加した `grid_tests` の数字は 2026-11-27 に OpenKeito 0.14.0 (M11 段 2 の作業中の版)、
-  モデル形式 0.5 (例の設備)、Python 3.11 で出した値である。計算時間だけは
+  モデル形式 0.5 (例の設備)、Python 3.11 で出した値、M11 段 3 で追加した `dll_control` の数字は 2026-11-29 に OpenKeito 0.16.1
+  (段 3 の作業中の版)、モデル形式 0.11、Python 3.11 で出した値 (DLL の比較の 2 行は `paper/data/dll_recorded.csv` に記録した
+  Windows x64・feature `dll` のテストの値) である。計算時間だけは
   `docs/performance.md` に記録済みの値で、このスクリプトは測り直していない。
 
 ## 使い方
@@ -60,6 +62,7 @@ python paper/make.py --measure                # 計算時間をこの機械で�
 | `controls_v07` | 図 1 枚 (4 面)、表 1 つ | 折れ線補間 (`np.interp`)、動的上下限下の解析解 (1 次遅れ・PI・積分器)、明示ブロック構成 (`gain` + 制限付き `integrator` + `sum` + `limiter`)、零状態開始 | 形式 `"0.7"` の検証: `piecewise_linear` と動的 `limiter` の誤差 1.11e-16。動的信号上下限での刻み幅収束次数 (400 → 50 µs) は `lag` 2.000、`pi` 1.999–2.000、`integrator` 1.999–2.000。`pi` の `anti_windup="state"` はブロック分解と最大差 6.66e-16 で一致 (解除直後 `state` 0.49 対 `conditional` −0.503)。`"initialization": "exclude"` の分岐電流は t = 0 で 7.85e-16 A (`include` は 2.8903 A)、他ノードのフェーザ誤差 7.11e-15 V |
 | `expression_control` | 図 1 枚 (4 面) | 閉じた解析式 (`np.sin`・`np.hypot`・`np.arctan2`)、明示ブロック分解 (`product`・`gain`・`sum`・`function`)、閉ループ ODE 厳密解 `1/(1+t)`、`interpolated` スイッチング時刻 | 形式 `"0.8"` の `expression` 制御ブロック検証: 1 入力 (`2*x^2 + sin(x)`)・複数入力 (`hypot`, `atan2`)・`variables` (`dq.d`, `dq.q`)・定数 `pi, e`・右結合 `^` の最大誤差 0.0 (< 1e-14)。閉ループ `dx/dt = -x^2` の収束次数 2.000 (400 → 50 µs、最小誤差 1.85e-10)。`interpolated` スイッチング `preview` で PWM はブロック分解と差 0.0 (52 箇所)、非線形 `u^2` 交差時刻誤差 8.03e-17 s (電流最大誤差 0.0457 A 対 `grid` 0.467 A) |
 | `ai_control` | 図 1 枚 (2 面) | 組み込み `sum` + `pi` 制御ブロック、周期別ゼロ次ホールド更新 (`control_interval_steps`) | Python コールバック制御口: RLC PI 閉ループ (20 µs 毎刻み) で組み込みブロックと最大差 2.84e-14 V (`V(n3)`)・4.09e-14 V (`u`)。周期 ZOH (1・10・25 刻み) の呼出回数 1001・101・41 回、20 ms 終値 9.2126・9.2157・10.7329 V |
+| `dll_control` | 図 1 枚 (2 面)、表 1 つ | 同じ制御 (PLL と dq の電流制御) を制御ブロックで組んだ結果、同じ Rust のコードを 4 刻みごとのコールバックで呼んだ結果 (記録) | 制御 DLL の検証の閉ループ (SCR 3・X/R 10、6.6 kV、0.15 pu のフィルタ、50 µs、2 s): ブロックで組んだ制御で d 軸の電流は 0.500 → 1.000 pu に追従 (故障中の相電流の最大 1.071 pu)。記録: DLL とブロックの相電流の差 0 (呼び出し 40001 回)、DLL の刻み 4 倍 (200 µs) とコールバックの差 0 (10001 回 = 1 + 40000/4)。基準は定格 247.4 A の 1e-9 |
 | `wecc_ibr` | 図 1 枚 (2 面) | 定常開始、動的電流上限 (`vdl1_iq_max`・`lvpl_max`・`ip_lim`) | `examples/wecc_ibr.json` (10 MVA、6.6 kV): 故障前 (t < 0.2 s) の端子電圧変動 4.8e-5 pu 以内、有効電力変動 3.82e-5 pu 以内。故障中 (0.2–0.3 s) は端子電圧が平均 0.5743 pu (最小 0.0616 pu) に低下し、無効電流 `iq_gen` が最大 0.5398 pu まで増加、有効電流 `ip_gen` は動的上限下で最小 0.4532 pu まで抑制。除去後は `vt_pu` 0.9955 pu、`p_pu` 0.8126 pu に復帰 |
 | `grid_tests` | 図 1 枚 (3 面)、表 1 つ | 要件ファイルの判定 (しきい値は例の値で、グリッドコードの値ではない) | `examples/grid_test/requirements.json`: SCR 10・5・3・2・1.5・1.2 × 故障 150 ms (0.2 pu 残る)・位相跳躍 +30°・電圧ステップ −10 % の 18 ケースのうち 17 が合格。SCR 1.2 の電圧ステップは有効電力が 0.8 pu に戻らず (0.63 pu) 不合格。有効電力の戻り (0.05 pu 以内) は最大 69 ms (故障除去後)・25 ms (跳躍)・31 ms (ステップ)。PLL を 80 Hz にすると SCR 1.2 の 3 ケースが不安定で不合格 (最後の 0.1 s の P の振れ 1.5 pu) |
 | `power_flow_start` | 図 1 枚、表 1 つ | pandapower・PowSyBl (OpenLoadFlow) の潮流解 | 下の表 |
@@ -111,6 +114,7 @@ python paper/make.py --measure                # 計算時間をこの機械で�
 | 15 | モデル形式 `"0.8"` の `expression` 制御ブロック (1 入力・複数入力・`variables` マップによるドット付き信号・定数 `pi, e`・右結合 `^`) は解析式と明示ブロック分解に丸め誤差で一致し、積分器との閉ループで 2 次収束し、`interpolated` スイッチングの `preview` でも一致する | `expression_control` | `controls.rs`、`cli.rs`、`load.rs`、`test_paper_figures.py` | 最大誤差 0.0 (< 1e-14)、閉ループ収束次数 2.000、非線形交差時刻誤差 8.03e-17 s | — |
 | 16 | `pandapower.networks.case39()` の IEEE 39 母線系統を変換して、発電機母線 (30–39)・母線 30 の IBR・検証用故障点 (母線 2・16) を持つ単線結線図と母線座標・種別 CSV を決定的に生成できる | `ieee39_diagram` | `test_paper_figures.py`、`test_layout_sidecar.py` | 39 母線、線路 35 本、変圧器 11 台、変換部品 77 個 | Zimmerman ほか 2011 |
 | 17 | Python コールバック口 (`openkeito.run` の `controller`) は毎刻みで組み込み制御ブロック (`sum` + `pi`) と丸め誤差で一致し、周期指定時は呼出回数 `1 + steps // interval` のゼロ次ホールドで動作する | `ai_control` | `test_ai_control.py`、`test_paper_figures.py` | `V(n3)` 最大差 2.84e-14 V、`u` 最大差 4.09e-14 V、周期 ZOH 1001・101・41 回 | — |
+| 18 | IEEE/CIGRE 標準インターフェースの制御 DLL (Windows x64、feature `dll`) は、DLL の刻みごとに呼ばれて出力が保持され、同じ制御をブロックで組んだ結果 (刻み 1) と同じ Rust のコードを 4 刻みごとに呼んだ結果 (刻み 4) にビット単位で一致する。端子・パラメータ・刻み・版の食い違いは検証の診断、DLL の誤りは実行の安全な停止になる | `dll_control` | `crates/openkeito-core/tests/dll.rs`、`crates/openkeito-cli/tests/dll.rs`、`test_paper_figures.py` | 差 0 (基準 2.5e-7 A)、呼び出し 40001・10001 回 | CIGRE TB 958 (概要)、EMTHub の公開の例 |
 
 文献の書誌は `docs/numerical-method.md` の References にある (書誌は確認済み。章・節の番号は未確認)。
 

@@ -23,6 +23,7 @@
 //! the block and add one line to the list of `build`.
 
 mod blocks;
+mod dll;
 mod dynamic;
 mod nonlinear;
 mod time;
@@ -97,9 +98,23 @@ pub(crate) trait Block {
     /// makes and ends within one step is widest there, so the solver
     /// previews these times as well as the end of the step.
     fn vertices(&self, _ta: f64, _tb: f64, _out: &mut Vec<f64>) {}
+
+    /// For a block that calls outside code (a DLL): the function that
+    /// failed in the last `evaluate` and its message. Asked once after every
+    /// evaluation of the blocks; the run then stops.
+    fn failure(&mut self) -> Option<(&'static str, String)> {
+        None
+    }
+
+    /// For a block that calls a DLL: ends the use of the DLL and reports
+    /// on it. Called once at the end of a run.
+    fn finish(&mut self) -> Option<crate::dll::DllReport> {
+        None
+    }
 }
 
-/// Largest number of outputs of a block.
+/// Largest number of outputs of a block, except a dll block (whose outputs
+/// hold within a step).
 const MAX_OUTPUTS: usize = 4;
 
 /// What the blocks are built from.
@@ -212,6 +227,7 @@ fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
         }
         model::Control::DqLimiter(c) => Box::new(vector::DqLimiter::new(c, b)),
         model::Control::PiDq(c) => Box::new(vector::PiDq::new(c, b)),
+        model::Control::Dll(_) => unreachable!("built with its DLL by Controls::with_dlls"),
     }
 }
 
@@ -226,6 +242,12 @@ pub(crate) enum ControlError {
         signal: String,
         block_type: &'static str,
     },
+    /// A DLL returned an error.
+    Dll {
+        block: String,
+        function: &'static str,
+        message: String,
+    },
 }
 
 pub(crate) struct Controls {
@@ -239,6 +261,8 @@ pub(crate) struct Controls {
     stateful: Vec<usize>,
     /// The blocks whose output turns within a step (see `Block::vertices`).
     turning: Vec<usize>,
+    /// The blocks that call a DLL.
+    external: Vec<usize>,
     names: Vec<String>,
     h: f64,
     started: bool,
@@ -255,11 +279,24 @@ impl Controls {
     /// `measurement` maps the index of a measuring block to the index of its
     /// first value in the slice that `evaluate` receives. `version` is the
     /// one the model declares.
+    #[cfg(test)]
     pub fn new(
         controls: &[model::Control],
         h: f64,
         version: &str,
         measurement: impl Fn(usize) -> usize,
+    ) -> Controls {
+        Controls::with_dlls(controls, h, version, measurement, Vec::new())
+    }
+
+    /// Like `new`, with the instances of the DLLs of the dll blocks by the
+    /// names of the blocks.
+    pub fn with_dlls(
+        controls: &[model::Control],
+        h: f64,
+        version: &str,
+        measurement: impl Fn(usize) -> usize,
+        mut dlls: Vec<(String, crate::dll::Instance)>,
     ) -> Controls {
         let names = model::signal_names(controls);
         let index = |name: &str| {
@@ -279,15 +316,21 @@ impl Controls {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                build(
-                    c,
-                    &Build {
-                        index: &index,
-                        slot: measurement(i),
-                        h,
-                        version,
-                    },
-                )
+                let b = Build {
+                    index: &index,
+                    slot: measurement(i),
+                    h,
+                    version,
+                };
+                if let model::Control::Dll(d) = c {
+                    let k = dlls
+                        .iter()
+                        .position(|(n, _)| *n == d.name)
+                        .expect("a DLL for every dll block");
+                    Box::new(dll::Dll::new(d, &b, dlls.swap_remove(k).1)) as Box<dyn Block>
+                } else {
+                    build(c, &b)
+                }
             })
             .collect();
         let plan = model::evaluation_plan(controls, h).expect("validated: no algebraic loop");
@@ -297,8 +340,20 @@ impl Controls {
         let turning = (0..blocks.len())
             .filter(|&i| blocks[i].has_vertices())
             .collect();
+        let external = controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c, model::Control::Dll(_)))
+            .map(|(i, _)| i)
+            .collect();
         let widest = ranges.iter().map(|r| r.1).max().unwrap_or(0);
-        assert!(widest <= MAX_OUTPUTS, "a block has {widest} outputs");
+        assert!(
+            controls
+                .iter()
+                .zip(&ranges)
+                .all(|(c, r)| r.1 <= MAX_OUTPUTS || matches!(c, model::Control::Dll(_))),
+            "a block has more than {MAX_OUTPUTS} outputs"
+        );
         Controls {
             labels: controls
                 .iter()
@@ -309,6 +364,7 @@ impl Controls {
             plan,
             stateful,
             turning,
+            external,
             values: vec![0.0; names.len()],
             names,
             h,
@@ -430,6 +486,15 @@ impl Controls {
                 self.loop_iterations += passes - 1;
             }
         }
+        for &i in &self.external {
+            if let Some((function, message)) = self.blocks[i].failure() {
+                return Err(ControlError::Dll {
+                    block: self.labels[i].0.clone(),
+                    function,
+                    message,
+                });
+            }
+        }
         if let Some(k) = self.values.iter().position(|v| !v.is_finite()) {
             let block = self
                 .ranges
@@ -460,6 +525,14 @@ impl Controls {
         self.preview_with_overrides(t, out, &[])
     }
 
+    /// Ends the use of the DLLs of the dll blocks and reports on them.
+    pub fn finish_dlls(&mut self) -> Vec<crate::dll::DllReport> {
+        self.external
+            .iter()
+            .filter_map(|&i| self.blocks[i].finish())
+            .collect()
+    }
+
     /// True when a block has vertices within steps (see `Block::vertices`).
     pub fn has_vertices(&self) -> bool {
         !self.turning.is_empty()
@@ -483,9 +556,14 @@ impl Controls {
         for group in &self.plan {
             for &i in &group.blocks {
                 let (first, n) = self.ranges[i];
-                outputs[..n].copy_from_slice(&self.values[first..first + n]);
-                self.blocks[i].preview(t, out, &mut outputs[..n]);
-                out[first..first + n].copy_from_slice(&outputs[..n]);
+                if n > MAX_OUTPUTS {
+                    // A dll block: its outputs hold.
+                    out[first..first + n].copy_from_slice(&self.values[first..first + n]);
+                } else {
+                    outputs[..n].copy_from_slice(&self.values[first..first + n]);
+                    self.blocks[i].preview(t, out, &mut outputs[..n]);
+                    out[first..first + n].copy_from_slice(&outputs[..n]);
+                }
                 if !overrides.is_empty() {
                     for &(sig_idx, val) in overrides {
                         if (first..first + n).contains(&sig_idx) {
@@ -762,6 +840,49 @@ mod tests {
                 block_type: "quotient"
             })
         );
+    }
+
+    #[test]
+    fn preview_advances_the_angle_of_a_pll_and_holds_the_rest() {
+        // Inputs at 50 Hz on a loop of 45 Hz: after two grid points the
+        // frequency is no longer the nominal one.
+        let h = 1e-4;
+        let mut k = controls(
+            h,
+            serde_json::json!([
+                {"type": "sine_wave", "name": "va", "amplitude": 1.0, "frequency_hz": 50.0, "phase_deg": 90.0},
+                {"type": "sine_wave", "name": "vb", "amplitude": 1.0, "frequency_hz": 50.0, "phase_deg": -30.0},
+                {"type": "sine_wave", "name": "vc", "amplitude": 1.0, "frequency_hz": 50.0, "phase_deg": 210.0},
+                {"type": "pll", "name": "pll", "inputs": ["va", "vb", "vc"], "nominal_frequency_hz": 45.0,
+                 "rated_amplitude": 1.0, "proportional_gain": 180.0, "integral_gain_per_s": 15800.0},
+            ]),
+        );
+        k.evaluate(0.0, &[]).unwrap();
+        k.evaluate(h, &[]).unwrap();
+        let at_grid = k.values.clone();
+        let (theta, f) = (at_grid[3], at_grid[4]);
+        let omega = 2.0 * std::f64::consts::PI * f;
+        assert!((f - 45.0).abs() > 1e-3, "{f}");
+        let mut ahead = vec![0.0; at_grid.len()];
+        // Within the step: theta_k + omega_k (t - t_k); frequency, d, q held.
+        k.preview(h + 0.4 * h, &mut ahead);
+        assert!(
+            (ahead[3] - (theta + omega * 0.4 * h)).abs() < 1e-14,
+            "{} vs {theta}",
+            ahead[3]
+        );
+        assert_eq!(&ahead[4..7], &at_grid[4..7]);
+        // Past 2 pi the angle is folded back into [0, 2 pi).
+        let tau = (2.0 * std::f64::consts::PI - theta) / omega + 0.25 * h;
+        k.preview(h + tau, &mut ahead);
+        assert!(ahead[3] >= 0.0 && ahead[3] < 2.0 * std::f64::consts::PI);
+        assert!(
+            (ahead[3] - (theta + omega * tau - 2.0 * std::f64::consts::PI)).abs() < 1e-12,
+            "{}",
+            ahead[3]
+        );
+        // Nothing has changed.
+        assert_eq!(k.values, at_grid);
     }
 
     #[test]

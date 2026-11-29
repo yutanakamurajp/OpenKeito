@@ -4,7 +4,7 @@
 
 use openkeito_model as model;
 
-use super::{Block, Build, Context};
+use super::{Block, Bound, Build, Context};
 
 /// (d, q) with a magnitude of at most `max`. With a priority, that
 /// component is clamped to +-max and the other one to what is left
@@ -79,7 +79,7 @@ pub(super) struct PiDq {
     feedforward: Option<[usize; 2]>,
     kp: f64,
     ki: f64,
-    max: Option<f64>,
+    max: Option<Bound>,
     integral: [f64; 2],
     /// Signals whose values at t = 0 are the integrals at t = 0.
     initial: [Option<usize>; 2],
@@ -107,7 +107,7 @@ impl PiDq {
                 .map(|f| [b.signal(&f[0]), b.signal(&f[1])]),
             kp: p.proportional_gain,
             ki: p.integral_gain_per_s,
-            max: p.output_max,
+            max: Bound::from_limit(p.output_max.as_ref(), b),
             integral,
             initial,
             previous: None,
@@ -127,6 +127,17 @@ impl Block for PiDq {
             }
         }
         let ff = self.feedforward.map_or([0.0; 2], |f| f.map(|k| signals[k]));
+        // A limit from a signal below 0 acts as 0; one that is not finite
+        // makes the output not a number, as the limits of the scalar blocks
+        // do (`apply_limits`), so the run stops (E251).
+        let max = self.max.as_ref().map(|m| {
+            let m = m.get(signals);
+            if m.is_finite() {
+                m.max(0.0)
+            } else {
+                f64::NAN
+            }
+        });
         let output = |x: [f64; 2]| [self.kp * e[0] + x[0] + ff[0], self.kp * e[1] + x[1] + ff[1]];
         let mut integral = self.integral;
         if let Some((e_prev, t_prev)) = self.previous {
@@ -134,7 +145,7 @@ impl Block for PiDq {
             let delta = [half * (e[0] + e_prev[0]), half * (e[1] + e_prev[1])];
             let stepped = [integral[0] + delta[0], integral[1] + delta[1]];
             let u = output(stepped);
-            let held = self.max.is_some_and(|m| u[0].hypot(u[1]) > m)
+            let held = max.is_some_and(|m| u[0].hypot(u[1]) > m)
                 && delta[0] * u[0] + delta[1] * u[1] > 0.0;
             if !held {
                 integral = stepped;
@@ -142,7 +153,8 @@ impl Block for PiDq {
         }
         self.pending = integral;
         let u = output(integral);
-        let y = match self.max {
+        let y = match max {
+            Some(m) if m.is_nan() => [m, m],
             Some(m) => limited(u[0], u[1], m, model::DqPriority::Proportional),
             None => u,
         };
@@ -254,6 +266,43 @@ mod tests {
             k.values[2]
         );
         assert_eq!(k.values[3], 0.0);
+    }
+
+    #[test]
+    fn pi_dq_takes_its_limit_from_a_signal() {
+        // The error is 1; the limit is a measurement: 2.05, then 0.5, then -1
+        // (acts as 0), then infinite (stops the run like a scalar limit).
+        let h = 1e-3;
+        let mut k = controls(
+            h,
+            serde_json::json!([
+                {"type": "constant", "name": "e", "value": 1.0},
+                {"type": "measurement", "name": "lim", "quantity": {"type": "node_voltage", "node": "n1"}},
+                {"type": "constant", "name": "zero", "value": 0.0},
+                {"type": "pi_dq", "name": "u", "inputs": ["e", "zero"], "proportional_gain": 1.0,
+                 "integral_gain_per_s": 100.0, "output_max": "lim"},
+            ]),
+        );
+        // As with the constant limit of 2.05: the integral stops at 1 after
+        // 10 steps.
+        for n in 0..=20 {
+            k.evaluate(n as f64 * h, &[2.05]).unwrap();
+            let expected = 1.0 + 0.1 * n.min(10) as f64;
+            assert!((k.values[3] - expected).abs() < 1e-12, "step {n}");
+        }
+        // The limit drops: the output follows it at once and the integral
+        // stays where it was (no wind-up while the output is beyond it).
+        for n in 21..=30 {
+            k.evaluate(n as f64 * h, &[0.5]).unwrap();
+            assert!((k.values[3] - 0.5).abs() < 1e-12, "step {n}");
+        }
+        k.evaluate(31.0 * h, &[2.05]).unwrap();
+        assert!((k.values[3] - 2.0).abs() < 1e-12, "{}", k.values[3]);
+        // Below 0 acts as 0.
+        k.evaluate(32.0 * h, &[-1.0]).unwrap();
+        assert_eq!((k.values[3], k.values[4]), (0.0, 0.0));
+        // Not finite: an error, as for the limits of the scalar blocks.
+        assert!(k.evaluate(33.0 * h, &[f64::INFINITY]).is_err());
     }
 
     #[test]

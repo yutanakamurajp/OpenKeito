@@ -276,10 +276,20 @@ impl Simulator {
     /// Builds the circuit. The model is validated first; errors are returned
     /// as diagnostics.
     pub fn from_model(m: &Model) -> Result<Simulator, Vec<Diagnostic>> {
+        Simulator::from_model_in(m, std::path::Path::new(""))
+    }
+
+    /// Like `from_model`, for a model whose dll blocks give their paths
+    /// relative to `dir` (the folder of the model file; `from_model` takes
+    /// them relative to the current directory). The DLLs are loaded and
+    /// compared with their blocks here (E321–E327); they are called from
+    /// t = 0 on.
+    pub fn from_model_in(m: &Model, dir: &std::path::Path) -> Result<Simulator, Vec<Diagnostic>> {
         let diagnostics = model::validate(m);
         if diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return Err(diagnostics);
         }
+        let dlls = crate::dll::open(m, dir)?;
 
         // The blocks written in the model, whose signals are recorded when
         // no outputs are given, and the model with the blocks of its
@@ -368,7 +378,8 @@ impl Simulator {
             unknown.dedup_by(|a, b| a.path == b.path);
             return Err(unknown);
         }
-        let controls = Controls::new(&m.controls, h, &m.version, |i| measurement_slot[i]);
+        let controls =
+            Controls::with_dlls(&m.controls, h, &m.version, |i| measurement_slot[i], dlls);
         let signal_names = written;
 
         let outputs: Vec<model::Output> = match &m.outputs {
@@ -1258,6 +1269,16 @@ impl Simulator {
                 signal,
                 block_type,
             },
+            ControlError::Dll {
+                block,
+                function,
+                message,
+            } => SimError::Dll {
+                time_s: t,
+                block,
+                function,
+                message,
+            },
         }
     }
 
@@ -1505,6 +1526,8 @@ impl Simulator {
         let mut stats = RunStats::default();
         let result =
             self.run_loop_with_controller(&mut sink, interval_steps, &mut controller, &mut stats);
+        // The DLLs end also after a failure.
+        self.finish_dlls(&mut stats);
         let t = &mut stats.timing;
         t.total_s = started.elapsed_s();
         t.solve_s = (t.total_s - t.factorize_s - t.output_s).max(0.0);
@@ -1512,6 +1535,41 @@ impl Simulator {
             LAST_DETAIL_CONTROL_S.with(|c| c.set(t.control_s));
         }
         (stats, result)
+    }
+
+    /// Ends the use of the DLLs of the dll blocks: their reports, and W320
+    /// for the messages they returned and for a failed `Model_Terminate`.
+    fn finish_dlls(&mut self, stats: &mut RunStats) {
+        stats.dlls = self.controls.finish_dlls();
+        for r in &stats.dlls {
+            if r.messages > 0 {
+                stats.warnings.push(Diagnostic::warning(
+                    "W320",
+                    r.block.clone(),
+                    format!(
+                        "the DLL of \"{}\" returned a message {} times (return value 1); the \
+                         first: {}",
+                        r.block,
+                        r.messages,
+                        r.first_message.as_deref().unwrap_or("")
+                    ),
+                    "The DLL reports something it wants to be known, such as a parameter it \
+                     changed; the run went on. Read its documentation for the message.",
+                ));
+            }
+            if let Some(e) = &r.terminate_error {
+                stats.warnings.push(Diagnostic::warning(
+                    "W320",
+                    r.block.clone(),
+                    format!(
+                        "the DLL of \"{}\" returned an error from Model_Terminate: {e}",
+                        r.block
+                    ),
+                    "The run is complete; the DLL may not have released what it allocated. Read \
+                     its documentation for the message.",
+                ));
+            }
+        }
     }
 
     /// Rounding allowed when a time is compared with a grid point: a small
@@ -1750,7 +1808,7 @@ impl Simulator {
             )?;
         }
         if let Some(s) = steady.as_mut() {
-            s.check(0.0, &w.x, &w.row, &self.voltage_unknowns);
+            s.check(0.0, &w.x, &w.row);
         }
         Ok(())
     }
@@ -1920,7 +1978,7 @@ impl Simulator {
             stats.split_steps += 1;
         }
         if let Some(s) = steady.as_mut() {
-            s.check(t1, &w.x, &w.row, &self.voltage_unknowns);
+            s.check(t1, &w.x, &w.row);
         }
         if C::ENABLED {
             self.evaluate_controls_with_controller(t1, call_controller, w, stats, controller)?;

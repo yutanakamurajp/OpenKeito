@@ -31,7 +31,9 @@ contributors.
   `openkeito-cli` (the command and the library behind it: topology, run, scan, batch; its feature
   `native`, on by default, holds the command and `batch`), `openkeito-py` (the native
   module `openkeito._native`) and `openkeito-wasm` (the WebAssembly module, which uses
-  `openkeito-cli` without `native`). The Python package is `python/openkeito`: the run API,
+  `openkeito-cli` without `native`); `openkeito-test-dll` (not published) is the control DLL of
+  the tests of the feature `dll` of `openkeito-core` (control DLLs, Windows x64, off by default).
+  The Python package is `python/openkeito`: the run API,
   `schedule`, the converters `pandapower` and `powsybl` (with `convert` in common),
   `transition` (from one schedule time to the next, or through several), the grid-connection
   tests `gridtest`, `metrics` and `requirements` (requirement files run and judged as a batch)
@@ -40,7 +42,9 @@ contributors.
   dependencies; [web/README.md](web/README.md)). `paper/` holds the scripts that reproduce
   figures and tables (`python paper/make.py`; [paper/README.md](paper/README.md)).
 - Before committing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`. When Python code or the bindings change, also build the package
+  `cargo test --workspace`. When the control DLLs change (feature `dll`), also on Windows x64
+  `cargo clippy --workspace --all-targets --features openkeito-cli/dll -- -D warnings` and
+  `cargo test -p openkeito-core -p openkeito-cli --features openkeito-cli/dll`. When Python code or the bindings change, also build the package
   into a virtual environment (`maturin develop --release`, or
   `pip install ".[test,lint,pandapower,powsybl,mcp,paper]"`) and run
   `python -m pyflakes python paper` and `python -m pytest`. Keep the virtual environment in
@@ -89,7 +93,7 @@ contributors.
 - The software follows SemVer 2.0.0. The single source of the version is `version` in
   `[workspace.package]` of `Cargo.toml`; every crate inherits it, and `openkeito --version`
   and `summary.json` report it.
-- The `version` field of the model format (now `"0.10"`) is separate from the software
+- The `version` field of the model format (now `"0.11"`) is separate from the software
   version. Change it only when the format changes, and say so in the CHANGELOG.
 - To release: take the commits since the last tag and choose the next version (while
   0.y.z, a breaking change or `feat` raises y, `fix` or `perf` raises z). Update `version`

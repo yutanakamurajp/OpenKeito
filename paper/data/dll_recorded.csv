@@ -1,0 +1,7 @@
+# crates/openkeito-core/tests/dll.rs (cargo test -p openkeito-core --features dll), Windows x64: the
+# test DLL of crates/openkeito-test-dll in the closed loop of paper/figures/dll_control.py, 2 s at 50 us
+# (40000 steps). Phase currents compared over every row; criterion 1e-9 of the rated peak current
+# 247.4 A. OpenKeito 0.16.1 with the block dll (#61). Recorded 2026-11-29.
+comparison,sample_time_s,calls,max_difference_a,criterion_a
+DLL vs the same control of blocks,5e-5,40001,0,2.474e-7
+DLL every 4 steps vs the same code by the controller hook,2e-4,10001,0,2.474e-7

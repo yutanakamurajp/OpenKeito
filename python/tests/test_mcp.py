@@ -489,3 +489,33 @@ def test_warnings_are_included_and_truncation_reported(tmp_path, monkeypatch):
     assert not error and tr_run["status"] == "completed"
     assert len(tr_run["warnings"]) == 2
     assert tr_run["warnings_truncated"] is True and tr_run["warnings_total"] > 2
+
+
+def _dll_model() -> dict:
+    return {
+        "format": "openkeito-model", "version": "0.11",
+        "simulation": {"time_step_s": 5e-5, "end_time_s": 1e-3},
+        "components": [
+            {"type": "voltage_source", "name": "V1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+            {"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 10.0},
+        ],
+        "controls": [
+            {"type": "measurement", "name": "v", "quantity": {"type": "node_voltage", "node": "n1"}},
+            {"type": "dll", "name": "ctl", "path": "ctl.dll", "inputs": ["v"], "outputs": ["y"]},
+        ],
+    }
+
+
+def test_a_control_dll_is_refused_whatever_the_build(tmp_path):
+    # Also a file that would load: the server never loads a DLL (SECURITY.md).
+    (tmp_path / "ctl.dll").write_bytes(b"MZ")
+    (tmp_path / "m.json").write_text(json.dumps(_dll_model()), encoding="utf-8")
+    for arguments in ({"model": _dll_model()}, {"path": "m.json"}):
+        error, doc = call("validate_model", arguments)
+        assert not error and doc["valid"] is False
+        assert [d["code"] for d in doc["errors"]] == ["E321"]
+        assert doc["errors"][0]["path"] == "controls[1]" and "MCP server" in doc["errors"][0]["message"]
+        error, summary = call("run_model", {"out": "out", **arguments})
+        assert not error and summary["status"] == "failed"
+        assert [d["code"] for d in summary["errors"]] == ["E321"]
+    assert not (tmp_path / "out").exists()

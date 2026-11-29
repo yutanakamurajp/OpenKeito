@@ -4,13 +4,14 @@
 //! 0 success, 1 the simulation failed, 2 the model or the request is invalid.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use openkeito_cli::{
     batch, clear_stale_results, failed, load_file, load_text, run_loaded, scan_loaded,
-    validate_report, validate_schedule_report, RunOptions, EXIT_FAILED, EXIT_INVALID,
+    validate_report, validate_report_in, validate_schedule_report, RunOptions, EXIT_FAILED,
+    EXIT_INVALID,
 };
 use openkeito_model::{BATCH_FORMAT, SCHEDULE_FORMAT};
 use serde_json::{json, Value};
@@ -119,6 +120,7 @@ fn file_command(
                 force,
                 keep_rows: false,
                 threads: threads.map(|t| t as usize),
+                model_dir: model.parent().map(Path::to_path_buf),
             };
             let o = if scan {
                 scan_loaded(&label, &loaded, &sha256, &opts)
@@ -148,7 +150,11 @@ fn validate_file(path: &std::path::Path) -> (Value, u8) {
     match openkeito_model::document_format(&text).as_deref() {
         Some(SCHEDULE_FORMAT) => validate_schedule_report(&label, &text),
         Some(BATCH_FORMAT) => batch::validate_batch_report(path),
-        _ => validate_report(&label, load_text(&text)),
+        _ => validate_report_in(
+            &label,
+            load_text(&text),
+            path.parent().unwrap_or(std::path::Path::new("")),
+        ),
     }
 }
 

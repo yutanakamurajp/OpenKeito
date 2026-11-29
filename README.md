@@ -42,6 +42,9 @@ example that shows each, and what it cannot do yet.
   step, so a converter keeps second-order accuracy across its switching; diodes,
   controlled switches and thyristors, PWM from carriers, dependent sources solved within
   the step.
+- **Control code from DLLs.** A control DLL with the public IEEE/CIGRE DLL interface
+  (CIGRE TB 958) runs as a control block at its own sample time, in a build with the
+  feature `dll` on Windows x64; the circuit around it is built from the components.
 - **Grid-connection tests.** A device behind a grid equivalent of a given short-circuit
   ratio, disturbances (faults, phase jumps, voltage and frequency steps), response metrics,
   and requirement files that run a set of cases as one batch and judge each by criteria
@@ -104,7 +107,7 @@ circuit switched onto 1 V:
 ```
 
 `openkeito schema` and `openkeito components` are the reference for field names, and
-[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.10"`,
+[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.11"`,
 and models of older versions are read as before. `examples/` holds 27 examples, from this
 circuit to faults, travelling-wave lines, machines, converters, rectifiers and a set of
 grid-connection tests; [docs/capabilities.md](docs/capabilities.md#examples) lists them.

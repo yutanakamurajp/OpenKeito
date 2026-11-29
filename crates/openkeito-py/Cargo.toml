@@ -25,5 +25,10 @@ serde_json.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py310", "generate-import-lib"] }
 numpy = "0.30"
 
+[features]
+# Loads control DLLs (the block `dll`, Windows x64): `maturin develop
+# --release --features dll`. Off by default, also in the wheels.
+dll = ["openkeito-cli/dll"]
+
 [build-dependencies]
 pyo3-build-config = "0.30"

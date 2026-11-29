@@ -25,6 +25,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Control DLLs (the block dll, feature dll): Windows x64 only. The
+      # tests build their DLL with rustc.
+      - if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --features openkeito-cli/dll -- -D warnings
+      - if: runner.os == 'Windows'
+        run: cargo test -p openkeito-core -p openkeito-cli --features openkeito-cli/dll
 
   licenses:
     # The licenses and sources of the dependencies, and no dependency without a

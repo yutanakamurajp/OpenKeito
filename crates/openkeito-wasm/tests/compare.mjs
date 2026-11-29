@@ -432,6 +432,25 @@ try {
   o.free();
   const batch = JSON.parse(wasm.validate('{"format": "openkeito-batch", "version": "0.5", "cases": []}'));
   check(batch.valid === false && batch.errors[0].code === "E600", "a batch file is not refused with E600");
+  // A control DLL is never loaded in the browser: validate and run refuse the block with E321.
+  const withDll = JSON.stringify({
+    format: "openkeito-model", version: "0.11",
+    simulation: { time_step_s: 5e-5, end_time_s: 1e-3 },
+    components: [
+      { type: "voltage_source", name: "V1", nodes: ["n1", "gnd"], waveform: { type: "dc", value: 1.0 } },
+      { type: "resistor", name: "R1", nodes: ["n1", "gnd"], resistance_ohm: 10.0 },
+    ],
+    controls: [
+      { type: "measurement", name: "v", quantity: { type: "node_voltage", node: "n1" } },
+      { type: "dll", name: "ctl", path: "ctl.dll", inputs: ["v"], outputs: ["y"] },
+    ],
+  });
+  const refused = JSON.parse(wasm.validate(withDll));
+  check(refused.valid === false && refused.errors[0]?.code === "E321", "a dll block is not refused with E321 by validate");
+  o = wasm.run(withDll);
+  t = JSON.parse(o.summary);
+  check(o.code === 2 && t.status === "failed" && t.errors[0]?.code === "E321", "a dll block is not refused with E321 by run");
+  o.free();
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

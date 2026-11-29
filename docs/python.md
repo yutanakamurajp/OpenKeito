@@ -95,6 +95,24 @@ result = openkeito.run(model, controller=p_controller, control_period_s=1e-3)
   `check=True`, or `status == "failed"` with partial rows up to the failure kept when
   `check=False`).
 
+### Control DLLs
+
+A model with a [`dll` block](model.md#control-dlls) runs from Python as from the command,
+in a package built with the feature `dll` on Windows x64:
+
+```sh
+maturin develop --release --features dll
+```
+
+The package built otherwise (`pip install .`, the default) refuses the block with E321. The
+`path` of the block is relative to the folder of the model file when `run` or `validate` get
+a path, and to the current directory for a dict or JSON text (`scan` does not evaluate the
+controls and does not load the DLL). A run with a
+controller callback evaluates the blocks of a grid point before and after the callback; the
+DLL is called once when its inputs are the same both times
+([numerical-method.md](numerical-method.md#control-dlls)). The MCP server never loads a
+DLL, also in a package with the feature ([mcp.md](mcp.md)).
+
 ## From a power flow (pandapower)
 
 ```python

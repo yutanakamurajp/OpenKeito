@@ -169,6 +169,9 @@ mod tests {
                 (info.category == "circuit" && k == "initialization")
                     || (info.type_name == "pi" && k == "anti_windup")
                     || (info.type_name == "expression" && k == "variables")
+                    // An example with dc nodes needs a dc circuit and format
+                    // 0.11; the field is in the schema and the parameters.
+                    || (info.type_name == "grid_following_converter" && k == "dc_nodes")
             };
             if info.category == "circuit" {
                 assert!(

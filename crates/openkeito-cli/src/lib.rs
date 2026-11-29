@@ -79,11 +79,31 @@ pub fn load_file(path: &Path) -> Result<(Loaded, String), Vec<Diagnostic>> {
     load_text(&text)
 }
 
-/// The document of `openkeito validate` for a model labelled `label`.
+/// The document of `openkeito validate` for a model labelled `label`. The
+/// paths of its dll blocks are taken relative to the current directory.
 pub fn validate_report(
     label: &str,
     result: Result<(Loaded, String), Vec<Diagnostic>>,
 ) -> (Value, u8) {
+    validate_report_in(label, result, Path::new(""))
+}
+
+/// Like `validate_report`, for a model whose dll blocks give their paths
+/// relative to `dir` (the folder of the model file). The DLLs are loaded and
+/// compared with their blocks (E321–E327).
+pub fn validate_report_in(
+    label: &str,
+    result: Result<(Loaded, String), Vec<Diagnostic>>,
+    dir: &Path,
+) -> (Value, u8) {
+    let result = result.and_then(|(loaded, sha256)| {
+        let errors = openkeito_core::dll::check(&loaded.model, dir);
+        if errors.is_empty() {
+            Ok((loaded, sha256))
+        } else {
+            Err(errors.into_iter().chain(loaded.warnings).collect())
+        }
+    });
     match result {
         Ok((loaded, sha256)) => (
             json!({
@@ -509,6 +529,9 @@ pub struct RunOptions {
     /// of the model: `--threads` of `openkeito run`, and 1 for the cases of
     /// a batch that runs several cases at the same time.
     pub threads: Option<usize>,
+    /// The folder that the paths of dll blocks are relative to: that of the
+    /// model file. `None`: the current directory.
+    pub model_dir: Option<PathBuf>,
 }
 
 /// The rows of a run kept in memory: one vector per column.
@@ -898,7 +921,8 @@ where
         }
     }
     let build_started = Stopwatch::start();
-    let mut simulator = match Simulator::from_model(model) {
+    let dir_of_model = opts.model_dir.as_deref().unwrap_or(Path::new(""));
+    let mut simulator = match Simulator::from_model_in(model, dir_of_model) {
         Ok(s) => s,
         Err(errors) => return RunOutput::invalid(label, errors),
     };
@@ -1052,6 +1076,10 @@ where
         "event_counts": counts,
     });
     let object = summary.as_object_mut().expect("summary is an object");
+    if !stats.dlls.is_empty() {
+        // The DLLs of the dll blocks: what they are, their calls and messages.
+        object.insert("control_dlls".into(), json!(stats.dlls));
+    }
     let code = match &result {
         Ok(()) => {
             object.insert("status".into(), json!("completed"));

@@ -99,6 +99,8 @@ function collectCandidates(model) {
       signals.add(`${ctrl.name}.frequency_hz`);
       signals.add(`${ctrl.name}.d`);
       signals.add(`${ctrl.name}.q`);
+    } else if (ctrl.type === "dll" && Array.isArray(ctrl.outputs)) {
+      for (const o of ctrl.outputs) if (typeof o === "string" && o.length > 0) signals.add(`${ctrl.name}.${o}`);
     }
   }
 

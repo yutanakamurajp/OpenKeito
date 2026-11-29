@@ -1,4 +1,4 @@
-// Pure JS inspector core tests: catalog/schema metadata for all 63 types,
+// Pure JS inspector core tests: catalog/schema metadata for all 64 types,
 // round-trip JSON edits, edit history, and mapping validate diagnostics.
 //
 // The catalog, schema, and validation come from the WebAssembly module, which
@@ -89,6 +89,11 @@ function buildScaffoldModelText() {
     "i_ref.c",
     "x",
     "fire",
+    "i_meas.a",
+    "i_meas.b",
+    "i_meas.c",
+    "id_ref",
+    "iq_ref",
   ];
   const seqImpedance = {
     type: "sequence",
@@ -99,7 +104,7 @@ function buildScaffoldModelText() {
   };
   return JSON.stringify({
     format: "openkeito-model",
-    version: "0.10",
+    version: "0.11",
     simulation: {
       time_step_s: 1e-6,
       end_time_s: 0.01,
@@ -150,16 +155,16 @@ function buildScaffoldModelText() {
   }, null, 2);
 }
 
-test("buildCatalogIndex builds metadata for all 63 types, simulation, and outputs", async () => {
+test("buildCatalogIndex builds metadata for all 64 types, simulation, and outputs", async () => {
   const wasm = await module();
   const catalog = JSON.parse(wasm.components());
   const schema = JSON.parse(wasm.schema());
   const index = buildCatalogIndex(catalog, schema);
 
-  assert.equal(index.all.length, 63);
+  assert.equal(index.all.length, 64);
   assert.equal(index.components.length, 31);
-  assert.equal(index.controls.length, 32);
-  assert.equal(index.byType.size, 63);
+  assert.equal(index.controls.length, 33);
+  assert.equal(index.byType.size, 64);
 
   for (const entry of catalog) {
     const info = index.get(entry.type);
@@ -213,7 +218,7 @@ test("buildCatalogIndex builds metadata for all 63 types, simulation, and output
   );
 });
 
-test("every one of the 63 catalog examples passes wasm.validate after addItem", async () => {
+test("every one of the 64 catalog examples passes wasm.validate after addItem (dll: E321)", async () => {
   const wasm = await module();
   const index = buildCatalogIndex(JSON.parse(wasm.components()), JSON.parse(wasm.schema()));
   const scaffold = buildScaffoldModelText();
@@ -223,6 +228,11 @@ test("every one of the 63 catalog examples passes wasm.validate after addItem", 
     const added = addItem(scaffold, section, def.type, index);
     assert.equal(added.ok, true, `addItem failed for ${def.type}: ${added.error}`);
     const report = JSON.parse(wasm.validate(added.text, def.type));
+    if (def.type === "dll") {
+      // The module never loads a control DLL: the block is refused, and only for that.
+      assert.deepEqual(report.errors.map((e) => e.code), ["E321"], JSON.stringify(report.errors));
+      continue;
+    }
     assert.equal(report.valid, true, `${def.type}: ${JSON.stringify(report.errors)}`);
   }
 });

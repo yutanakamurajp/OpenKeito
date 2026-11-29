@@ -47,6 +47,7 @@ ITEMS = [
     "controls_v07",
     "expression_control",
     "ai_control",
+    "dll_control",
     "wecc_ibr",
     "grid_tests",
     "power_flow_start",

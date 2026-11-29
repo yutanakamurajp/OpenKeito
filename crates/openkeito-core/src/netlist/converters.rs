@@ -4,11 +4,15 @@
 use openkeito_model::{self as model, PHASES};
 
 use super::{phase_differences, Builder, Expansion, Quantity, Term, PHASE_SHIFT_DEG};
-use crate::element::{ControlledVoltageSource, ConverterSource, CoupledRl, Followed};
+use crate::element::{
+    ControlledCurrentSource, ControlledVoltageSource, ConverterSource, CoupledRl, Followed,
+};
 use crate::linalg::Complex64;
 
 /// Three sources from the star point to inner nodes, which the reactor
 /// connects to the bus. The currents I(<name>.a) etc. flow into the bus.
+/// With dc nodes, a current source from dc_nodes[0] to dc_nodes[1] follows
+/// the signal of the current the converter draws (I(<name>.dc)).
 pub(super) fn grid_following_converter(
     b: &mut Builder,
     c: &model::GridFollowingConverter,
@@ -50,6 +54,26 @@ pub(super) fn grid_following_converter(
         r,
         l,
     )));
+    if let (Some(dc), Some(signal)) = (&c.dc_nodes, c.dc_current_signal()) {
+        let (plus, minus) = b.two_nodes(dc);
+        // Direct current: the steady state at the frequency of the network
+        // knows nothing of it, so the source is left out of the phasor
+        // solution (and of the comparison with it) and starts with the
+        // signal at t = 0.
+        let excluded = std::mem::replace(&mut b.current_excluded, true);
+        let e = b.push(Box::new(ControlledCurrentSource {
+            name: format!("{}.dc", c.name),
+            a: plus,
+            b: minus,
+            value: Followed::new(b.signal(&signal)),
+            phasor: Complex64::ZERO,
+        }));
+        b.current_excluded = excluded;
+        currents.push(Quantity {
+            suffix: ".dc".to_string(),
+            terms: vec![Term::Current(e, 0, 1.0)],
+        });
+    }
     Expansion {
         currents,
         voltages: phase_differences(bus, [neutral; 3]),

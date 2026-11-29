@@ -216,7 +216,7 @@ fn version_0_1_does_not_have_the_additions_of_0_2() {
         assert!(e[0].message.contains(what), "{}", e[0].message);
     }
     assert!(e[0].hint.contains("\"version\": \"0.2\""));
-    let e = errors(&BUCK.replace("\"0.2\"", "\"0.11\""));
+    let e = errors(&BUCK.replace("\"0.2\"", "\"0.12\""));
     assert_eq!(e[0].code, "E101");
     assert!(e[0].hint.contains("0.4"));
 }
@@ -1582,6 +1582,46 @@ fn signal_limits_on_lag_pi_and_limiter_are_validated_and_version_gated() {
 }
 
 #[test]
+fn a_signal_as_output_max_of_pi_dq_is_validated_and_version_gated() {
+    let wrap = |controls: &str, version: &str| {
+        format!(
+            r#"{{
+  "format": "openkeito-model",
+  "version": "{version}",
+  "simulation": {{"time_step_s": 1e-4, "end_time_s": 1e-3}},
+  "components": [
+    {{"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {{"type": "dc", "value": 1.0}}}},
+    {{"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 1.0}}
+  ],
+  "controls": [{{"type": "constant", "name": "u", "value": 0.5}}, {controls}]
+}}"#
+        )
+    };
+    let pi = |max: &str| {
+        format!(
+            r#"{{"type": "pi_dq", "name": "y", "inputs": ["u", "u"], "proportional_gain": 1.0, "integral_gain_per_s": 1.0, "output_max": {max}}}"#
+        )
+    };
+    // A number is of version 0.5, a signal of 0.11.
+    assert!(load_str(&wrap(&pi("1.0"), "0.5")).is_ok());
+    let signal = format!(
+        r#"{{"type": "constant", "name": "hi", "value": 1.0}}, {}"#,
+        pi(r#""hi""#)
+    );
+    assert!(load_str(&wrap(&signal, "0.11")).is_ok());
+    assert_eq!(codes(&wrap(&signal, "0.10")), ["E102"]);
+    // A signal that does not exist, and a loop through the limit.
+    assert_eq!(codes(&wrap(&pi(r#""missing""#), "0.11")), ["E170"]);
+    let looped = format!(
+        r#"{}, {{"type": "gain", "name": "g", "input": "y.d", "gain": 1.0}}"#,
+        pi(r#""g""#)
+    );
+    assert_eq!(codes(&wrap(&looped, "0.11")), ["E171"]);
+    // A number must be > 0.
+    assert_eq!(codes(&wrap(&pi("0.0"), "0.11")), ["E130"]);
+}
+
+#[test]
 fn catalog_and_schema_include_version_0_7_additions() {
     let catalog = openkeito_model::component_catalog();
     assert!(catalog.iter().any(|c| c.type_name == "piecewise_linear"));
@@ -2163,11 +2203,11 @@ fn expression_block_reports_e243_with_paths_and_hints() {
 #[test]
 fn catalog_and_schema_include_version_0_8_additions() {
     let catalog = openkeito_model::component_catalog();
-    assert_eq!(catalog.len(), 63);
+    assert_eq!(catalog.len(), 64);
     let circuit_count = catalog.iter().filter(|c| c.category == "circuit").count();
     let control_count = catalog.iter().filter(|c| c.category == "control").count();
     assert_eq!(circuit_count, 31);
-    assert_eq!(control_count, 32);
+    assert_eq!(control_count, 33);
 
     let fn_pos = catalog
         .iter()

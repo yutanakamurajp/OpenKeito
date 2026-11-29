@@ -1,0 +1,23 @@
+[package]
+name = "openkeito-test-dll"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "A control DLL with the IEEE/Cigre DLL interface for the tests of OpenKeito (not published)"
+publish = false
+readme = "README.md"
+
+# The DLL (cdylib) that the tests of openkeito-core load, and the library
+# (rlib) whose control law the tests also run directly. The tests build
+# variants of it with rustc (crates/openkeito-core/tests/dll.rs).
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(openkeito_test_dll_without_outputs)",
+    "cfg(openkeito_test_dll_unknown_parameter_type)",
+] }

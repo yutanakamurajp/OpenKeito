@@ -17,16 +17,16 @@ use super::three_phase::{
     bus_and_neutral, check_bus_and_neutral, ground, neutral_pairs, sequence_matrix, BusRef,
     PhaseMatrix, PHASES,
 };
-use super::{Component, ComponentInitialization, ComponentSpec, SteadyState};
+use super::{Branch, Component, ComponentInitialization, ComponentSpec, SteadyState, Terminal};
 use crate::catalog::{p, ComponentInfo, BUS};
-use crate::check::{positive, range_error};
+use crate::check::{self, positive, range_error};
 use crate::controls::{
     AbcToDq0, Constant, Control, Dq0ToAbc, DqLimiter, DqPriority, Gain, Lag, LimitValue, Limiter,
     Measurement, PiDq, Pll, Product, Quantity, Quotient, StartValue, Sum, ThreePhaseMeasurement,
     ThreePhaseQuantity,
 };
 use crate::diagnostic::Diagnostic;
-use crate::model::{Initialization, Model, Simulation};
+use crate::model::{Initialization, Model, Simulation, GROUND};
 
 /// Zero-sequence impedance of the reactor as a multiple of its
 /// positive-sequence impedance: a converter with three wires carries no
@@ -190,7 +190,8 @@ fn default_modulation_limit() -> f64 {
 /// source behind its reactor, driven by a phase-locked loop on the terminal
 /// voltage and a current control in the rotating frame. The switching is not
 /// represented, and the dc side is a constant voltage that only limits the
-/// voltage the converter can produce.
+/// voltage the converter can produce, or (with `dc_nodes`) two nodes of the
+/// circuit that the converter draws its power from.
 ///
 /// Per unit refers to rated_power_mva and rated_voltage_kv: the base of the
 /// voltages is the peak phase voltage sqrt(2/3) rated_voltage_kv, that of the
@@ -249,14 +250,26 @@ pub struct GridFollowingConverter {
     /// Voltage of the dc side in kV: the peak phase voltage of the source is
     /// limited to modulation_limit * dc_voltage_kv / 2. Must be > 0. When
     /// omitted: 2.4 times the rated peak phase voltage (a limit of 1.2 per
-    /// unit).
+    /// unit). With `dc_nodes` it is the rated dc voltage instead: the limit
+    /// follows the voltage of the dc nodes, and a tenth of dc_voltage_kv is
+    /// the smallest voltage the power is divided by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dc_voltage_kv: Option<f64>,
-    /// Largest peak phase voltage as a multiple of dc_voltage_kv / 2: 1 for
+    /// Largest peak phase voltage as a multiple of the dc voltage / 2: 1 for
     /// sinusoidal modulation, 1.155 with third-harmonic injection. Must be
     /// > 0. Default 1.
     #[serde(default = "default_modulation_limit")]
     pub modulation_limit: f64,
+    /// [+, -] of the dc side (version 0.11). When given, the converter draws
+    /// the current i_dc = P / V_dc from dc_nodes[0] through itself to
+    /// dc_nodes[1], with P the power of its source and V_dc the voltage
+    /// V(dc_nodes[0]) minus V(dc_nodes[1]), and the peak phase voltage of
+    /// its source is limited to modulation_limit * V_dc / 2 at each grid
+    /// point. Like the source, the current follows its signal one time step
+    /// late. When omitted: the dc side is the constant dc_voltage_kv and has
+    /// no nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_nodes: Option<[String; 2]>,
     /// The operating point in the steady-state initialization. When
     /// omitted: the references, if they are numbers, at the rated voltage
     /// and the angle 0.
@@ -302,11 +315,19 @@ impl GridFollowingConverter {
         )
     }
 
-    /// Largest magnitude of the voltage of the source in per unit.
+    /// Largest magnitude of the voltage of the source in per unit, at the
+    /// voltage dc_voltage_kv of the dc side.
     pub fn voltage_limit_pu(&self) -> f64 {
+        self.modulation_limit * self.rated_dc_voltage_v() / 2.0 / self.voltage_base_v()
+    }
+
+    /// The voltage of the dc side in volt: dc_voltage_kv, or when it is
+    /// omitted the voltage that gives a limit of 1.2 per unit at a
+    /// modulation_limit of 1.
+    pub fn rated_dc_voltage_v(&self) -> f64 {
         match self.dc_voltage_kv {
-            Some(dc) => self.modulation_limit * dc * 1e3 / 2.0 / self.voltage_base_v(),
-            None => 1.2 * self.modulation_limit,
+            Some(dc) => dc * 1e3,
+            None => 2.4 * self.voltage_base_v(),
         }
     }
 
@@ -345,6 +366,14 @@ impl GridFollowingConverter {
                 ))
             }
         }
+    }
+
+    /// Name of the signal of the current that the converter draws from its
+    /// dc side, in ampere, when it has `dc_nodes`.
+    pub fn dc_current_signal(&self) -> Option<String> {
+        self.dc_nodes
+            .as_ref()
+            .map(|_| format!("{}.i_dc", self.name))
     }
 
     /// Names of the signals of the phases [a, b, c] that the source behind
@@ -437,6 +466,44 @@ impl GridFollowingConverter {
         c.push(sum("p", ["v_d_i_d", "v_q_i_q"], [1.0, 1.0]));
         c.push(sum("q", ["v_q_i_d", "v_d_i_q"], [1.0, -1.0]));
 
+        // The dc side: its voltage in volt and the limit of the voltage of
+        // the source that it gives, in per unit.
+        if let Some([plus, minus]) = &self.dc_nodes {
+            let node = |name: &str, node: &str| {
+                Control::Measurement(Measurement {
+                    name: n(name),
+                    quantity: Quantity::NodeVoltage {
+                        node: node.to_string(),
+                    },
+                })
+            };
+            let mut terms = Vec::new();
+            let mut signs = Vec::new();
+            for (k, (dc, sign)) in [(plus, 1.0), (minus, -1.0)].into_iter().enumerate() {
+                if dc != GROUND {
+                    c.push(node(&format!("v_dc_{k}"), dc));
+                    terms.push(n(&format!("v_dc_{k}")));
+                    signs.push(sign);
+                }
+            }
+            c.push(Control::Sum(Sum {
+                name: n("v_dc"),
+                inputs: terms,
+                signs,
+            }));
+            c.push(gain(
+                "e_max_unlimited",
+                "v_dc",
+                self.modulation_limit / 2.0 / v_base,
+            ));
+            c.push(Control::Limiter(Limiter {
+                name: n("e_max"),
+                input: n("e_max_unlimited"),
+                minimum: Some(LimitValue::Value(0.0)),
+                maximum: None,
+            }));
+        }
+
         // The current references.
         match &self.reference {
             ConverterReference::Power {
@@ -519,8 +586,32 @@ impl GridFollowingConverter {
                 StartValue::Signal(n("r_i_d")),
                 StartValue::Signal(n("r_i_q")),
             ],
-            output_max: Some(self.voltage_limit_pu()),
+            output_max: Some(match self.dc_nodes {
+                Some(_) => LimitValue::Signal(n("e_max")),
+                None => LimitValue::Value(self.voltage_limit_pu()),
+            }),
         }));
+
+        // The power the source delivers, which the dc side gives: p_dc in per
+        // unit, the current i_dc in ampere from dc_nodes[0] through the
+        // converter to dc_nodes[1].
+        if self.dc_nodes.is_some() {
+            c.push(product("e_d_i_d", ["e.d", "i_d"]));
+            c.push(product("e_q_i_q", ["e.q", "i_q"]));
+            c.push(sum("p_dc", ["e_d_i_d", "e_q_i_q"], [1.0, 1.0]));
+            c.push(gain("p_dc_w", "p_dc", self.rated_power_mva * 1e6));
+            c.push(Control::Limiter(Limiter {
+                name: n("v_dc_divisor"),
+                input: n("v_dc"),
+                minimum: Some(LimitValue::Value(0.1 * self.rated_dc_voltage_v())),
+                maximum: None,
+            }));
+            c.push(Control::Quotient(Quotient {
+                name: n("i_dc"),
+                inputs: [n("p_dc_w"), n("v_dc_divisor")],
+                minimum_denominator: None,
+            }));
+        }
 
         // Back to phase voltages in volt, with the angle of the next grid
         // point: the source follows its signals one time step late.
@@ -594,16 +685,48 @@ impl ComponentSpec for GridFollowingConverter {
         "grid_following_converter"
     }
     fn since(&self) -> &'static str {
-        "0.5"
+        if self.dc_nodes.is_some() {
+            "0.11"
+        } else {
+            "0.5"
+        }
     }
     fn node_names(&self) -> Vec<String> {
-        bus_and_neutral(&self.bus, &self.neutral)
+        let mut v = bus_and_neutral(&self.bus, &self.neutral);
+        if let Some(dc) = &self.dc_nodes {
+            v.extend(dc.iter().cloned());
+        }
+        v
     }
-    fn terminals(&self) -> Vec<super::Terminal> {
-        super::bus_and_neutral_terminals(&self.bus, &self.neutral)
+    fn terminals(&self) -> Vec<Terminal> {
+        let mut v = super::bus_and_neutral_terminals(&self.bus, &self.neutral);
+        if let Some(dc) = &self.dc_nodes {
+            v.push(Terminal::node("dc_nodes[0]", &dc[0]));
+            v.push(Terminal::node("dc_nodes[1]", &dc[1]));
+        }
+        v
     }
     fn check_terminals(&self, p: &str, d: &mut Vec<Diagnostic>) {
         check_bus_and_neutral(&self.name, &self.bus, &self.neutral, p, d);
+        if let Some(dc) = &self.dc_nodes {
+            for (k, n) in dc.iter().enumerate() {
+                check::node_name(d, n, format!("{p}.dc_nodes[{k}]"));
+            }
+            let name = &self.name;
+            if dc[0] == dc[1] {
+                check::same_node(
+                    d,
+                    format!("{p}.dc_nodes"),
+                    format!("both dc terminals of \"{name}\" are node \"{}\"", dc[0]),
+                );
+            } else if let Some(n) = dc.iter().find(|n| self.bus.nodes().contains(*n)) {
+                check::same_node(
+                    d,
+                    format!("{p}.dc_nodes"),
+                    format!("a dc terminal of \"{name}\" is the phase node \"{n}\" of its bus"),
+                );
+            }
+        }
     }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         let name = self.name.as_str();
@@ -845,10 +968,25 @@ impl ComponentSpec for GridFollowingConverter {
         }
     }
     fn current_suffixes(&self) -> Option<Vec<String>> {
-        Some(super::phase_suffixes(&[""]))
+        let mut v = super::phase_suffixes(&[""]);
+        if self.dc_nodes.is_some() {
+            v.push(".dc".to_string());
+        }
+        Some(v)
     }
     fn connections(&self) -> Vec<(String, String)> {
+        let mut v = neutral_pairs(&self.bus, &self.neutral);
+        if let Some([a, b]) = &self.dc_nodes {
+            v.push((a.clone(), b.clone()));
+        }
+        v
+    }
+    fn branches(&self, _t: f64) -> Vec<Branch> {
+        // The reactor holds the phases; the dc side is a current source.
         neutral_pairs(&self.bus, &self.neutral)
+            .into_iter()
+            .map(|(a, b)| Branch::Conductance(a, b))
+            .collect()
     }
     fn series_impedance(&self) -> Option<(PhaseMatrix, PhaseMatrix, &'static str)> {
         // Ratings that are wrong are reported on their own.
@@ -895,7 +1033,7 @@ impl ComponentSpec for GridFollowingConverter {
         ComponentInfo {
             type_name: "grid_following_converter",
             category: "circuit",
-            summary: "Averaged grid-following converter (inverter of a photovoltaic plant, a battery, a wind turbine): a three-phase voltage source behind its reactor, with a phase-locked loop on the terminal voltage, a current limit with priority and a PI current control in the rotating frame (decoupled axes, voltage feedforward, voltage limit of the dc side). No switching; the dc voltage is constant. Its control blocks are the signals <name>.<...>: pll.theta, pll.frequency_hz, v_d, v_q, i_d, i_q, p, q, i_d_cmd, i_q_cmd, i_ref.d, i_ref.q, e.d, e.q (per unit of the ratings) and more; list them in outputs or read them in control blocks.",
+            summary: "Averaged grid-following converter (inverter of a photovoltaic plant, a battery, a wind turbine, a rectifier): a three-phase voltage source behind its reactor, with a phase-locked loop on the terminal voltage, a current limit with priority and a PI current control in the rotating frame (decoupled axes, voltage feedforward, voltage limit of the dc side). No switching; the dc voltage is constant, or with dc_nodes that of two nodes of the circuit, which the converter draws the current P/V_dc from (signals v_dc, e_max, p_dc, i_dc). Its control blocks are the signals <name>.<...>: pll.theta, pll.frequency_hz, v_d, v_q, i_d, i_q, p, q, i_d_cmd, i_q_cmd, i_ref.d, i_ref.q, e.d, e.q (per unit of the ratings) and more; list them in outputs or read them in control blocks.",
             sign_convention: "Phase currents I(<name>.a) etc. flow from the converter into the bus (as those of a three_phase_current_source); branch voltages U(<name>.a) are V(bus.p) - V(neutral). Powers are injected into the bus; positive reactive power is that of a capacitor. Per unit: voltages on the peak phase voltage sqrt(2/3) rated_voltage_kv, currents on the peak rated current, so p = v_d i_d + v_q i_q and q = v_q i_d - v_d i_q. The d axis is the terminal voltage (v_q = 0 when the loop is locked), the q axis 90 degrees ahead.",
             parameters: vec![
                 p("name", "", true, "Unique name: letters, digits, '_', '-', '.'. Also the prefix of the names of its control signals."),
@@ -913,8 +1051,9 @@ impl ComponentSpec for GridFollowingConverter {
                 p("pll_natural_frequency_hz", "Hz", false, "Natural frequency of the phase-locked loop, > 0. Default 20."),
                 p("pll_damping", "", false, "Damping of the phase-locked loop, > 0. Default 0.707."),
                 p("voltage_feedforward_time_constant_s", "s", false, "Time constant of the lag of the terminal voltage fed forward to the voltage reference; 0 for none. Default 0."),
-                p("dc_voltage_kv", "kV", false, "Voltage of the dc side, > 0: the peak phase voltage of the source is limited to modulation_limit * dc_voltage_kv / 2. When omitted: a limit of 1.2 per unit."),
-                p("modulation_limit", "", false, "Largest peak phase voltage as a multiple of dc_voltage_kv / 2: 1 for sinusoidal modulation, 1.155 with third-harmonic injection. Default 1."),
+                p("dc_voltage_kv", "kV", false, "Voltage of the dc side, > 0: the peak phase voltage of the source is limited to modulation_limit * dc_voltage_kv / 2. When omitted: a limit of 1.2 per unit. With dc_nodes: the rated dc voltage, whose tenth is the smallest voltage the power is divided by."),
+                p("modulation_limit", "", false, "Largest peak phase voltage as a multiple of the dc voltage / 2: 1 for sinusoidal modulation, 1.155 with third-harmonic injection. Default 1."),
+                p("dc_nodes", "", false, "[+, -] of the dc side (version 0.11). The converter draws i_dc = P/V_dc (signal <name>.i_dc, A; P the power of its source, signal <name>.p_dc in per unit) from dc_nodes[0] through itself to dc_nodes[1] (column I(<name>.dc)), following the signal one time step late, and the limit of its source follows V_dc = V(dc_nodes[0]) - V(dc_nodes[1]) (signals <name>.v_dc in V, <name>.e_max in per unit). When omitted: the constant dc_voltage_kv, no dc nodes."),
                 p("operating_point", "MW, Mvar, kV, deg", false, "{\"active_power_mw\":..,\"reactive_power_mvar\":..,\"voltage_kv\":..,\"angle_deg\":..}. The powers injected at t = 0 and the line-to-line voltage and angle of the bus, as a power flow gives them: in the steady-state initialization the converter injects the current conj(S / (3 V)). When omitted: the references, if they are numbers, at the rated voltage and the angle 0 (otherwise no current, warning W291)."),
             ],
             example: json!({"type": "grid_following_converter", "name": "PV1", "bus": "b3", "neutral": "gnd",

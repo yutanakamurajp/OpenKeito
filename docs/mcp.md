@@ -46,6 +46,10 @@ that off. The `options` of `run_transitions` are those of
 [`run_transitions` in Python](python.md#transitions): the machines get a power system
 stabilizer unless `pss` is false.
 
+A model with a control DLL (the block `dll`, [model.md](model.md#control-dlls)) is refused by
+`validate_model` and `run_model` with E321, also when the package is built with the feature
+`dll`: a DLL runs as code of the server ([SECURITY.md](../SECURITY.md#control-dlls)).
+
 ## The root folder
 
 The tools read and write only under one folder, the **root**:

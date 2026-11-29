@@ -29,6 +29,9 @@ pub struct CaseInput {
     pub label: String,
     pub loaded: Result<(Loaded, String), Vec<Diagnostic>>,
     pub model_text: Option<String>,
+    /// The folder that the paths of its dll blocks are relative to: that of
+    /// its model file, or of the batch file for a model written in it.
+    pub dir: PathBuf,
 }
 
 /// Number of threads when none is given: the available parallelism.
@@ -64,6 +67,7 @@ pub fn load_cases(batch: &Batch, base: &Path, label: &str) -> Vec<CaseInput> {
                     label: file.display().to_string(),
                     loaded,
                     model_text,
+                    dir: file.parent().unwrap_or(base).to_path_buf(),
                 }
             }
             ModelRef::Inline(m) => {
@@ -73,6 +77,7 @@ pub fn load_cases(batch: &Batch, base: &Path, label: &str) -> Vec<CaseInput> {
                     label: format!("{label}#{}", c.name),
                     loaded: load_text(&raw),
                     model_text: Some(raw),
+                    dir: base.to_path_buf(),
                 }
             }
         })
@@ -119,6 +124,7 @@ pub fn run_cases(
                         // The cases share the threads of the batch: a case that
                         // runs beside others solves its parts on one thread.
                         threads: (jobs > 1 && cases.len() > 1).then_some(1),
+                        model_dir: Some(c.dir.clone()),
                     },
                 );
                 if let (Some(dir), Some(model_json)) = (case_out.as_deref(), &c.model_text) {
@@ -368,7 +374,13 @@ pub fn validate_batch_report(path: &Path) -> (Value, u8) {
     let mut warnings = Vec::new();
     for c in &cases {
         match &c.loaded {
-            Ok((loaded, _)) => warnings.extend(in_case(c, &loaded.warnings)),
+            Ok((loaded, _)) => {
+                warnings.extend(in_case(c, &loaded.warnings));
+                errors.extend(in_case(
+                    c,
+                    &openkeito_core::dll::check(&loaded.model, &c.dir),
+                ));
+            }
             Err(e) => errors.extend(in_case(c, e)),
         }
     }
@@ -415,6 +427,7 @@ pub fn run_batch_texts(
                 loaded,
                 model_text: Some(text),
                 name,
+                dir: PathBuf::new(),
             }
         })
         .collect();

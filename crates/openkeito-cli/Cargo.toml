@@ -24,11 +24,18 @@ required-features = ["native"]
 name = "cli"
 required-features = ["native"]
 
+[[test]]
+name = "dll"
+required-features = ["native"]
+
 [features]
 default = ["native"]
 # The command (argument parsing) and `batch` (threads, files). A host without
 # them, such as the browser (openkeito-wasm), uses the library without it.
 native = ["dep:clap", "dep:rayon"]
+# Loads control DLLs (the block `dll`, Windows x64): the feature `dll` of
+# openkeito-core. Off by default.
+dll = ["openkeito-core/dll"]
 
 [dependencies]
 openkeito-model.workspace = true
@@ -38,3 +45,7 @@ serde_json.workspace = true
 clap = { workspace = true, optional = true }
 sha2.workspace = true
 rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The control DLL of the tests of the feature dll (not published).
+openkeito-test-dll = { path = "../openkeito-test-dll" }

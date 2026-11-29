@@ -20,8 +20,13 @@ pub(super) struct Steady {
     x: Vec<Complex64>,
     /// Phasor of every output column; `None` for signals.
     probes: Vec<Option<Complex64>>,
-    /// Output columns that are currents.
+    /// Output columns that are currents the phasor solution determines.
     current_columns: Vec<usize>,
+    /// The node voltages the phasor solution determines: those of the nodes
+    /// that an included element holds. A node only excluded components (or
+    /// the dc side of a converter) are at is left at 0 by the phasor solution
+    /// and starts from its own initial value, so it is not compared.
+    voltage_unknowns: Vec<usize>,
     voltage_amplitude: f64,
     current_amplitude: f64,
     /// False from the first switching action on: the circuit has left the
@@ -34,13 +39,13 @@ pub(super) struct Steady {
 
 impl Steady {
     /// Compares the solution at time t with the steady state.
-    pub(super) fn check(&mut self, t: f64, x: &[f64], row: &[f64], voltage_unknowns: &[usize]) {
+    pub(super) fn check(&mut self, t: f64, x: &[f64], row: &[f64]) {
         if !self.active {
             return;
         }
         let (c, s) = ((self.omega * t).cos(), (self.omega * t).sin());
         let at = |p: Complex64| std::f64::consts::SQRT_2 * (p.re * c - p.im * s);
-        for &i in voltage_unknowns {
+        for &i in &self.voltage_unknowns {
             self.max_dv = self.max_dv.max((x[i] - at(self.x[i])).abs());
         }
         for &k in &self.current_columns {
@@ -193,13 +198,28 @@ impl Simulator {
             Probe::Signal(_) => None,
         };
         let probes: Vec<Option<Complex64>> = self.probes.iter().map(probe_phasor).collect();
+        // A quantity of an excluded element or of a node that no included
+        // element holds is not determined by the phasor solution.
+        let determined = |p: &Probe| match p {
+            Probe::Terms(terms) => terms.iter().all(|term| match *term {
+                Term::Unknown(i, _) => touched[i],
+                Term::Current(e, _, _) => !excluded[e],
+            }),
+            Probe::Signal(_) => false,
+        };
         let current_columns: Vec<usize> = (0..self.columns.len())
-            .filter(|&k| self.columns[k].kind == "branch_current")
+            .filter(|&k| self.columns[k].kind == "branch_current" && determined(&self.probes[k]))
+            .collect();
+        let held_voltages: Vec<usize> = self
+            .voltage_unknowns
+            .iter()
+            .copied()
+            .filter(|&i| touched[i])
             .collect();
         let largest = |v: &mut dyn Iterator<Item = Complex64>| {
             std::f64::consts::SQRT_2 * v.fold(0.0_f64, |a, p| a.max(p.norm()))
         };
-        let voltage_amplitude = largest(&mut self.voltage_unknowns.iter().map(|&i| x[i]));
+        let voltage_amplitude = largest(&mut held_voltages.iter().map(|&i| x[i]));
         let current_amplitude = largest(&mut current_columns.iter().filter_map(|&k| probes[k]));
         stats.factorizations += 1;
         stats.solves += 1;
@@ -209,6 +229,7 @@ impl Simulator {
             x,
             probes,
             current_columns,
+            voltage_unknowns: held_voltages,
             voltage_amplitude,
             current_amplitude,
             active: true,

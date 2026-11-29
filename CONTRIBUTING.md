@@ -41,6 +41,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+When the control DLLs (the feature `dll`: `crates/openkeito-core/src/dll`, the block `dll`,
+`crates/openkeito-test-dll`) change, also on Windows x64:
+
+```sh
+cargo clippy --workspace --all-targets --features openkeito-cli/dll -- -D warnings
+cargo test -p openkeito-core -p openkeito-cli --features openkeito-cli/dll
+```
+
 When Python code or the bindings (`crates/openkeito-py`) change, build the package into a
 virtual environment kept in `.venv` and run the Python checks:
 

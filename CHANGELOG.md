@@ -3,6 +3,50 @@
 OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもとに書き、バージョンは SemVer 2.0.0 に従う。
 バージョンの正は `Cargo.toml` の `[workspace.package]` の `version`。手順は `AGENTS.md` の「Versions and releases」を参照。
 
+## 0.17.0 (2026-11-29)
+
+issue #78: `grid_following_converter` に DC 側の端子 `dc_nodes` を足し、変調の上限が実際の DC 電圧に追従するようにした（モデル形式 `0.11`）。`0.1`〜`0.10` の既存モデルはそのまま読め、結果も変わらない。
+
+issue #61: IEEE/CIGRE 標準インターフェース（CIGRE TB 958 の real-code の DLL、V1.1）の制御 DLL を読み込む制御ブロック `dll` を足した（同じ形式 `0.11`、Windows x64、cargo の feature `dll` は既定で off）。既定のビルド・WebAssembly・MCP サーバーは DLL を読まず、ブロックを E321 で断る。v0.16.0 の 27 例の `result.csv`・`events.csv` は feature を切っても入れても v0.16.0 とバイト単位で同じ。
+
+issue #85: `"switching": "interpolated"` の刻みの中の先読みで `pll` の角を周波数どおりに進めるよう直した。形式 `0.10` 以上のモデルで PLL の角からゲートを作るものは結果が変わる（Bug Fixes）。既存の 27 例は変わらない。
+
+### Features
+
+* **model, core:** モデル形式 `0.11` を追加: `grid_following_converter` の `dc_nodes`（[+, −]）。指定すると、変換器は電源の電力 p_dc = e_d·i_d + e_q·i_q を DC 側から電流 i_dc = p_dc·S / max(V_dc, dc_voltage_kv/10) として引き（`dc_nodes[0]` から変換器を通って `dc_nodes[1]` へ。列 `I(<name>.dc)`、交流の電源と同じく 1 刻み遅れ）、電圧の上限を刻みごとの `modulation_limit`·V_dc/2 にする。信号 `<name>.v_dc`（V）・`<name>.e_max`（pu）・`<name>.p_dc`（pu）・`<name>.i_dc`（A）を出す。`dc_voltage_kv` は DC の定格の意味になる。DC 側の電流は定常の初期化でフェーザを持たず、t = 0 の信号から始まる。DC 節点が同じで E123、母線の相の節点で E123、ほかに何も保たない DC 節点は E143、`0.10` 以下での使用は E102。定常で、DC の電力と母線の電力＋リアクトルの R·|i|² の差は台形則で定格の 2.9e-10（50 µs。`2s-dirk` は 1.4e-5: L 安定な方法がリアクトルのエネルギーをわずかに減衰させる分）。DC リンク（C と抵抗）と Vdc の PI では、同じ DC 側をブロックと `controlled_current_source` で組んだものと DC 電圧が 1e-9 以内で同じ。DC 電圧を 12 → 9 kV に下げると上限は 1.286 → 0.964 pu になり、1 pu の有効電流に届かなくなる（一定の上限では届く）（[crates/openkeito-core/tests/converter_dc.rs](crates/openkeito-core/tests/converter_dc.rs)）
+* **model, core:** `pi_dq` の `output_max` に信号の名前を書けるようにした（形式 `0.11`。負の値は 0 とみなす）
+* **model:** 定常の初期化で部品を除外したときの部分回路の検査（E183）で、変換器の DC 節点を、ほかの含まれる部品が保たない限りフェーザの解から外す（ソルバはその節点を 0 に置く）
+* **model:** 警告 `W294`: 定常の初期化で、`dc_nodes` の節点を保つ部品（DC リンクのコンデンサ・抵抗など）が `include` のまま。DC 節点はフェーザの解で 0 V になり、変換器は電圧の上限 0 で始まって DC 側が充電されない。hint は DC 側の部品を `"initialization": "exclude"` にして初期値を与えること（0 でない直流電源なら今までどおり E180）
+* **core:** 定常からのずれの検査（W220）で、フェーザの解が決めない量を比べないようにした: 含まれる部品が保たない節点（除外した部品だけ、または変換器の DC 側だけがつながる節点）の電圧と、除外した部品の電流。`dc_nodes` の DC 側を除外して定常から始めると、AC 側が定常のままでも DC の電圧（12 kV）を 0 と比べて必ず W220 が出ていた。除外した部品のある既存のモデルでも、それらの節点・電流のずれは数えなくなる（`phasors.csv` は変わらない）
+* **core:** `pi_dq` の信号の上限が有限でないとき（+inf・−inf を含む）、出力を NaN にして止める（E251）。スカラーのブロックの信号の上限と同じ扱い
+
+* **model, core, cli:** 制御ブロック `dll`（形式 `0.11`、#61）: `path`（モデルのファイルのフォルダからの相対。絶対パス・`..`・`.dll` で終わらない名前は E320）、`inputs`（DLL の入力の端子の値ごとに 1 つの信号、端子の順、幅 w の端子は w 個）、`outputs`（出力の値ごとの名前。信号は `<name>.<output>`。無い・重複・英数字と `_` 以外は E322）、`parameters`（名前で指定、ほかは DLL の既定値）。DLL は Win32 の `LoadLibraryExW`・`GetProcAddress` で読み（新しい依存なし）、t = 0 に `Model_FirstCall`（あれば）・`Model_CheckParameters`・`Model_Initialize`、t = 0 と DLL の `FixedStepBaseSampleTime` ごとに `Model_Outputs`（`Time` は格子点の時刻、入力はその格子点の信号）を呼び、その間は出力を保持する（ZOH。Python の `control_period_s` と同じ規則）。終わり（失敗のあとも）に `Model_Terminate`。`Model_Iterate`・`Model_PrintInfo` は呼ばない。入力・出力・パラメータは x64 の C の構造体の並び（各値をその型の大きさの倍数に置く）で渡し、整数の端子には最も近い整数を型の範囲に収めて渡す。呼ぶ順・時機・刻みの決まりは公開資料で確かめられた範囲（TB 958 の概要、IEEE P3597 の計画のページ、EMTHub の公開の例と文書）を超える部分を OpenKeito の規則として `docs/numerical-method.md` に書いた（TB 958 の本文は読んでいない）
+* **core:** feature `dll`（`openkeito-core`。`openkeito-cli`・`openkeito-py` にも同名の feature）: Windows x64 だけで DLL を読む。ほかの OS・既定のビルドでは `dll` ブロックごとに E321
+* **model, core:** 診断 `E320`〜`E329`・`W320`: パス（E320）、DLL を読まないビルド（E321）、ブロックの出力とパラメータ（E322）、読めない DLL・関数の無い DLL（E323。Windows の誤り 126・193 の意味を添える）、インターフェースの版が 1 でない・RMS 専用（E324）、入出力の数と端子の幅の和の食い違い・数でない端子（E325。端子の名前と幅を並べる）、パラメータ（名前・整数の型・DLL の最小と最大、E326。インターフェースの決めていない型（1〜10 以外）のパラメータは、ブロックが値を与えなくても E326 にし、パラメータの構造体を並べる前に止める）、`FixedStepBaseSampleTime` が `time_step_s` の整数倍でない（E327）、DLL の返した誤り（E328。関数・時刻・`LastErrorMessage`。それまでの行は残る）、ブロックのループの中の `dll`（E329）、DLL のメッセージ（返り値 1）と `Model_Terminate` の失敗（W320）。E323〜E327 は `openkeito validate` と `run` の前に、E328 は実行中に出て `summary.json` に残る
+* **cli:** `summary.json` に `control_dlls`（ブロックごとに DLL の `model_name`・`model_version`・`interface_version`・`sample_time_s`・`every_steps`・`calls`・`messages`・`first_message`・`terminate_error`。`dll` ブロックの無いモデルには無い）。`openkeito validate`・`run`・`batch` は `dll` のパスをモデルのファイルのフォルダから（バッチの中に書いたモデルはバッチのファイルのフォルダから）読む
+* **py:** `openkeito.run`・`validate`（とコールバック付きの `run`）はパスで渡したモデルの `dll` をそのフォルダから読む（`_native` の引数 `model_dir`）。dict・JSON の文字列のモデルは今のディレクトリから
+* **mcp:** MCP サーバーの `validate_model`・`run_model` は `dll` ブロックのあるモデルを E321 で断る（パッケージを feature `dll` で作っても）
+* **web:** `dll` の図記号（枠に `DLL`。記号 64 種）と、フォームの信号の候補に `<name>.<output>`
+
+### Bug Fixes
+
+* **core:** `"switching": "interpolated"` の先読みで、`pll` の角を格子点の周波数で進める（θ_k + ω_k (t − t_k)。周波数・d・q は格子点の値のまま）（#85）。これまで角は刻みの間止まり、PLL の角から状態を持たないブロックで作ったゲートは格子点でしか変わらなかった。直る範囲は 2 つ: (1) 点弧のパルス（`expression` の `floor`）。6 パルスの橋で点弧の時刻の誤差が 20 µs の刻みで 6.7e-6 s → 5.6e-17 s。(2) PLL の角から作る PWM（`dq0_to_abc` の相と `triangle_wave` を `comparator` で比べる）。1 kHz の搬送波・50 µs のハーフブリッジで、これまでは格子点で余分な短いパルスが出て事象が 421（`sine_wave` で作った同じ波なら 401）、電流が 0.59 A ずれていた（第三者の確かめでは別のモデルで最大 10 A）。直したあとは事象 401、時刻の差 4.9e-17 s、電流の差 4.8e-12 A（[crates/openkeito-core/tests/thyristor.rs](crates/openkeito-core/tests/thyristor.rs)、[crates/openkeito-core/tests/pll_gates.rs](crates/openkeito-core/tests/pll_gates.rs)）。**形式 `0.10` 以上（または `interpolated` を書いた）モデルで、PLL の角からゲートを作るもの（PWM 変換器の詳細なスイッチングのモデルなど）は結果が変わる。** 形式 `0.9` 以下で `switching` を書かないモデルは `grid` なので変わらない。既存の 27 例は `result.csv`・`events.csv` がバイト単位で同じ。周波数が動く間は、先読みの角と格子点の角（台形則）の差は h²/2 |dω/dt| の程度（55 Hz の入力に引き込む PLL で 4e-9 s 以内、余分なパルスなし）
+
+### Library API
+
+* **model:** `ControlSpec::outputs`・`Control::outputs` が `Vec<&'static str>` から `Vec<&str>` に変わった（`dll` の出力の名前はモデルが決める）。`openkeito_core::Simulator::from_model_in(model, dir)`（`dll` のパスの基準のフォルダ）、`openkeito_core::dll::{check, supported, DllReport}`、`RunStats::dlls`、`SimError::Dll`、`openkeito_cli::validate_report_in`、`RunOptions::model_dir`・`CaseInput::dir` を足した（`RunOptions` を構造体の式で作るコードは直す必要がある）
+* **model:** `PiDq::output_max` の型が `Option<f64>` から `Option<LimitValue>` に変わった（数か信号の名前）。JSON の読み書きは今までどおりだが、Rust のライブラリとして `openkeito-model` を使うコードは直す必要がある（0.y の minor の上げ）
+
+### Documentation & Paper
+
+* **docs:** `docs/model.md`（Control DLLs の節、ブロックの表、形式 `0.11`、診断の表 E320–E329・W320、制御ブロックは 33 種）、`docs/numerical-method.md`（Control DLLs: 公開資料で確かめたことと、確かめられず OpenKeito が決めた規則（呼ぶ順、整数倍の刻みと保持、`Time`、並び、返り値、版、同じ格子点を 2 度評価するとき）、検証の数字。文献に CIGRE TB 958・IEEE P3597・EMTHub）、`docs/python.md`（Control DLLs）、`docs/mcp.md`、`SECURITY.md`（DLL は利用者の権限で動くコード、信頼できるものだけを読む）、`docs/capabilities.md`、`README.md`、`AGENTS.md`・`CONTRIBUTING.md`（feature `dll` の検査）、`web/README.md`、`crates/openkeito-test-dll/README.md`
+* **docs:** `docs/model.md`（Grid-following converter の Dc side、形式 `0.11`、`pi_dq`、DC の定格電圧の既定、W220 で比べる量、W294、Cost の値は `dc_nodes` なしで測ったこと）、`docs/numerical-method.md`（Averaged converter の Dc side。DC の電流と電源の電力は電流が 1 刻みずれる）、`README.md`、`AGENTS.md`
+
+### Tests
+
+* **core, cli, model:** 検証用の DLL `crates/openkeito-test-dll`（公開しない Rust の `cdylib`、PLL と dq の電流制御を OpenKeito のブロックと同じ演算の順で書いたもの。テストが rustc で刻み・版・`Model_Outputs` の有無・知らない型のパラメータの違う版を作る）で、SCR 3（X/R 10）の 6.6 kV 系統に 0.15 pu のフィルタでつないだ電圧源の閉ループ（50 µs、2 s、d 軸の電流指令 0.5 → 1 pu のステップ、3 Ω の三相故障 1.0〜1.15 s）。同じ制御をブロック（`pll`・`abc_to_dq0`・`sum`・`gain`・`pi_dq`・`dq0_to_abc`）で組んだ結果と相電流の差 0（基準は定格の 1e-9）。DLL の刻みを 4 倍（200 µs）にすると呼び出しは 1 + 40000/4 = 10001 回で、同じ Rust のコードを 4 刻みごとのコントローラーのコールバックで呼んだ結果と差 0（パラメータはどちらもモデルの文字列から読む。数の読み取りが Rust のリテラルと最後の 1 桁違いうるため）。`uint8_T` の端子を `real64_T` の配列の間に置いて並びの詰め物を確かめ、E323（無いファイル・DLL でないファイル（誤り 193）・`Model_Outputs` の無い DLL）、E324（版 2）、E325、E326、E327（50 µs に対して 20 µs）、E328（`Model_Outputs` の 0.3 s、`Model_CheckParameters`、`Model_Initialize`）、W320、コマンドでの `summary.json`・別のフォルダからの実行・バッチ（400 V の閉ループ 0.1 s: 相電流は最大 21.6 A で指令 20 A に 2 % 以内で追従し、同じ制御をブロックで組んだコマンドの実行と差 0）、同じ DLL を PLL の比例ゲインの違う 2 つのブロックで使う実行（回路はブロックの制御が決め、DLL は読むだけ。2 つの角は最大 4.9e-3 rad 違い、出力はそれぞれのブロックだけの実行とビットで一致し、呼び出しはそれぞれ 1 + 2000 回）、6 ケースのバッチの `--jobs 1` と `--jobs 4` で `result.csv`・`events.csv` がバイト単位で同じ、feature なしの E321（コマンド・ブラウザの使うライブラリ）、モデルの E320・E322・E102・E329、`#[repr(C)]` の構造体の x64 での位置。Windows の CI に feature `dll` の clippy と test を足した
+* **core, model:** `dc_nodes` の極性（`["dc","gnd"]`・`["gnd","n"]`・`["p","n"]` で V_dc・e_max・i_dc・`I(PV1.dc)` が 1e-12 以内で同じ）、割る数の下限（V_dc 500 V で i_dc = p_dc·S/1200 V）、W294 と、除外した DC 側では W220 が出ないこと（DC 電圧の基準のステップの無いケース）、`pi_dq` の信号の上限（上限が下がると出力がすぐ従い積分を止める、負は 0、有限でなければ止まる、E102・E170・E171・E130）
+
 ## 0.16.1 (2026-11-29)
 
 文書と著者の表記だけを直した版。コードは 0.16.0 と同じで、計算の結果は変わらない（既存の 27 例の `result.csv`・`events.csv` は 0.16.0 とバイト単位で同じ）。

@@ -19,3 +19,11 @@ faer.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# The control DLL of the tests of the feature dll (not published).
+openkeito-test-dll = { path = "../openkeito-test-dll" }
+
+[features]
+# Loads control DLLs of the IEEE/Cigre DLL interface (the block `dll`) on
+# Windows x64, with the Win32 functions LoadLibraryExW and GetProcAddress;
+# no dependency. Off by default: a DLL runs as code of the program.
+dll = []
