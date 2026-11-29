@@ -50,6 +50,7 @@ ITEMS = [
     "dll_control",
     "wecc_ibr",
     "grid_tests",
+    "grid_forming",
     "power_flow_start",
     "schedule_runs",
     "ieee39_diagram",

@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.11"` is the current version;
-`"0.1"` to `"0.10"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.12"` is the current version;
+`"0.1"` to `"0.11"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -68,7 +68,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.11"` is the cur
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (31 components and 33 control blocks in format version `"0.11"`).
+complete list (32 components and 33 control blocks in format version `"0.12"`).
 
 ## Results of a run
 
@@ -330,9 +330,10 @@ only, and has neither a path nor a time in it.
   [dependent sources](#dependent-sources) `vcvs`, `vccs`, `cccs` and `ccvs`, the comparison
   and logical operators and the functions `acos`, `asin`, `floor`, `ceil`, `round` and
   `trunc` of [`expression`](#controls), and from it on `simulation.switching` defaults to
-  `interpolated`; `"0.11"` (the current version) adds `dc_nodes` on
+  `interpolated`; `"0.11"` adds `dc_nodes` on
   [`grid_following_converter`](#grid-following-converter), a signal name as `output_max`
-  of `pi_dq` and the control block [`dll`](#control-dlls). Models of an older version are read as before (in them, the names of the
+  of `pi_dq` and the control block [`dll`](#control-dlls); `"0.12"` (the current version)
+  adds the [`grid_forming_converter`](#grid-forming-converter). Models of an older version are read as before (in them, the names of the
   six functions stay free for signals and variables of an `expression`).
 
 ## Dependent sources
@@ -940,6 +941,119 @@ zero-sequence current (its reactor has 1000 times the impedance for it).
   `three_phase_current_source` in its place: 0.1 µs). With `dc_nodes` it has not been
   measured.
 
+### Grid-forming converter
+
+```json
+{"type": "grid_forming_converter", "name": "G1", "bus": "b1",
+ "rated_power_mva": 2.0, "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0,
+ "active_power_control": {"type": "virtual_synchronous_machine", "inertia_constant_s": 2.0, "damping_pu": 20.0},
+ "reference": {"active_power_mw": "p_cmd"},
+ "operating_point": {"active_power_mw": 1.6, "reactive_power_mvar": 0.41, "voltage_kv": 6.6, "angle_deg": 0.0}}
+```
+
+The averaged model of a grid-forming inverter (format `"0.12"`): like the
+[grid-following converter](#grid-following-converter), a three-phase voltage source behind
+its reactor whose switching is not represented, but it sets its own frequency and voltage
+instead of following those of the grid with a phase-locked loop: to the grid it is a voltage
+source E∠θ behind its reactor and a virtual impedance. The ratings, the reactor, the per
+unit, the sign of the currents (`I(G1.a)` ... into the bus), `current_limit_pu`,
+`priority`, `current_time_constant_s`, `dc_voltage_kv`, `modulation_limit` and `dc_nodes`
+are those of the grid-following converter, with the same defaults. The equations and the
+literature they come from are in [numerical-method.md](numerical-method.md#grid-forming-converter).
+
+- **Frequency.** `active_power_control` is a droop,
+  `{"type": "droop", "droop_pu": m, "filter_time_constant_s": T}` (defaults 5 % and 20 ms),
+  ω = ω_ref + m (p_ref − p)/(1 + sT), or a virtual synchronous machine,
+  `{"type": "virtual_synchronous_machine", "inertia_constant_s": H, "damping_pu": D}`,
+  2H dω/dt = p_ref − p − D (ω − ω_ref), with ω and p in per unit and the damping against the
+  reference frequency. The power p is that of the current reference before the limit at the
+  terminal voltage (`G1.p_virtual`; without the limit the measured power `G1.p` less the lag
+  of the current control). The frequency starts at the reference (Δω = 0 at t = 0, also
+  from rest and with a power reference that is not that of the operating point). Both are
+  the same first-order lag of the error of the power: a
+  droop m with the lag T is the machine H = T/(2m), D = 1/m, and the two give the same run
+  to the last bit. In the steady state the frequency is f_ref (1 + m (p_ref − p)), with
+  m = 1/D for the machine; right after a step of the power the frequency changes at
+  Δp f₀/(2H). The angle θ of the internal voltage is ∫ω₀ ω dt.
+- **Voltage.** The magnitude E of the internal voltage follows the reactive power through a
+  droop, u = v_ref + n_q (q_ref − q_f) with q_f the reactive power behind a lag
+  (`reactive_power_droop_pu` n_q, default 0.05; `reactive_power_filter_time_constant_s`,
+  default 20 ms, 0 for none). With `voltage_integral_gain_per_s` k_v = 0 (default) the droop
+  acts on E itself (E = u + the offset of the start). With k_v > 0 an integral of
+  u − |v| is added, and in the steady state the terminal voltage is u.
+- **Set points.** `reference` holds `active_power_mw`, `reactive_power_mvar`, `voltage_kv`
+  and `frequency_hz`, each a number or the name of a signal. Each one that is omitted is that
+  of `operating_point` (else 0 MW, 0 Mvar, `rated_voltage_kv`) and `rated_frequency_hz`, so
+  a converter given only its operating point stays there. A number that differs from the
+  operating point is followed from t = 0 on (W292).
+- **Virtual impedance and current reference.** The current reference is the current that E
+  drives through the reactor and the virtual impedance (`virtual_resistance_pu`,
+  `virtual_reactance_pu`, both default 0), solved as that RL circuit within the controls,
+  with its transient (dc) part. The current control of the grid-following converter (PI on
+  each axis with the terminal voltage fed forward, time constant τ) follows it, so to the
+  grid the converter is a voltage source behind the reactor and the virtual impedance.
+  The transient part of the reference decays with x/(ω₀ r) of the reactor and the virtual
+  impedance (95 ms for the defaults); a virtual resistance makes it shorter (0.05 per unit:
+  8.7 ms).
+- **Current limit.** The reference is limited to `current_limit_pu` with `priority`, as for
+  the grid-following converter (here the d axis is the internal voltage, the q axis 90°
+  ahead), and the current follows the limited reference: during a fault at the terminals it
+  stays at the limit (1.1015 at most for a limit of 1.1 per unit). The frequency loop takes
+  the virtual power `G1.p_virtual` (the power of the reference before the limit, which
+  still follows the angle while the current is limited), so the loop has no stable
+  equilibrium within the limit (only an unstable crossing beyond the top of its power curve),
+  and its gain is scaled by limit/|i_cmd| (`G1.limit_ratio`, the share of its current that
+  the converter can give), so its frequency moves less during a fault. While the limit acts
+  (the signal `G1.limited` is 1) the voltage integral is held. When the limit releases, the
+  converter is a voltage source again. Behind a short-circuit ratio of 1.2 at 0.8 per unit,
+  with the reactive current first, a droop of 5 % (20 ms) and a machine of H = 2 s and
+  D = 20 both leave the limit and come back to the operating point after terminal faults of
+  0.1, 0.5, 1 and 2 s; after the fault of 2 s they have turned once more than the grid.
+  Whether a converter comes back is a limit of transient stability: it depends on the length
+  of the fault, the inertia and damping and the operating point. Behind the same grid a
+  machine of H = 1 s and D = 10 after a fault of 0.5 s, the machine of H = 2 s with
+  `"priority": "active"` after 1 s and at 1 per unit after 0.5 s lose synchronism or keep
+  swinging without settling: they go in and out of the limit to the end of the run, 15 s later (with the active current first the
+  angle slips on, 3 turns in the last 5 s). A converter at its limit at any time within the
+  last 0.5 s of the run is W296: the run ended during a fault or shortly after it, the
+  converter lost synchronism or keeps swinging, or the references ask for more current than the limit. A run
+  that does not reach the limit is the same as one without it, bit for bit.
+- **Signals.** In per unit: `G1.p`, `G1.q`, `G1.v_magnitude` (from the phase quantities),
+  `G1.v_d`, `G1.v_q`, `G1.i_d`, `G1.i_q`, `G1.i_magnitude` (in the frame of θ),
+  `G1.p_ref`, `G1.q_ref`, `G1.v_ref`, `G1.omega_ref`, `G1.delta_omega`, `G1.omega`,
+  `G1.q_filtered`, `G1.v_droop`, `G1.emf` (E), `G1.i_d_steady`, `G1.i_q_steady` (the
+  current of E in the steady state), `G1.i_d_cmd`, `G1.i_q_cmd` (the reference before the
+  limit), `G1.limited`, `G1.limit_ratio`, `G1.p_virtual`, `G1.i_ref.d`, `G1.i_ref.q`
+  (after the limit),
+  `G1.e.d`, `G1.e.q` (the voltage of the source); `G1.theta` (rad), `G1.frequency_hz`, and
+  in volt and ampere `G1.v_a` ..., `G1.i_abc.a` ..., `G1.e_abc.a` .... With `dc_nodes`
+  also `G1.v_dc`, `G1.e_max`, `G1.p_dc`, `G1.i_dc`. A block of the model must not have a
+  name that starts with `G1.` (E290).
+- **Steady-state initialization.** In the phasor solution the converter is the current
+  source of its operating point, conj(S/(3V)), as the grid-following converter. At t = 0 its
+  angle and internal voltage come from that solution, E e^{jθ} = v + z i with z the reactor
+  and the virtual impedance, the frequency deviation is 0 and the integrals of the current
+  control are r i: the run starts at the operating point and stays there (within 3.2e-6 per
+  unit of the powers at 50 µs behind grids of short-circuit ratio 20, 3 and 1.2, with a
+  droop and with a machine). A current of the operating point above the limit is W295.
+  Without the steady-state initialization (or with `"initialization": "exclude"`) the
+  converter starts from rest with E = v_ref at the angle of `operating_point.angle_deg`
+  (0 without one), a black start.
+- **Sources within a step.** The phase voltages of the source follow their signals within a
+  step as sines of the rated frequency through the values at the grid points, not on
+  straight lines (the grid-following converter keeps its straight lines). With straight
+  lines the stages of 2S-DIRK see their chord, and the powers of the start move by up to
+  4.4e-5 per unit at 50 µs instead of 3.2e-6.
+- **Weak grids and time step.** [grid_forming.json](../examples/grid_forming.json) runs
+  behind a short-circuit ratio of 1.2 at 20, 50 and 100 µs. The controls reach the circuit
+  one time step late as for the grid-following converter (W290 for the current control).
+- **Cost.** One converter is 75 control blocks (up to 90 with the voltage integral and
+  `dc_nodes`); they form one loop of blocks, closed through blocks of one step of delay (the
+  limit, its share and the virtual power of the last grid point and the circuit of the
+  reference), which a second pass at every grid point confirms (`control_loop_iterations` in
+  `summary.json` counts it). In a frequency scan the converter
+  is an open circuit.
+
 ## Frequency scan
 
 ```json
@@ -1103,7 +1217,7 @@ errors, with W warnings.
 | E260–E264, W260, W261 | validation, run | nonlinear characteristics and saturation |
 | W270, W271 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
-| E290, W290–W294 | validation | grid-following converters: names of their signals, time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294) |
+| E290, W290–W296 | validation; run (W296) | grid-following and grid-forming converters: names of their signals, time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit within the last 0.5 s of the run (W296) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |

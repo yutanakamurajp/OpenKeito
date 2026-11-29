@@ -107,9 +107,10 @@ circuit switched onto 1 V:
 ```
 
 `openkeito schema` and `openkeito components` are the reference for field names, and
-[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.11"`,
-and models of older versions are read as before. `examples/` holds 27 examples, from this
-circuit to faults, travelling-wave lines, machines, converters, rectifiers and a set of
+[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.12"`,
+and models of older versions are read as before. `examples/` holds 28 examples, from this
+circuit to faults, travelling-wave lines, machines, grid-following and grid-forming
+converters, rectifiers and two sets of
 grid-connection tests; [docs/capabilities.md](docs/capabilities.md#examples) lists them.
 
 From Python, starting from a power flow:

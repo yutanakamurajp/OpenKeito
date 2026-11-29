@@ -73,6 +73,7 @@ const SOURCES = new Set([
   "controlled_voltage_source",
   "three_phase_controlled_source",
   "grid_following_converter",
+  "grid_forming_converter",
   "current_source",
   "three_phase_current_source",
   "controlled_current_source",

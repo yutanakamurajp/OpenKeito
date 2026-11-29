@@ -88,6 +88,13 @@
       "columns": ["V(b1.a)", "I(PV1.a)", "I(PV1.b)", "I(PV1.c)", "S(PV1.i_d)", "S(PV1.i_q)", "S(PV1.v_d)"]
     },
     {
+      "file": "grid_forming.json",
+      "group": "machines",
+      "title": "Grid-forming converter in a weak grid: power step and fault",
+      "description": "A 2 MVA grid-forming converter (a virtual synchronous machine of H = 2 s) behind a grid of short-circuit ratio 1.2. Its power reference steps from 1.6 to 1.2 MW at 0.3 s and its frequency swings back; a three-phase fault from 1.0 to 1.15 s holds its current at the limit of 1.1 per unit, and afterwards it is a voltage source again.",
+      "columns": ["I(G1.a)", "S(G1.p)", "S(G1.frequency_hz)", "S(G1.i_q)", "S(G1.limited)"]
+    },
+    {
       "file": "held_injection.json",
       "group": "machines",
       "title": "Controlled current injection started in the steady state",

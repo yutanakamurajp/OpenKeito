@@ -852,6 +852,194 @@ through for its time constant instead (1.58 per unit when the fault starts, with
 the default is none. Runs at 100, 50 and 25 µs converge to the one at 12.5 µs with a factor
 of 2.4 to 3.6 per halving (`the_fault_response_converges_with_the_time_step`).
 
+### Grid-forming converter
+
+`grid_forming_converter` (format `"0.12"`) is the same circuit as the grid-following
+converter (three controlled sources, the coupled reactor, the dc current source) with other
+blocks: it makes its own angle and voltage and is a voltage source to the grid
+[Rosso et al.]. In per unit of the ratings, with p and q from the phase quantities (they do
+not depend on the frame, so the angle does not enter its own loop through them):
+
+```
+frequency:   Δω = K/(1 + sT) ρ (p_ref − p_v),   ω = ω_ref + Δω,   θ = ∫ ω₀ ω dt,   Δω(0) = 0
+             droop:  K = m, T = T_f                 (lag of the power)
+             machine: K = 1/D, T = 2H/D             (2H dω/dt = p_ref − p_v − D (ω − ω_ref))
+voltage:     u = v_ref + n_q (q_ref − q/(1 + sT_q)),   E = u + x,
+             dx/dt = k_v (u − |v|), held while limited    (k_v = 0: x is the offset of the start)
+reference:   (x_t/ω₀) di_c/dt = E − v − z_t i_c,   z_t = r_t + j x_t (reactor + virtual)
+             i_ref = limit of i_c to I_max with priority
+             p_v = v_d i_c,d + v_q i_c,q,   ρ = min(1, I_max/|i_c|)   (both of the last grid point)
+control:     the current control of the grid-following converter (e = v + j x i + PI(i_ref − i))
+source:      e_abc = dq0_to_abc(e, θ + ω₀ ω h)
+```
+
+**Droop and machine.** A frequency droop with a first-order lag of the measured power and a
+virtual synchronous machine whose damping acts against the reference frequency are the same
+system [D'Arco, Suul]: τ_f dω/dt = m (p_ref − p_v) − (ω − ω_ref) is 2H dω/dt with H = τ_f/(2m),
+D = 1/m. OpenKeito writes both as one `lag` block with the gain K and the time constant T, so
+a droop m with its lag T and the machine H = T/(2m), D = 1/m give the same run to the last bit
+(`a_droop_with_its_filter_is_a_virtual_machine`). The lag of the power is that of the droop
+controllers of [Pogaku, Prodanović, Green]; it is required (T > 0), being the state of the
+frequency. The power p_v is the virtual power of the current limit below; without the limit
+it is the measured power less the lag τ of the current control. In the steady state of an
+island the frequency is f_ref (1 + K (p_ref − p)) and two converters share a change of load in
+the inverse ratio of their K; right after a step of the power the frequency changes at
+Δp f₀/(2H) [Kundur, chapter 3].
+
+**Current reference.** The voltage E∠0 of the frame of θ is behind the reactor and the
+virtual impedance; the current it drives through them, (x_t/ω₀) di/dt = E − v − z_t i in that
+frame (an inductance seen in a frame turning at ω₀), is solved within the controls with the
+trapezoidal rule from one grid point to the next, i_n = c₁ i_{n−1} + c₂ (u_{n−1} + u_n) with
+u = E − v and complex constants c₁, c₂ of the step (a dynamic virtual impedance; with z_t =
+the reactor alone it is the current of the reactor itself). The current control follows it
+with 1/(τs + 1), so to the grid the converter is E behind z_t. Two simpler references were
+tried and dropped, both measured on the cases of the tests: the static admittance
+(E − v)/z_t, which current saturation is usually described with for converters with an LC
+filter, where v is the voltage of the filter capacitor [Qoria et al. 2020a], feeds the
+derivative of the current in the grid inductance (v contains L_g di/dt) back with the gain
+1/|z_t| = 6.7:
+it was unstable behind a short-circuit ratio of 3 and below, and also in an island with a
+light load (a resistance R: the gain R/|z_t| = 13); a lag on v that cured the grid left the
+island unstable. And the source of E without a current control (e = E − z_v i) is stable,
+but its limit could only take the current of the next τ, which points along E and not along
+the current of the fault. The RL circuit of the reference has no fast path from v (its
+response to v is an integral), carries the transient part of a voltage source behind its
+reactor, and points as the current of the fault does (mostly −q).
+
+**Current limit and windup.** The reference is limited to I_max by the `dq_limiter` of the
+grid-following converter, with its priority: current saturation [Qoria et al. 2020a], which
+holds the current at the limit, where the alternative, a virtual impedance that grows with the
+current, holds it only approximately. While the limit acts, the power that the converter
+delivers falls (during a fault at the terminals to almost 0) and no longer follows the angle.
+Fed back to the frequency loop, it makes the frequency run away during the fault, and after
+the clearing the loop can settle at an equilibrium within the limit, a saturated stable
+equilibrium [Arjomandi-Nezhad et al.], where the limited power meets the reference: the
+converter then stays at its limit and is no voltage source again. The loop takes instead the
+virtual power feedback of [Kkuni, Yang], the power of the reference before the limit at the
+terminal voltage, p_v = v_d i_c,d + v_q i_c,q: within the limit it still follows the angle
+(the circuit of the reference is not limited), and the loop has no stable equilibrium there.
+In the case of the tests (a short-circuit ratio of 1.2, 0.8 per unit) p_v meets p_ref within
+the limit only beyond the top of its curve, an unstable crossing; the stable equilibrium is
+that of the converter without a limit. The gain of the loop is scaled by the share of the
+current that the converter can give, ρ = min(1, I_max/|i_c|), so the frequency moves less
+while the converter cannot follow its angle. This is a continuous form of a method of
+[Qoria et al. 2020b], which cuts the droop gain to a tenth during an overcurrent (their
+section IV-A). That paper limits the current by a virtual impedance, not by saturation, and
+shows the drawback of the method itself: after a phase jump the reduced gain slows the
+resynchronization; it proposes instead a gain that varies with the magnitude of the ac
+voltage reference. The transient stability of a converter with current reference saturation
+is analyzed in [Rokrok et al.]. A step of the gain and of the power at the limit, which was
+tried, makes the fault response first order in the time step (away from the switching
+instants the difference from 12.5 µs at 25 µs was 0.60 of that at 50 µs). p_v and ρ are
+those of the last grid point. The integral of the voltage
+is held while the current was limited at the last grid point (conditional integration
+[Åström, Hägglund]); without the hold the internal voltage winds up to 2.3 per unit during
+the terminal fault of the tests and that test fails. When the limit is not reached ρ is 1 and the limiter passes its input, and a run
+equals the one without a limit bit for bit
+(`a_fault_that_does_not_reach_the_limit_runs_as_without_it`). A converter at its limit at
+any time step within the last 0.5 s of a run is reported (W296): the run ended during a
+fault or shortly after it, the converter lost synchronism or keeps swinging, or the references ask for an
+operating point beyond the limit (`a_converter_that_ends_at_its_limit_is_reported`). The
+window is not the last point alone because a converter that has lost synchronism or keeps swinging goes in
+and out of the limit, and its last point can fall between two visits; the length of the window
+is set below.
+
+**Long faults.** Behind a short-circuit ratio of 1.2 at 0.8 per unit (as the example
+`grid_forming.json`), a three-phase fault through 1e-3 per unit at the terminals for 0.1, 0.5,
+1 and 2 s: the droop (5 %, 20 ms) leaves the limit 0.005, 0.18, 0.30 and 0.04 s after the
+clearing, the machine (H = 2 s, D = 20) 0.003, 0.14, 1.00 and 1.28 s, and both come back to
+the operating point (at the end, 4 s after the clearing, P within 2.2e-4 per unit, f within
+5e-4 Hz, the angle to the grid within 0.02° up to whole turns; after the fault of 2 s both
+have turned once more than the grid)
+(`after_a_long_fault_the_converter_leaves_its_limit_and_returns`). That they come back is
+true of these constants and faults, not in general: whether a converter survives a fault is
+a limit of transient stability, set by the length of the fault, the inertia and damping and
+the operating point. Behind the same grid, a machine of H = 1 s and D = 10 after a fault of
+0.5 s, the machine of H = 2 s with the active current first after 1 s, and the same machine
+at 1 per unit after 0.5 s do not come back: for the 15 s after the clearing they go in and
+out of the limit (57 %, 86 % and 60 % of the last 3 s at it). With the active current first
+the angle slips on against the grid (3.0 turns in the last 5 s), in the others it swings
+without settling (0.10 and 0.14 turns). Each is W296, and the first is out of the limit at
+its last point, 0.11 s after its last visit
+(`a_converter_that_loses_synchronism_after_a_fault_is_reported`). Converters that came back
+left the limit for good within 1.3 s of the clearing, and converters that did not were out
+of it for less than 0.31 s at a time. The window of W296 is 0.5 s: a second would also
+report the example `grid_forming.json`, whose converter is last at its limit at 1.155 s,
+0.85 s before the end of the run. With the first form of this
+converter, the measured power and its reference scaled by ρ, the droop stayed at its limit to
+the end of the run after the faults of 0.5 and 1 s and the machine after those of 1 and 2 s,
+at 0.09 per unit and 50 Hz (W296 reports each); with the virtual power but the gain not scaled
+the machine kept slipping after those of 0.5, 1 and 2 s.
+
+**Loop of blocks.** The limit, ρ and p_v of the last grid point and the circuit of the
+reference (its values of the grid point before) are read through `delay` blocks of one step,
+and they close one loop of blocks with the angle. The first block of the loop is such a delay,
+so one pass gives its values and a second pass confirms them at every grid point
+([Loops of blocks](#loops-of-blocks); `control_loop_iterations` counts one per step, and one
+more at t = 0, where the delay of p_v gives its input).
+
+**Steady state.** In the phasor solution the converter is the current source of its operating
+point, as the grid-following converter. At t = 0, E e^{jθ} = v + z_t i of the solution gives
+θ and E (`atan2` and `hypot` of `expression` blocks on the stationary components at t = 0),
+the circuit of the reference starts at its steady state (E − v)/z_t = i, Δω starts at 0 (so
+the frequency starts at f_ref, also when p_ref is not the power of the operating point, W292,
+and from rest), and the integrals of the current control at r i.
+Within a step the sources follow their signals as sines of the rated frequency,
+x(t_n + f h) = [sin((1 − f) ω₀ h) x_n + sin(f ω₀ h) x_{n+1}] / sin(ω₀ h), exact for every sine
+of that frequency, instead of the straight line of the other controlled sources: a voltage
+source behind a reactor turns the chord of a straight line, f (1 − f)(ω₀ h)²/2 at the stage of
+2S-DIRK, into a current. Behind short-circuit ratios of 20, 3 and 1.2 (X/R 10, 0.8 per unit
+at 1 per unit of voltage) the powers stay within 3.2e-6 per unit of the operating point over
+1 s at 50 µs, with a droop and with a machine (with straight lines up to 4.4e-5)
+(`a_run_from_a_power_flow_stays_at_its_operating_point`). Without the steady-state
+initialization the converter starts from rest with E = v_ref.
+
+**Verification** (`crates/openkeito-core/tests/grid_forming.rs`, 50 µs, 2S-DIRK):
+
+| Case | Closed form or linearization | Measured |
+|---|---|---|
+| Island, load 0.5 → 0.8 per unit, droop 5 % | Δf = −m Δp f₀ (Δp of the run); p = \|E/(z_t + R)\|² R | Δf within 1.3e-8, p within 1.1e-7 (relative) |
+| Island, load +0.1 per unit, H = 5 s, D = 1 | slope of f over 50–150 ms after the step: Δp f₀/(2H), decaying with 2H/D | within 7.3e-5 |
+| Behind SCR 5, H = 2 s, D = 20, p_ref +0.05 | root of the linearized equations of the converter (below) | ω_d 14.7012 against 14.7009 rad/s (0.002 %), σ 2.5129 against 2.5134 1/s (0.02 %) |
+| Two converters, droops 5 % and 2.5 %, load +0.4 | Δp₁/Δp₂ = m₂/m₁ = 0.5 | 0.5 within 1.4e-8 |
+| Droop 5 %, 20 ms against machine H = 0.2 s, D = 20 | the same system | difference 0 |
+
+The swing is compared with the root of the equations of the converter without its limit,
+linearized at the new operating point in the frame of θ: the angle and the frequency, the
+circuit of the reference (solved in the frame of θ with x_t fixed, so it shows x_t to what E
+drives and x_t (1 − Δω) to what the grid drives), the current with its control (the reactor at
+the frequency of θ, the gains x/(ω₀τ) and r/τ, v and x i fed forward), the grid inductance at
+the frequency of θ, and p_v one step late (the root of det(sI − A − e^{−sh} B) = 0, B the path
+through p_v). Without the delay σ is 2.5190 1/s. The classical 2H s² + D s + ω₀K = 0, K =
+∂P/∂δ of the power delivered from E behind the reactor and the grid impedance, gives σ = D/(4H)
+= 2.500 and ω_d = 14.686: 0.5 % and 0.1 % off. An earlier form of this table added to D a term
+K_ω = ∂P/∂ω of the power with all reactances scaled by (1 + Δω), which is not the circuit of
+the reference, and fed the loop with the measured power, whose lag τ takes about ω₀Kτ = 0.9
+from D: the two nearly cancelled.
+
+**Faults.** Behind a short-circuit ratio of 10 at 0.8 per unit, a three-phase fault through
+0.01 per unit at the terminals for 150 ms (opening at the current zeros): the current stays
+at the limit, 1.1015 at most for a limit of 1.1 (1.1013 with a machine of H = 1 s, D = 50),
+the first period of the fault included; after the clearing the power is back within 1 % of
+the operating point 0.34 s later (0.33 s), and the angle of the internal voltage keeps within
+2.4° (0.8°) of its distance to the grid (`a_fault_at_the_terminals_holds_the_current_and_the_converter_returns`).
+With the reactive current first the fault current is the reactive current at the limit; with
+the active current first and a virtual resistance of 0.05 per unit (which damps the transient
+part of the reference in 8.7 ms instead of 95 ms) the active current is at the limit within
+6e-4 (`the_priority_decides_what_is_left_during_a_fault`). The fault response at 50 and 25 µs
+differs from that at 12.5 µs by 7.6e-3 and 2.5e-3 away from the switching instants and by
+5.1e-4 and 1.7e-4 in the mean (`the_fault_response_converges_with_the_time_step`); a step of
+the power reference behind a short-circuit ratio of 3 differs by 3.5e-4, 1.5e-4 and 5.0e-5
+at 100, 50 and 25 µs (`a_step_of_the_reference_converges_with_the_time_step`).
+
+**Dc side** as for the grid-following converter: in an island fed from 12 kV the dc power is
+the power at the bus and the losses of the reactor within 3.7e-6 of the rating with 2S-DIRK
+(`the_dc_side_of_a_grid_forming_converter_gives_its_power`).
+
+**Cost.** 75 blocks (90 with the voltage integral and `dc_nodes`), the loop evaluated twice:
+3.0 µs per time step on one P core (measured with 73 blocks; with 75 the run of the example
+takes the same time within the scatter of repeated runs), against 0.3 to 0.4 µs for the grid-following converter.
+
 ## Three-phase components
 
 Three-phase components and transformers are expanded into elements when the circuit is
@@ -2243,8 +2431,9 @@ output, and the run stays in the steady state.
 Node and with the command. The arithmetic of the solver gives the same bits in both: the
 examples that call no elementary function (`buck`, `buck_interpolated`, `buck_pi`,
 `current_control`, `rlc`) give the same files byte for byte. The others differ from the
-last digit on, by at most 2e-9 of a column's largest value in the result files measured
-(1.6e-8 for a current near zero interrupted at a turn-off in `events.csv`; the table is in
+last digit on, by at most 3.6e-9 of a column's largest value in the result files measured
+(a current interrupted in `events.csv` relative to the largest current of the run, since at
+a current zero it is near 0; the table is in
 [crates/openkeito-wasm/README.md](../crates/openkeito-wasm/README.md#where-the-results-are-the-same-and-where-not)),
 because `sin`, `exp`, `atan2` and the like are Rust's own in the module and those of the
 system's C library in the command; the test allows 1e-6 there. For the same reason the last digits of these models
@@ -2288,7 +2477,8 @@ checked against the books and standards themselves.
 - IEEE Std 421.5, *IEEE Recommended Practice for Excitation System Models for Power System
   Stability Studies* (annex on windup and non-windup limits of integrators and lags).
 - P. Kundur, *Power System Stability and Control*, McGraw-Hill, 1994 (chapter 3: the dq0
-  transformation with the q axis leading the d axis).
+  transformation with the q axis leading the d axis, the swing equation; chapter 12: its
+  linearization, the synchronizing and damping torques).
 - R. H. Park, "Two-reaction theory of synchronous machines: generalized method of analysis,
   part I," Trans. AIEE, vol. 48, no. 3, pp. 716–727, 1929,
   doi:10.1109/T-AIEE.1929.5055275.
@@ -2310,6 +2500,38 @@ checked against the books and standards themselves.
   (the IEEE/CIGRE DLL interface; its summary only was read). IEEE P3597, *Standard for
   Interfacing of Controls and Protection to Power System Simulation Tools* (project page).
   EMTHub, open-source examples and documents of the interface (Apache-2.0), 2024–2026.
+- S. D'Arco, J. A. Suul, "Equivalence of virtual synchronous machines and frequency-droops
+  for converter-based microgrids," IEEE Trans. Smart Grid, vol. 5, no. 1, pp. 394–395, 2014,
+  doi:10.1109/TSG.2013.2288000.
+- N. Pogaku, M. Prodanović, T. C. Green, "Modeling, analysis and testing of autonomous
+  operation of an inverter-based microgrid," IEEE Trans. Power Electronics, vol. 22, no. 2,
+  pp. 613–625, 2007, doi:10.1109/TPEL.2006.890003.
+- R. Rosso, X. Wang, M. Liserre, X. Lu, S. Engelken, "Grid-forming converters: control
+  approaches, grid-synchronization, and future trends—a review," IEEE Open J. Industry
+  Applications, vol. 2, pp. 93–109, 2021, doi:10.1109/OJIA.2021.3074028.
+- T. Qoria, F. Gruson, F. Colas, X. Kestelyn, X. Guillaud, "Current limiting algorithms and
+  transient stability analysis of grid-forming VSCs," Electric Power Systems Research,
+  vol. 189, 106726, 2020, doi:10.1016/j.epsr.2020.106726 ([Qoria et al. 2020a]).
+- T. Qoria, F. Gruson, F. Colas, G. Denis, T. Prevost, X. Guillaud, "Critical clearing time
+  determination and enhancement of grid-forming converters embedding virtual impedance as
+  current limitation algorithm," IEEE J. Emerging and Selected Topics in Power Electronics,
+  vol. 8, no. 2, pp. 1050–1061, Jun. 2020, doi:10.1109/JESTPE.2019.2959085 ([Qoria et al.
+  2020b]; a converter limited by a virtual impedance; section IV-A, eqs. (22) and (23): the
+  droop gain cut to a tenth during an overcurrent, with its slower resynchronization after a
+  phase jump shown in Fig. 15; eqs. (24) and (25): a gain that varies with the magnitude of
+  the ac voltage reference instead).
+- K. V. Kkuni, G. Yang, "Effects of current limit for grid forming converters on transient
+  stability: Analysis and solution," Int. J. Electrical Power & Energy Systems, vol. 158,
+  art. no. 109919, Jul. 2024, doi:10.1016/j.ijepes.2024.109919 (preprint arXiv:2106.13555;
+  the virtual power feedback: the power of the current references before saturation fed
+  back to the power loop).
+- E. Rokrok, T. Qoria, A. Bruyère, B. François, X. Guillaud, "Transient stability assessment
+  and enhancement of grid-forming converters embedding current reference saturation as
+  current limiting strategy," IEEE Trans. Power Systems, vol. 37, no. 2, pp. 1519–1531,
+  Mar. 2022, doi:10.1109/TPWRS.2021.3107959 ([Rokrok et al.]).
+- A. Arjomandi-Nezhad, Y. Guo, B. C. Pal, G. Yang, "Modeling fault recovery and transient
+  stability of grid-forming converters equipped with current reference limitation,"
+  arXiv:2403.05236, 2024 (the saturated stable equilibrium point).
 - R. Tarjan, "Depth-first search and linear graph algorithms," SIAM J. Computing, vol. 1,
   no. 2, pp. 146–160, 1972, doi:10.1137/0201010 (strongly connected components, for the
   loops of control blocks).

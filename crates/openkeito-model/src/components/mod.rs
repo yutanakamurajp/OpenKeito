@@ -9,6 +9,7 @@
 
 mod converters;
 mod dependent;
+mod grid_forming;
 mod lines;
 mod loads;
 mod machines;
@@ -24,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 pub use converters::*;
 pub use dependent::*;
+pub use grid_forming::*;
 pub use lines::*;
 pub use loads::*;
 pub use machines::*;
@@ -346,6 +348,7 @@ component_types! {
     Vccs,
     Cccs,
     Ccvs,
+    GridFormingConverter,
 }
 
 impl Component {

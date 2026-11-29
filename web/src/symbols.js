@@ -261,6 +261,18 @@ export const CIRCUIT = {
     right: 35,
     body: [["r", 9, -11, 26, 22], ["l", 9, 11, 35, -11], ["t", 16, -2, "~", 10], ["t", 28.5, 9, "=", 9]],
   },
+  // A grid-forming converter: the converter, a voltage source to the grid.
+  grid_forming_converter: {
+    left: 9,
+    right: 35,
+    body: [
+      ["r", 9, -11, 26, 22],
+      ["l", 9, 11, 35, -11],
+      ["t", 16, -2, "~", 10],
+      ["t", 28.5, 9, "=", 9],
+      ["t", 28.5, -3, "V", 6.5],
+    ],
+  },
   vcvs: dependent(true, false),
   vccs: dependent(false, false),
   cccs: dependent(false, true),

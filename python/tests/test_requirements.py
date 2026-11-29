@@ -55,6 +55,26 @@ def test_the_example_runs_18_cases_and_the_table_does_not_depend_on_the_jobs(tmp
         run_suite(EXAMPLE, out=tmp_path / "jobs8")
 
 
+GRID_FORMING = ROOT / "examples" / "grid_test" / "grid_forming_requirements.json"
+
+
+def test_the_grid_forming_example_passes_its_18_cases_down_to_scr_1_2(tmp_path):
+    # The grid-forming converter (format 0.12) is a voltage source behind its reactor: its
+    # droop brings the power back after each disturbance from a short-circuit ratio of 10
+    # down to 1.2, and its current stays within its limit of 1.1 per unit and 2 % in the
+    # fault and the voltage step.
+    suite = run_suite(GRID_FORMING, jobs=4, out=tmp_path / "gfm")
+    assert suite.counts == {"cases": 18, "passed": 18, "failed": 0}
+    assert all(c["status"] == "completed" and "W290" not in c["warnings"] for c in suite.cases)
+    assert len(suite.rows) == 18 * 4 - 6  # the current criterion leaves out the phase jumps
+    peaks = {r["case"]: r["value"] for r in suite.rows if r["criterion"] == "current_limit"}
+    assert len(peaks) == 12 and all(v <= 1.122 for v in peaks.values())
+    # In the fault the current is at its limit; it is highest when the fault clears and the
+    # voltage comes back before the feedforward follows it (one step): 1.109 to 1.121.
+    fault = [v for case, v in peaks.items() if case.endswith(".fault")]
+    assert all(1.1 < v < 1.122 for v in fault), peaks
+
+
 def test_an_unstable_converter_fails_with_the_reasons():
     # A phase-locked loop of 80 Hz (default 20 Hz) is unstable behind SCR 1.2.
     device = json.loads(DEVICE.read_text(encoding="utf-8"))

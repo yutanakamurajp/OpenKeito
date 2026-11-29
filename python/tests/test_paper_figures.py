@@ -48,11 +48,12 @@ def test_every_item_wrote_its_files(out):
     for name in ("integration_order", "numerical_oscillation", "buck_switching", "diode_bridge", "pwm_accuracy",
                  "thyristor_rectifier", "fault_currents",
                  "steady_state", "line_models", "machine_short_circuit", "converter_response", "controls_v07",
-                 "expression_control", "ai_control", "dll_control", "wecc_ibr", "grid_tests", "ieee39_diagram",
+                 "expression_control", "ai_control", "dll_control", "wecc_ibr", "grid_tests", "grid_forming", "ieee39_diagram",
                  "performance"):
         for suffix in ("pdf", "png"):
             assert (out / f"{name}.{suffix}").stat().st_size > 1000, name
-    for name in ("fault_currents_table", "controls_v07_table", "diagnostics_table", "grid_tests_table"):
+    for name in ("fault_currents_table", "controls_v07_table", "diagnostics_table", "grid_tests_table",
+                 "grid_forming_table"):
         assert (out / f"{name}.tex").read_text(encoding="utf-8").count("\\\\") > 3
     # Run times are only written on request.
     assert not list(out.glob("*_measured.csv"))
@@ -216,6 +217,19 @@ def test_dll_control_figure(out):
     assert rows(out / "dll_control.csv")
     # The header and the two recorded comparisons.
     assert (out / "dll_control.tex").read_text(encoding="utf-8").count("\\\\") == 3
+
+
+def test_grid_forming_figure(out):
+    numbers = json.loads((out / "numbers.json").read_text(encoding="utf-8"))["grid_forming"]
+    # From the power flow the converter stays at 0.8 pu until the step; in the fault its
+    # current stays at the limit of 1.1 pu (and 2 %).
+    assert numbers["power at the start, before the step (pu)"] < 5e-5
+    assert 1.1 <= numbers["largest current (pu), limit 1.1"] < 1.122
+    assert 0.1 < numbers["time at the limit (s)"] < 0.2
+    assert numbers["requirement file: cases, passed, failed"] == [18, 18, 0]
+    assert numbers["requirement file: largest current in the faults (pu)"] < 1.122
+    assert len(rows(out / "grid_forming_tests.csv")) == 18 * 4 - 6
+    assert rows(out / "grid_forming_waveforms.csv")
 
 
 def test_ieee39_diagram(out):

@@ -1,0 +1,30 @@
+{
+  "format": "openkeito-requirements",
+  "version": "0.1",
+  "name": "grid-forming converter of grid_forming_device.json at short-circuit ratios from 10 to 1.2",
+  "description": "Eighteen cases: the grid-forming converter behind a grid of short-circuit ratio 10, 5, 3, 2, 1.5 and 1.2 (X/R 10), each with a three-phase fault at the point of connection for 150 ms that leaves 0.2 per unit, a phase jump of +30 degrees and a voltage step of -10 %, all at 0.2 s. The converter is a voltage source: its frequency droop brings the active power back after each disturbance, and its current stays at the limit of 1.1 per unit. Every limit is an example value of the user, not a threshold of a grid code: replace it with the value and the clause of the requirement that applies (kind document).",
+  "device": {"model": "grid_forming_device.json", "bus": "poi"},
+  "grid": {"rated_power_mva": 2.0, "rated_voltage_kv": 6.6, "frequency_hz": 50.0, "x_over_r": 10.0},
+  "simulation": {"end_time_s": 1.0},
+  "scr": [10, 5, 3, 2, 1.5, 1.2],
+  "disturbances": [
+    {"name": "fault", "type": "fault", "time_s": 0.2, "duration_s": 0.15, "residual_voltage_pu": 0.2},
+    {"name": "jump", "type": "phase_jump", "time_s": 0.2, "angle_deg": 30.0},
+    {"name": "dip", "type": "voltage_step", "time_s": 0.2, "change_pu": -0.1}
+  ],
+  "fail_on_warnings": ["W290"],
+  "criteria": [
+    {"name": "p_recovery", "metric": "settling_time", "signal": "G1.p", "target": "pre", "tolerance": 0.05, "from": "end", "max": 0.5,
+     "description": "The active power returns within 0.05 per unit of its value before the disturbance, 0.5 s after the disturbance (the clearing of the fault) at the latest.",
+     "source": {"kind": "user", "note": "Example value for this example, not from a grid code."}},
+    {"name": "stable", "metric": "swing", "signal": "G1.p", "last_s": 0.1, "max": 0.01,
+     "description": "The active power does not swing by more than 0.01 per unit in the last 0.1 s of the run.",
+     "source": {"kind": "user", "note": "Example value for this example, not from a grid code."}},
+    {"name": "current_limit", "metric": "maximum", "signal": "G1.i_magnitude", "max": 1.122, "disturbances": ["fault", "dip"],
+     "description": "The magnitude of the current of the converter stays at or below 1.122 per unit (its limit of 1.1 and 2 %) from the start of the fault or the voltage step on. Not for the phase jump: right after a jump of 30 degrees behind a short-circuit ratio of 10 or 5 the current control needs more than the voltage limit of 1.2 per unit (the dc voltage), and the current reaches 1.18 to 1.22 per unit for a few milliseconds.",
+     "source": {"kind": "user", "note": "Example value for this example, not from a grid code."}},
+    {"name": "poi_overvoltage", "metric": "envelope", "bus": "poi", "side": "upper", "points": [[0.0, 1.3], [0.2, 1.1]], "max": 0.0,
+     "description": "The positive-sequence voltage at the point of connection stays at or below 1.3 per unit for 0.2 s after the start of the disturbance and at or below 1.1 per unit after that.",
+     "source": {"kind": "user", "note": "Example value for this example, not from a grid code."}}
+  ]
+}

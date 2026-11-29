@@ -49,6 +49,17 @@ pub const SINGLE_DEVICE_BLOCKING_VOLTAGE_V: f64 = 10e3;
 /// output stopwatch once for the batch.
 const OUTPUT_BATCH: usize = 256;
 
+/// W296 reports a grid-forming converter at its current limit at any time
+/// step within this time before the end of the run. Behind a short-circuit
+/// ratio of 1.2, converters that went in and out of the limit to the end, 15 s
+/// after faults of 0.5 to 2 s, were out of it for less than 0.31 s at a time
+/// (`a_converter_that_loses_synchronism_after_a_fault_is_reported`). Those
+/// that came back left it for good within 1.3 s of the clearing
+/// (`after_a_long_fault_the_converter_leaves_its_limit_and_returns`); the
+/// example `grid_forming.json` is last at its limit 0.85 s before its end, so
+/// a window of a second would report it.
+const GRID_FORMING_LIMIT_WINDOW_S: f64 = 0.5;
+
 /// Working vectors of a run.
 pub(in crate::sim) struct Work {
     b: Vec<f64>,
@@ -171,6 +182,12 @@ pub struct Simulator {
     probes: Vec<Probe>,
     columns: Vec<Column>,
     controls: Controls,
+    /// The grid-forming converters and the index of their signal
+    /// `<name>.limited` among the control signals (W296).
+    grid_forming_limits: Vec<(String, usize)>,
+    /// The last time at which each of `grid_forming_limits` was at its
+    /// limit (minus infinity when never), for W296.
+    grid_forming_last_limited: Vec<f64>,
     /// Circuit quantities read by the measurement blocks. The terms of a
     /// quantity that is a signal of an element are empty.
     measurements: Vec<Vec<Term>>,
@@ -381,6 +398,18 @@ impl Simulator {
         let controls =
             Controls::with_dlls(&m.controls, h, &m.version, |i| measurement_slot[i], dlls);
         let signal_names = written;
+        let grid_forming_limits: Vec<(String, usize)> = m
+            .components
+            .iter()
+            .filter_map(|c| match c {
+                model::Component::GridFormingConverter(g) => {
+                    let limited = format!("{}.limited", g.name);
+                    let k = controls.names().iter().position(|n| *n == limited)?;
+                    Some((g.name.clone(), k))
+                }
+                _ => None,
+            })
+            .collect();
 
         let outputs: Vec<model::Output> = match &m.outputs {
             Some(o) => o.clone(),
@@ -538,6 +567,8 @@ impl Simulator {
             probes,
             columns,
             controls,
+            grid_forming_last_limited: vec![f64::NEG_INFINITY; grid_forming_limits.len()],
+            grid_forming_limits,
             measurements,
             measured_signals,
             diodes: net.diodes,
@@ -1985,6 +2016,15 @@ impl Simulator {
         } else if !self.controls.is_empty() {
             self.evaluate_controls(t1, &w.measured, stats)?;
         }
+        for ((_, k), last) in self
+            .grid_forming_limits
+            .iter()
+            .zip(&mut self.grid_forming_last_limited)
+        {
+            if self.controls.values[*k] > 0.5 {
+                *last = t1;
+            }
+        }
         Ok(())
     }
 
@@ -2119,6 +2159,42 @@ impl Simulator {
                  turn, a gate signal that oscillates). Reduce time_step_s, or put an RC \
                  snubber across the element. The run is complete; these instants were handled \
                  as with \"switching\": \"grid\".",
+            ));
+        }
+        // A converter that has lost synchronism or keeps swinging goes in and out
+        // of its limit, out of it for a few tenths of a second at a time: the
+        // last point alone can fall into such a stretch.
+        let since = self.steps as f64 * self.h - GRID_FORMING_LIMIT_WINDOW_S - 0.5 * self.h;
+        let limited: Vec<&str> = self
+            .grid_forming_limits
+            .iter()
+            .zip(&self.grid_forming_last_limited)
+            .filter(|(_, last)| **last >= since)
+            .map(|((name, _), _)| name.as_str())
+            .collect();
+        if !limited.is_empty() {
+            stats.warnings.push(Diagnostic::warning(
+                "W296",
+                limited.join(", "),
+                format!(
+                    "grid-forming converter at its current limit within the last \
+                     {GRID_FORMING_LIMIT_WINDOW_S} s of the run: {}",
+                    limited.join(", ")
+                ),
+                "While the current is limited the converter is not a voltage source. If a \
+                 fault is still on near the end, or was cleared shortly before it, run longer. \
+                 If the converter goes in and out of the limit to the end (the signal \
+                 <name>.limited), it has lost synchronism after a fault or keeps swinging \
+                 without settling: its angle slips against the grid or swings about the \
+                 operating point. This is a limit of transient \
+                 stability, which depends on the length of the fault, the inertia and damping \
+                 and the operating point: clear the fault sooner, raise damping_pu or \
+                 inertia_constant_s, or lower the power. Otherwise the converter cannot reach \
+                 the operating point its references ask for within current_limit_pu: the grid \
+                 after the event takes less (a weaker grid, a lower voltage), or the references \
+                 ask for more current than the limit. Lower reference.active_power_mw or \
+                 reference.reactive_power_mvar, or raise current_limit_pu. The signals \
+                 <name>.i_d_cmd and <name>.i_q_cmd show the current that the converter asks for.",
             ));
         }
         self.warn_of_default_resistances(stats);

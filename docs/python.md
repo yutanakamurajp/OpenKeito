@@ -486,6 +486,7 @@ test.injection_mva, test.source_voltage     # 1.6 MW at the point of connection;
 - **The steady state.** The run starts from the steady state of the device at its operating
   point (`"initialization": "steady_state"` is set): the point of connection at `voltage_kv`
   and `angle_deg`, by default those of the `operating_point` of a `grid_following_converter`
+  or a `grid_forming_converter`
   at that bus (else the rated voltage and 0°). The power the device delivers there
   (`injection_mva`, by default found by solving the device with that bus held at that
   voltage; the device is taken as balanced) gives the internal voltage E = V − Z·I of the

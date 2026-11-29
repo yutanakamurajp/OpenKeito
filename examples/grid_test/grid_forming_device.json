@@ -1,0 +1,25 @@
+{
+  "format": "openkeito-model",
+  "version": "0.12",
+  "name": "device under test: an averaged grid-forming converter at its point of connection",
+  "description": "A 2 MVA grid-forming converter (the averaged model with its default reactor, a frequency droop of 5 % with a lag of 20 ms of the measured power, a voltage droop of 5 % and a current limit of 1.1 per unit) delivering 1.6 MW (0.8 per unit) and no reactive power at the bus poi, its point of connection, at 6.6 kV. The model has no grid: it is the device of the requirement file grid_forming_requirements.json, and openkeito.gridtest attaches a grid equivalent at poi (docs/python.md, Grid-connection tests). It does not run by itself.",
+  "simulation": {
+    "time_step_s": 5e-05,
+    "end_time_s": 1.0,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "grid_forming_converter", "name": "G1", "bus": "poi", "rated_power_mva": 2.0, "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0, "active_power_control": {"type": "droop", "droop_pu": 0.05, "filter_time_constant_s": 0.02}, "operating_point": {"active_power_mw": 1.6, "reactive_power_mvar": 0.0, "voltage_kv": 6.6, "angle_deg": 0.0}}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "poi"},
+    {"type": "branch_current", "component": "G1"},
+    {"type": "signal", "signal": "G1.p"},
+    {"type": "signal", "signal": "G1.q"},
+    {"type": "signal", "signal": "G1.frequency_hz"},
+    {"type": "signal", "signal": "G1.i_d"},
+    {"type": "signal", "signal": "G1.i_q"},
+    {"type": "signal", "signal": "G1.i_magnitude"},
+    {"type": "signal", "signal": "G1.limited"}
+  ]
+}

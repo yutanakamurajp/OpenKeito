@@ -134,12 +134,17 @@ absolute value of its column, Windows 11, x86-64):
 
 | Example | Largest difference |
 |---|---|
-| `control_blocks`, `rl_breaker`, `saturable_reactor`, `expression_logic` | 1e-16 to 4e-16 |
-| `pll`, `converter_voltage_support`, `line_areas`, `converter`, `line_energization`, `rectifier`, `dependent_sources` | 7e-15 to 1.2e-12 |
-| `transformer_inrush`, `transition_three_times`, `synchronous_machine` | 2e-12 to 5e-12 |
+| `control_blocks`, `rl_breaker`, `saturable_reactor`, `expression_logic`, `expression_control` | 1e-16 to 4e-16 |
+| `pll`, `converter_voltage_support`, `wecc_ibr`, `line_areas`, `converter`, `synchronous_machine`, `thyristor_rectifier`, `line_energization`, `rectifier`, `dependent_sources` | 7e-15 to 1.2e-12 |
+| `transition_three_times`, `transformer_inrush`, `ideal_transformer_vcvs_cccs` | 2e-12 to 6e-12 |
 | `held_injection`, `machine_avr_governor` | 5e-10 to 1e-9 |
 | `three_phase_fault` | 2e-9 (the scan: a transfer impedance of 1e6 ohm; the run 3e-13) |
-| `ideal_transformer_vcvs_cccs` | 1.6e-8 (the current interrupted at a turn-off in `events.csv`, near zero; `result.csv` 4.9e-13) |
+| `grid_forming` | 3.6e-9 (a grid-forming converter behind a short-circuit ratio of 1.2 through a fault: its angle and its sources are made with `atan2`, `hypot` and `sin`, and the weak grid and the swing of its frequency carry their last digits) |
+
+The current interrupted at an opening (`interrupted_current_a` of `events.csv`) is compared
+relative to the largest current of `result.csv`: at a current zero it is near 0 and has no
+scale of its own (the fault of `grid_forming` opens at 2e-3 A, and its last digits, 6e-9 A,
+were 2.5e-6 of that).
 
 The rows, columns and events are the same; the times of events placed within a step differ
 by the same order. The counts of iterations in the summary can differ slightly

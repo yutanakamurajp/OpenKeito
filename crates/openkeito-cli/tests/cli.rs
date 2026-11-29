@@ -270,7 +270,8 @@ fn schema_and_components_are_machine_readable() {
             "vcvs",
             "vccs",
             "cccs",
-            "ccvs"
+            "ccvs",
+            "grid_forming_converter"
         ]
     );
     assert_eq!(

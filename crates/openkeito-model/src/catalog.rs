@@ -171,7 +171,8 @@ mod tests {
                     || (info.type_name == "expression" && k == "variables")
                     // An example with dc nodes needs a dc circuit and format
                     // 0.11; the field is in the schema and the parameters.
-                    || (info.type_name == "grid_following_converter" && k == "dc_nodes")
+                    || (matches!(info.type_name, "grid_following_converter" | "grid_forming_converter")
+                        && k == "dc_nodes")
             };
             if info.category == "circuit" {
                 assert!(

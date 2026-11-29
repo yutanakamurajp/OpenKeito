@@ -1,5 +1,6 @@
-//! Converters: the source of the averaged grid-following converter and its
-//! reactor. Its controls are blocks (`model::expanded`).
+//! Converters: the source of the averaged grid-following and grid-forming
+//! converters and their reactor. Their controls are blocks
+//! (`model::expanded`).
 
 use openkeito_model::{self as model, PHASES};
 
@@ -13,18 +14,15 @@ use crate::linalg::Complex64;
 /// connects to the bus. The currents I(<name>.a) etc. flow into the bus.
 /// With dc nodes, a current source from dc_nodes[0] to dc_nodes[1] follows
 /// the signal of the current the converter draws (I(<name>.dc)).
-pub(super) fn grid_following_converter(
-    b: &mut Builder,
-    c: &model::GridFollowingConverter,
-) -> Expansion {
-    let bus = b.bus(&c.bus);
-    let neutral = b.node(&c.neutral);
+pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansion {
+    let bus = b.bus(c.bus);
+    let neutral = b.node(c.neutral);
     let mut inner = [None; 3];
     for (p, ph) in PHASES.iter().enumerate() {
         inner[p] = b.inner(format!("V({}:{ph})", c.name));
     }
-    let (rms, angle_deg) = c.steady_current().unwrap_or((0.0, 0.0));
-    let signals = c.source_signals();
+    let (rms, angle_deg) = c.steady_current.unwrap_or((0.0, 0.0));
+    let signals = &c.source_signals;
     let mut currents = Vec::with_capacity(3);
     for (p, ph) in PHASES.iter().enumerate() {
         let e = b.push(Box::new(ConverterSource {
@@ -32,7 +30,10 @@ pub(super) fn grid_following_converter(
                 name: format!("{}.{ph}", c.name),
                 a: inner[p],
                 b: neutral,
-                value: Followed::new(b.signal(&signals[p])),
+                value: match c.sine_omega {
+                    Some(omega) => Followed::harmonic(b.signal(&signals[p]), omega),
+                    None => Followed::new(b.signal(&signals[p])),
+                },
                 phasor: Complex64::ZERO,
                 k: 0,
             },
@@ -45,7 +46,7 @@ pub(super) fn grid_following_converter(
             terms: vec![Term::Current(e, 0, -1.0)],
         });
     }
-    let (r, l) = c.reactor_matrices();
+    let (r, l) = c.reactor;
     b.push(Box::new(CoupledRl::new(
         format!("{}:z", c.name),
         3,
@@ -54,7 +55,7 @@ pub(super) fn grid_following_converter(
         r,
         l,
     )));
-    if let (Some(dc), Some(signal)) = (&c.dc_nodes, c.dc_current_signal()) {
+    if let (Some(dc), Some(signal)) = (c.dc_nodes, &c.dc_current_signal) {
         let (plus, minus) = b.two_nodes(dc);
         // Direct current: the steady state at the frequency of the network
         // knows nothing of it, so the source is left out of the phasor
@@ -65,7 +66,7 @@ pub(super) fn grid_following_converter(
             name: format!("{}.dc", c.name),
             a: plus,
             b: minus,
-            value: Followed::new(b.signal(&signal)),
+            value: Followed::new(b.signal(signal)),
             phasor: Complex64::ZERO,
         }));
         b.current_excluded = excluded;

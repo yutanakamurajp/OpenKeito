@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::components::{expanded, Component, Terminal, PHASES};
+use crate::components::{expanded, Terminal, PHASES};
 use crate::controls::Control;
 use crate::diagnostic::{Diagnostic, Severity, Subject};
 use crate::model::{Model, Output, GROUND};
@@ -272,7 +272,7 @@ pub fn topology(model: &Model, diagnostics: &[Diagnostic]) -> Topology {
     let own = model.controls.len();
     let owner_of = |name: &str| {
         model.components.iter().enumerate().find(|(_, c)| {
-            matches!(c, Component::GridFollowingConverter(_))
+            crate::components::is_converter(c)
                 && name
                     .strip_prefix(c.name())
                     .is_some_and(|rest| rest.starts_with('.'))

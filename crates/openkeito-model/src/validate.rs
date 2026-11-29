@@ -9,7 +9,8 @@ use crate::check::{
     valid_name, Edge, Sets,
 };
 use crate::components::{
-    expanded, owner_of_block, Branch, BusRef, Component, ComponentInitialization, SteadyState,
+    expanded, owner_of_block, Branch, BusRef, Component, ComponentInitialization, ConverterCircuit,
+    SteadyState,
 };
 use crate::controls::{evaluation_plan, signal_names, Scope};
 use crate::diagnostic::{Diagnostic, Severity};
@@ -400,7 +401,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 10] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 11] = [
     (
         "0.2",
         &[
@@ -515,6 +516,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 10] = [
             "dll",
         ],
     ),
+    ("0.12", &["grid_forming_converter"]),
 ];
 
 /// "a", "a and b" or "a, b and c".
@@ -1338,6 +1340,7 @@ fn is_series_component(c: &Component) -> bool {
         | Component::ThreePhaseControlledCurrentSource(_)
         | Component::SynchronousMachine(_)
         | Component::GridFollowingConverter(_)
+        | Component::GridFormingConverter(_)
         | Component::Fault(_) => false,
         // A port between two nodes other than gnd.
         Component::Vcvs(_) | Component::Vccs(_) | Component::Cccs(_) | Component::Ccvs(_) => c
@@ -1481,17 +1484,17 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
 /// then 0 and the dc side never charges.
 fn check_converter_dc_sides(model: &Model, d: &mut Vec<Diagnostic>) {
     for (i, c) in model.components.iter().enumerate() {
-        let Component::GridFollowingConverter(g) = c else {
+        let Some(g) = crate::components::converter_circuit(c) else {
             continue;
         };
-        let Some(dc) = &g.dc_nodes else {
+        let Some(dc) = g.dc_nodes else {
             continue;
         };
         if c.initialization() == ComponentInitialization::Exclude {
             continue;
         }
         // A dc node on the ac side is E123 already.
-        let ac = crate::components::bus_and_neutral(&g.bus, &g.neutral);
+        let ac = crate::components::bus_and_neutral(g.bus, g.neutral);
         if dc.iter().any(|n| n != GROUND && ac.contains(n)) {
             continue;
         }
@@ -1541,16 +1544,18 @@ fn check_converter_dc_sides(model: &Model, d: &mut Vec<Diagnostic>) {
 /// solver leaves a node that nothing else holds at 0).
 fn phasor_node_names(c: &Component) -> Vec<String> {
     let all = c.node_names();
-    match c {
-        Component::GridFollowingConverter(g) => match &g.dc_nodes {
-            Some(dc) => {
-                let ac = crate::components::bus_and_neutral(&g.bus, &g.neutral);
-                all.into_iter()
-                    .filter(|n| ac.contains(n) || !dc.contains(n))
-                    .collect()
-            }
-            None => all,
-        },
+    match crate::components::converter_circuit(c) {
+        Some(ConverterCircuit {
+            bus,
+            neutral,
+            dc_nodes: Some(dc),
+            ..
+        }) => {
+            let ac = crate::components::bus_and_neutral(bus, neutral);
+            all.into_iter()
+                .filter(|n| ac.contains(n) || !dc.contains(n))
+                .collect()
+        }
         _ => all,
     }
 }
@@ -1969,13 +1974,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.12"));
+        let d = validate(&model("0.13"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.11\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.12\""), "{}", d[0].hint);
         assert!(
             d[0].hint
-                .contains("0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11"),
+                .contains("0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12"),
             "{}",
             d[0].hint
         );

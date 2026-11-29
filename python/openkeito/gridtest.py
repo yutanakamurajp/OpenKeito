@@ -231,9 +231,10 @@ def _phasor(xa: float, xb: float, xc: float) -> complex:
 
 def _operating_voltage(model: Mapping[str, Any], bus: str, grid: GridEquivalent) -> tuple[float, float]:
     for c in model.get("components", []):
-        if c.get("type") == "grid_following_converter" and c.get("bus") == bus and "operating_point" in c:
+        if (c.get("type") in ("grid_following_converter", "grid_forming_converter") and c.get("bus") == bus
+                and "operating_point" in c):
             op = c["operating_point"]
-            return float(op["voltage_kv"]), float(op.get("angle_deg", 0.0))
+            return float(op.get("voltage_kv") or c.get("rated_voltage_kv")), float(op.get("angle_deg", 0.0))
     return grid.rated_voltage_kv, 0.0
 
 
@@ -310,7 +311,8 @@ def attach(
 
     The steady state is the device at its operating point: ``bus`` at
     ``voltage_kv`` (line, rms) and ``angle_deg``. By default these are the
-    operating point of a `grid_following_converter` at ``bus``, or the rated
+    operating point of a `grid_following_converter` or a
+    `grid_forming_converter` at ``bus``, or the rated
     voltage of the grid and 0. ``injection_mva`` (P + jQ delivered by the
     device at ``bus``, MW and Mvar) is by default found by solving the
     device with ``bus`` held at that voltage (one step of a run from the

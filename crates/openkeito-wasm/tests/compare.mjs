@@ -111,9 +111,10 @@ const isAngle = (name) => name.endsWith("_deg") || /^Z\d?deg\(/.test(name);
 /// Compares two CSV texts cell by cell. Returns `{error}` when they differ
 /// in shape or in a cell that is not a number, else `{largest}`: the largest
 /// difference of a number relative to the largest absolute value of its
-/// column, or SMALL times that of the file if that is larger (angles:
-/// relative to 360 degrees, and around the circle).
-function compareCsv(ours, theirs) {
+/// column, or SMALL times that of the file if that is larger, or the scale
+/// that `scales` gives the column if that is larger still (angles: relative
+/// to 360 degrees, and around the circle).
+function compareCsv(ours, theirs, scales = {}) {
   const a = table(ours);
   const b = table(theirs);
   if (!isDeepStrictEqual(a.header, b.header)) return { error: "the headers differ" };
@@ -129,6 +130,7 @@ function compareCsv(ours, theirs) {
     }
   }
   const floor = SMALL * Math.max(...scale.filter((_, k) => !isAngle(a.header[k])));
+  for (let k = 0; k < n; k += 1) scale[k] = Math.max(scale[k], scales[a.header[k]] ?? 0);
   let largest = 0;
   for (let i = 0; i < a.rows.length; i += 1) {
     for (let k = 0; k < n; k += 1) {
@@ -206,6 +208,18 @@ function timingIsThere(summary, name) {
   return t;
 }
 
+/// The largest absolute value of the currents `I(...)` of a result file
+/// (0 without one).
+function largestCurrent(text) {
+  const t = table(text);
+  let largest = 0;
+  t.header.forEach((h, k) => {
+    if (!h.startsWith("I(")) return;
+    for (const row of t.rows) largest = Math.max(largest, Math.abs(Number(row[k])) || 0);
+  });
+  return largest;
+}
+
 /// Compares the files of an output of the module with those in `dir`.
 /// Returns whether all are the same byte for byte, and the largest
 /// difference.
@@ -216,6 +230,11 @@ function sameFiles(name, output, dir, expected, exact) {
   );
   let largest = 0;
   let identical = true;
+  // The current interrupted at an opening is a current of the circuit: at
+  // a current zero it is near 0 and has no scale of its own, so it is
+  // compared with the largest current of result.csv (when it records one).
+  const result = join(dir, "result.csv");
+  const scales = { interrupted_current_a: existsSync(result) ? largestCurrent(readFileSync(result, "utf8")) : 0 };
   for (const file of expected) {
     const ours = output.file(file);
     const theirs = readFileSync(join(dir, file), "utf8");
@@ -228,7 +247,7 @@ function sameFiles(name, output, dir, expected, exact) {
       check(false, `${name}: ${file} is missing`);
       continue;
     }
-    const c = compareCsv(ours, theirs);
+    const c = compareCsv(ours, theirs, file === "events.csv" ? scales : {});
     if (c.error) {
       check(false, `${name}: ${file}: ${c.error}`);
     } else if (exact) {

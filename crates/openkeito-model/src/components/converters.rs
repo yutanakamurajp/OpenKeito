@@ -32,12 +32,12 @@ use crate::model::{Initialization, Model, Simulation, GROUND};
 /// positive-sequence impedance: a converter with three wires carries no
 /// zero-sequence current. 150 per unit for the default reactor is open for
 /// every purpose.
-const ZERO_SEQUENCE_RATIO: f64 = 1e3;
+pub(crate) const ZERO_SEQUENCE_RATIO: f64 = 1e3;
 
 /// Above this ratio of the time step to the time constant of the current
 /// control, the dead time of one step makes the step response overshoot:
 /// tau s + e^{-s h} has real roots only up to h / tau = 1 / e.
-const DEAD_TIME_RATIO: f64 = 0.36;
+pub(crate) const DEAD_TIME_RATIO: f64 = 0.36;
 
 /// A reference of a converter: a number, or the name of a control signal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -56,14 +56,14 @@ impl Default for Setpoint {
 }
 
 impl Setpoint {
-    fn value(&self) -> Option<f64> {
+    pub(crate) fn value(&self) -> Option<f64> {
         match self {
             Setpoint::Value(v) => Some(*v),
             Setpoint::Signal(_) => None,
         }
     }
 
-    fn signal(&self) -> Option<&str> {
+    pub(crate) fn signal(&self) -> Option<&str> {
         match self {
             Setpoint::Signal(s) => Some(s),
             Setpoint::Value(_) => None,
@@ -71,7 +71,7 @@ impl Setpoint {
     }
 
     /// The block `name` that gives factor * the reference.
-    fn block(&self, name: String, factor: f64) -> Control {
+    pub(crate) fn block(&self, name: String, factor: f64) -> Control {
         match self {
             Setpoint::Value(v) => Control::Constant(Constant {
                 name,
@@ -163,16 +163,16 @@ fn default_voltage_filter() -> f64 {
 fn default_minimum_voltage() -> f64 {
     0.1
 }
-fn default_reactor_resistance() -> f64 {
+pub(crate) fn default_reactor_resistance() -> f64 {
     0.005
 }
-fn default_reactor_reactance() -> f64 {
+pub(crate) fn default_reactor_reactance() -> f64 {
     0.15
 }
-fn default_current_limit() -> f64 {
+pub(crate) fn default_current_limit() -> f64 {
     1.1
 }
-fn default_current_time_constant() -> f64 {
+pub(crate) fn default_current_time_constant() -> f64 {
     1e-3
 }
 fn default_pll_frequency() -> f64 {
@@ -181,7 +181,7 @@ fn default_pll_frequency() -> f64 {
 fn default_pll_damping() -> f64 {
     std::f64::consts::FRAC_1_SQRT_2
 }
-fn default_modulation_limit() -> f64 {
+pub(crate) fn default_modulation_limit() -> f64 {
     1.0
 }
 
@@ -636,9 +636,77 @@ impl GridFollowingConverter {
 /// Rms value in ampere and angle in degrees of the phase current that
 /// injects p + j q (MW, Mvar) at the line-to-line voltage `v_kv` with the
 /// angle `angle_deg`: I = conj(S / (3 V_phase)).
-fn injection(p_mw: f64, q_mvar: f64, v_kv: f64, angle_deg: f64) -> (f64, f64) {
+pub(crate) fn injection(p_mw: f64, q_mvar: f64, v_kv: f64, angle_deg: f64) -> (f64, f64) {
     let rms = p_mw.hypot(q_mvar) * 1e6 / (3.0_f64.sqrt() * v_kv * 1e3);
     (rms, angle_deg - q_mvar.atan2(p_mw).to_degrees())
+}
+
+/// What the circuit of an averaged converter is made of: three sources
+/// behind the reactor, and a current source between the dc nodes.
+pub struct ConverterCircuit<'a> {
+    pub name: &'a str,
+    pub bus: &'a BusRef,
+    pub neutral: &'a str,
+    /// Rms value in ampere and angle in degrees of the current of phase a
+    /// in the steady-state initialization.
+    pub steady_current: Option<(f64, f64)>,
+    /// (R, L) phase matrices of the reactor.
+    pub reactor: (PhaseMatrix, PhaseMatrix),
+    pub dc_nodes: Option<&'a [String; 2]>,
+    /// Signals of the phases [a, b, c] that the sources follow, in volt.
+    pub source_signals: [String; 3],
+    /// Signal of the dc current, with dc nodes.
+    pub dc_current_signal: Option<String>,
+    /// The angular frequency in rad/s of a sine that the sources follow
+    /// within a step (`None`: straight lines between the grid points).
+    pub sine_omega: Option<f64>,
+}
+
+/// The circuit of a converter component; `None` for the other components.
+pub fn converter_circuit(c: &Component) -> Option<ConverterCircuit<'_>> {
+    match c {
+        Component::GridFollowingConverter(g) => Some(ConverterCircuit {
+            name: &g.name,
+            bus: &g.bus,
+            neutral: &g.neutral,
+            steady_current: g.steady_current(),
+            reactor: g.reactor_matrices(),
+            dc_nodes: g.dc_nodes.as_ref(),
+            source_signals: g.source_signals(),
+            dc_current_signal: g.dc_current_signal(),
+            sine_omega: None,
+        }),
+        Component::GridFormingConverter(g) => Some(ConverterCircuit {
+            name: &g.name,
+            bus: &g.bus,
+            neutral: &g.neutral,
+            steady_current: g.steady_current(),
+            reactor: g.reactor_matrices(),
+            dc_nodes: g.dc_nodes.as_ref(),
+            source_signals: g.source_signals(),
+            dc_current_signal: g.dc_current_signal(),
+            sine_omega: Some(2.0 * PI * g.rated_frequency_hz),
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the component is a converter whose controls are blocks named
+/// `<name>.<...>`.
+pub fn is_converter(c: &Component) -> bool {
+    matches!(
+        c,
+        Component::GridFollowingConverter(_) | Component::GridFormingConverter(_)
+    )
+}
+
+/// The dc nodes of a converter.
+pub fn converter_dc_nodes(c: &Component) -> Option<&[String; 2]> {
+    match c {
+        Component::GridFollowingConverter(g) => g.dc_nodes.as_ref(),
+        Component::GridFormingConverter(g) => g.dc_nodes.as_ref(),
+        _ => None,
+    }
 }
 
 /// The model with the control blocks of its converters added after its own:
@@ -646,18 +714,18 @@ fn injection(p_mw: f64, q_mvar: f64, v_kv: f64, angle_deg: f64) -> (f64, f64) {
 /// converters is returned as it is. The blocks of the model keep their
 /// indices.
 pub fn expanded(model: &Model) -> Cow<'_, Model> {
-    let converters = || {
-        model.components.iter().filter_map(|c| match c {
-            Component::GridFollowingConverter(g) => Some(g),
-            _ => None,
-        })
-    };
-    if converters().next().is_none() {
+    if !model.components.iter().any(is_converter) {
         return Cow::Borrowed(model);
     }
     let mut m = model.clone();
-    for g in converters() {
-        m.controls.extend(g.controls(model.simulation.time_step_s));
+    for c in &model.components {
+        match c {
+            Component::GridFollowingConverter(g) => {
+                m.controls.extend(g.controls(model.simulation.time_step_s))
+            }
+            Component::GridFormingConverter(g) => m.controls.extend(g.controls(&model.simulation)),
+            _ => {}
+        }
     }
     Cow::Owned(m)
 }
@@ -665,15 +733,12 @@ pub fn expanded(model: &Model) -> Cow<'_, Model> {
 /// The converter whose signals a block named `name` would collide with: its
 /// blocks are named `<converter>.<...>`.
 pub(crate) fn owner_of_block<'a>(model: &'a Model, name: &str) -> Option<&'a str> {
-    model.components.iter().find_map(|c| match c {
-        Component::GridFollowingConverter(g)
-            if name
-                .strip_prefix(g.name.as_str())
-                .is_some_and(|rest| rest.starts_with('.')) =>
-        {
-            Some(g.name.as_str())
-        }
-        _ => None,
+    model.components.iter().find_map(|c| {
+        (is_converter(c)
+            && name
+                .strip_prefix(c.name())
+                .is_some_and(|rest| rest.starts_with('.')))
+        .then(|| c.name())
     })
 }
 

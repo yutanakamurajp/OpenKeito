@@ -3,6 +3,28 @@
 OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもとに書き、バージョンは SemVer 2.0.0 に従う。
 バージョンの正は `Cargo.toml` の `[workspace.package]` の `version`。手順は `AGENTS.md` の「Versions and releases」を参照。
 
+## 0.18.0 (2026-11-29)
+
+issue #57・#58: grid-forming 変換器の平均値モデル `grid_forming_converter` を足した（モデル形式 `0.12`）。`0.1`〜`0.11` の既存モデルはそのまま読め、v0.17.0 の 27 例の `result.csv`・`events.csv`・`phasors.csv`（63 ファイル）は v0.17.0 とバイト単位で同じ。
+
+### Features
+
+* **model, core:** モデル形式 `0.12` を追加: 部品 `grid_forming_converter`（#57）。連系リアクトルの背後の三相の制御電圧源で、系統に対しては内部電圧 E∠θ をリアクトルと仮想インピーダンスの背後に置いた電圧源になる。欄は `grid_following_converter` と同じ名前・意味・既定（定格・リアクトル・`current_limit_pu`・`priority`・`current_time_constant_s`・`dc_voltage_kv`・`modulation_limit`・`dc_nodes`・`operating_point`）に、`active_power_control`（`{"type": "droop", "droop_pu", "filter_time_constant_s"}`、既定 5 %・20 ms、または `{"type": "virtual_synchronous_machine", "inertia_constant_s", "damping_pu"}`）、`reactive_power_droop_pu`（既定 0.05）、`reactive_power_filter_time_constant_s`（既定 20 ms）、`voltage_integral_gain_per_s`（既定 0）、`virtual_resistance_pu`・`virtual_reactance_pu`（既定 0）、`reference`（`active_power_mw`・`reactive_power_mvar`・`voltage_kv`・`frequency_hz`、数か信号、省略は運転点の値）を足したもの。ドループ（電力の計測の一次遅れ付き）と仮想同期機（基準の周波数に対する制動）は同じ一次遅れ K/(1+sT) の周波数の制御になり（D'Arco・Suul 2014）、H = T/(2m)・D = 1/m で同じ実行になる（差 0）。制御はブロックに展開し、信号は `<name>.<...>`（`theta`・`frequency_hz`・`p`・`q`・`emf`・`i_d_cmd`・`limited`・`limit_ratio`・`p_virtual` ほか）。周波数の制御の遅れは 0 から始まる（静止からの起動や W292 でも周波数は基準から始まる）
+* **model, core:** 潮流からの開始: 位相の解では運転点の電流源 conj(S/(3V))、t = 0 に解の端子の電圧と電流から内部の角と電圧 E e^{jθ} = v + z i を決める。SCR 20・3・1.2（X/R 10）で、ドループ・仮想同期機とも P・Q が 1 s のあいだ運転点の 3.2e-6 pu 以内（50 µs、2S-DIRK）。定常の初期化でない実行は E = v_ref で静止から始まる
+* **model, core:** 電流の制限（#58、電流の飽和）: 電流指令は、内部電圧がリアクトルと仮想インピーダンスの背後から流す電流を制御の中の RL 回路として台形則で解いたもの（動的な仮想インピーダンス）。これを `current_limit_pu` と `priority` で制限し、GFL と同じ電流制御で追う。周波数の制御には、制限の前の電流指令の電力 v_d i_d_cmd + v_q i_q_cmd（virtual power feedback、Kkuni・Yang 2024）を返し、その利得を上限/|i_cmd| で下げる（過電流のあいだ droop の利得を 1/10 にする Qoria ほか 2020 の方法の連続な形。元の論文の電流の制限は仮想インピーダンスで、著者はこの方法では位相の跳びのあとの再同期が遅れると示し、交流電圧の指令の大きさで利得を変える式を勧めている）。制限の中に安定な釣り合いが無く（不安定な交点はある）、故障を乗り切れば除去後に制限から抜けて電圧源に戻る。制限中は電圧の積分を止める。端子の三相短絡（150 ms）で電流は上限 1.1 に対して最大 1.1015、除去の 0.34 s 後に P が運転点の 1 % 以内、内部の角と系統の角の差は 2.4° 以内。SCR 1.2・0.8 pu・無効分の優先の端子の故障 0.1・0.5・1・2 s で、ドループ（5 %・20 ms）も仮想同期機（H = 2 s・D = 20）も制限から抜けて運転点に戻る（2 s の故障では系統より 1 回転多く回ってから戻る）。戻るかは過渡安定の限界で、故障の長さ・慣性と制動・運転点で決まる。同じ系統で H = 1 s・D = 10 の 0.5 s、有効分の優先の 1 s、1.0 pu の 0.5 s の故障では、除去の後 15 s のあいだ制限に出入りし続けて戻らない（脱調するか、動揺が収まらない）。制限に当たらない故障では制限の無い実行とビットで同じ
+* **core:** `grid_forming_converter` の電源は、刻みの中を定格周波数の正弦で補間して信号をたどる（直線の弦を 2S-DIRK の段が見ると、電圧源では電流の誤差になる。直線のままなら起動のずれは最大 4.4e-5 pu）。`grid_following_converter` とほかの制御電源は今までどおり直線
+* **model:** 診断 `W295`: `grid_forming_converter` の運転点の電流が `current_limit_pu` を超える（制限の中で始まり、運転点を離れる）。E290・W290〜W294 は同じ意味で GFM にも出る
+* **core:** 実行の警告 `W296`: `grid_forming_converter` が実行の最後の 0.5 s のどこかで電流の制限に当たった（故障の途中かその直後で終わった、脱調するか動揺が収まらずに制限に出入りし続ける、または参照が制限を超える電流を求める）。戻らない変換器は一度に最大 0.31 s 制限の外に出るので、終わりの 1 点だけでは見落とす
+* **py:** `openkeito.gridtest` は `grid_forming_converter` の運転点からも接続点の電圧を取る。例の要件ファイル `examples/grid_test/grid_forming_requirements.json`（機器 `grid_forming_device.json`、SCR 10〜1.2 × 故障・位相の跳び・電圧のステップの 18 ケース、電流の大きさの判定付き）が 18 件とも通る
+* **web:** `grid_forming_converter` の図記号（変換器の枠に小さな `V`。記号 65 種）
+* **examples:** `grid_forming.json`（SCR 1.2 の弱い系統で仮想同期機の電力指令のステップと三相故障。20・50・100 µs で安定）
+
+### Documentation & Paper
+
+* `docs/model.md` に「Grid-forming converter」、`docs/numerical-method.md` に制御の式・初期化・電流の制限と巻き上がりの防止・検証の表と文献（D'Arco・Suul 2014、Pogaku ほか 2007、Rosso ほか 2021、Qoria ほか 2020 の 2 編、Kkuni・Yang 2024、Rokrok ほか 2022、Arjomandi-Nezhad ほか 2024、Kundur 1994）。仮想同期機の動揺は、変換器の式（揺動・指令の回路・電流制御・系統のインダクタンス・1 刻み遅れの virtual power）を線形化した根と比べる（減衰 2.5129 対 2.5134 1/s）。`docs/capabilities.md` の「まだできないこと」から grid-forming を外し、LC フィルタと電圧の制御のある GFM・仮想インピーダンスでの電流制限・系統の周波数に対する制動を足した
+* **paper:** `paper/figures/grid_forming.py`（例 `grid_forming.json` の電力のステップと故障の 3 面の図、要件ファイルの 18 ケースの表）を `paper/make.py` と `python/tests/test_paper_figures.py` に足した
+* `crates/openkeito-wasm/tests/compare.mjs`: `events.csv` の遮断電流は、実行の `result.csv` の電流の最大を尺度にして比べる（電流零点で開くと値が 0 に近く、それ自身の尺度が無い）。差の表を測り直した
+
 ## 0.17.0 (2026-11-29)
 
 issue #78: `grid_following_converter` に DC 側の端子 `dc_nodes` を足し、変調の上限が実際の DC 電圧に追従するようにした（モデル形式 `0.11`）。`0.1`〜`0.10` の既存モデルはそのまま読め、結果も変わらない。

@@ -188,6 +188,13 @@ pub(crate) struct Followed {
     reads: u64,
     /// The time step.
     h: f64,
+    /// With an angular frequency omega in rad/s, the value within a step is
+    /// that of a sine of omega through the values at its ends (`harmonic`);
+    /// otherwise the straight line between them.
+    omega: Option<f64>,
+    /// omega h and sin(omega h) of the harmonic interpolation.
+    omega_h: f64,
+    sin_omega_h: f64,
 }
 
 impl Followed {
@@ -199,11 +206,31 @@ impl Followed {
             preset: false,
             reads: 0,
             h: 1.0,
+            omega: None,
+            omega_h: 0.0,
+            sin_omega_h: 0.0,
+        }
+    }
+
+    /// A signal that is a sine of about `omega` rad/s, followed within a
+    /// step by the sine of that frequency through the values at the ends of
+    /// the step: x(t_n + f h) = [sin((1 - f) omega h) x_n + sin(f omega h)
+    /// x_{n+1}] / sin(omega h), exact for every sine of the frequency. A
+    /// straight line would leave a chord of about f (1 - f) (omega h)^2 / 2
+    /// of the amplitude at the stages within the step.
+    pub fn harmonic(signal: usize, omega: f64) -> Followed {
+        Followed {
+            omega: Some(omega),
+            ..Followed::new(signal)
         }
     }
 
     pub(crate) fn prepare(&mut self, stages: &Stages) {
         self.h = stages.time_step_s;
+        if let Some(omega) = self.omega {
+            self.omega_h = omega * self.h;
+            self.sin_omega_h = self.omega_h.sin();
+        }
     }
 
     /// The value at time `t`, within the present step. The fraction of the
@@ -220,6 +247,11 @@ impl Followed {
         } else {
             fraction.clamp(0.0, 1.0)
         };
+        if self.omega.is_some() && self.sin_omega_h != 0.0 {
+            let w0 = ((1.0 - fraction) * self.omega_h).sin() / self.sin_omega_h;
+            let w1 = (fraction * self.omega_h).sin() / self.sin_omega_h;
+            return w0 * self.start + w1 * self.end;
+        }
         self.start + fraction * (self.end - self.start)
     }
 

@@ -120,7 +120,7 @@ Checked in Chromium 150 and Firefox 155 on Windows 11.
     block to the left of its output, with its inputs coming in from the left (a feedback
     steps down below the block and runs back). A component that reads a signal (a gate, a
     controlled source, a machine) stands there as a dashed box, and all the blocks that a
-    `grid_following_converter` brings with it as one. Underlined links lead across:
+    `grid_following_converter` or `grid_forming_converter` brings with it as one. Underlined links lead across:
     `← pwm` below a switch to the block that gives `pwm`, `→ v_out` at a node or a component
     to the measurement block that reads it, `← V(out)` and `← circuit` back to the circuit.
   - *Names.* A name that is too long for its place (16 characters at a symbol, 18 above a
@@ -161,7 +161,7 @@ Checked in Chromium 150 and Firefox 155 on Windows 11.
     drawn, with one line for all the components between two of them; the tab says so.
 - **Model.** Switch between `JSON` (a text area with line numbers) and `Form` mode (backed by
   the same JSON text as the single source of truth). `Form` mode builds structured parameter
-  forms from the 64-type catalog and JSON Schema (with units, descriptions, sign
+  forms from the 65-type catalog and JSON Schema (with units, descriptions, sign
   conventions, and `<datalist>` candidates for nodes, buses, and signals), lets you add or
   remove components, controls, and outputs, keeps Undo/Redo history, and shows `validate`
   diagnostics inline beside the matching field. 300 ms after the last edit the text goes to
@@ -246,6 +246,7 @@ database line by line.
 | `controlled_voltage_source`, `controlled_current_source`, `three_phase_controlled_source`, `three_phase_controlled_current_source` | the source with a dashed link to an operating device | composed |
 | `synchronous_machine` | circle with `GS` and `3~` | IEC (machine) |
 | `grid_following_converter` | rectangle with a diagonal, `~` towards the bus and `=` behind | IEC (converter) |
+| `grid_forming_converter` | the converter with a small `V` (a voltage source to the grid) above the `=` | IEC (converter) + own mark |
 | `vcvs`, `vccs`, `cccs`, `ccvs` | on two tracks: the control port (two open ends, `+` above) or the sense port (a bar joining its ends with the arrow of its current) on the left, a diamond on the right with `+` and `−` (a voltage) or the arrow of the output current, and a dashed link from the port to the diamond | textbook (the diamond of circuit textbooks; no IEC 60617 entry was found in public descriptions) |
 | `coupled_rl` | rectangle with `Z` | IEC (impedance) |
 | `pi_line` | rectangle with a capacitor to earth at each end | composed |
@@ -257,7 +258,7 @@ database line by line.
 | control blocks (33) | rectangle with a mark: `Σ`, `∫`, `K`, `PI`, `1/(1+sT)`, `G(s)`, `×`, `÷`, `f(u)`, `PLL`, `abc/dq0`, `DLL`, a small curve for a limiter, a dead band, a step, a ramp, a sine, a triangle wave, a time series, a piecewise linear curve | |
 
 Every type of `openkeito components` has an entry in `CIRCUIT` or `CONTROL` of
-`src/symbols.js` (31 and 32). A type without one is drawn as a dashed box with its name;
+`src/symbols.js` (32 and 33). A type without one is drawn as a dashed box with its name;
 the tests and `build.mjs` fail while there is one, so a new component gets its symbol with
 it.
 
@@ -406,7 +407,7 @@ configuration, build image, headers, serving, limits; Wrangler: `pages`; compres
 of this has been run: deploying is done by the maintainer.
 
 What the page needs from a host is little: static files, `text/javascript` for `.js`, ideally
-`application/wasm` for `.wasm`. `web/dist` is 54 files and 4.57 MB (27 examples; limits of
+`application/wasm` for `.wasm`. `web/dist` is 55 files and 4.83 MB (28 examples; limits of
 Pages: 20 000 files, 25 MiB per file).
 
 ### Direct upload (recommended)
