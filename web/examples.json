@@ -95,6 +95,13 @@
       "columns": ["I(G1.a)", "S(G1.p)", "S(G1.frequency_hz)", "S(G1.i_q)", "S(G1.limited)"]
     },
     {
+      "file": "grid_forming_lc.json",
+      "group": "machines",
+      "title": "Grid-forming converter with an LC filter: power step and fault",
+      "description": "The converter of the example before with an LC filter whose capacitor voltage it controls, its machine damped against the frequency of a phase-locked loop and its current limited by a virtual impedance. The power reference steps from 1.6 to 1.2 MW at 0.3 s; during the fault from 1.0 to 1.15 s the virtual impedance holds the current near 1.1 per unit.",
+      "columns": ["I(G1.a)", "I(G1.source.a)", "S(G1.p)", "S(G1.frequency_hz)", "S(G1.vi_resistance)", "S(G1.limit_active)"]
+    },
+    {
       "file": "held_injection.json",
       "group": "machines",
       "title": "Controlled current injection started in the steady state",

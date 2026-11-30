@@ -66,10 +66,14 @@ impl Breaker {
         }
     }
 
-    /// Records the current at the end of a step.
-    pub fn commit(&mut self, i: f64) {
+    /// Records the current at the end of a step. `record_peak` is false at
+    /// `t = 0+` so an impulse spike from inconsistent initial conditions does
+    /// not inflate `i_peak` and cause early current-zero opening (#73).
+    pub fn commit(&mut self, i: f64, record_peak: bool) {
         self.i_last = i;
-        self.i_peak = self.i_peak.max(i.abs());
+        if record_peak {
+            self.i_peak = self.i_peak.max(i.abs());
+        }
     }
 
     pub fn save(&mut self) {
@@ -99,7 +103,15 @@ impl Breaker {
     }
 }
 
-/// Ideal switch: V(a) - V(b) = 0 when closed, i = 0 when open.
+/// Time-controlled switch: ideal by default (V(a) - V(b) = 0 when closed,
+/// i = 0 when open), or with finite conductances `g_on = 1 / on_resistance_ohm`
+/// and/or `g_off = 1 / off_resistance_ohm`.
+///
+/// When `g_on` is `None` (0 ohm closed), the switch keeps one branch-current
+/// unknown `k`: closed stamps an ideal short, open stamps `x[k] = 0` plus
+/// `g_off` (if given). When `g_on` is `Some`, no auxiliary unknown is needed
+/// and the switch stamps a conductance in closed (and in open if `g_off` is
+/// given).
 pub(crate) struct Switch {
     pub name: String,
     pub a: Node,
@@ -109,6 +121,10 @@ pub(crate) struct Switch {
     pub close_time: Option<f64>,
     pub open_time: Option<f64>,
     pub open_at_current_zero: bool,
+    /// Conductance when closed (`None` for 0 ohm ideal short).
+    pub g_on: Option<f64>,
+    /// Conductance when open (`None` for infinite-resistance ideal open).
+    pub g_off: Option<f64>,
     pub breaker: Breaker,
 }
 
@@ -126,6 +142,27 @@ impl Switch {
         }
         state
     }
+
+    #[inline]
+    fn branch_current(&self, x: &[f64]) -> f64 {
+        if self.breaker.closed {
+            match self.g_on {
+                Some(g) => g * (volt(x, self.a) - volt(x, self.b)),
+                None => x[self.k],
+            }
+        } else {
+            match self.g_off {
+                Some(g) => g * (volt(x, self.a) - volt(x, self.b)),
+                None => {
+                    if self.g_on.is_none() {
+                        x[self.k]
+                    } else {
+                        0.0
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Element for Switch {
@@ -133,27 +170,46 @@ impl Element for Switch {
         &self.name
     }
     fn aux_count(&self) -> usize {
-        1
+        usize::from(self.g_on.is_none())
     }
     fn set_aux(&mut self, index: usize) {
         self.k = index;
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
-        stamp_branch_current(m, self.a, self.b, self.k, self.breaker.closed);
-        if !self.breaker.closed {
-            m.add(self.k, self.k, 1.0);
+        if let Some(g_on) = self.g_on {
+            if self.breaker.closed {
+                stamp_conductance(m, self.a, self.b, g_on);
+            } else if let Some(g_off) = self.g_off {
+                stamp_conductance(m, self.a, self.b, g_off);
+            }
+        } else {
+            stamp_branch_current(m, self.a, self.b, self.k, self.breaker.closed);
+            if !self.breaker.closed {
+                m.add(self.k, self.k, 1.0);
+                if let Some(g_off) = self.g_off {
+                    stamp_conductance(m, self.a, self.b, g_off);
+                }
+            }
         }
     }
     fn structure(&self, m: &mut dyn Stamp) {
-        stamp_branch_current(m, self.a, self.b, self.k, true);
-        m.add(self.k, self.k, 1.0);
+        if self.g_on.is_some() {
+            stamp_conductance(m, self.a, self.b, 1.0);
+        } else {
+            stamp_branch_current(m, self.a, self.b, self.k, true);
+            m.add(self.k, self.k, 1.0);
+            if self.g_off.is_some() {
+                stamp_conductance(m, self.a, self.b, 1.0);
+            }
+        }
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
-        x[self.k]
+        self.branch_current(x)
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         if stage.commit {
-            self.breaker.commit(x[self.k]);
+            self.breaker
+                .commit(self.branch_current(x), !stage.is_initial());
         }
     }
     fn save(&mut self) {
@@ -163,12 +219,29 @@ impl Element for Switch {
         self.breaker.restore();
     }
     fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
-        x[self.k]
+        if self.breaker.closed {
+            match self.g_on {
+                Some(g) => Complex64::new(g, 0.0) * (phasor(x, self.a) - phasor(x, self.b)),
+                None => x[self.k],
+            }
+        } else {
+            match self.g_off {
+                Some(g) => Complex64::new(g, 0.0) * (phasor(x, self.a) - phasor(x, self.b)),
+                None => {
+                    if self.g_on.is_none() {
+                        x[self.k]
+                    } else {
+                        Complex64::ZERO
+                    }
+                }
+            }
+        }
     }
-    fn init_from_phasor(&mut self, _omega: f64, x: &[Complex64]) {
+    fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
         // The current at t = 0 and its peak, for an opening at a current zero.
-        self.breaker.i_last = instant(x[self.k]);
-        self.breaker.i_peak = std::f64::consts::SQRT_2 * x[self.k].norm();
+        let i = self.current_phasor(0, omega, x);
+        self.breaker.i_last = instant(i);
+        self.breaker.i_peak = std::f64::consts::SQRT_2 * i.norm();
     }
     fn pre_step(&mut self, t: f64, tol: f64, actions: &mut Vec<(String, SwitchAction)>) {
         let command = self.commanded(t + tol);
@@ -186,7 +259,7 @@ impl Element for Switch {
         usize::from(self.open_at_current_zero)
     }
     fn event_functions(&self, x: &[f64], _tol: &Tolerance, g: &mut [[f64; 2]]) {
-        g[0] = self.breaker.event_function(x[self.k]);
+        g[0] = self.breaker.event_function(self.branch_current(x));
     }
     fn take_event(&mut self, _k: usize, actions: &mut Vec<(String, SwitchAction)>) {
         actions.push((self.name.clone(), self.breaker.open_at_zero()));
@@ -266,8 +339,9 @@ impl Element for Fault {
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         if stage.commit {
+            let record_peak = !stage.is_initial();
             for (i, b) in self.breakers.iter_mut().enumerate() {
-                b.commit(x[self.k + i]);
+                b.commit(x[self.k + i], record_peak);
             }
         }
     }
@@ -397,11 +471,13 @@ impl Element for TwoState {
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         if stage.commit {
             self.i_last = self.conduction_current(x);
-            if let Some(s) = self.stress.as_mut() {
-                if self.on {
-                    s.carried_a = s.carried_a.max(self.i_last.abs());
-                } else {
-                    s.blocked_v = s.blocked_v.max((self.i_last / self.g_off).abs());
+            if !stage.is_initial() {
+                if let Some(s) = self.stress.as_mut() {
+                    if self.on {
+                        s.carried_a = s.carried_a.max(self.i_last.abs());
+                    } else {
+                        s.blocked_v = s.blocked_v.max((self.i_last / self.g_off).abs());
+                    }
                 }
             }
         }

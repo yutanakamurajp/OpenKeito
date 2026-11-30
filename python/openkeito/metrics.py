@@ -1,6 +1,8 @@
 """Response metrics of waveforms: phasors and symmetrical components by the
 DFT, powers, step responses, temporary overvoltages, voltage-time envelopes,
-harmonics and the difference of two waveforms.
+harmonics, the difference of two waveforms, the response of a frequency to
+a disturbance (nadir, RoCoF, quasi-steady value, settling) and the pole
+slips of an angle against a reference angle.
 
     from openkeito import metrics
     t, (va, vb, vc) = result.time, metrics.phases(result, "V(b1.{})")
@@ -33,15 +35,22 @@ from typing import Any
 import numpy as np
 
 __all__ = [
+    "FrequencyResponse",
+    "PoleSlips",
     "StepResponse",
     "difference",
     "dft",
     "envelope",
+    "frequency_response",
     "harmonics",
+    "nadir",
     "overvoltage",
     "phases",
+    "pole_slips",
     "power",
+    "quasi_steady",
     "read_result",
+    "rocof",
     "sequence_components",
     "sequence_series",
     "settling_time",
@@ -431,3 +440,276 @@ def difference(t: np.ndarray, x: np.ndarray, y: np.ndarray, *, t_y: np.ndarray |
                 raise ValueError(f"window {key} ({a}, {b}) holds no rows")
             out["windows"][key] = {"start_s": float(a), "end_s": float(b), **_stats(d[sel])}
     return out
+
+
+def _rows_in(t: np.ndarray, start_time_s: float | None, end_time_s: float | None) -> np.ndarray:
+    """The indices of the rows with start_time_s <= t <= end_time_s (both
+    ends within 1e-9 of a step; an end left out is unbounded)."""
+    h = _step(t)
+    keep = np.ones(len(t), dtype=bool)
+    if start_time_s is not None:
+        keep &= t >= float(start_time_s) - 1e-9 * h
+    if end_time_s is not None:
+        keep &= t <= float(end_time_s) + 1e-9 * h
+    return np.nonzero(keep)[0]
+
+
+def _row_at_or_before(t: np.ndarray, time_s: float) -> int:
+    h = _step(t)
+    k = int(np.searchsorted(t, float(time_s) + 1e-9 * h, side="right")) - 1
+    if k < 0:
+        raise ValueError(f"t = {time_s:g} s is before the first row")
+    return k
+
+
+def nadir(t: np.ndarray, f: np.ndarray, start_time_s: float, *, direction: str = "down",
+          end_time_s: float | None = None) -> dict[str, Any]:
+    """The extreme of f after a disturbance at ``start_time_s``: with
+    ``direction="down"`` its smallest value (the nadir of a frequency that
+    falls), with ``"up"`` its largest (the zenith of one that rises), over
+    the rows from ``start_time_s`` to ``end_time_s`` (default the last
+    row). The extreme is refined by a parabola through its row and the two
+    next to it (as the peak of ``step_response``) when both are in the
+    window. ``value`` and ``time_s`` (absolute) are the extreme,
+    ``change`` the extreme less the row at or before ``start_time_s``."""
+    if direction not in ("down", "up"):
+        raise ValueError('direction must be "down" or "up"')
+    t = np.asarray(t, dtype=float)
+    f = np.asarray(f, dtype=float)
+    k0 = _row_at_or_before(t, start_time_s)
+    rows = _rows_in(t, start_time_s, end_time_s)
+    if len(rows) == 0:
+        raise ValueError("no rows after start_time_s")
+    w = f[rows]
+    if not np.all(np.isfinite(w)) or not math.isfinite(float(f[k0])):
+        raise ValueError("f is not finite after start_time_s")
+    sign = -1.0 if direction == "down" else 1.0
+    z = sign * w
+    i = int(np.argmax(z))
+    peak, t_peak = float(z[i]), float(t[rows[i]])
+    if 0 < i < len(z) - 1:
+        a, b, c = z[i - 1], z[i], z[i + 1]
+        den = a - 2.0 * b + c
+        if den < 0:
+            off = 0.5 * (a - c) / den
+            peak = float(b - 0.25 * (a - c) * off)
+            t_peak = float(t[rows[i]] + off * (t[rows[i + 1]] - t[rows[i]]))
+    value = sign * peak
+    return {"value": value, "time_s": t_peak, "change": value - float(f[k0])}
+
+
+def rocof(t: np.ndarray, f: np.ndarray, window_s: float, *, start_time_s: float | None = None,
+          end_time_s: float | None = None) -> dict[str, Any]:
+    """The rate of change of f over a moving window of ``window_s``:
+    (f(t + w) - f(t)) / w for every window that starts at a row from
+    ``start_time_s`` to ``end_time_s`` (default all rows) and ends at a row
+    (``window_s`` must be a whole number of rows, ``ValueError``
+    otherwise). ``value`` is the largest magnitude, ``rate`` its value with
+    its sign and ``time_s`` the start of that window (the first, if two are
+    equal); windows with a value that is not finite are left out."""
+    t = np.asarray(t, dtype=float)
+    f = np.asarray(f, dtype=float)
+    h = _step(t)
+    w = float(window_s)
+    n = int(round(w / h)) if math.isfinite(w) else 0
+    if not (math.isfinite(w) and w > 0 and n >= 1 and abs(n * h - w) <= 1e-6 * h):
+        raise ValueError(f"the window of {window_s!r} s is not a whole number of rows of {h:g} s; choose a window "
+                         "or time_step_s (times output_interval_steps) that divides it")
+    starts = _rows_in(t, start_time_s, end_time_s)
+    starts = starts[starts + n < len(t)]
+    if len(starts) == 0:
+        raise ValueError(f"no window of {w:g} s starts within the rows and ends at a row")
+    rate = (f[starts + n] - f[starts]) / (t[starts + n] - t[starts])
+    mag = np.where(np.isfinite(rate), np.abs(rate), -np.inf)
+    i = int(np.argmax(mag))
+    if not math.isfinite(float(mag[i])):
+        raise ValueError("f is not finite in any window")
+    return {"value": float(mag[i]), "rate": float(rate[i]), "time_s": float(t[starts[i]])}
+
+
+def quasi_steady(t: np.ndarray, f: np.ndarray, start_time_s: float, end_time_s: float) -> float:
+    """The mean of f over the rows from ``start_time_s`` to ``end_time_s``
+    (both included): the quasi-steady value after a disturbance."""
+    t = np.asarray(t, dtype=float)
+    f = np.asarray(f, dtype=float)
+    rows = _rows_in(t, start_time_s, end_time_s)
+    if len(rows) == 0:
+        raise ValueError(f"no rows from {start_time_s:g} s to {end_time_s:g} s")
+    w = f[rows]
+    if not np.all(np.isfinite(w)):
+        raise ValueError(f"f is not finite from {start_time_s:g} s to {end_time_s:g} s")
+    return float(np.mean(w))
+
+
+@dataclass(frozen=True)
+class FrequencyResponse:
+    """Metrics of a frequency (or a speed) after a disturbance; times are
+    counted from the disturbance, values are in the unit of the frequency.
+
+    ``direction`` is ``"down"`` (the frequency falls: ``nadir`` is its
+    smallest value) or ``"up"`` (it rises: ``nadir`` is its largest, the
+    zenith); ``initial`` the row at or before the disturbance;
+    ``nadir_time_s`` the time of the extreme; ``rocof_per_s`` the largest
+    magnitude of the rate of change over the window of ``rocof`` and
+    ``rocof_time_s`` the start of that window; ``quasi_steady`` the mean
+    over the steady window (the last row without one); ``settling_time_s``
+    the time from which the frequency stays within ``band`` of the target
+    (``math.inf`` if the last row is outside; None without a band)."""
+
+    direction: str
+    initial: float
+    nadir: float
+    nadir_time_s: float
+    rocof_per_s: float
+    rocof_time_s: float
+    quasi_steady: float
+    settling_time_s: float | None
+
+
+def frequency_response(t: np.ndarray, f: np.ndarray, start_time_s: float, *, rocof_window_s: float,
+                       rocof_within_s: float | None = None, steady_window_s: tuple[float, float] | None = None,
+                       band: float | None = None, target: float | None = None,
+                       direction: str = "auto") -> FrequencyResponse:
+    """The nadir (or zenith), RoCoF, quasi-steady value and settling time
+    of a frequency after a disturbance at ``start_time_s``.
+
+    The RoCoF is that of ``rocof`` over windows of ``rocof_window_s`` that
+    start from the disturbance to ``rocof_within_s`` after it (default to
+    the end). The quasi-steady value is the mean over ``steady_window_s``
+    (start, end; absolute times) or the last row. The settling time (with
+    ``band``) is that of ``settling_time`` to ``target`` (default the
+    quasi-steady value). ``direction="auto"`` takes the side of the larger
+    excursion from the initial value after the disturbance (``"down"`` when
+    they are equal), so that a frequency that comes back to where it was,
+    or a run that ends during a swing, still gives its nadir."""
+    if direction not in ("auto", "down", "up"):
+        raise ValueError('direction must be "auto", "down" or "up"')
+    t = np.asarray(t, dtype=float)
+    f = np.asarray(f, dtype=float)
+    start = float(start_time_s)
+    initial = float(f[_row_at_or_before(t, start)])
+    if steady_window_s is None:
+        steady = float(f[-1])
+    else:
+        a, b = steady_window_s
+        steady = quasi_steady(t, f, a, b)
+    if not (math.isfinite(initial) and math.isfinite(steady)):
+        raise ValueError(f"the initial ({initial!r}) or quasi-steady ({steady!r}) value is not a finite number")
+    if direction == "auto":
+        after = f[_rows_in(t, start, None)]
+        direction = "down" if initial - float(np.min(after)) >= float(np.max(after)) - initial else "up"
+    low = nadir(t, f, start, direction=direction)
+    end = None if rocof_within_s is None else start + float(rocof_within_s)
+    rate = rocof(t, f, rocof_window_s, start_time_s=start, end_time_s=end)
+    settle = None
+    if band is not None:
+        settle = settling_time(t, f, steady if target is None else float(target), float(band), start_time_s=start)
+    return FrequencyResponse(direction=direction, initial=initial, nadir=low["value"],
+                             nadir_time_s=low["time_s"] - start, rocof_per_s=rate["value"],
+                             rocof_time_s=rate["time_s"] - start, quasi_steady=steady, settling_time_s=settle)
+
+
+@dataclass(frozen=True)
+class PoleSlips:
+    """The pole slips of an angle against a reference angle: the crossings
+    of their difference, unwrapped, through odd multiples of pi.
+
+    ``count`` is the number of crossings, ``times_s`` their times
+    (interpolated linearly between rows) and ``directions`` +1 for a
+    crossing with the angle moving ahead of the reference, -1 behind;
+    ``net`` is the sum of the directions, ``turns`` the change of the
+    difference from the first to the last row over 2 pi, ``initial_rad``
+    the difference at the first row (in [-pi, pi)) and ``largest_step_rad``
+    the largest change of the difference from one row to the next (less the
+    change of the reference given by ``reference_change_rad``)."""
+
+    count: int
+    times_s: tuple[float, ...]
+    directions: tuple[int, ...]
+    net: int
+    turns: float
+    initial_rad: float
+    largest_step_rad: float
+
+
+def _wrap(x: np.ndarray) -> np.ndarray:
+    """x in [-pi, pi)."""
+    return np.remainder(x + math.pi, 2.0 * math.pi) - math.pi
+
+
+def pole_slips(t: np.ndarray, angle: np.ndarray, reference: np.ndarray | None = None, *,
+               frequency_hz: float | None = None, reference_angle_rad: float = 0.0,
+               reference_change_rad: np.ndarray | None = None, start_time_s: float | None = None,
+               end_time_s: float | None = None, max_step_rad: float = math.pi / 2) -> PoleSlips:
+    """The pole slips of ``angle`` (rad, such as the signal
+    ``<converter>.theta``) against ``reference``: an angle per row (rad,
+    such as ``theta`` of a ``pll`` at a remote bus), or, with
+    ``frequency_hz``, the angle 2 pi f t + ``reference_angle_rad`` of a
+    source of that frequency. The reference is chosen by the user: the
+    angle of the converter alone does not say whether it has slipped. With
+    ``frequency_hz``, ``reference_change_rad`` (rad per row, not wrapped)
+    adds the changes of the angle of the source (phase jumps, changes of
+    frequency): it is taken as it is, so that a jump of the source larger
+    than ``max_step_rad`` can be judged (the angle of the converter does not
+    jump with it).
+
+    The difference angle - reference is unwrapped from the first row from
+    ``start_time_s`` to the last up to ``end_time_s``, and a slip is a
+    crossing of an odd multiple of pi (both are angles of the cosine, so
+    that their difference in the steady state is the angle between the two
+    voltages, well within +-pi). The unwrapping assumes that the difference
+    changes by less than pi from one row to the next; a change above
+    ``max_step_rad`` (a quarter of a turn by default) cannot be told from
+    one the other way round and raises ValueError, as does an angle that
+    is not finite."""
+    t = np.asarray(t, dtype=float)
+    angle = np.asarray(angle, dtype=float)
+    if (reference is None) == (frequency_hz is None):
+        raise ValueError("give either reference (an angle per row) or frequency_hz")
+    if reference is None:
+        ref = 2.0 * math.pi * float(frequency_hz) * t + float(reference_angle_rad)
+    else:
+        ref = np.asarray(reference, dtype=float)
+    change = np.zeros(len(t)) if reference_change_rad is None else np.asarray(reference_change_rad, dtype=float)
+    if reference_change_rad is not None and reference is not None:
+        raise ValueError("reference_change_rad goes with frequency_hz, not with a reference per row")
+    if len(angle) != len(t) or len(ref) != len(t) or len(change) != len(t):
+        raise ValueError("angle and reference need one value per row of t")
+    if not (math.isfinite(float(max_step_rad)) and 0 < float(max_step_rad) < math.pi):
+        raise ValueError("max_step_rad must be above 0 and below pi")
+    rows = _rows_in(t, start_time_s, end_time_s)
+    if len(rows) == 0:
+        raise ValueError("no rows in the window")
+    tt = t[rows]
+    d = angle[rows] - ref[rows]
+    dc = change[rows]
+    bad = np.nonzero(~np.isfinite(d) | ~np.isfinite(dc))[0]
+    if len(bad):
+        raise ValueError(f"the angle or the reference is not finite at t = {tt[bad[0]]:g} s")
+    d = _wrap(d)
+    steps = _wrap(np.diff(d))
+    largest = float(np.max(np.abs(steps))) if len(steps) else 0.0
+    if largest > max_step_rad:
+        k = int(np.argmax(np.abs(steps)))
+        raise ValueError(f"the difference of the angles changes by {steps[k]:.4g} rad from t = {tt[k]:g} s to "
+                         f"{tt[k + 1]:g} s, more than {max_step_rad:.4g} rad: a slip cannot be told from a turn the "
+                         "other way; give rows closer in time (output_interval_steps) or check the reference")
+    # The difference at the first row less the change of the reference there (the window
+    # may start after a jump or a change of frequency), then the steps of the difference
+    # without it and the change of the reference since the first row.
+    d0 = float(_wrap(np.array([d[0] - dc[0]]))[0])
+    delta = d0 + np.concatenate(([0.0], np.cumsum(steps))) - (dc - dc[0])
+    index = np.floor((delta + math.pi) / (2.0 * math.pi))
+    times: list[float] = []
+    directions: list[int] = []
+    for i in np.nonzero(np.diff(index))[0] + 1:
+        n0, n1 = int(index[i - 1]), int(index[i])
+        ks = range(n0, n1) if n1 > n0 else range(n0 - 1, n1 - 1, -1)
+        for k in ks:
+            level = (2 * k + 1) * math.pi
+            a, b = delta[i - 1], delta[i]
+            times.append(float(tt[i - 1] + (level - a) / (b - a) * (tt[i] - tt[i - 1])))
+            directions.append(1 if n1 > n0 else -1)
+    return PoleSlips(count=len(times), times_s=tuple(times), directions=tuple(directions), net=int(sum(directions)),
+                     turns=float((delta[-1] - delta[0]) / (2.0 * math.pi)), initial_rad=d0,
+                     largest_step_rad=largest)

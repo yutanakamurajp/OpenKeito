@@ -84,8 +84,28 @@ whose voltage a source dictates (connected directly across it) carries C dv/dt, 
 solution with the sources at 0 would give as 0. The row therefore shows the source voltages
 at ε (for a sine source, 1e-6 of a step later than 0). Where the initial conditions
 contradict the sources (a capacitor at rest directly across a source that is not 0 at
-t = 0), the voltage jumps within ε, and the row shows the current of that jump, C·ΔV/ε: the
-discrete form of an impulse.
+t = 0, or an inductor at rest in series with a non-zero current source), the state jumps
+within ε, and the row shows the impulse of that jump, C·ΔV/ε or L·ΔI/ε. Those impulse
+spikes belong only to the `t = 0+` solution: they do not count toward the peak voltages
+and currents used for diode and thyristor switching thresholds, nor toward `W271`, nor
+toward the peak current a switch or fault uses for current-zero opening. (Under 2S-DIRK
+the `t = 0+` stage does not commit, so an inconsistent initial jump moves into the first
+regular step with magnitude O(L·ΔI/(γh)) or O(C·ΔV/(γh)) and is recorded in the peaks
+there.)
+
+Because ε = 1e-6 h scales capacitor conductances up relative to the regular step (by 5e5
+under the trapezoidal rule and about 2.9e5 under 2S-DIRK, and inductor conductances down
+by the same factor), a large capacitor whose ends reach ground only through large
+resistances can make the `t = 0+` matrix singular to working precision even though the
+regular step matrix is well conditioned. If the default ε = 1e-6 h fails as singular, the
+solver verifies that the matrix for the regular stage coefficient `α_regular` is
+nonsingular (otherwise it stops with E200) and widens ε by powers of ten up to
+`1 / α_regular` until the matrix is factorizable with condition estimate at most
+`max(1e11, 10 · cond_reg)` (the final candidate `1 / α_regular` is accepted without the
+condition cap). When ε is widened, the solver emits warning `W222` and compares row 0 of
+a steady-state run against the phasor solution at `t = ε`; under the trapezoidal rule,
+committing the first `t = 0+` stage shifts initial states by O(ε·dy/dt). Circuits for
+which ε = 1e-6 h succeeds are unaffected.
 
 For the trapezoidal rule, which needs the derivatives at `t = 0+`, a first such solution,
 with the sources at 0, takes up any jump caused by initial conditions that contradict the
@@ -102,7 +122,14 @@ controlled switch on, the diode states are settled again and `t = 0+` is solved 
 
 ## Switching elements
 
-- **Time-controlled switch** (`switch`): ideal, with a branch-current unknown. Its state
+- **Time-controlled switch** (`switch`): ideal by default (0 Ω closed, open circuit when
+  open). From format `"0.13"`, optional `on_resistance_ohm` (`>= 0`, default `0`) and
+  `off_resistance_ohm` (`> on_resistance_ohm`, finite; omit for ideal open) may be given
+  independently: when `on_resistance_ohm == 0` (the default), the switch keeps a
+  branch-current unknown (`V(a) - V(b) = 0` closed; `i_aux = 0` plus conductance
+  `1/off_resistance_ohm` when open if `off_resistance_ohm` is set); when
+  `on_resistance_ohm > 0`, it stamps a pure conductance (`1/on_resistance_ohm` closed,
+  `1/off_resistance_ohm` or nothing open) without a branch-current unknown. Its state
   is decided at grid points. An action takes effect at the first grid point at or after
   its time, after the output of that grid point. With `open_at_current_zero`, the switch
   opens at the first grid point after the opening command at which the current has
@@ -143,7 +170,8 @@ controlled switch on, the diode states are settled again and `t = 0+` is solved 
   negative voltage turns it on at the zero crossing of the voltage, if the gate still
   fires it then. No turn-off time and no holding current. At t = 0 the solution before the
   controls are first evaluated is solved again after them (as for every element that
-  reads a signal), and its peaks do not count for the thresholds of the diode states.
+  reads a signal); no `t = 0+` solution (before or after the controls) counts toward the
+  peaks used for the thresholds of the diode states.
 
 ## Diode states
 
@@ -184,7 +212,9 @@ complementarity problems [Murty]). If a combination comes back again, or after
 kept changing.
 
 Thresholds: `ε_v` and `ε_i` are 1e-6 of the largest node voltage and the largest current
-(sources, switches, diodes) of the run so far, or 1e-14 times the condition estimate of
+(sources, ideal-closed switches, diodes) of the time steps completed so far (excluding the
+`t = 0+` solution, whose negligible interval ε turns inconsistent initial conditions into
+artificial impulse spikes), or 1e-14 times the condition estimate of
 the LU (the reciprocal of its smallest scaled pivot) if that is larger, and never less than
 1e-12 V and 1e-12 A (a circuit that is still at rest has no peaks yet). Peaks of the run
 rather than the present solution, because at a commutation every current of the circuit
@@ -961,7 +991,12 @@ out of the limit (57 %, 86 % and 60 % of the last 3 s at it). With the active cu
 the angle slips on against the grid (3.0 turns in the last 5 s), in the others it swings
 without settling (0.10 and 0.14 turns). Each is W296, and the first is out of the limit at
 its last point, 0.11 s after its last visit
-(`a_converter_that_loses_synchronism_after_a_fault_is_reported`). Converters that came back
+(`a_converter_that_loses_synchronism_after_a_fault_is_reported`). Counted against the
+source over the whole run (`openkeito.metrics.pole_slips`,
+`python/tests/test_pole_slips.py`), these three slip 0, 9 and 0 times, the machine of
+H = 1 s and D = 10 slips once after a fault of 1 s, and the converters that come back
+slip once after the faults of 2 s and not after the shorter ones: W296 and the count of
+slips say different things, and the core reports only the first. Converters that came back
 left the limit for good within 1.3 s of the clearing, and converters that did not were out
 of it for less than 0.31 s at a time. The window of W296 is 0.5 s: a second would also
 report the example `grid_forming.json`, whose converter is last at its limit at 1.155 s,
@@ -1039,6 +1074,245 @@ the power at the bus and the losses of the reactor within 3.7e-6 of the rating w
 **Cost.** 75 blocks (90 with the voltage integral and `dc_nodes`), the loop evaluated twice:
 3.0 µs per time step on one P core (measured with 73 blocks; with 75 the run of the example
 takes the same time within the scatter of repeated runs), against 0.3 to 0.4 µs for the grid-following converter.
+
+### LC filter and voltage control
+
+With `filter` (format `"0.13"`) the reactor of the converter is the inner reactor of an LC
+filter, and the converter controls the voltage of its capacitor, the cascade of a voltage and
+a current control of the converters of [Pogaku, Prodanović, Green] and [D'Arco, Suul, Fosso]
+(there with a virtual synchronous machine, sections 3.3.5 and 3.3.6), here with the frequency and
+voltage loops above. The circuit: the sources, the reactor r + jx to the filter nodes, from each
+filter node a
+capacitor C = b_c/(ω₀ Z_base) behind the damping resistance r_d to the star point, and the
+grid-side reactor r_g + j x_g (with 1000 times its impedance for the zero sequence, as the
+reactor) to the bus. In per unit, in the frame of θ, with v_c the capacitor voltage, i_l the
+current of the sources and i the grid-side current:
+
+```
+voltage reference:  v* = E∠0 − z_v i − z_l i        (z_v the virtual impedance, quasi-static;
+                                                      z_l that of the current limit, below)
+voltage control:    i_cmd = k_p (v* − v_c) + φ + F i + j b_c v_c,   dφ/dt = k_i (v* − v_c)
+limit:              i_ref = limit of i_cmd to I_max with priority (dq_limiter)
+current control:    e = v_c + j x i_l + PI(i_ref − i_l)             (as without the filter)
+virtual current:    (x_t/ω₀) di_v/dt = E − v − (r_t + j (x_g ω + x_v)) i_v,
+                    r_t = r_g + r_v, x_t = x_g + x_v,   ω of the grid point
+frequency loop:     p_v = v_d i_v,d + v_q i_v,q,   ρ = min(1, I_max/|i_v|)
+```
+
+In the circuit of the virtual current x_v is dynamic, as in the circuit of the reference without a
+filter: it adds to the inductance x_t/ω₀, while in the voltage reference z_v is quasi-static.
+
+The feedforward F i and the term j b_c v_c take the grid-side current and the current of the
+capacitor (at the rated frequency) off the work of the PI, as the feedforward of v and j x i
+does for the current control; with F = 1, r_d = 0 and an ideal current control the capacitor
+voltage follows (b_c/ω₀) s v_c = k_p (v* − v_c) + φ. The current control is that of the
+grid-following converter with the capacitor voltage as its feedforward: the current of the
+sources follows i_ref with 1/(τs + 1).
+
+**Virtual current.** The frequency loop takes the power of the virtual current of E behind the
+grid-side reactor and the virtual impedance, solved in the controls with the trapezoidal rule
+from one grid point to the next, i_n = [(2 − A) i_{n−1} + α (u_n + u_{n−1})]/A with u = E − v,
+α = ω₀h/(2x_t) and A = 1 + α (r_t + j (x_g ω_n + x_v)): the circuit of the reference without a
+filter, with the grid-side reactor at the frequency of θ. With the voltage control, v_c = E −
+z_v i, the grid-side current of the converter is that current in a steady state at any
+frequency, so p_v is the measured power there
+(`a_machine_damped_against_the_frequency_of_the_grid_keeps_only_its_droop`: with the reactance
+x_g fixed, as the circuit of the reference without a filter has it, the measured power was 2.9 %
+off the droop after a step of the frequency of the grid by 0.2 Hz). While the current is
+limited it still follows the angle, and ρ scales the gain of the frequency loop, as without a
+filter. With a virtual impedance as the current limit the circuit takes its z_l at most at its
+value at t = 0, r_t + R_v and x_g ω_n + x_v + σ R_v with R_v = min(R, R(0)) in A (the inductance
+stays x_g + x_v: z_l is quasi-static, as in the voltage control), so that the virtual current is
+the grid-side current in a steady state with the limit acting from the start. R_v is 0 in a run
+that starts below the threshold, which is then that of the circuit without it bit for bit.
+Taking all of z_l (R_v = R) breaks the virtual power while the limit acts: during a fault the
+circuit carries about the limited current, ρ is about 1 and p_v about the measured power, and
+after faults at the terminals of 0.1, 0.5 and 1 s behind a short-circuit ratio of 1.2 the droop
+came back with 1, 1 and 2 turns more than the grid (0, 0 and 1 with R_v) and the machine (H = 2 s,
+D = 20) did not come back after 0.5 and 1 s (7 and 8 turns). Taking ρ from a second circuit
+without z_l and p_v from the one with all of it still lost the machine after 0.5 and 1 s (2
+turns), and a lag of 1 s on z_l in the circuit kept the power off its reference for seconds
+after the fault. Another power was tried and dropped: the measured power with the power at the capacitor
+voltage of the part of the reference that the sources do not follow, p + v_c·(i_cmd − i_l).
+In the fault at the terminals behind a short-circuit ratio of 10 for 150 ms (without the damping
+resistance) the reference of the voltage control was far beyond the limit and the capacitor
+voltage rang; that power swung between −8 and +1 per unit, the frequency ran to 53 Hz and the
+converter slipped 7.5 turns after the clearing.
+
+**Windup.** The integrals φ of the voltage control are held while the reference was limited at
+the last grid point, as the integral of the voltage magnitude (conditional integration
+[Åström, Hägglund]). A hold only while their step points further out of the limit, (v* − v_c)·
+i_cmd > 0 (the vector form of `pi_dq`), was tried and gave the same results in the tests of this
+section, so the simpler hold stays.
+
+**Damping of the filter.** While the current of the sources is held at its limit the converter is
+a current source and the capacitor and the grid-side reactor form a series resonance (about
+580 Hz for the defaults) that only r_g and r_d damp. Without r_d the grid-side current rings
+through a fault at the terminals (0.28 per unit about its mean of 0.91 in the last 50 ms of a
+fault of 150 ms); with the default r_d = 0.5 per unit (a damping ratio of the resonance of 0.15,
+and a loss of r_d b_c² = 1.25e-3 per unit at 1 per unit of voltage) it is within 5e-5 of its mean,
+1.108 per unit, the limit and the capacitor current
+(`without_damping_the_resonance_of_the_filter_rings_while_the_current_is_limited`).
+
+**Defaults.** The constants of the filter and its gains were first chosen with the linearized
+equations of the converter (the circuit, both controls, the droop or machine with its lag, the
+voltage droop with its lag and the delay of one step of the sources as a second-order Padé
+approximation), behind short-circuit ratios of 50, 20, 10, 3 and 1.2 (X/R 10) at 0.8 per unit
+and in an island on a resistance at 0.5 per unit, with a droop of 5 % (20 ms) and machines of
+H = 2 s, D = 20 and H = 1 s, D = 10, at 50 µs, with the measured power in the frequency loop.
+That grid-connected linearization is not kept in the repository (the island form is, in
+`a_step_of_the_voltage_in_an_island_swings_as_the_linearized_converter`). In it, with a
+grid-side reactance of 0.05 per unit the droop or the machine was unstable behind the strong
+grids for every set of gains that was tried (swings of a few hertz growing at up to 45 1/s), and
+with 0.15 per unit the slowest root of the defaults is that of the current control (r ω₀/x =
+10.5 1/s, the slow mode of the grid-following converter) with the droop and about D/(4H) with
+the machines.
+
+The choice of the gains is checked in the time domain, in the same 18 cases at 50 µs, by a sweep
+kept as a test (`a_sweep_of_the_gains_of_the_voltage_control`, ignored by default; 12 s with
+`--release`): 105 sets, k_p in {0.5, 1, 1.5, 2, 3, 4, 6}, k_i in {50, 100, 200, 400, 800} 1/s
+and F in {0.5, 0.75, 1}, each from the steady state with a step of p_ref by 0.05 per unit and of
+v_ref by 1 % at 0.1 s. A case counts as unstable when its response grows (the largest departure
+of p and v_c,d from their final means over 1.2–1.5 s is more than 1.02 times that over 0.6–0.9 s)
+or ends with the current at its limit, and as slow when it decays slower than 1.2 1/s (that ratio
+0.5 or more). 52 sets are stable in all 18 cases and 35 decay faster than 1.2 1/s in all of
+them, the defaults k_p = 3, k_i = 200 1/s, F = 0.75 among them; so do all the sets next to them
+(k_p 2 to 6 at k_i = 200 1/s and F = 0.75, k_i 100 to 400 1/s at k_p = 3, and F = 0.5). The
+other sets fail behind a grid, never in the island (no set is unstable there): 34 of the 35 sets
+with F = 1 are unstable behind a short-circuit ratio of 50 (for example k_p = 3, k_i = 200 1/s:
+a swing near 30 Hz at the current limit), with k_i = 800 1/s and F = 0.75 the sets with k_p up to
+3 are unstable in some case (k_p = 3 behind a short-circuit ratio of 50), k_p = 0.5 is unstable
+in 12 of its 15 sets (k_i = 50, 200, 400 and 800 1/s at F = 0.5, k_i = 200, 400 and 800 1/s at
+F = 0.75 and all five at F = 1), and with k_i = 50 1/s and F = 0.5 or 0.75 the machine of
+H = 1 s behind a short-circuit ratio of 1.2 is slow or unstable. The defaults decay behind a
+short-circuit ratio of 50 and in the island, with the droop and both machines, at 50 and 20 µs
+(`the_defaults_of_the_filter_are_stable_behind_a_strong_grid_and_in_an_island`; the machines
+with about e^{−0.6 D/(4H)}, a ratio of 0.23 to 0.28). These are the defaults of OpenKeito, not
+the data of a product; a filter with other constants needs gains of its own.
+
+**Steady state.** In the phasor solution the sources inject the current of the operating point
+at the bus and the current of the capacitor, i_l = i + v_c/(r_d − j/b_c) with v_c = v + z_g i
+from the voltage and current of the operating point. At t = 0, E e^{jθ} = v_c + z_v i of the
+solution gives θ and E, the circuit of the virtual current starts at its steady state, φ at
+i_l − F i − j b_c v_c (so that i_cmd = i_l), and the integrals of the current control at r i_l.
+Behind short-circuit ratios of 20, 3 and 1.2 the powers stay within 3.6e-5 per unit of the
+operating point over 1 s at 50 µs and the capacitor voltage within 8.7e-6, with a droop and with
+a machine; at 25 µs within 9.0e-6 (a quarter: what moves them is the numerical damping of
+2S-DIRK of the reactive energy of the filter, of the order of (ω₀h)², which the integrals take
+up; with the trapezoidal rule 3.1e-5 and 2e-6)
+(`a_run_with_an_lc_filter_from_a_power_flow_stays_at_its_operating_point`).
+With the current limited by a virtual impedance (below) E starts with the virtual impedance z_l
+of the limit at the current of the operating point in it, E e^{jθ} = v_c + (z_v + z_l) i (the lag
+of |i| starts at |i|, so z_l is 0 below the threshold I_th), and the virtual circuit of the
+frequency loop takes z_l at most at that value (below): above the threshold the operating point
+is a steady state with z_l acting, and p_v is the measured power in it. Behind a short-circuit
+ratio of 10 from 1.05 per unit (a current of 1.051, I_th = 1) with a gain k of 0.1 per unit the
+powers stay within 1.4e-5 (p) and 2.8e-5 (q) per unit over 5 s, with a droop and with a machine
+(H = 2 s, D = 20); at 0.95 per unit, below the threshold, within 2.0e-5 and 2.9e-5 over 1 s
+(`an_operating_point_above_the_threshold_of_the_virtual_impedance_starts_in_its_steady_state`).
+The steady state is not stable for every gain. With the default gain (1.49 per unit, the slope
+d(|z_l| I)/dI = k |1 + jσ| (2I − I_th) of 8.4 per unit at I = 1.051) the run starts at the
+operating point (p within 7.5e-6 over 10 ms) and then swings near 100 Hz and leaves it within
+0.2 s (p 0.09 per unit off by 0.4 s, W220), with the droop and with the machine. That swing is
+the loop of the lag of |i| and the slope of the reactance of z_l through the grid-side
+inductance, not the voltage control: a linearization reduced to a constant E (review of
+2026-11-30) has it too (109 Hz, growing at 81 1/s), it stays unstable with the proportional gain
+of the voltage control at 10 and 30, and it is damped with σ ≤ 1. With T = 50 ms that swing is
+gone and a slow instability that involves the frequency control (the angle) is left, the
+reactive power drifting by 4e-4 to 5e-4 per unit over 3 s and 6e-3 to 9e-3 over 8 s (with T =
+0.1 and 0.2 s as well, at a ratio of 10); it stays with the voltage droop at 0. With the gain at
+0.15 per unit (T = 20 ms) or 0.2 (T = 50 ms) the run
+stayed (over 20 s), and with 0.1 behind a ratio of 3 and at 1.01 and 1.08 per unit; with 0.2 to
+0.5 and T = 20 ms behind a ratio of 10 it did not. W297 says so. Without z_l in E, or in the
+virtual circuit, the run leaves the operating point at once (without either, the power swung by
+0.59 per unit at the start).
+
+**Current limit by a virtual impedance.** With `current_limit_method` `virtual_impedance` a
+virtual impedance that grows with the current is subtracted from the voltage reference: the
+virtual impedance current limiting of [Paquette, Divan], here in the threshold form of [Qoria et
+al. 2020b], eqs. (3a) and (3b) (compared with current saturation in [Qoria et al. 2020a]). The
+virtual impedance of [D'Arco, Suul, Fosso] (section 3.3.5) is the quasi-stationary voltage drop
+of z_v above, not a current limit:
+
+```
+z_l = R (1 + j σ),   R = k max(0, |i|_f − I_th),   (1 + s T) |i|_f = |i|
+```
+
+The voltage control keeps the converter a voltage source behind the larger impedance; the
+saturation at I_max stays behind it, and while either acts `limit_active` is 1 (W296 reads it).
+The lag of the magnitude (T = 20 ms by default) and the gain set how fast the loop of the
+virtual impedance is: with the slope d(|z_l| I)/dI = k |1 + jσ| (2I − I_th) at I_max of 18 per
+unit (twice the default gain) the capacitor voltage swung by 0.17 per unit through the fault with
+T = 5 ms and by 0.04 with 20 ms, and the saturation acted in part; with the default gain (9.1 per
+unit) and 20 ms it is within 0.003. The default gain is the one with which a fault at the
+terminals settles
+at I_max for E = 1 (|z_g + z_v + k (I_max − I_th)(1 + jσ)| I_max = 1, the larger root of a
+quadratic). In a quasi-steady fault at the terminals through r_f, v_c = (z_g + r_f) i and v_c =
+E − z_l i give E = |z_g + r_f + z_l(I)| I, which the current meets within 0.1 % (below). The
+method holds the current only approximately (the saturation behind it catches what is left of a
+transient): the current of the sources was at most 1.11 per unit with the defaults.
+A reference whose current is above the threshold in a steady state keeps the virtual impedance
+acting (W296 from `limit_active`). Reached from below the threshold, the converter delivers less
+than its reference, since the virtual circuit keeps R_v = R(0) = 0: behind a short-circuit ratio
+of 10, a step of p_ref from 0.8 to 0.9 per unit with a threshold of 0.85 settles at 0.898 per unit
+with R = 0.078 per unit, and one to 1 per unit with a threshold of 0.95 fell back to 0.75 per unit
+at the saturation (a steep virtual impedance, as above). Started above the threshold, a step down
+below it settles at its reference (R_v follows R down to 0) and a step up does not: from 1.05
+per unit (k = 0.15 per unit, T = 50 ms) to 0.95 settles at p 0.94999 (p_v 0.95000), to 1.08 at
+1.055 with R from 0.0077 to 0.0086 per unit
+(`from_above_the_threshold_the_virtual_circuit_follows_the_limit_down_only`). The frequency loop
+takes the virtual current and ρ as with saturation; the cut of the droop gain during an
+overcurrent of [Qoria et al. 2020b], which
+that paper used with the virtual impedance, and their gain that varies with the magnitude of the
+voltage reference (their eqs. (24) and (25)) are not fields (`docs/capabilities.md`).
+
+**Damping against the frequency of the grid.** With `"damping_reference": "pll"` the virtual
+synchronous machine damps its frequency against that of the bus from a phase-locked loop, and a
+droop k on the power reference sets the steady state, as in [D'Arco, Suul, Fosso]:
+
+```
+2H dω/dt = ρ (p_ref − p_v) − D (ω − ω_pll) − k (ω − ω_ref)
+```
+
+which is the same lag, K = 1/(D + k), T = 2H/(D + k), on ρ (p_ref − p_v) + D (ω_pll − ω_ref).
+The phase-locked loop is the `pll` block of the grid-following converter on the terminal voltage
+(natural frequency 20 Hz, damping 0.707 by default), and it starts locked. In a steady state ω =
+ω_pll = ω_grid and p = p_ref − k (f − f_ref)/f_rated, whatever D; with the damping against the
+reference it is D in place of k, so the default k = D keeps that steady state. The machine
+swings with less damping than D/(4H), since the frequency it is damped against swings with it.
+
+**Verification** (`crates/openkeito-core/tests/grid_forming_lc.rs`, 50 µs, 2S-DIRK):
+
+| Case | Closed form or linearization | Measured |
+|---|---|---|
+| Island on 2 per unit, voltage reference +1 %, k_p = 0.1, k_i = 300 1/s, F = 1 | the two pairs of roots near 640 rad/s of the linearized equations of the converter (the form of [Pogaku, Prodanović, Green]: the circuit, both controls, the droop, the virtual current, the sources and p_v one step late; det(sI − A − e^{−sh}B) = 0) | σ 45.887 against 45.825 and 57.774 against 57.828 1/s, ω_d 635.964 against 636.047 and 625.703 against 625.664 rad/s (0.14 % and 0.014 %; at 25 µs 0.04 % and 0.09 %, 0.001 % and 0.01 %) |
+| Fault at the terminals, SCR 10, 150 ms | current of the sources at the limit 1.1 | 1.1151 at most (droop), 1.1036 (H = 2 s, D = 20); 1.0998 in the fault; back within 1 % of P 0.24 s (2.0 s) after the clearing |
+| Virtual impedance, fault at the terminals for 0.5 s | E = \|z_g + r_f + k (I − I_th)(1 + jσ)\| I | SCR 10, I_th 0.95, k 1.5, σ 5: 1.05562 against 1.05480 (7.8e-4); SCR 1.2: 2.2e-5; SCR 10, I_th 0.9, k 2, σ 3: 9.5e-4; the defaults: 1.10097 for the limit 1.1 |
+| Virtual impedance below its threshold (a fault behind 0.2 per unit) | the run with saturation | the same bits |
+| Frequency of the grid −0.2 Hz, SCR 10, 0.5 per unit, H = 2 s | ΔP = −D Δf/f₀ (reference), −k Δf/f₀ (pll) | reference D = 20: 0.080000 (1e-8 relative; with the filter 8.3e-5); pll k = D: 2.3e-12 (8.3e-5); pll k = 5 with D = 20 and 40: 0.020000 (7e-7 and 4e-12; 2.9e-4); k = 0: 1e-6 (9e-6) |
+| Swing after a step of p_ref, SCR 5, H = 2 s, D = 20, k = 5, no filter | the root of the linearized equations with the phase-locked loop (angle and integral) | loop of 5, 10, 20 Hz: ω_d 14.6803, 14.8140, 14.8184 against 14.6806, 14.8137, 14.8182 rad/s; σ 1.4013, 1.6214, 1.6852 against 1.4019, 1.6221, 1.6859 1/s |
+
+The response converges with the time step: the fault at the terminals behind a short-circuit
+ratio of 10 at 100, 50 and 25 µs differs from that at 12.5 µs by 0.096, 0.048 and 0.024 (the
+current of the sources and p, away from the switching instants), of first order: the limit, the
+hold of the integrals and the virtual impedance act from one grid point to the next
+(`the_fault_response_with_an_lc_filter_converges_with_the_time_step`).
+
+**Long faults.** Behind a short-circuit ratio of 1.2 at 0.8 per unit, faults at the terminals of
+0.1, 0.5 and 1 s (`saturation_and_virtual_impedance_after_faults_of_several_lengths`):
+
+| Control, limit | 0.1 s | 0.5 s | 1 s |
+|---|---|---|---|
+| droop, saturation | back 0.35 s; 1.112 / 1.354 | 0.83 s; 1.126 / 1.354 | 0.58 s, one turn more; 1.364 / 1.403 |
+| droop, virtual impedance | 0.19 s; 1.100 / 1.354 | 0.40 s; 1.120 / 1.354 | 0.83 s, one turn more; 1.311 / 1.359 |
+| machine, saturation | 1.59 s; 1.109 / 1.354 | 2.15 s; 1.121 / 1.354 | does not come back (W296, 4 turns); 1.357 / 1.397 |
+| machine, virtual impedance | 1.14 s; 1.100 / 1.354 | 1.81 s; 1.118 / 1.354 | 2.22 s; 1.111 / 1.354 |
+
+(the time after the clearing to P within 1 % for good; the largest current of the sources and of
+the grid side, per unit). The droop is 5 % (20 ms), the machine H = 2 s, D = 20; without the
+filter the machine came back after faults of 2 s. Above 1.1 the largest currents are those of
+the slip after the clearing; the grid side also carries the discharge of the capacitor at the
+start of the fault.
 
 ## Three-phase components
 
@@ -2503,9 +2777,22 @@ checked against the books and standards themselves.
 - S. D'Arco, J. A. Suul, "Equivalence of virtual synchronous machines and frequency-droops
   for converter-based microgrids," IEEE Trans. Smart Grid, vol. 5, no. 1, pp. 394–395, 2014,
   doi:10.1109/TSG.2013.2288000.
-- N. Pogaku, M. Prodanović, T. C. Green, "Modeling, analysis and testing of autonomous
-  operation of an inverter-based microgrid," IEEE Trans. Power Electronics, vol. 22, no. 2,
-  pp. 613–625, 2007, doi:10.1109/TPEL.2006.890003.
+- N. Pogaku, M. Prodanović, T. C. Green, "Modeling, Analysis and Testing of Autonomous
+  Operation of an Inverter-Based Microgrid," IEEE Trans. Power Electronics, vol. 22, no. 2,
+  pp. 613–625, Mar. 2007, doi:10.1109/TPEL.2006.890003.
+- S. D'Arco, J. A. Suul, O. B. Fosso, "A Virtual Synchronous Machine implementation for
+  distributed control of power converters in SmartGrids," Electric Power Systems Research,
+  vol. 122, pp. 180–197, May 2015, doi:10.1016/j.epsr.2015.01.001 (section 3.3.1, eq. (4): the
+  swing equation of the virtual synchronous machine with T_a = 2H, its damping k_d against the
+  frequency of a phase-locked loop and the frequency droop k_ω on its power reference; sections
+  3.3.5 and 3.3.6: the cascaded voltage and current control of a converter with an LC filter,
+  whose virtual impedance (section 3.3.5) is a quasi-stationary voltage drop, not a current
+  limit).
+- A. D. Paquette, D. M. Divan, "Virtual Impedance Current Limiting for Inverters in Microgrids
+  With Synchronous Generators," IEEE Trans. Industry Applications, vol. 51, no. 2,
+  pp. 1630–1638, Mar.–Apr. 2015, doi:10.1109/TIA.2014.2345877 (a virtual impedance that limits
+  the current of a voltage-controlled inverter; the threshold form used here is that of [Qoria
+  et al. 2020b], eqs. (3a) and (3b)).
 - R. Rosso, X. Wang, M. Liserre, X. Lu, S. Engelken, "Grid-forming converters: control
   approaches, grid-synchronization, and future trends—a review," IEEE Open J. Industry
   Applications, vol. 2, pp. 93–109, 2021, doi:10.1109/OJIA.2021.3074028.
@@ -2516,7 +2803,9 @@ checked against the books and standards themselves.
   determination and enhancement of grid-forming converters embedding virtual impedance as
   current limitation algorithm," IEEE J. Emerging and Selected Topics in Power Electronics,
   vol. 8, no. 2, pp. 1050–1061, Jun. 2020, doi:10.1109/JESTPE.2019.2959085 ([Qoria et al.
-  2020b]; a converter limited by a virtual impedance; section IV-A, eqs. (22) and (23): the
+  2020b]; a converter limited by a virtual impedance, eqs. (3a) and (3b): its resistance in
+  proportion to the current above a threshold and its reactance a multiple of it; section IV-A,
+  eqs. (22) and (23): the
   droop gain cut to a tenth during an overcurrent, with its slower resynchronization after a
   phase jump shown in Fig. 15; eqs. (24) and (25): a gain that varies with the magnitude of
   the ac voltage reference instead).

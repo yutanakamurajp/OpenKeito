@@ -1,0 +1,45 @@
+{
+  "format": "openkeito-model",
+  "version": "0.13",
+  "name": "grid-forming converter with an LC filter in a weak grid: a step of the power and a fault",
+  "description": "The converter of grid_forming.json (2 MVA, 1.6 MW at 6.6 kV behind a grid of short-circuit ratio 1.2) with an LC filter (a capacitor of 0.05 per unit behind 0.5 per unit of damping resistance and a grid-side reactor of 0.15 per unit) whose capacitor voltage a PI control holds at the internal voltage E; the current control follows the reference that it gives. The virtual synchronous machine (H = 2 s, D = 20) damps its frequency against the frequency of the bus from a phase-locked loop, with a droop of 5 % (k = 20) for the frequency of the grid. The current is limited by a virtual impedance that grows with the grid-side current above 1 per unit (G1.vi_resistance), with the saturation at 1.1 per unit behind it. The run starts from the steady state of a power flow. The power reference steps from 1.6 to 1.2 MW at 0.3 s; a three-phase fault through 0.035 per unit at the bus from 1.0 to 1.15 s raises the virtual impedance (G1.limit_active is 1), and after the clearing it falls back to 0. The signals of the converter are named G1.<...>, in per unit of its ratings; G1.vc_d and G1.vc_q are the capacitor voltage, G1.il_d and G1.il_q the current of the sources, and I(G1.source.a) and U(G1.filter.a) their columns.",
+  "simulation": {
+    "time_step_s": 5e-05,
+    "end_time_s": 2.0,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "three_phase_source", "name": "S1", "bus": "b0", "line_voltage_rms_v": 6600.0, "frequency_hz": 50.0, "angle_deg": -40.263219},
+    {"type": "coupled_rl", "name": "Z1", "buses": ["b0", "b1"], "impedance": {"type": "sequence", "r1_ohm": 1.805993, "l1_h": 0.05748653, "r0_ohm": 1.805993, "l0_h": 0.05748653}},
+    {"type": "grid_forming_converter", "name": "G1", "bus": "b1", "rated_power_mva": 2.0, "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0,
+     "active_power_control": {"type": "virtual_synchronous_machine", "inertia_constant_s": 2.0, "damping_pu": 20.0,
+       "damping_reference": "pll", "droop_gain_pu": 20.0, "pll_natural_frequency_hz": 20.0},
+     "filter": {"type": "lc", "capacitor_susceptance_pu": 0.05, "damping_resistance_pu": 0.5,
+       "grid_side_resistance_pu": 0.005, "grid_side_reactance_pu": 0.15},
+     "current_limit_method": {"type": "virtual_impedance", "threshold_pu": 1.0, "x_over_r": 5.0},
+     "reference": {"active_power_mw": "p_cmd"},
+     "operating_point": {"active_power_mw": 1.6, "reactive_power_mvar": 0.411436, "voltage_kv": 6.6, "angle_deg": 0.0}},
+    {"type": "fault", "name": "F1", "bus": "b1", "phases": ["a", "b", "c"], "ground": true, "fault_resistance_ohm": 0.76230, "start_time_s": 1.0, "clear_time_s": 1.15}
+  ],
+  "controls": [
+    {"type": "step", "name": "p_cmd", "time_s": 0.3, "before": 1.6, "after": 1.2}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "b1"},
+    {"type": "branch_current", "component": "G1"},
+    {"type": "branch_voltage", "component": "G1"},
+    {"type": "signal", "signal": "G1.p"},
+    {"type": "signal", "signal": "G1.q"},
+    {"type": "signal", "signal": "G1.frequency_hz"},
+    {"type": "signal", "signal": "G1.pll.frequency_hz"},
+    {"type": "signal", "signal": "G1.emf"},
+    {"type": "signal", "signal": "G1.vc_d"},
+    {"type": "signal", "signal": "G1.vc_q"},
+    {"type": "signal", "signal": "G1.il_d"},
+    {"type": "signal", "signal": "G1.il_q"},
+    {"type": "signal", "signal": "G1.i_d"},
+    {"type": "signal", "signal": "G1.i_q"},
+    {"type": "signal", "signal": "G1.vi_resistance"},
+    {"type": "signal", "signal": "G1.limit_active"}
+  ]
+}

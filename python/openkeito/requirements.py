@@ -95,6 +95,14 @@ METRICS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "thd": ((), ("cycles", "at"), "the THD over cycles (default 10) periods ending at the end of the run "
                                   "(at: end) or at the start of the disturbance (at: pre)"),
     "swing": ((), ("last_s",), "max - min of the quantity over the last last_s (default 0.1) s of the run"),
+    "rocof": (("window_s",), ("from", "delay_s", "within_s"),
+              "the largest |q(t + window_s) - q(t)| / window_s, per second, over the windows that start from the "
+              "start (or end) of the disturbance plus delay_s to within_s later (default: to the end of the run)"),
+    "pole_slips": ((), ("reference", "from", "delay_s"),
+                   "the number of pole slips of the angle (rad) against the reference angle (grid: the internal "
+                   "voltage of the grid equivalent, the default; or the name of a signal in rad) from the start (or "
+                   "end) of the disturbance plus delay_s to the end of the run: the crossings of their difference "
+                   "through odd multiples of pi"),
 }
 
 _QUANTITIES = ("signal", "column", "bus")
@@ -290,7 +298,27 @@ def validate_requirements(doc: Any, base: str | os.PathLike | None = None) -> li
                 c.add("E517", "device.bus", f"the device model has no bus {bus!r}",
                       f"Write one of its buses: {', '.join(sorted(buses)) or '(none)'}.")
             _check_names(c, doc["criteria"], model, buses)
+            _check_windows(c, doc, model)
     return c.out
+
+
+def _check_windows(c: _Checker, doc: Mapping[str, Any], model: Mapping[str, Any]) -> None:
+    """The window of a rocof criterion is a whole number of rows (of the time
+    step of the file or the device, times its output_interval_steps)."""
+    sim = model.get("simulation", {}) if isinstance(model.get("simulation"), Mapping) else {}
+    h = doc.get("simulation", {}).get("time_step_s", sim.get("time_step_s"))
+    m = sim.get("output_interval_steps", 1)
+    if not (_number(h) and float(h) > 0 and isinstance(m, int) and m >= 1):
+        return
+    row = float(h) * m
+    for k, cr in enumerate(doc["criteria"]):
+        if cr.get("metric") != "rocof" or not _number(cr.get("window_s")):
+            continue
+        w = float(cr["window_s"])
+        n = round(w / row)
+        if n < 1 or abs(n * row - w) > 1e-6 * row:
+            c.add("E514", f"criteria[{k}].window_s", f"the window of {w!r} s is not a whole number of rows of "
+                  f"{row:g} s", f"Write a multiple of {row:g} s, such as {max(n, 1) * row:g}.")
 
 
 def _uses_pre(cr: Mapping[str, Any]) -> bool:
@@ -390,6 +418,9 @@ def _check_criterion(c: _Checker, path: str, cr: Any, names: set[str], seen: set
     elif metric == "thd" and given[0] == "bus":
         c.add("E514", f"{path}.bus", "thd is not defined for the positive-sequence voltage of a bus (a magnitude "
               "without its waveform)", 'Judge the THD of a waveform: "column": "V(<bus>.a)" or a current.')
+    elif metric == "pole_slips" and given[0] != "signal":
+        c.add("E514", f"{path}.{given[0]}", "pole_slips needs an angle, and a bus or a column of a voltage or a "
+              "current is not one", 'Name the angle of the converter: "signal": "<converter>.theta".')
     limits = [key for key in ("min", "max") if key in cr]
     if not limits:
         c.add("E514", path, "the criterion has no limit", 'Give "max", "min" or both.')
@@ -422,11 +453,16 @@ def _check_metric(c: _Checker, path: str, metric: str, cr: Mapping[str, Any]) ->
     one_of("side", ("lower", "upper"))
     one_of("interpolation", ("step", "linear"))
     one_of("at", ("end", "pre"))
-    for key in ("tolerance", "last_s"):
+    for key in ("tolerance", "last_s", "window_s"):
         if key in cr:
             c.positive("E514", f"{path}.{key}", cr[key])
-    if "delay_s" in cr:
-        c.positive("E514", f"{path}.delay_s", cr["delay_s"], zero=True)
+    for key in ("delay_s", "within_s"):
+        if key in cr:
+            c.positive("E514", f"{path}.{key}", cr[key], zero=True)
+    if "reference" in cr and not (isinstance(cr["reference"], str) and cr["reference"]):
+        c.add("E514", f"{path}.reference", f"{cr['reference']!r} is not \"grid\" or the name of a signal",
+              'Write "grid" (the internal voltage of the grid equivalent) or the name of a signal that holds an '
+              "angle in rad, such as the theta of a pll.")
     if "threshold" in cr and not _number(cr["threshold"]):
         c.add("E514", f"{path}.threshold", f"{cr['threshold']!r} is not a number", "Write a finite number.")
     if "target" in cr and cr["target"] != "pre" and not _number(cr["target"]):
@@ -651,11 +687,26 @@ def _quantity_name(cr: Mapping[str, Any]) -> str:
     return f"V1({cr['bus']}) pu"
 
 
-def _add_outputs(model: dict[str, Any], criteria: list[Mapping[str, Any]]) -> None:
+def _reference(cr: Mapping[str, Any]) -> str | None:
+    """The reference angle of a pole_slips criterion: "grid" or a signal."""
+    return cr.get("reference", "grid") if cr.get("metric") == "pole_slips" else None
+
+
+def _add_outputs(model: dict[str, Any], criteria: list[Mapping[str, Any]], grid_angle: str | None = None) -> None:
     outputs = model.setdefault("outputs", [])
+
+    def signal(name: str) -> None:
+        if not any(o.get("type") == "signal" and o.get("signal") == name for o in outputs):
+            outputs.append({"type": "signal", "signal": name})
+
     for cr in criteria:
-        if "signal" in cr and not any(o.get("type") == "signal" and o.get("signal") == cr["signal"] for o in outputs):
-            outputs.append({"type": "signal", "signal": cr["signal"]})
+        if "signal" in cr:
+            signal(cr["signal"])
+        ref = _reference(cr)
+        if ref is not None and ref != "grid":
+            signal(ref)
+        elif ref == "grid" and grid_angle is not None:
+            signal(grid_angle)
         if "bus" in cr and not any(o.get("type") == "bus_voltage" and o.get("bus") == cr["bus"] for o in outputs):
             outputs.append({"type": "bus_voltage", "bus": cr["bus"]})
 
@@ -663,8 +714,8 @@ def _add_outputs(model: dict[str, Any], criteria: list[Mapping[str, Any]]) -> No
 class _Case:
     """The columns of one run and the times of its disturbance."""
 
-    def __init__(self, req: Requirements, result: Any, disturbance: Mapping[str, Any]):
-        self.req, self.result = req, result
+    def __init__(self, req: Requirements, result: Any, disturbance: Mapping[str, Any], test: Any = None):
+        self.req, self.result, self.test = req, result, test
         self.t = np.asarray(result.time, dtype=float)
         self.start = float(disturbance["time_s"])
         self.end = self.start + float(disturbance.get("duration_s", 0.0))
@@ -690,6 +741,26 @@ class _Case:
             raise ValueError(f"the quantity has no finite values over the period ending at {end:g} s (the voltage "
                              "of a bus has values from the end of the first period)")
         return float(np.mean(w))
+
+    def grid_angle(self) -> tuple[float, np.ndarray]:
+        """The angle (rad, of the cosine) of the internal voltage of the grid
+        equivalent: omega0 t + its angle in the steady state (returned) + its
+        change at every row (returned, not wrapped: the phase jumps and the
+        changes of frequency of a disturbance of its waveform). The signal of
+        the angle is written one time step ahead, so the change at t is that
+        of the signal at t - h (interpolated between rows when a row is more
+        than one step)."""
+        test = self.test
+        if test is None:
+            raise ValueError("the angle of the grid equivalent is not known (no grid test)")
+        w0 = 2.0 * math.pi * self.req.frequency_hz
+        e = float(np.angle(test.source_voltage))
+        angle = test.signals.get("angle")
+        if angle is None:
+            return e, np.zeros(len(self.t))
+        h = float(test.model["simulation"]["time_step_s"])
+        ahead = np.asarray(self.result[f"S({angle})"], dtype=float) - w0 * (self.t + h) - e
+        return e, np.interp(self.t - h, self.t, ahead)
 
     def value(self, cr: Mapping[str, Any]) -> float:
         metric = cr["metric"]
@@ -719,11 +790,24 @@ class _Case:
         if metric == "swing":
             w = y[t >= t[-1] - float(cr.get("last_s", 0.1)) - 1e-9 * self.period]
             return float(np.max(w) - np.min(w))
+        if metric == "rocof":
+            end = None if "within_s" not in cr else begin + float(cr["within_s"])
+            return metrics.rocof(t, y, float(cr["window_s"]), start_time_s=begin, end_time_s=end)["value"]
+        if metric == "pole_slips":
+            ref = _reference(cr)
+            if ref == "grid":
+                e, change = self.grid_angle()
+                slips = metrics.pole_slips(t, y, frequency_hz=self.req.frequency_hz, reference_angle_rad=e,
+                                           reference_change_rad=change, start_time_s=begin)
+            else:
+                slips = metrics.pole_slips(t, y, np.asarray(self.result[f"S({ref})"], dtype=float),
+                                           start_time_s=begin)
+            return float(slips.count)
         raise ValueError(f"unknown metric {metric!r}")
 
 
-def _judge(req: Requirements, name: str, scr: float, dist: str, result: Any) -> tuple[dict[str, Any],
-                                                                                       list[dict[str, Any]]]:
+def _judge(req: Requirements, name: str, scr: float, dist: str, result: Any,
+           test: Any = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     doc = req.doc
     case = {"name": name, "scr": scr, "disturbance": dist, "status": result.status, "passed": True,
             "warnings": sorted({w["code"] for w in result.warnings}), "failures": [], "values": {}}
@@ -748,7 +832,7 @@ def _judge(req: Requirements, name: str, scr: float, dist: str, result: Any) -> 
                    "reason": f"{w['code']} at {w.get('path')}: {w.get('message')}", "source": "fail_on_warnings"}
             rows.append(row)
             fail(row)
-    data = _Case(req, result, next(d for d in doc["disturbances"] if d["name"] == dist))
+    data = _Case(req, result, next(d for d in doc["disturbances"] if d["name"] == dist), test)
     for cr in doc["criteria"]:
         if "disturbances" in cr and dist not in cr["disturbances"]:
             continue
@@ -791,13 +875,15 @@ def run_suite(requirements: Any, *, jobs: int | None = None, out: str | os.PathL
     doc = req.doc
     sim = doc.get("simulation", {})
     cases: dict[str, dict[str, Any]] = {}
+    tests: dict[str, Any] = {}
     injection = None
     for name, scr, dist in req.cases():
         test = attach(req.device, req.bus, req.grid(scr), [req.disturbance(dist)], injection_mva=injection,
                       end_time_s=sim.get("end_time_s"), time_step_s=sim.get("time_step_s"))
         injection = test.injection_mva
-        _add_outputs(test.model, doc["criteria"])
+        _add_outputs(test.model, doc["criteria"], test.signals.get("angle"))
         cases[name] = test.model
+        tests[name] = test
     batch_out = None if out is None else Path(out) / "cases"
     if out is not None:
         Path(out).mkdir(parents=True, exist_ok=True)
@@ -807,7 +893,7 @@ def run_suite(requirements: Any, *, jobs: int | None = None, out: str | os.PathL
     batch = openkeito.run_batch(cases, batch_out, jobs=jobs, force=force, keep_rows=True)
     judged, rows = [], []
     for name, scr, dist in req.cases():
-        case, case_rows = _judge(req, name, scr, dist, batch[name])
+        case, case_rows = _judge(req, name, scr, dist, batch[name], tests[name])
         judged.append(case)
         rows += case_rows
     suite = SuiteResult(requirements=req, cases=judged, rows=rows, batch=batch)

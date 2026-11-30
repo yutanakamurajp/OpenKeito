@@ -512,6 +512,11 @@ test.injection_mva, test.source_voltage     # 1.6 MW at the point of connection;
 - The names added are `grid`, `grid_z`, `grid_src`, `grid_fault` and `grid_<...>`; a model
   that already uses one is refused (`name=` gives another prefix). The bus voltage of the
   point of connection is added to the outputs.
+- **Which current.** For a device with an LC filter (a `grid_forming_converter` with
+  `filter`) `<name>.i_magnitude` is the grid-side current, which also carries the discharge of
+  the filter capacitor in a fault (and after its clearing), and `<name>.il_magnitude` the
+  current of the converter side, the one that `current_limit_pu` limits. A requirement on the
+  current limit of such a device reads `<name>.il_magnitude`.
 - **Checks** (`python/tests/test_gridtest.py`): the impedance is the hand calculation within
   1e-12 for SCR 1.2, 2, 3 and 10 and X/R 3 and 10, and the frequency scan of the model sees
   it at 50 Hz within 1e-9; at an open end a phase jump of ±20° or ±40° is the angle of the
@@ -539,6 +544,10 @@ metrics.envelope(t, v1, [(0.0, 0.2), (0.15, 0.85)], start_time_s=0.2)   # a ride
 metrics.step_response(t, result["S(PV1.p)"], 0.2)            # rise, delay, settling, overshoot
 metrics.harmonics(t, result["I(PV1.a)"], 50.0, cycles=10)    # amplitudes by order, thd
 metrics.difference(t, x, y, windows={"fault": (0.2, 0.35)})  # max_abs, mean, mean_abs, rms
+f = result["S(G1.frequency_hz)"]
+metrics.frequency_response(t, f, 0.5, rocof_window_s=0.5, steady_window_s=(9.0, 10.0), band=0.02)
+                                       # nadir, its time, RoCoF, quasi-steady, settling time
+metrics.pole_slips(t, result["S(G1.theta)"], result["S(pll.theta)"])   # count, times_s, net, turns
 ```
 
 | Function | What it gives | Window |
@@ -552,6 +561,11 @@ metrics.difference(t, x, y, windows={"fault": (0.2, 0.35)})  # max_abs, mean, me
 | `envelope` | whether a magnitude leaves a voltage-time curve given as points (time after `start_time_s`, level), `side="lower"` (stay at or above) or `"upper"`, `interpolation="step"` or `"linear"`; the largest excess and when | from `start_time_s` (the last level holds to the end) |
 | `harmonics` | the rms amplitude of each order (default 1 to 50, below half the rows per period) and the THD over orders 2 and up | `cycles` whole periods ending at `end_time_s` |
 | `difference` | max_abs, mean (signed), mean_abs and rms of x − y, over all rows and per window; y on another time axis (`t_y`, a measurement) is interpolated onto `t` | all rows and each window (both ends included) |
+| `nadir` | the smallest value after a disturbance (`direction="down"`, the nadir) or the largest (`"up"`, the zenith), refined by a parabola through its row and the two next to it; `time_s` (absolute) and `change` from the row at or before the disturbance | `start_time_s` to `end_time_s` (default the last row) |
+| `rocof` | the largest \|f(t + w) − f(t)\|/w over windows of `window_s` (a whole number of rows), with its sign (`rate`) and the start of its window (`time_s`) | windows that start at a row from `start_time_s` to `end_time_s` (default all) and end at a row |
+| `quasi_steady` | the mean of the rows | `start_time_s` to `end_time_s`, both included |
+| `frequency_response` | `FrequencyResponse`: `direction` (by default `"auto"`: the side of the larger excursion from the initial value, so that a frequency that comes back still gives its nadir), `initial`, `nadir`, `nadir_time_s`, `rocof_per_s`, `rocof_time_s`, `quasi_steady`, `settling_time_s` (with `band`, to `target` or the quasi-steady value); times from the disturbance | RoCoF windows from the disturbance to `rocof_within_s` after it (default to the end); quasi-steady over `steady_window_s` (default the last row) |
+| `pole_slips` | `PoleSlips`: the crossings of the unwrapped difference of an angle and a reference angle through odd multiples of π: `count`, `times_s`, `directions` (+1 ahead, −1 behind), `net`, `turns`, `initial_rad`, `largest_step_rad` | `start_time_s` to `end_time_s` (default all rows) |
 
 - A window of the DFT must be a whole number of rows (a period of 20 ms at 50 µs is 400
   rows); otherwise `ValueError` says to choose another time step. During a transient the
@@ -560,12 +574,49 @@ metrics.difference(t, x, y, windows={"fault": (0.2, 0.35)})  # max_abs, mean, me
 - Crossings of levels, bands and thresholds are interpolated linearly between rows. A level
   of `step_response` that is never reached gives `math.inf` (the rise time too, when not
   even 10 % is reached); an `initial` or `final` that is not finite is a `ValueError`.
+- **Frequency after a disturbance.** No value of a grid code is built in: the window of the
+  RoCoF (often 100 or 500 ms), the band of the settling time and the window of the
+  quasi-steady value are given. The RoCoF is that of a window, not the derivative between
+  two rows, so that the oscillations of a frequency measured at a bus average out. A speed
+  in per unit times the rated frequency (`speed_pu × f0`) and the `frequency_hz` of a `pll`
+  or a converter are frequencies alike.
+- **Pole slips.** The angle of a grid-forming converter (`<name>.theta`, rad, the angle of
+  the cosine) alone does not say whether it has slipped: it is compared with a reference
+  angle that the user chooses, the `theta` of a `pll` at a remote bus or the angle of the
+  source of the grid (`frequency_hz`, with `reference_angle_rad`). Their difference is
+  unwrapped (it must change by less than `max_step_rad`, a quarter of a turn by default,
+  from one row to the next; otherwise `ValueError`, with the time), and a slip is a crossing
+  of an odd multiple of π, its time interpolated linearly. A swing that passes π and comes
+  back counts twice (`net` 0). A difference that stays near ±π (a reference of another
+  convention, the sine instead of the cosine, or 180° off) gives many crossings: look at
+  `initial_rad`. This is not W296: W296 says that a converter was at its
+  current limit within the last 0.5 s of the run, which a converter that slips on usually
+  is, and so is one that swings without settling or ends during a fault; `pole_slips`
+  counts the turns against the reference over any window, and is 1 for a converter that
+  slips once and comes back. The core does not warn of slips: the angle of the grid is not
+  known to the converter, the angle of its terminal voltage is not defined during a fault,
+  and in a system of several machines a difference from the rated frequency is no slip.
 - **Checks** (`python/tests/test_metrics.py`): a first-order lag rises in τ·ln 9 and settles
   (±2 %) in τ·ln 50 within one step; the overshoot of second-order systems (ζ = 0.3 and 0.7)
   is exp(−ζπ/√(1 − ζ²)) within 1e-3; the 5th, 7th and 11th harmonics and the THD of a known
   sum, and the symmetrical components of a given unbalance, come out within 1e-9; the time
   of a trapezoidal overvoltage above its threshold within one step. Every metric runs on the
-  result of `examples/converter_voltage_support.json`.
+  result of `examples/converter_voltage_support.json`. The RoCoF of f0 − a(1 − e^{−t/τ})
+  over windows of 100 and 500 ms is a(1 − e^{−w/τ})/w within 1e-9; the nadir (and the
+  zenith) of an underdamped second-order response (ζ = 0.3) is
+  f0 − d(1 + e^{−ζπ/√(1 − ζ²)}) within 1e-10 at rows of 1 ms and 1e-7 at 10 ms, at π/ω_d;
+  after the load step of 0.1 per unit of `examples/machine_avr_governor.json` (H = 3.5 s)
+  the RoCoF over the first 100 ms is 0.842 Hz/s against ΔP·f0/(2H) = 0.857 (1.8 % less: the
+  voltage dips and the governor starts), and the frequency settles 0.3 Hz low (the droop of
+  5 %). In `python/tests/test_pole_slips.py`, synthetic differences that turn ±1 and ±3
+  times slip that many times at the odd multiples of π within 1e-12 s, a swing to π − 1e-3
+  does not slip and one to 1.4π crosses twice; behind SCR 1.2 (the long faults of the tests
+  of `grid_forming.rs`, run again), the count against the source equals another count from
+  the same columns (the jumps of the complex argument), and the turns those of numpy
+  `unwrap` within 1e-9: of the seven converters that do not come back (W296), 0, 1, 9, 10,
+  0, 1 and 1 slips, and 0 and 1 for the two that do (faults of 1 and 2 s, 15 s after the
+  clearing); the droop and the machine that come back after faults of 0.1 to 2 s slip once
+  after 2 s only.
 
 ### Requirement files
 
@@ -629,6 +680,16 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
   | `envelope` | `points` ([s after `from`, level]); `side` (`lower`, `upper`), `interpolation` (`step`, `linear`), `from` (default `start`) | the largest excess outside the curve, 0 inside (so `"max": 0`) |
   | `thd` | `cycles` (default 10), `at` (`end`, or `pre`: ending at the start) | THD of orders 2 to 50 |
   | `swing` | `last_s` (default 0.1) | max − min over the end of the run: a loop that does not settle |
+  | `rocof` | `window_s`; `from` (default `start`), `delay_s`, `within_s` | the largest \|q(t + w) − q(t)\|/w over windows that start from then to `within_s` later (default to the end), per second |
+  | `pole_slips` | `reference` (`"grid"`, default, or a signal); `from` (default `start`), `delay_s` | the number of pole slips of the angle (a signal in rad, such as `<converter>.theta`) against the reference from then to the end (`metrics.pole_slips`: the crossings, so a swing past π and back is 2; `"max": 0` for none); only of a `signal` |
+
+  The reference `"grid"` is the internal voltage of the grid equivalent: ω0·t plus its angle
+  in the steady state, plus, with a disturbance of its waveform, the change of the signal
+  `grid_angle` that drives it, one step earlier (it is written one step ahead), given to
+  `pole_slips` as `reference_change_rad`: a phase jump of the source larger than
+  `max_step_rad` (100°, say) is judged, as the angle of the converter does not jump with it.
+  A signal as the reference is added to the outputs, as the quantity is, and is unwrapped
+  with the angle (a jump of more than a quarter of a turn between rows cannot be judged).
 
 - **Sources.** Every criterion has a `source`: `{"kind": "document", "document", "edition",
   "clause"}` (all three non-empty) for a limit taken from a published requirement, or
@@ -650,7 +711,8 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
   `validate_requirements(doc, base)` returns the diagnostics, each with a hint: E510 format
   or version, E511 a field of the file, device, grid, simulation or `scr`, E512 a
   disturbance (its `time_s` included), E513 an unknown metric, E514 a criterion (quantity,
-  `thd` of a `bus`, limits, fields of its metric, disturbances it names), E515 a criterion
+  `thd` of a `bus`, `pole_slips` of anything but a `signal`, limits, a `window_s` of
+  `rocof` that is not a whole number of rows (when the device is read), fields of its metric, disturbances it names), E515 a criterion
   without a source (or with an empty document, edition, clause or note), E516
   `fail_on_warnings`, E517 a device model that cannot be read, has no such bus, or lacks the
   bus of a criterion or the bus or component of a column `V(<bus>.<phase>)` or
@@ -680,7 +742,15 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
   device does not have E517 (the columns `I(inv.PV1.a)` and `V(site.poi.a)` of the converter
   `inv.PV1` at the bus `site.poi` are not, `I(inv.a)` and `V(site.a)` are, and `V(n1.x.b)`
   of a node `n1.x.b` is not). The 18 cases
-  take 0.3 s on 8 cores.
+  take 0.3 s on 8 cores. With a criterion of no slip (`pole_slips` of `G1.theta`, `"max":
+  0`) the 18 cases of `grid_forming_requirements.json` judge as without it (all pass, 0
+  slips); the machine of H = 2 s, D = 20 with the active current first after a fault of 1 s
+  behind SCR 1.2 fails it with 3 slips against the grid, 3 from 0.5 s after the clearing,
+  and 2 from then against a `pll` at the point of connection (`test_pole_slips.py`). The
+  frequency of the converter of the example follows a ramp of the grid of 1 Hz/s at
+  1.027 Hz/s at most (`rocof` over 100 ms, windows that start 0.1 to 0.3 s after the start of
+  the ramp, SCR 3). A jump of the phase of the grid of 100° for 0.3 s and a step of its
+  frequency of 0.5 Hz are no slip, and the reference follows the source within 1e-9 rad.
 
 ## Diagram layout sidecars
 

@@ -194,6 +194,12 @@ pub(crate) trait ComponentSpec {
         self.two_nodes().map(|_| vec![String::new()])
     }
 
+    /// The suffixes of the columns of its branch voltages when they are not
+    /// those of `has_branch_voltage` (one per phase, or one).
+    fn voltage_suffixes(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// True for a component with one branch voltage per phase:
     /// V(buses[0].p) - V(buses[1].p), or V(nodes[0]) - V(nodes[1]).
     fn has_branch_voltage(&self) -> bool {
@@ -394,7 +400,9 @@ impl Component {
     /// The suffixes of the columns of its branch voltages
     /// (`U(<name><suffix>)`); empty for a component without them.
     pub fn voltage_suffixes(&self) -> Vec<String> {
-        if !self.spec().has_branch_voltage() {
+        if let Some(v) = self.spec().voltage_suffixes() {
+            v
+        } else if !self.spec().has_branch_voltage() {
             Vec::new()
         } else if self.two_nodes().is_some() {
             vec![String::new()]

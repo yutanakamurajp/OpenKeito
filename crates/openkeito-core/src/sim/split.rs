@@ -42,7 +42,7 @@ const SAFE_PART: f64 = 0.05;
 /// 1e11 keeps the smallest scaled pivot 100 times above the threshold of a
 /// singular matrix (1e-13) and the thresholds of the diode states (1e-14
 /// times the estimate) at 1e-3.
-const MAX_PART_CONDITION: f64 = 1e11;
+pub(super) const MAX_PART_CONDITION: f64 = 1e11;
 
 /// Where the zero-crossing functions are evaluated.
 #[derive(Debug, Clone, Copy)]
@@ -295,7 +295,7 @@ impl Simulator {
 
     /// Computes what the elements need for the stage coefficient `alpha`
     /// when it is not one of `stages`.
-    fn use_alpha(&mut self, alpha: f64, stages: &Stages) -> Result<(), SimError> {
+    pub(super) fn use_alpha(&mut self, alpha: f64, stages: &Stages) -> Result<(), SimError> {
         if stages.alphas().contains(&alpha) {
             return Ok(());
         }

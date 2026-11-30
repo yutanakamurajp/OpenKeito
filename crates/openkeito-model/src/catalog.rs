@@ -173,6 +173,15 @@ mod tests {
                     // 0.11; the field is in the schema and the parameters.
                     || (matches!(info.type_name, "grid_following_converter" | "grid_forming_converter")
                         && k == "dc_nodes")
+                    // A switch is ideal by default; on/off resistances need
+                    // format 0.13 and are in the schema and parameters.
+                    || (info.type_name == "switch"
+                        && matches!(k, "on_resistance_ohm" | "off_resistance_ohm"))
+                    // The LC filter and the limit by a virtual impedance
+                    // of a grid-forming converter need format 0.13, as the
+                    // example does not.
+                    || (info.type_name == "grid_forming_converter"
+                        && matches!(k, "filter" | "current_limit_method"))
             };
             if info.category == "circuit" {
                 assert!(

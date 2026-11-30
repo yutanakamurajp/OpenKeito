@@ -306,3 +306,26 @@ def test_criteria_without_pre_judge_a_bus_from_one_period_after_the_start():
     # settling_time to "pre" asks for the second period.
     doc["criteria"][-1]["target"] = "pre"
     assert [(d["code"], d["path"]) for d in validate_requirements(doc)] == [("E512", "disturbances[0].time_s")]
+
+
+def test_the_rocof_of_a_grid_forming_converter_follows_a_ramp_of_the_grid():
+    # A ramp of the frequency of the grid of 1 Hz/s for 0.4 s at 0.2 s: the frequency of
+    # the grid-forming converter (its droop with a lag of 20 ms) follows it, and over windows
+    # of 100 ms that start from 0.1 s to 0.3 s after the start its rate is at most 1.027 Hz/s
+    # (rocof, #75: the loop of the droop, its lag and the grid swings a little about the
+    # ramp); 0.3 s after the end of the ramp it is below 0.05 Hz/s.
+    doc = json.loads(GRID_FORMING.read_text(encoding="utf-8"))
+    doc["device"]["model"] = str(GRID_FORMING.parent / doc["device"]["model"])
+    source = {"kind": "user", "note": "Example value."}
+    doc.update(scr=[3], simulation={"end_time_s": 1.5},
+               disturbances=[{"name": "ramp", "type": "frequency_ramp", "time_s": 0.2, "rate_hz_per_s": 1.0,
+                              "duration_s": 0.4}],
+               criteria=[{"name": "rocof", "metric": "rocof", "signal": "G1.frequency_hz", "window_s": 0.1,
+                          "delay_s": 0.1, "within_s": 0.2, "max": 1.05, "min": 0.95, "source": source},
+                         {"name": "rocof_after", "metric": "rocof", "signal": "G1.frequency_hz", "window_s": 0.1,
+                          "from": "end", "delay_s": 0.3, "max": 0.05, "source": source}])
+    assert validate_requirements(doc) == []
+    suite = run_suite(doc)
+    (case,) = suite.cases
+    assert case["passed"], (case["values"], case["failures"])
+    assert abs(case["values"]["rocof"] - 1.027) < 1e-3 and case["values"]["rocof_after"] < 0.05

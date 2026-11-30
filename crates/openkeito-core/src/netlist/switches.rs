@@ -17,6 +17,8 @@ pub(super) fn switch(b: &mut Builder, s: &model::Switch) -> Expansion {
         close_time: s.close_time_s,
         open_time: s.open_time_s,
         open_at_current_zero: s.open_at_current_zero,
+        g_on: s.on_resistance_ohm.filter(|&r| r > 0.0).map(|r| 1.0 / r),
+        g_off: s.off_resistance_ohm.map(|r| 1.0 / r),
         breaker: Breaker::new(s.initially_closed),
     }));
     Expansion::two_terminal(e, a, bb)

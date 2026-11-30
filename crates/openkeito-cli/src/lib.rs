@@ -385,6 +385,12 @@ pub fn compare_with_netlist(
             let phase = openkeito_model::PHASES
                 .iter()
                 .position(|p| suffix.strip_prefix('.') == Some(p));
+            // A voltage at inner nodes (the filter capacitor of a
+            // grid-forming converter, U(<name>.filter.a)) is not one of the
+            // terminals.
+            if !suffix.is_empty() && phase.is_none() {
+                continue;
+            }
             let at = |t: &openkeito_model::TerminalTopology| match (phase, t.nodes.len()) {
                 (_, 1) | (None, _) => t.nodes.first().cloned(),
                 (Some(p), _) => t.nodes.get(p).cloned(),

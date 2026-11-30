@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.12"` is the current version;
-`"0.1"` to `"0.11"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.13"` is the current version;
+`"0.1"` to `"0.12"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -48,7 +48,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.12"` is the cur
 |---|---|
 | `resistor`, `inductor`, `capacitor` | linear R, L and C between two nodes |
 | `voltage_source`, `current_source` | ideal sources with a waveform (`dc`, `sine`, `step`) |
-| `switch` | ideal switch with closing and opening times; opens at a current zero by default |
+| `switch` | time-controlled switch (ideal by default, or with `on_resistance_ohm` / `off_resistance_ohm` from `"0.13"`); opens at a current zero by default |
 | `diode`, `controlled_switch`, `thyristor` | resistors with two values; the diode by its voltage and current, the switch by a gate signal, the thyristor as a diode that a gate signal must fire to turn on |
 | `nonlinear_resistor`, `nonlinear_inductor` | piecewise-linear characteristics: surge arresters, saturation |
 | `transformer` | single-phase two-winding transformer, with optional saturation |
@@ -68,7 +68,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.12"` is the cur
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (32 components and 33 control blocks in format version `"0.12"`).
+complete list (32 components and 33 control blocks in format version `"0.13"`).
 
 ## Results of a run
 
@@ -214,7 +214,10 @@ only, and has neither a path nor a time in it.
   after the output of that grid point. With `open_at_current_zero` (default) a switch
   opens at the first grid point after the command at which its current has crossed zero.
   A direct current has no zero: a switch (or a fault) still waiting at the end of the run
-  is reported as warning W221.
+  is reported as warning W221. From format version `"0.13"`, `switch` accepts optional
+  `on_resistance_ohm` (finite, `>= 0`; default `0`, ideal short circuit) and
+  `off_resistance_ohm` (finite, `> on_resistance_ohm`; omit for an ideal open circuit);
+  either may be set on its own, and W271 does not apply to `switch`.
 - A `step` waveform acts like a switch: the source takes its `after` value at the first
   grid point at or after `time_s`, right after the output of that grid point (the row at
   that time still shows `before`), and the change is listed in the events as `step`.
@@ -296,11 +299,12 @@ only, and has neither a path nor a time in it.
   is three areas joined by two lines.
 - `openkeito validate` rejects two kinds of circuits whose equations have no single
   solution, which a run would only find as E200. E142: a loop of ideal branches (voltage
-  sources, three-phase sources without `impedance`, closed switches, faults without
+  sources, three-phase sources without `impedance`, closed switches with
+  `on_resistance_ohm` 0, faults without
   resistance, ideal transformers, the outputs of `vcvs` and `ccvs` and the sense ports of
   `cccs` and `ccvs`), in which nothing divides the current: put a small
   resistor in series or give the source an impedance. E143: nodes that only current
-  sources, open switches and faults that have not started connect to the rest, so that
+  sources, open switches without `off_resistance_ohm` and faults that have not started connect to the rest, so that
   nothing holds their voltage: add a resistor to gnd or across the switch. Both look at
   the state at t = 0 (a `switch` with `close_time_s` 0 is closed, a fault with
   `start_time_s` 0 is on). A state that the switches and faults reach later in the run by
@@ -332,9 +336,13 @@ only, and has neither a path nor a time in it.
   `trunc` of [`expression`](#controls), and from it on `simulation.switching` defaults to
   `interpolated`; `"0.11"` adds `dc_nodes` on
   [`grid_following_converter`](#grid-following-converter), a signal name as `output_max`
-  of `pi_dq` and the control block [`dll`](#control-dlls); `"0.12"` (the current version)
-  adds the [`grid_forming_converter`](#grid-forming-converter). Models of an older version are read as before (in them, the names of the
-  six functions stay free for signals and variables of an `expression`).
+  of `pi_dq` and the control block [`dll`](#control-dlls); `"0.12"` adds the
+  [`grid_forming_converter`](#grid-forming-converter); `"0.13"` (the current version) adds
+  optional `on_resistance_ohm` and `off_resistance_ohm` on `switch`, and on
+  `grid_forming_converter` the LC filter `filter`, the current limit `current_limit_method` and
+  the damping of the machine against a phase-locked loop (`damping_reference`). Models of an older
+  version are read as before (in them, the names of the six functions stay free for signals and
+  variables of an `expression`).
 
 ## Dependent sources
 
@@ -1016,8 +1024,89 @@ literature they come from are in [numerical-method.md](numerical-method.md#grid-
   swinging without settling: they go in and out of the limit to the end of the run, 15 s later (with the active current first the
   angle slips on, 3 turns in the last 5 s). A converter at its limit at any time within the
   last 0.5 s of the run is W296: the run ended during a fault or shortly after it, the
-  converter lost synchronism or keeps swinging, or the references ask for more current than the limit. A run
+  converter lost synchronism or keeps swinging, or the references ask for more current than the limit. How
+  many times a converter has slipped, and when, is counted from the results against a reference angle that
+  the user chooses (`openkeito.metrics.pole_slips`, the criterion `pole_slips` of a requirement file;
+  [docs/python.md](python.md#response-metrics)); the core does not warn of slips. A run
   that does not reach the limit is the same as one without it, bit for bit.
+- **LC filter** (format `"0.13"`). `filter`: `{"type": "lc", "capacitor_susceptance_pu": b_c,
+  "damping_resistance_pu": r_d, "grid_side_resistance_pu": r_g, "grid_side_reactance_pu": x_g,
+  "voltage_control_proportional_gain_pu": k_p, "voltage_control_integral_gain_per_s": k_i,
+  "current_feedforward_gain": F}` (defaults 0.05, 0.5, 0.005, 0.15, 3, 200 and 0.75). The
+  reactor of the converter is then the inner reactor of an LC filter: a capacitor of b_c per
+  unit (its reactive power at 1 per unit of voltage) from each filter node to the star point,
+  behind r_d, and a grid-side reactor r_g + j x_g to the bus. A PI control of the capacitor
+  voltage v_c holds it at v* = E∠0 − z_v i (i the grid-side current, z_v the virtual
+  impedance, quasi-static): i_ref = k_p (v* − v_c) + k_i ∫(v* − v_c) dt + F i + j b_c v_c,
+  limited to `current_limit_pu` with `priority`, and the current control follows it with the
+  capacitor voltage fed forward. The powers are those at the bus. The frequency loop takes the
+  virtual current of E behind the grid-side reactor and the virtual impedance (that circuit
+  solved within the controls at the frequency of θ, `G1.i_d_virtual`, `G1.i_q_virtual`): its
+  power `G1.p_virtual` is the measured power in a steady state, and its share of the limit is
+  `G1.limit_ratio`. While the reference was beyond the limit at the last grid point the
+  integrals of the voltage control are held (whichever way their step points). The defaults
+  were chosen by linearization and checked in the time domain: the response to steps of the
+  references decays in an island and behind short-circuit ratios of 50 to 1.2, with a droop
+  and with machines of H = 2 s, D = 20 and H = 1 s, D = 10, at 50 µs (and at 20 µs in the
+  island and behind 50), as for 35 of 105 sets of the gains of the voltage control that were
+  swept; most of the others with F = 1 swing behind a strong grid. A filter with other
+  constants needs gains of its own (the equations and the sweep are in
+  [numerical-method.md](numerical-method.md#lc-filter-and-voltage-control)). The damping
+  resistance damps the resonance of the capacitor with the grid-side reactor while the current
+  is limited (without it, it rings through the fault). The current of the sources is the column
+  `I(G1.source.a)` ... (and `G1.il_d`, `G1.il_q`), the capacitor voltage `U(G1.filter.a)` ...
+  (`G1.vc_d`, `G1.vc_q`, and its magnitude `G1.il_magnitude`, which the saturation limits);
+  `I(G1.a)` ... stays the current into the bus, and `G1.i_magnitude` is its magnitude. In a
+  three-phase fault at the terminals for 150 ms behind a short-circuit ratio of 10 at 0.8 per
+  unit the current of the sources stays at the limit (1.115 at most for 1.1 per unit); the
+  grid-side current also carries the discharge of the capacitor into the fault (1.34 per unit at
+  most), and right after the clearing both overshoot the limit for a moment (with the fault of
+  `examples/grid_test/grid_forming_requirements.json`, which leaves 0.2 per unit, behind
+  short-circuit ratios of 10 to 1.2: up to 1.21 per unit on the grid side and 1.125 on the
+  converter side, 7 to 8 ms after the clearing). In the steady-state initialization the sources
+  inject the current of the bus and of the capacitor, and the angle and E come from the capacitor
+  voltage, E e^{jθ} = v_c + z_v i (with a virtual impedance as the current limit, + z_l i, below).
+- **Current limit by a virtual impedance** (format `"0.13"`, needs `filter`).
+  `current_limit_method`: `{"type": "saturation"}` (default) or `{"type": "virtual_impedance",
+  "threshold_pu": I_th, "resistance_gain_pu": k, "x_over_r": σ, "filter_time_constant_s": T}`
+  (defaults 1, the gain with which a fault at the terminals settles at `current_limit_pu` for
+  E = 1, 5 and 20 ms). Above the threshold the virtual impedance R = k max(0, |i|_f − I_th),
+  X = σ R (|i|_f the magnitude of the grid-side current behind a lag of T) is subtracted from the
+  reference of the capacitor voltage, so the converter stays a voltage source behind a larger
+  impedance; the saturation at `current_limit_pu` stays behind it. Signals `G1.vi_resistance`,
+  `G1.vi_reactance`, and `G1.limit_active` (1 while either limit acts, which W296 reads). In a
+  fault at the terminals the current settles at the solution of E = |z_g + z_f + R(I) (1 + jσ)| I
+  within 0.1 %; a fault that keeps the current below the threshold runs as with saturation, bit
+  for bit. A gain far above the default (for example twice it with T = 5 ms) makes the loop
+  of the virtual impedance swing. The virtual circuit of the frequency loop takes z_l at most at
+  its value at t = 0 (`G1.vi_resistance_virtual` = min(R, R(0)), `G1.vi_reactance_virtual`):
+  0 when the run starts below the threshold, so that run is the one without it bit for bit,
+  and during a fault the frequency loop takes the current before the limit as with saturation.
+  An operating point above the threshold is then a steady state with the virtual impedance
+  acting (W297, W296 at the end): from 1.05 per unit behind a short-circuit ratio of 10 with
+  `resistance_gain_pu` 0.1 the powers stay within 2.8e-5 per unit over 5 s, with a droop and
+  with a machine. That steady state is unstable when the virtual impedance is steep: with the
+  default gain (1.49 per unit, slope d(|z_l| I)/dI = k |1 + jσ| (2I − I_th) of 8.4 per unit at
+  I = 1.051) it swings near 100 Hz with T = 20 ms (the lag of |i| with the slope of the
+  reactance of z_l through the grid-side inductance; a stiffer voltage control does not remove
+  it, σ ≤ 1 damps it) and leaves the operating point within 0.2 s, and with T = 50 ms its
+  reactive power drifts away (6e-3 to 9e-3 per unit after 8 s, a slow instability that
+  involves the frequency control and stays without the voltage droop); gains up to 0.15 per
+  unit (0.2 with 50 ms) stayed behind a ratio of 10. To start below the threshold, raise
+  `threshold_pu` above the current of the operating point (and `current_limit_pu` above the
+  threshold); a smaller `resistance_gain_pu` also keeps the steady state, but then the saturation holds most
+  of the current of a fault. Started above the threshold, the virtual circuit follows the limit
+  down but not up: a step of the reference from 1.05 to 0.95 per unit settles at 0.95, one to
+  1.08 at 1.055 (gain 0.15, T = 50 ms), since the virtual circuit keeps R(0) while R grows.
+- **Damping against the frequency of the grid** (format `"0.13"`). On
+  `{"type": "virtual_synchronous_machine", ...}`: `"damping_reference": "pll"` (default
+  `"reference"`) damps the frequency against that of the bus voltage from a phase-locked loop
+  (`pll_natural_frequency_hz`, default 20, `pll_damping`, default 0.707, as for the
+  grid-following converter; signals `G1.pll.theta`, `G1.pll.frequency_hz`, `G1.omega_pll`), and a
+  droop k (`droop_gain_pu`, default D) sets the power at another frequency of the grid:
+  2H dω/dt = p_ref − p − D (ω − ω_pll) − k (ω − ω_ref). In the steady state p = p_ref −
+  k (f − f_ref)/f_rated, whatever D (with `"reference"` it is D in place of k; with k = D the two
+  have the same steady state). With k = 0 the power comes back to its reference.
 - **Signals.** In per unit: `G1.p`, `G1.q`, `G1.v_magnitude` (from the phase quantities),
   `G1.v_d`, `G1.v_q`, `G1.i_d`, `G1.i_q`, `G1.i_magnitude` (in the frame of θ),
   `G1.p_ref`, `G1.q_ref`, `G1.v_ref`, `G1.omega_ref`, `G1.delta_omega`, `G1.omega`,
@@ -1035,7 +1124,12 @@ literature they come from are in [numerical-method.md](numerical-method.md#grid-
   and the virtual impedance, the frequency deviation is 0 and the integrals of the current
   control are r i: the run starts at the operating point and stays there (within 3.2e-6 per
   unit of the powers at 50 µs behind grids of short-circuit ratio 20, 3 and 1.2, with a
-  droop and with a machine). A current of the operating point above the limit is W295.
+  droop and with a machine). A current of the operating point above the limit is W295 (|S|/V
+  at the bus; with an LC filter the saturation acts on the current of the sources, which also
+  carries the current of the capacitor). With the current limited by a virtual impedance, a
+  current of the operating point above its threshold is W297: the converter starts in a steady
+  state with the virtual impedance acting (E e^{jθ} = v_c + (z_v + z_l) i), which is unstable
+  when the virtual impedance is steep, as with its default gain (above).
   Without the steady-state initialization (or with `"initialization": "exclude"`) the
   converter starts from rest with E = v_ref at the angle of `operating_point.angle_deg`
   (0 without one), a black start.
@@ -1210,14 +1304,14 @@ errors, with W warnings.
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular |
 | E200–E205 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204) |
 | E210 | run | writing the result failed |
-| W220, W221 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221) |
+| W220–W222 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222) |
 | E230, E231, W230, W231 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance |
 | E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, lookup tables (`piecewise_linear`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260, W261 | validation, run | nonlinear characteristics and saturation |
 | W270, W271 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
-| E290, W290–W296 | validation; run (W296) | grid-following and grid-forming converters: names of their signals, time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit within the last 0.5 s of the run (W296) |
+| E290, E291, W290–W297 | validation; run (W296) | grid-following and grid-forming converters: names of their signals, a field of a grid-forming converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |

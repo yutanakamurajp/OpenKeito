@@ -403,8 +403,14 @@ impl Simulator {
             .iter()
             .filter_map(|c| match c {
                 model::Component::GridFormingConverter(g) => {
-                    let limited = format!("{}.limited", g.name);
-                    let k = controls.names().iter().position(|n| *n == limited)?;
+                    // With a virtual impedance as the limit, the signal that
+                    // says that either limit acts.
+                    let names = controls.names();
+                    let find = |s: &str| {
+                        let name = format!("{}.{s}", g.name);
+                        names.iter().position(|n| *n == name)
+                    };
+                    let k = find("limit_active").or_else(|| find("limited"))?;
                     Some((g.name.clone(), k))
                 }
                 _ => None,
@@ -1470,7 +1476,11 @@ impl Simulator {
                     self.crossings.accept();
                 }
                 self.record(t, stage, w);
-                if !self.diodes.is_empty() {
+                // The solution at t = 0+ uses a negligible interval eps = 1e-6 h,
+                // where inconsistent initial conditions produce impulse spikes
+                // (L*I/eps, C*dV/eps). Do not let those spikes set the diode /
+                // thyristor thresholds for the rest of the run (#73).
+                if !self.diodes.is_empty() && !stage.is_initial() {
                     let (v, i) = self.magnitudes(&w.x);
                     self.peaks = (self.peaks.0.max(v), self.peaks.1.max(i));
                 }
@@ -1801,7 +1811,7 @@ impl Simulator {
         }
         let no_current = vec![0.0; self.diodes.len()];
         let mut lu = Lu::new(self.layout.parts.len());
-        let peaks = self.peaks;
+        let mut widened_initial_eps = None;
         for pass in 0..2 {
             if pass == 1 {
                 if self.controls.is_empty() && !C::ENABLED {
@@ -1819,29 +1829,154 @@ impl Simulator {
                 for e in self.elements.iter_mut() {
                     e.restore();
                 }
-                // The first solution is not kept: its voltages and currents
-                // do not set the thresholds of the diode states.
-                self.peaks = peaks;
             }
             if !self.diodes.is_empty() {
                 let start = self.diode_states();
                 self.settle(&mut lu, &stages.probe, 0.0, w, stats)?;
                 self.diode_events(0.0, &start, &no_current, stats);
             }
-            self.refresh(&mut lu, stages.initial[0].alpha, 0.0, stats)?;
-            self.attempt(
-                &mut lu,
-                &stages.initial,
-                0.0,
-                stages.initial_interval,
-                w,
-                stats,
-            )?;
+            widened_initial_eps = self.solve_initial(&mut lu, stages, w, stats)?;
+        }
+        if let Some(eps) = widened_initial_eps {
+            let ratio = eps / stages.initial_interval;
+            let trap_note = if self.method == model::Method::Trapezoidal {
+                "; under the trapezoidal rule committed initial states shift by about eps*dy/dt"
+            } else {
+                ""
+            };
+            stats.warnings.push(Diagnostic::warning(
+                "W222",
+                "simulation",
+                format!(
+                    "t = 0+ was solved over a widened interval eps = {eps:.3e} s \
+                     ({ratio:.0}x the default 1e-6*time_step_s){trap_note}"
+                ),
+                "The default t = 0+ interval was singular (for example, a large capacitor \
+                 connected to ground only through a very large resistance). Use method \
+                 \"2s-dirk\" to avoid shifting committed initial states, or adjust the \
+                 grounding resistance or time_step_s if an exact t = 0+ jump is needed.",
+            ));
         }
         if let Some(s) = steady.as_mut() {
-            s.check(0.0, &w.x, &w.row);
+            s.check(widened_initial_eps.unwrap_or(0.0), &w.x, &w.row);
         }
         Ok(())
+    }
+
+    /// Solves the `t = 0+` stages. Starts with the default negligible interval
+    /// `stages.initial_interval` (1e-6 h). If that matrix is singular (for
+    /// example, a large capacitor whose ends reach ground only through large
+    /// resistances has alpha*C inflated at `t = 0+`), checks that the regular
+    /// matrix (`stages.alpha()`) is nonsingular and, if so, widens the initial
+    /// interval by powers of ten up to `1 / stages.alpha()` until the matrix is
+    /// factorizable with a well-behaved condition estimate (#72). Returns
+    /// `Ok(None)` when the default interval succeeded, or `Ok(Some(eps))` when
+    /// a widened interval `eps` was used.
+    fn solve_initial(
+        &mut self,
+        lu: &mut Lu,
+        stages: &Stages,
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<Option<f64>, SimError> {
+        match self.refresh(lu, stages.initial[0].alpha, 0.0, stats) {
+            Ok(()) => {
+                match self.attempt(lu, &stages.initial, 0.0, stages.initial_interval, w, stats) {
+                    Ok(()) => return Ok(None),
+                    Err(SimError::Singular { .. }) => {
+                        for e in self.elements.iter_mut() {
+                            e.restore();
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(SimError::Singular { .. }) => {}
+            Err(e) => return Err(e),
+        }
+
+        // Confirm that the circuit itself is nonsingular at the regular stage
+        // coefficient; if not, report E200 immediately.
+        let regular_alpha = stages.alpha();
+        let mut regular_lu = Lu::new(self.layout.parts.len());
+        let mut probe_stats = RunStats::default();
+        let regular_res = self.refresh(&mut regular_lu, regular_alpha, 0.0, &mut probe_stats);
+        stats.factorizations += probe_stats.factorizations;
+        stats.timing.factorize_s += probe_stats.timing.factorize_s;
+        regular_res?;
+        let target_cond = split::MAX_PART_CONDITION.max(10.0 * regular_lu.condition_estimate());
+
+        let max_eps = 1.0 / regular_alpha;
+        let mut candidates: Vec<(f64, f64)> = Vec::new();
+        let mut eps = 10.0 * stages.initial_interval;
+        while eps < max_eps * (1.0 - 1e-12) {
+            candidates.push((eps, 1.0 / eps));
+            eps *= 10.0;
+        }
+        candidates.push((max_eps, regular_alpha));
+
+        let last_idx = candidates.len() - 1;
+        for (idx, &(eps, alpha)) in candidates.iter().enumerate() {
+            let is_last = idx == last_idx;
+            match self.use_alpha(alpha, stages) {
+                Ok(()) => {}
+                Err(_) if !is_last => continue,
+                Err(e) => return Err(e),
+            }
+            let mut trial_lu = Lu::new(self.layout.parts.len());
+            let mut trial_stats = RunStats::default();
+            let refresh_res = self.refresh(&mut trial_lu, alpha, 0.0, &mut trial_stats);
+            stats.factorizations += trial_stats.factorizations;
+            stats.timing.factorize_s += trial_stats.timing.factorize_s;
+            match refresh_res {
+                Ok(()) => {}
+                Err(SimError::Singular { .. }) if !is_last => continue,
+                Err(e) => return Err(e),
+            }
+            if !is_last && trial_lu.condition_estimate() > target_cond {
+                continue;
+            }
+            let initial_stages: Vec<Stage> = stages
+                .initial
+                .iter()
+                .map(|s| Stage { alpha, ..*s })
+                .collect();
+            let mut attempt_stats = RunStats::default();
+            match self.attempt(
+                &mut trial_lu,
+                &initial_stages,
+                0.0,
+                eps,
+                w,
+                &mut attempt_stats,
+            ) {
+                Ok(()) => {
+                    stats.solves += attempt_stats.solves;
+                    stats.factorizations += attempt_stats.factorizations;
+                    stats.operating_point_iterations += attempt_stats.operating_point_iterations;
+                    stats.max_operating_point_iterations = stats
+                        .max_operating_point_iterations
+                        .max(attempt_stats.max_operating_point_iterations);
+                    stats.max_condition_estimate = stats
+                        .max_condition_estimate
+                        .max(trial_stats.max_condition_estimate)
+                        .max(attempt_stats.max_condition_estimate);
+                    stats.timing.factorize_s += attempt_stats.timing.factorize_s;
+                    *lu = trial_lu;
+                    return Ok(Some(eps));
+                }
+                Err(SimError::Singular { .. }) if !is_last => {
+                    stats.solves += attempt_stats.solves;
+                    stats.factorizations += attempt_stats.factorizations;
+                    stats.timing.factorize_s += attempt_stats.timing.factorize_s;
+                    for e in self.elements.iter_mut() {
+                        e.restore();
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("the last candidate uses regular_alpha and returns its result")
     }
 
     /// The time by which an action may lie after the instant `t` at which
@@ -2184,7 +2319,8 @@ impl Simulator {
                 "While the current is limited the converter is not a voltage source. If a \
                  fault is still on near the end, or was cleared shortly before it, run longer. \
                  If the converter goes in and out of the limit to the end (the signal \
-                 <name>.limited), it has lost synchronism after a fault or keeps swinging \
+                 <name>.limited, or <name>.limit_active with a virtual impedance as the \
+                 limit), it has lost synchronism after a fault or keeps swinging \
                  without settling: its angle slips against the grid or swings about the \
                  operating point. This is a limit of transient \
                  stability, which depends on the length of the fault, the inertia and damping \

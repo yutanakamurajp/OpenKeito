@@ -4,9 +4,12 @@
 
 use openkeito_model::{self as model, PHASES};
 
-use super::{phase_differences, Builder, Expansion, Quantity, Term, PHASE_SHIFT_DEG};
+use super::{
+    phase_differences, phase_quantities, Builder, Expansion, Quantity, Term, PHASE_SHIFT_DEG,
+};
 use crate::element::{
-    ControlledCurrentSource, ControlledVoltageSource, ConverterSource, CoupledRl, Followed,
+    Capacitor, ControlledCurrentSource, ControlledVoltageSource, ConverterSource, CoupledRl,
+    Followed, Resistor,
 };
 use crate::linalg::Complex64;
 
@@ -47,14 +50,100 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
         });
     }
     let (r, l) = c.reactor;
-    b.push(Box::new(CoupledRl::new(
-        format!("{}:z", c.name),
-        3,
-        bus,
-        inner,
-        r,
-        l,
-    )));
+    let mut voltages = phase_differences(bus, [neutral; 3]);
+    if let Some(f) = &c.filter {
+        // The reactor from the sources to the filter nodes, the capacitors
+        // (behind their damping resistances) from the filter nodes to the
+        // star point, and the grid-side reactor to the bus.
+        let mut node = [None; 3];
+        for (p, ph) in PHASES.iter().enumerate() {
+            node[p] = b.inner(format!("V({}:filter:{ph})", c.name));
+        }
+        b.push(Box::new(CoupledRl::new(
+            format!("{}:z", c.name),
+            3,
+            node,
+            inner,
+            r,
+            l,
+        )));
+        let mut plates = node;
+        if f.damping_resistance_ohm > 0.0 {
+            for (p, ph) in PHASES.iter().enumerate() {
+                plates[p] = b.inner(format!("V({}:damping:{ph})", c.name));
+                b.push(Box::new(Resistor {
+                    name: format!("{}:rd:{ph}", c.name),
+                    a: node[p],
+                    b: plates[p],
+                    g: 1.0 / f.damping_resistance_ohm,
+                    changes: Vec::new(),
+                    next_change: 0,
+                }));
+            }
+        }
+        for (p, ph) in PHASES.iter().enumerate() {
+            b.push(Box::new(Capacitor {
+                name: format!("{}:c:{ph}", c.name),
+                a: plates[p],
+                b: neutral,
+                c: f.capacitance_f,
+                v_start: 0.0,
+                f_prev: 0.0,
+                saved: (0.0, 0.0),
+            }));
+        }
+        let (rg, lg) = f.grid_side;
+        let e = b.push(Box::new(CoupledRl::new(
+            format!("{}:zg", c.name),
+            3,
+            node,
+            bus,
+            rg,
+            lg,
+        )));
+        // The current into the bus is that of the grid-side reactor, from
+        // the filter nodes to the bus; the current of the sources is
+        // I(<name>.source.a) etc.
+        let source: Vec<Quantity> = currents
+            .drain(..)
+            .map(|q| Quantity {
+                suffix: format!(".source{}", q.suffix),
+                terms: q.terms,
+            })
+            .collect();
+        currents.extend(phase_quantities(e, "", 1.0));
+        let filter = PHASES
+            .iter()
+            .enumerate()
+            .map(|(p, ph)| Quantity {
+                suffix: format!(".filter.{ph}"),
+                terms: Builder::difference(node[p], neutral),
+            })
+            .collect::<Vec<_>>();
+        voltages.extend(filter);
+        dc_and_rest(b, c, currents, voltages, source)
+    } else {
+        b.push(Box::new(CoupledRl::new(
+            format!("{}:z", c.name),
+            3,
+            bus,
+            inner,
+            r,
+            l,
+        )));
+        dc_and_rest(b, c, currents, voltages, Vec::new())
+    }
+}
+
+/// The dc side, and the expansion: the currents into the bus, that of the
+/// dc side and those of the sources (with an LC filter).
+fn dc_and_rest(
+    b: &mut Builder,
+    c: &model::ConverterCircuit,
+    mut currents: Vec<Quantity>,
+    voltages: Vec<Quantity>,
+    source: Vec<Quantity>,
+) -> Expansion {
     if let (Some(dc), Some(signal)) = (c.dc_nodes, &c.dc_current_signal) {
         let (plus, minus) = b.two_nodes(dc);
         // Direct current: the steady state at the frequency of the network
@@ -75,8 +164,6 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
             terms: vec![Term::Current(e, 0, 1.0)],
         });
     }
-    Expansion {
-        currents,
-        voltages: phase_differences(bus, [neutral; 3]),
-    }
+    currents.extend(source);
+    Expansion { currents, voltages }
 }

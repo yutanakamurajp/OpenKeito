@@ -9,8 +9,8 @@ use crate::check::{
     valid_name, Edge, Sets,
 };
 use crate::components::{
-    expanded, owner_of_block, Branch, BusRef, Component, ComponentInitialization, ConverterCircuit,
-    SteadyState,
+    expanded, owner_of_block, ActivePowerControl, Branch, BusRef, Component,
+    ComponentInitialization, ConverterCircuit, CurrentLimitMethod, DampingReference, SteadyState,
 };
 use crate::controls::{evaluation_plan, signal_names, Scope};
 use crate::diagnostic::{Diagnostic, Severity};
@@ -338,6 +338,41 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
         if c.initialization() == ComponentInitialization::Exclude {
             v.push(("0.7", format!("components[{i}].initialization")));
         }
+        if let Component::GridFormingConverter(g) = c {
+            if g.filter.is_some() {
+                v.push(("0.13", format!("components[{i}].filter")));
+            }
+            if g.current_limit_method != CurrentLimitMethod::Saturation {
+                v.push(("0.13", format!("components[{i}].current_limit_method")));
+            }
+            if let ActivePowerControl::VirtualSynchronousMachine {
+                damping_reference,
+                droop_gain_pu,
+                pll_natural_frequency_hz,
+                pll_damping,
+                ..
+            } = &g.active_power_control
+            {
+                if *damping_reference != DampingReference::Reference
+                    || droop_gain_pu.is_some()
+                    || pll_natural_frequency_hz.is_some()
+                    || pll_damping.is_some()
+                {
+                    v.push((
+                        "0.13",
+                        format!("components[{i}].active_power_control.damping_reference"),
+                    ));
+                }
+            }
+        }
+        if let Component::Switch(s) = c {
+            if s.on_resistance_ohm.is_some() {
+                v.push(("0.13", format!("components[{i}].on_resistance_ohm")));
+            }
+            if s.off_resistance_ohm.is_some() {
+                v.push(("0.13", format!("components[{i}].off_resistance_ohm")));
+            }
+        }
     }
     if !model.controls.is_empty() {
         v.push((CONTROLS_SINCE, "controls".to_string()));
@@ -401,7 +436,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 11] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 12] = [
     (
         "0.2",
         &[
@@ -517,6 +552,14 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 11] = [
         ],
     ),
     ("0.12", &["grid_forming_converter"]),
+    (
+        "0.13",
+        &[
+            "on_resistance_ohm and off_resistance_ohm on switch",
+            "filter, current_limit_method and the damping against a phase-locked loop on \
+             grid_forming_converter",
+        ],
+    ),
 ];
 
 /// "a", "a and b" or "a, b and c".
@@ -984,8 +1027,8 @@ const LOOP_HINT: &str = "A voltage source, a three-phase source without impedanc
     switch, a fault without resistance and an ideal transformer are ideal branches: they have \
     no impedance that would share a current between them. So are the output of a vcvs or a \
     ccvs and the sense port of a cccs or a ccvs. Put a small resistor in series with one of \
-    them (such as 1e-3 ohm), give the source an \"impedance\", or remove one of two parallel \
-    sources or switches.";
+    them (such as 1e-3 ohm), give the source an \"impedance\", give a switch an \
+    \"on_resistance_ohm\", or remove one of two parallel sources or switches.";
 
 const GAIN_HINT: &str = "Dependent sources whose gains close a loop of gain exactly 1 leave a \
     voltage or a current undetermined: a vcvs that measures its own output with gain 1, two \
@@ -1016,7 +1059,7 @@ const GAIN_LOOP_HINT: &str = "The current around a loop of the outputs of vcvs o
 const FLOATING_HINT: &str = "A current source, an open switch and a fault that has not started \
     (or is cleared) hold no voltage. Connect each of these nodes to the rest of the circuit \
     through a component that does: a resistor to gnd or across the switch (such as 1e6 ohm), \
-    or a capacitor.";
+    an \"off_resistance_ohm\" on the switch, or a capacitor.";
 
 /// Loops of ideal branches (voltage sources, closed switches, ideal
 /// transformers), in which the current is not determined, and nodes that
@@ -1884,6 +1927,12 @@ mod tests {
         assert_eq!(in_words(&["a"]), "a");
         assert_eq!(in_words(&["a", "b"]), "a and b");
         assert_eq!(in_words(&["a", "b", "c"]), "a, b and c");
+        // The hint of E102 shows them: no line break of the source in them.
+        for (version, items) in VERSION_ADDITIONS {
+            for item in items {
+                assert!(!item.contains("  "), "{version}: {item:?}");
+            }
+        }
     }
 
     #[test]
@@ -1974,13 +2023,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.13"));
+        let d = validate(&model("0.14"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.12\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.13\""), "{}", d[0].hint);
         assert!(
             d[0].hint
-                .contains("0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12"),
+                .contains("0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13"),
             "{}",
             d[0].hint
         );

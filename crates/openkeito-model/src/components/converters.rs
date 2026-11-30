@@ -648,7 +648,7 @@ pub struct ConverterCircuit<'a> {
     pub bus: &'a BusRef,
     pub neutral: &'a str,
     /// Rms value in ampere and angle in degrees of the current of phase a
-    /// in the steady-state initialization.
+    /// of the sources in the steady-state initialization.
     pub steady_current: Option<(f64, f64)>,
     /// (R, L) phase matrices of the reactor.
     pub reactor: (PhaseMatrix, PhaseMatrix),
@@ -660,6 +660,9 @@ pub struct ConverterCircuit<'a> {
     /// The angular frequency in rad/s of a sine that the sources follow
     /// within a step (`None`: straight lines between the grid points).
     pub sine_omega: Option<f64>,
+    /// An LC filter between the reactor and the bus (grid-forming
+    /// converter): its capacitors at the inner end of a grid-side reactor.
+    pub filter: Option<super::FilterCircuit>,
 }
 
 /// The circuit of a converter component; `None` for the other components.
@@ -675,17 +678,19 @@ pub fn converter_circuit(c: &Component) -> Option<ConverterCircuit<'_>> {
             source_signals: g.source_signals(),
             dc_current_signal: g.dc_current_signal(),
             sine_omega: None,
+            filter: None,
         }),
         Component::GridFormingConverter(g) => Some(ConverterCircuit {
             name: &g.name,
             bus: &g.bus,
             neutral: &g.neutral,
-            steady_current: g.steady_current(),
+            steady_current: g.source_steady_current(),
             reactor: g.reactor_matrices(),
             dc_nodes: g.dc_nodes.as_ref(),
             source_signals: g.source_signals(),
             dc_current_signal: g.dc_current_signal(),
             sine_omega: Some(2.0 * PI * g.rated_frequency_hz),
+            filter: g.filter_circuit(),
         }),
         _ => None,
     }

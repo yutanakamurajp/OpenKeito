@@ -140,6 +140,7 @@ absolute value of its column, Windows 11, x86-64):
 | `held_injection`, `machine_avr_governor` | 5e-10 to 1e-9 |
 | `three_phase_fault` | 2e-9 (the scan: a transfer impedance of 1e6 ohm; the run 3e-13) |
 | `grid_forming` | 3.6e-9 (a grid-forming converter behind a short-circuit ratio of 1.2 through a fault: its angle and its sources are made with `atan2`, `hypot` and `sin`, and the weak grid and the swing of its frequency carry their last digits) |
+| `grid_forming_lc` | 6.4e-9 (the same converter with an LC filter, the voltage control of its capacitor and a phase-locked loop) |
 
 The current interrupted at an opening (`interrupted_current_a` of `events.csv`) is compared
 relative to the largest current of `result.csv`: at a current zero it is near 0 and has no
@@ -155,11 +156,13 @@ itself does not give the same last digits on Windows, Linux and macOS for these 
 ### Size and computing time
 
 Measured on Windows 11 (x86-64), Rust 1.100, Node 24.15, one core (0.7.0; with `topology`
-the release build is 3.34 MB, 0.84 MB compressed, the other rows were not measured again):
+the release build is 3.34 MB, 0.84 MB compressed, the other release rows were not measured
+again; the debug row is of 0.18.0 with the line tables only of `[profile.dev]` in
+`Cargo.toml`, and with full debug information it was 14.9 MB, 2.31 MB compressed):
 
 | Build | `.wasm` | gzip |
 |---|---|---|
-| debug, after `wasm-bindgen` | 11.0 MB | 1.77 MB |
+| debug, after `wasm-bindgen` | 13.8 MB | 2.11 MB |
 | release, after `wasm-bindgen` | 3.22 MB | 0.78 MB |
 | release and `wasm-opt -O3` | 2.38 MB | 0.73 MB |
 | release and `wasm-opt -Oz` | 2.33 MB | 0.73 MB |

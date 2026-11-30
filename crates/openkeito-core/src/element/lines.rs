@@ -115,9 +115,6 @@ pub(crate) struct BergeronLine {
     /// The time step, from `prepare`.
     step_s: f64,
     delay: [Delay; 3],
-    /// Length of the negligible step at t = 0+, whose solutions are the
-    /// values at t = 0.
-    initial_interval: f64,
     /// The samples from t = 0 on, in the order of time. Sample number 0 (of
     /// all, `dropped` counts those removed at the front) is t = 0.
     samples: VecDeque<Sample>,
@@ -192,7 +189,6 @@ impl BergeronLine {
             g: in_phases(&modes.transform, m.map(|m| 1.0 / m.z)),
             step_s: 0.0,
             delay: [Delay::Whole(1); 3],
-            initial_interval: 0.0,
             samples: VecDeque::new(),
             dropped: 0,
             first: VecDeque::from([1]),
@@ -321,7 +317,7 @@ impl BergeronLine {
     fn locate(&self, k: usize, stage: &Stage, regular: Option<usize>) -> Reading {
         if stage.is_initial() {
             let tau = self.modes[k].tau;
-            return Reading::Before(stage.time_fraction * self.initial_interval - tau);
+            return Reading::Before(stage.time_fraction / stage.alpha - tau);
         }
         let (back, fraction) = match regular {
             Some(j) => self.places[j][k],
@@ -539,7 +535,6 @@ impl Element for BergeronLine {
             }
         }
         self.step_s = h;
-        self.initial_interval = stages.initial_interval;
         // One more than the reach, for a step that is solved again after
         // `restore`.
         self.keep = longest as u64 + 1;
@@ -613,7 +608,7 @@ impl Element for BergeronLine {
             // negligible step: it is taken back to t = 0 along the steady
             // state (nothing without one), which leaves a run that starts on
             // the steady state on it to rounding.
-            let t = stage.time_fraction * self.initial_interval;
+            let t = stage.time_fraction / stage.alpha;
             for (k, mode) in [0, 1, 2].into_iter().enumerate() {
                 let (late, at_zero) = (self.before_start(mode, t), self.before_start(mode, 0.0));
                 a[0][k] -= late[0] - at_zero[0];

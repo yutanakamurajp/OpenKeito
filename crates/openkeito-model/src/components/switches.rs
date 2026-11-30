@@ -14,7 +14,9 @@ use crate::check::{bus_ref as bus, order_error, positive, range_error, same_node
 use crate::diagnostic::Diagnostic;
 use crate::model::GROUND;
 
-/// Ideal time-controlled switch (0 ohm closed, open circuit when open).
+/// Time-controlled switch: ideal by default (0 ohm closed, open circuit when
+/// open), or with finite `on_resistance_ohm` and/or `off_resistance_ohm`
+/// (format `"0.13"`).
 ///
 /// A switching action takes effect at the first time grid point at or after
 /// its time, right after the output of that grid point.
@@ -37,6 +39,14 @@ pub struct Switch {
     /// it opens at the command, chopping the current.
     #[serde(default = "default_true")]
     pub open_at_current_zero: bool,
+    /// Resistance while closed, in ohm (>= 0). Default 0 (ideal short circuit).
+    /// Added in format `"0.13"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_resistance_ohm: Option<f64>,
+    /// Resistance while open, in ohm (> on_resistance_ohm, finite). Omit for
+    /// an ideal open circuit (infinite resistance). Added in format `"0.13"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_resistance_ohm: Option<f64>,
     /// Whether this component participates in `simulation.initialization = "steady_state"`.
     #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
     pub initialization: ComponentInitialization,
@@ -97,12 +107,59 @@ impl ComponentSpec for Switch {
                 ));
             }
         }
+        let on_ok = match s.on_resistance_ohm {
+            Some(on) if !on.is_finite() || on < 0.0 || (on > 0.0 && !(1.0 / on).is_finite()) => {
+                range_error(
+                    d,
+                    p,
+                    &s.name,
+                    "on_resistance_ohm",
+                    on,
+                    "The closed resistance must be finite, >= 0, and (if > 0) large enough for a finite conductance (default 0, ideal short circuit).",
+                );
+                false
+            }
+            _ => true,
+        };
+        if let Some(off) = s.off_resistance_ohm {
+            if !positive(off) || !(1.0 / off).is_finite() {
+                range_error(
+                    d,
+                    p,
+                    &s.name,
+                    "off_resistance_ohm",
+                    off,
+                    "The open resistance must be > 0, finite, and large enough for a finite conductance (omit for an ideal open circuit).",
+                );
+            } else if on_ok {
+                let on = s.on_resistance_ohm.unwrap_or(0.0);
+                if off <= on {
+                    d.push(Diagnostic::error(
+                        "E132",
+                        format!("{p}.off_resistance_ohm"),
+                        format!(
+                            "off_resistance_ohm ({off}) of \"{}\" is not greater than on_resistance_ohm ({on})",
+                            s.name
+                        ),
+                        "The open resistance must be greater than the closed one (or omit off_resistance_ohm for an ideal open circuit).",
+                    ));
+                }
+            }
+        }
     }
-    // Closed, the switch is an ideal branch; open, it is no branch at all.
+    // Closed: ideal branch when on_resistance_ohm is 0 (default), conductance
+    // when > 0. Open: conductance when off_resistance_ohm is given, no branch
+    // otherwise.
     fn branches(&self, t: f64) -> Vec<Branch> {
         let [a, b] = &self.nodes;
         if self.commanded_closed(t) {
-            vec![Branch::Voltage(a.clone(), b.clone())]
+            if self.on_resistance_ohm.is_some_and(|r| r > 0.0) {
+                vec![Branch::Conductance(a.clone(), b.clone())]
+            } else {
+                vec![Branch::Voltage(a.clone(), b.clone())]
+            }
+        } else if self.off_resistance_ohm.is_some() {
+            vec![Branch::Conductance(a.clone(), b.clone())]
         } else {
             Vec::new()
         }
@@ -115,7 +172,7 @@ impl ComponentSpec for Switch {
         ComponentInfo {
             type_name: "switch",
             category: "circuit",
-            summary: "Ideal time-controlled switch. An action takes effect at the first time grid point at or after its time, right after the output of that grid point.",
+            summary: "Time-controlled switch (ideal by default: 0 ohm closed, open circuit when open; optional on_resistance_ohm and off_resistance_ohm from format 0.13). An action takes effect at the first time grid point at or after its time, right after the output of that grid point.",
             sign_convention: COMMON_SIGN,
             parameters: with(vec![
                 p("initially_closed", "", false, "State at t = 0. Default false."),
@@ -126,6 +183,18 @@ impl ComponentSpec for Switch {
                     "",
                     false,
                     "true (default): open at the first grid point after the command at which the current has crossed zero. false: open at the command.",
+                ),
+                p(
+                    "on_resistance_ohm",
+                    "ohm",
+                    false,
+                    "Resistance while closed, >= 0. Default 0 (ideal short circuit). Format 0.13.",
+                ),
+                p(
+                    "off_resistance_ohm",
+                    "ohm",
+                    false,
+                    "Resistance while open, > on_resistance_ohm and finite. Omit for an ideal open circuit. Format 0.13.",
                 ),
             ]),
             example: json!({"type": "switch", "name": "SW1", "nodes": ["n1", "n2"], "initially_closed": false, "close_time_s": 0.001, "open_time_s": 0.05, "open_at_current_zero": true}),

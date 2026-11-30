@@ -79,14 +79,20 @@ function suffixOf(name, target) {
   if (!inner.startsWith(target)) return null;
   const rest = inner.slice(target.length);
   if (rest !== "" && !rest.startsWith(".")) return null;
+  const parts = rest.split(".").filter((p) => p !== "");
+  // A quantity at inner nodes with its phase: I(G1.source.a), U(G1.filter.a)
+  // of a grid-forming converter with an LC filter.
+  if (parts.length === 2 && !/^\d+$/.test(parts[0]) && PHASES.includes(parts[1])) {
+    return { terminal: null, phase: parts[1], inner: parts[0] };
+  }
   let terminal = null;
   let phase = null;
-  for (const part of rest.split(".").filter((p) => p !== "")) {
+  for (const part of parts) {
     if (/^\d+$/.test(part) && terminal === null && phase === null) terminal = Number(part);
     else if (phase === null) phase = part;
     else return null;
   }
-  return { terminal, phase };
+  return { terminal, phase, inner: null };
 }
 
 /// Binds the columns of a result to the diagram.
@@ -98,7 +104,8 @@ function suffixOf(name, target) {
 /// a component ("component:R1"), a rail ("node:n1", "bus:b2") or a signal
 /// ("signal:pwm"); `slot` where it is written there ("V", "S", "I", "U", with
 /// a terminal "I0", "I1"; null for a column that is only listed, such as the
-/// ground current of a fault); `phase` "a", "b", "c" or null. `unbound` are
+/// ground current of a fault or a quantity at inner nodes, I(G1.source.a));
+/// `phase` "a", "b", "c" or null. `unbound` are
 /// the columns the diagram has no place for.
 export function bindColumns(topology, columns, header) {
   const nodes = new Map(topology.nodes.map((node) => [node.name, node]));
@@ -134,7 +141,7 @@ export function bindColumns(topology, columns, header) {
           entry.slot = suffix.phase === "sense" ? `${letter}0` : suffix.phase === null ? `${letter}1` : null;
         } else {
           entry.phase = suffix.phase;
-          const shown = suffix.phase === null || PHASES.includes(suffix.phase);
+          const shown = suffix.inner === null && (suffix.phase === null || PHASES.includes(suffix.phase));
           const side = suffix.terminal === null ? "" : String(suffix.terminal);
           entry.slot = shown && (side === "" || side === "0" || side === "1") ? `${letter}${side}` : null;
         }
