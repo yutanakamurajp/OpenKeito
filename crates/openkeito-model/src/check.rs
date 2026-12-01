@@ -224,8 +224,17 @@ pub(crate) fn order_error(d: &mut Vec<Diagnostic>, path: String, message: String
     d.push(Diagnostic::error("E132", path, message, hint.to_string()));
 }
 
-pub(crate) fn check_impedance(z: &Impedance, path: &str, name: &str, d: &mut Vec<Diagnostic>) {
+/// The impedance of `n` coupled branches: sequence values (three phases
+/// only) or n x n matrices.
+pub(crate) fn check_impedance(
+    z: &Impedance,
+    path: &str,
+    name: &str,
+    n: usize,
+    d: &mut Vec<Diagnostic>,
+) {
     match z {
+        Impedance::Sequence { .. } if n != 3 => sequence_of_three(d, path, name, n),
         Impedance::Sequence {
             r1_ohm,
             l1_h,
@@ -245,10 +254,24 @@ pub(crate) fn check_impedance(z: &Impedance, path: &str, name: &str, d: &mut Vec
             resistance_ohm,
             inductance_h,
         } => {
-            check_matrix(path, name, "resistance_ohm", resistance_ohm, false, d);
-            check_matrix(path, name, "inductance_h", inductance_h, true, d);
+            check_matrix(path, name, "resistance_ohm", resistance_ohm, n, false, d);
+            check_matrix(path, name, "inductance_h", inductance_h, n, true, d);
         }
     }
+}
+
+/// E232 for sequence values given to a component of `n` != 3 conductors.
+pub(crate) fn sequence_of_three(d: &mut Vec<Diagnostic>, path: &str, name: &str, n: usize) {
+    d.push(Diagnostic::error(
+        "E232",
+        path.to_string(),
+        format!(
+            "\"{name}\" has {n} conductors, but positive- and zero-sequence values describe \
+             three phases"
+        ),
+        "Give the matrices of the conductors ({\"type\": \"matrix\", ...}), N x N in the order \
+         of the nodes.",
+    ));
 }
 
 /// Positive- and zero-sequence values: > 0 when `strict`, otherwise >= 0.
@@ -279,17 +302,39 @@ pub(crate) fn sequence_values(
 /// Relative tolerance of the symmetry and definiteness checks.
 pub(crate) const MATRIX_TOLERANCE: f64 = 1e-9;
 
-/// A 3x3 phase matrix: finite, symmetric and positive definite (`definite`)
-/// or positive semidefinite.
+/// An n x n matrix (n = 3 for the phases a, b, c): of that size (E232),
+/// finite, symmetric and positive definite (`definite`) or positive
+/// semidefinite.
 pub(crate) fn check_matrix(
     path: &str,
     name: &str,
     field: &str,
-    m: &[[f64; 3]; 3],
+    m: &[Vec<f64>],
+    n: usize,
     definite: bool,
     d: &mut Vec<Diagnostic>,
 ) {
     let at = format!("{path}.{field}");
+    if !crate::matrix::is_square(m, n) {
+        let rows: Vec<String> = m.iter().map(|r| r.len().to_string()).collect();
+        d.push(Diagnostic::error(
+            "E232",
+            at,
+            format!(
+                "{field} of \"{name}\" has {} rows of [{}] entries; its {n} conductors need \
+                 {n} rows of {n}",
+                m.len(),
+                rows.join(", ")
+            ),
+            if n == 3 {
+                "Write the 3 x 3 matrix of the phases a, b, c. N conductors are written with \
+                 nodes [[from nodes], [to nodes]] (format \"0.14\") and N x N matrices."
+            } else {
+                "Write one row and one column per conductor, in the order of the nodes."
+            },
+        ));
+        return;
+    }
     if m.iter().flatten().any(|v| !v.is_finite()) {
         d.push(Diagnostic::error(
             "E130",
@@ -300,8 +345,8 @@ pub(crate) fn check_matrix(
         return;
     }
     let scale = m.iter().flatten().fold(0.0_f64, |a, v| a.max(v.abs()));
-    for i in 0..3 {
-        for j in i + 1..3 {
+    for i in 0..n {
+        for j in i + 1..n {
             if (m[i][j] - m[j][i]).abs() > MATRIX_TOLERANCE * scale {
                 d.push(Diagnostic::error(
                     "E133",
@@ -338,12 +383,30 @@ pub(crate) fn check_matrix(
     }
 }
 
-/// Sylvester's criterion: leading principal minors > 0 for a positive
-/// definite matrix; every principal minor >= 0 for a semidefinite one. The
+/// For three phases, Sylvester's criterion: leading principal minors > 0
+/// for a positive definite matrix; every principal minor >= 0 for a
+/// semidefinite one. For another number of conductors, the eigenvalues of
+/// the symmetric matrix (Jacobi rotations): all > 0, or all >= 0. The
 /// tolerance is relative to the largest entry.
-pub(crate) fn definiteness_ok(m: &[[f64; 3]; 3], scale: f64, definite: bool) -> bool {
+pub(crate) fn definiteness_ok(m: &[Vec<f64>], scale: f64, definite: bool) -> bool {
     if scale == 0.0 {
         return !definite;
+    }
+    if m.len() != 3 {
+        let mut symmetric = m.to_vec();
+        for i in 0..m.len() {
+            for j in 0..i {
+                symmetric[i][j] = 0.5 * (m[i][j] + m[j][i]);
+                symmetric[j][i] = symmetric[i][j];
+            }
+        }
+        let (lambda, _) = crate::matrix::jacobi(&symmetric);
+        let tol = MATRIX_TOLERANCE * scale;
+        return if definite {
+            lambda.iter().all(|&v| v > tol)
+        } else {
+            lambda.iter().all(|&v| v >= -tol)
+        };
     }
     let minor2 = |i: usize, j: usize| m[i][i] * m[j][j] - m[i][j] * m[j][i];
     let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])

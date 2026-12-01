@@ -13,6 +13,7 @@ mod check;
 mod components;
 mod controls;
 mod diagnostic;
+mod matrix;
 mod model;
 mod read;
 mod schedule;

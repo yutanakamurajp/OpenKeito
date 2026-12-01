@@ -365,6 +365,11 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
                 }
             }
         }
+        if let Component::Thyristor(t) = c {
+            if t.turn_off_time_s.is_some() {
+                v.push(("0.14", format!("components[{i}].turn_off_time_s")));
+            }
+        }
         if let Component::Switch(s) = c {
             if s.on_resistance_ohm.is_some() {
                 v.push(("0.13", format!("components[{i}].on_resistance_ohm")));
@@ -436,7 +441,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 12] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 13] = [
     (
         "0.2",
         &[
@@ -560,6 +565,19 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 12] = [
              grid_forming_converter",
         ],
     ),
+    (
+        "0.14",
+        &[
+            "controlled_resistor",
+            "turn_off_time_s on thyristor",
+            "timer",
+            "flip_flop",
+            "hysteresis",
+            "sample_hold",
+            "sampler",
+            "derivative",
+        ],
+    ),
 ];
 
 /// "a", "a and b" or "a, b and c".
@@ -675,15 +693,16 @@ fn check_derived_names(model: &Model, d: &mut Vec<Diagnostic>) {
 /// Smallest pivot of the Gaussian elimination of a symmetric 3x3 matrix,
 /// relative to its largest entry: about the reciprocal of its condition
 /// number. 0 for a matrix that is singular or not finite.
-fn relative_pivot(m: &[[f64; 3]; 3]) -> f64 {
-    let mut a = *m;
+fn relative_pivot(m: &[Vec<f64>]) -> f64 {
+    let n = m.len();
+    let mut a = m.to_vec();
     let scale = a.iter().flatten().fold(0.0_f64, |s, v| s.max(v.abs()));
     if !(scale.is_finite() && scale > 0.0) {
         return 0.0;
     }
     let mut smallest = f64::INFINITY;
-    for col in 0..3 {
-        let Some(p) = (col..3).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs())) else {
+    for col in 0..n {
+        let Some(p) = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs())) else {
             return 0.0;
         };
         a.swap(col, p);
@@ -692,9 +711,9 @@ fn relative_pivot(m: &[[f64; 3]; 3]) -> f64 {
             return 0.0;
         }
         smallest = smallest.min(pivot.abs() / scale);
-        for r in col + 1..3 {
+        for r in col + 1..n {
             let f = a[r][col] / pivot;
-            for k in col..3 {
+            for k in col..n {
                 a[r][k] -= f * a[col][k];
             }
         }
@@ -726,17 +745,25 @@ fn check_conditioning(model: &Model, d: &mut Vec<Diagnostic>) {
     for (i, c) in model.components.iter().enumerate() {
         for (r, l, field) in c.spec().series_impedances() {
             let path = format!("components[{i}].{field}");
-            // Entries that are themselves wrong are reported on their own.
-            if d.iter().any(|e| e.path.starts_with(&path)) {
+            // Entries that are themselves wrong are reported on their own,
+            // and so are the ends of the component.
+            let own = format!("components[{i}].");
+            if d.iter().any(|e| {
+                e.path.starts_with(&path) || (e.path.starts_with(&own) && e.code == "E126")
+            }) {
+                continue;
+            }
+            let n = r.len();
+            if n == 0 || !crate::matrix::is_square(&r, n) || !crate::matrix::is_square(&l, n) {
                 continue;
             }
             // The stage coefficient with the smallest pivot.
             let (pivot, alpha) = alphas
                 .iter()
                 .map(|&alpha| {
-                    let mut m = [[0.0; 3]; 3];
-                    for j in 0..3 {
-                        for k in 0..3 {
+                    let mut m = vec![vec![0.0; n]; n];
+                    for j in 0..n {
+                        for k in 0..n {
                             m[j][k] = r[j][k] + alpha * l[j][k];
                         }
                     }
@@ -1358,10 +1385,12 @@ fn is_series_component(c: &Component) -> bool {
         | Component::PiLine(_)
         | Component::BergeronLine(_) => true,
         Component::CoupledRl(r) => !r
-            .buses
+            .ends()
+            .node_lists()
             .iter()
-            .any(|b| b.nodes().iter().all(|n| n == GROUND)),
+            .any(|end| end.iter().all(|n| n == GROUND)),
         Component::Resistor(_)
+        | Component::ControlledResistor(_)
         | Component::Inductor(_)
         | Component::Capacitor(_)
         | Component::VoltageSource(_)
@@ -2023,13 +2052,14 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.14"));
+        let d = validate(&model("0.15"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.13\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.14\""), "{}", d[0].hint);
         assert!(
-            d[0].hint
-                .contains("0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13"),
+            d[0].hint.contains(
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14"
+            ),
             "{}",
             d[0].hint
         );

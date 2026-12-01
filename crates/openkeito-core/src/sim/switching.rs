@@ -207,16 +207,22 @@ impl Simulator {
 
     /// Hands the control signals to the elements that read them, at the
     /// grid point `t`. Returns whether an element switched (recorded as an
-    /// event) and whether a value that an element holds over the step
-    /// changed.
-    pub(super) fn read_signals(&mut self, t: f64, stats: &mut RunStats) -> (bool, bool) {
-        let (mut switched, mut value_changed) = (false, false);
+    /// event), whether a value that an element holds over the step changed,
+    /// and whether such a value changed a stamp (`SignalResponse::Restamped`;
+    /// then the value is also counted as changed).
+    pub(super) fn read_signals(&mut self, t: f64, stats: &mut RunStats) -> (bool, bool, bool) {
+        let (mut switched, mut value_changed, mut restamped) = (false, false, false);
         for k in 0..self.signal_readers.len() {
             let i = self.signal_readers[k];
             let e = &mut self.elements[i];
             match e.read_signals(&self.controls.values) {
                 SignalResponse::Unchanged => {}
                 SignalResponse::ValueChanged => value_changed = true,
+                SignalResponse::Restamped => {
+                    value_changed = true;
+                    restamped = true;
+                    self.touch(i);
+                }
                 // The diode states are settled: see `SignalResponse::Fired`.
                 SignalResponse::Fired => switched = true,
                 SignalResponse::Switched(action) => {
@@ -227,6 +233,6 @@ impl Simulator {
                 }
             }
         }
-        (switched, value_changed)
+        (switched, value_changed, restamped)
     }
 }

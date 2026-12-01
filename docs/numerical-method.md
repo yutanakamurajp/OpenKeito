@@ -168,10 +168,47 @@ controlled switch on, the diode states are settled again and `t = 0+` is solved 
   the last step (or part) was positive, the diode states are settled at once, as after a
   switching action, and the trial solution turns it on. A gate that fires during a
   negative voltage turns it on at the zero crossing of the voltage, if the gate still
-  fires it then. No turn-off time and no holding current. At t = 0 the solution before the
+  fires it then. No holding current. At t = 0 the solution before the
   controls are first evaluated is solved again after them (as for every element that
   reads a signal); no `t = 0+` solution (before or after the controls) counts toward the
   peaks used for the thresholds of the diode states.
+- **Turn-off time of a thyristor** (`turn_off_time_s`, format `"0.14"`): after its current
+  has fallen to zero a thyristor needs the turn-off time t_q before it can block a forward
+  voltage; a forward voltage within t_q turns it on again without a gate signal, which is
+  a commutation failure [Mohan, Undeland, Robbins; Rashid]. The solver tells the thyristor
+  the time of every grid point and every instant within a step at which states change. A
+  thyristor that conducted at the end of the last committed stage and turns off at time
+  t_off is *recovering* while t − t_off < t_q: within that time it is contradicted by a
+  positive voltage as a fired one is (at a grid point, by the logic of the diode states;
+  with `"switching": "interpolated"`, by its zero-crossing function, the reverse voltage,
+  so that it turns on again at the zero crossing of the voltage). A crossing that the
+  solver places after t_off + t_q leaves it blocking. A turn-off that only a trial of the
+  diode logic made (on and off again within the settling at one instant, never committed
+  as conducting) starts no turn-off time. t_q = 0 is the thyristor without the field, bit
+  for bit. The boundary is exact: in `crates/openkeito-core/tests/thyristor_turn_off.rs`
+  the forward voltage comes 3 ms (on the grid) or 3.03 ms (within steps) after the
+  turn-off, and t_q one nanosecond longer turns the thyristor on again at that instant
+  while one nanosecond shorter leaves it blocking, under both methods. The reverse
+  recovery current is not represented.
+- **Controlled resistor** (`controlled_resistor`, format `"0.14"`): a conductance 1/R
+  with R the control signal at the last grid point, limited to its bounds, held over the
+  step as the state of a controlled switch is. A change of R is handled as a switching
+  action without an event (`Restamped`): the matrix of its part is factorized again, the
+  diode states are settled, and the step has the stages that follow an action. Under the
+  trapezoidal rule these are the two backward-Euler half steps: the rule integrates with
+  the derivatives of the states at the start of the step, and those of the old matrix are
+  wrong after a jump of R. A capacitor of 1 µF charged to 100 V that discharges through
+  1 kΩ and then 250 Ω (a jump at 1 ms) is off by 0.54 V at h = 10 µs when the step after
+  the jump keeps the regular trapezoidal stage (the stale derivative, an error proportional
+  to h); with the half steps it is within 1.4e-2 V of the two exponentials (3.5e-3 V at
+  5 µs), and under 2S-DIRK, whose first stage needs no derivative, within 9.4e-4 V
+  (2.3e-4 V). Two values of R at grid points give the
+  bits of a `controlled_switch` with these resistances, under both methods and both kinds
+  of switching. A resistance that changes continuously, R(t) = R0 (1 + t/τ) in series with
+  an inductance, is held over each step, so the current approaches the closed form
+  I0 exp(−(R0/L)(t + t²/(2τ))) to first order in h (the error halves with the step:
+  5.5e-4, 2.8e-4 and 1.4e-4 of I0 at 4, 2 and 1 µs for R0 = 10 Ω, τ = 1 ms, L = 10 mH). In the phasor solutions (steady
+  state, frequency scan) R is `initial_resistance_ohm`.
 
 ## Diode states
 
@@ -500,6 +537,48 @@ into `[output_min, output_max]` at t = 0 (matching `integrator` and `lag`, which
 their t = 0 state into `[minimum, maximum]`), preventing wind-up before moving off the
 limit. A `pll` starts locked. An `initial_value` block keeps the value its input had at
 t = 0, which writes a set point as "what the quantity is now".
+
+### Blocks with a discrete state
+
+The blocks of format `"0.14"` follow the general definitions of their kind, evaluated at
+the grid points. Each computes its next state from the state at the grid point before and
+keeps it once the grid point is settled, as the blocks above do. A logical input is true
+while it is >= 0.5.
+
+| Block | Output at the grid point t_k | Definition |
+|---|---|---|
+| `timer`, `"on_delay"` | 1 when the input has been true at every grid point from t_s on, t_k − t_s >= d | TON of IEC 61131-3 |
+| `timer`, `"off_delay"` | 1 while the input is true, and while t_k − t_f < d after the first grid point t_f at which it is false | TOF of IEC 61131-3 |
+| `flip_flop` | set alone 1, reset alone 0, neither y_k−1, both the dominant one | RS (reset dominant) and SR (set dominant) of IEC 61131-3 |
+| `hysteresis` | 1 when u_k > upper, 0 when u_k < lower, otherwise y_k−1 | a two-threshold switch |
+| `sample_hold` | u_k, except y_k−1 when the hold signal is true at t_k−1 and t_k | track and hold |
+| `sampler` | the input at the last instant t_n = offset + n·period <= t_k, from the line through u_k−1 and u_k | sampler with a zero-order hold [Franklin, Powell, Workman] |
+| `derivative` | (u_k − u_k−1)/h | backward difference |
+
+Times are compared with a rounding of 1e-9 h, as the step block does, so that a delay of a
+whole number of steps is the same for every step that divides it (a delay of 2.5 ms from an
+input at 4 ms turns on at 6.5 ms with h = 100 µs and with h = 10 µs). The sampler is exact for
+an input that is a straight line between grid points, also at instants between them, and
+the derivative is exact for a ramp. For a smooth input the backward difference is the
+derivative at t_k − h/2 within h²|u‴|/24 (for a sine of amplitude 2 at 50 Hz, 2.6e-2 at
+h = 100 µs and 6.5e-3 at 50 µs: a factor of 4.0) and the derivative at t_k within h|u″|/2. Under
+`"switching": "interpolated"` the timer, the flip-flop, the hysteresis and the track and
+hold give the solver the output they would have at a time within the next step with their
+inputs previewed (`preview`): a gate driven by a timer switches at t_s + d, also when that
+instant lies within a step (`crates/openkeito-core/tests/logic_blocks.rs`); a run of the
+input that starts within the step is timed from the next grid point. The solver previews
+the time t_s + d itself, as it does the vertices of a carrier, so that a delay that runs
+out just before its input falls at the end of the step still closes the switch for the
+rest of the step (with h = 100 µs, an input true over [1.0, 1.3) ms and d = 0.25 ms: closed
+at 1.25 ms, open at 1.3 ms). When the solver switches an element at an instant within a
+step, the flip-flop and the hysteresis take the inputs previewed there into their state
+(`accept`): a set pulse that begins and ends within one step keeps the switch it closed,
+and the grid point after it shows the latch set (a triangle from −1 to 1 at 100 Hz above
+0.99 over [4.975, 5.025] ms, within the step [4.8, 5.1] ms: the switch closes at 4.975 ms
+and stays closed). The previews alone change no state. The sampler and the derivative hold
+their output over the step. The sampler counts its instants in a floating-point number, so
+that a period far below the time step (whose indices exceed every integer type) takes the
+input at every grid point.
 
 The `piecewise_linear` block (`"0.7"`) has no state (direct feedthrough) and interpolates
 linearly between adjacent breakpoints `(x[k], y[k])`, holding `y[0]` for `u <= x[0]` and
@@ -1329,8 +1408,11 @@ sequence is a, b, c; symmetrical components use a = e^{j120°} and
 
 ### Coupled RL branches
 
-n branches (n ≤ 3) with v = R i + L di/dt, R and L symmetric n×n matrices, L positive
-definite. With the stage formula di/dt = α(i − i_start) − c·f_prev,
+n branches with v = R i + L di/dt, R and L symmetric n×n matrices, L positive
+definite: up to three within the three-phase components and the transformers, up to 12 for
+a `coupled_rl` or a `pi_line` of N conductors written with `nodes` (format `"0.14"`). The
+element keeps fixed-size arrays of 3, 6 or 12 and uses the first n rows; three phases keep
+the arrays of 3 they always had, so their results do not change by a bit. With the stage formula di/dt = α(i − i_start) − c·f_prev,
 
 ```
 (R + α L) i = v + L (α i_start + c f_prev)
@@ -1391,15 +1473,20 @@ error that falls as 1/N² (measured in the tests).
 `bergeron_line` is the line with distributed constant parameters of [Dommel 1969]. It is
 one element with no inner nodes and no state that is integrated.
 
-**Modes.** The phase voltages and currents are written in three modes that do not couple,
-v_mode = W·v_phase and i_phase = Wᵀ·i_mode (rows of W of length 1; power is the same in
-both). For sequence values W is the Clarke transformation,
+**Modes.** The voltages and currents of the conductors are written in modes that do not
+couple, one per conductor (three for three phases, N for a line of N conductors written
+with `nodes`), v_mode = W·v and i = Wᵀ·i_mode (rows of W of length 1; power is the same in
+both) [Wedepohl 1963; Dommel, EMTP Theory Book, chapter 4]. For sequence values W is the
+Clarke transformation,
 rows [1, 1, 1]/√3, [2, −1, −1]/√6 and [0, 1, −1]/√2: the zero-sequence mode with
 (R0, L0, C0) and two line modes with (R1, L1, C1) [Clarke]. For matrices, with the
 Cholesky factor L = S·Sᵀ and the eigenvalues of the symmetric matrix Sᵀ·C·S = Q·Λ·Qᵀ
 (Jacobi rotations [Golub, Van Loan]), the rows of W = Qᵀ·S⁻¹ are left eigenvectors of L·C:
 W·L·Wᵀ = 1 and W⁻ᵀ·C·W⁻¹ = Λ. L and C are symmetric and positive definite (validated), so
-the modes are real for every line. Modes of equal velocity are turned within their plane
+the modes are real for every line. The same steps serve N×N matrices: the Cholesky factor,
+the cyclic Jacobi rotations over the pairs (p, q), p < q, in that order, and the products
+run over the indices in order, so that three phases written as `nodes` give the modes of
+`buses` to the bit. Modes of equal velocity are turned within their plane
 so that the resistance W·R·Wᵀ is diagonal there too, which makes a balanced matrix give
 the values of the Clarke transformation (tested). Between modes of different velocity the
 resistance keeps mutual terms, which the model drops: validation measures the largest
@@ -2659,6 +2746,22 @@ circuits, measurements of the currents of lines and transformers with the record
 voltage, a controlled source in steps that are split at switching instants, and a run with
 controls that starts in the steady state and stays there.
 
+`crates/openkeito-core/tests/n_conductors.rs` checks the lines and coupled branches of N
+conductors (format `"0.14"`). Three phases written as `nodes` give the same rows, steady
+state and events as `buses` to the bit, for `bergeron_line`, `pi_line` and `coupled_rl` (with
+a change of its impedance), both methods, with and without the steady state. Lossless lines
+of 1, 4 and 6 conductors whose modes are the rows of a discrete cosine transform (Z_c of 300
+to 650 ohm, travel times of 3 to 13 steps) follow the lattice diagram of every mode to
+rounding (largest error 8.7e-15 of the source voltage) with an open far end (the square
+wave from 0 to 2V of period 4τ), a matched one (a line of ten times the length behind it:
+V from τ on) and a shorted one (the current 2V/Z_c, 4V/Z_c, ... after τ, 3τ, ...); the
+decomposition finds the travel times and characteristic impedances the matrices were made
+of (1e-15 s, 1e-9). The open-end voltage of 2 to 32 pi sections of a lossless line of four
+conductors approaches the travelling-wave line with ratios of 4.02, 4.00, 4.00, 4.00 per
+doubling, and so does that of the line of three phases and a ground wire of
+`examples/ground_wire_line.json` without its resistance, whose L·C is not symmetric and
+whose transformation to the modes is not orthogonal (4.02, 4.01, 4.00, 4.00). A `coupled_rl` of five conductors has the phasors (R + jωL)⁻¹V to 1e-12.
+
 `crates/openkeito-core/tests/nonlinear.rs` compares the piecewise-linear elements with closed
 forms evaluated from the points of the model: a nonlinear resistor behind a resistor with the
 algebraic solution of its segment (to rounding, 1e-12 of the source amplitude; symmetric
@@ -2723,6 +2826,10 @@ checked against the books and standards themselves.
 - H. W. Dommel, "Digital computer solution of electromagnetic transients in single- and
   multiphase networks," IEEE Trans. Power Apparatus and Systems, vol. PAS-88, no. 4,
   pp. 388–399, 1969, doi:10.1109/TPAS.1969.292459.
+- L. M. Wedepohl, "Application of matrix methods to the solution of travelling-wave
+  phenomena in polyphase systems," Proceedings of the IEE, vol. 110, no. 12,
+  pp. 2200–2212, 1963, doi:10.1049/piee.1963.0314 (the modes of a line of many conductors
+  as the eigenvectors of the product of its impedance and admittance matrices).
 - R. Alexander, "Diagonally implicit Runge-Kutta methods for stiff O.D.E.'s," SIAM
   J. Numerical Analysis, vol. 14, no. 6, pp. 1006–1021, 1977, doi:10.1137/0714068.
 - T. Noda, K. Takenaka, T. Inoue, "Numerical integration by the 2-stage diagonally
@@ -2737,8 +2844,18 @@ checked against the books and standards themselves.
   real time electromagnetic transients simulation," IEEE Trans. Power Delivery, vol. 19,
   no. 3, pp. 1276–1283, 2004, doi:10.1109/TPWRD.2004.824387.
 - N. Mohan, T. M. Undeland, W. P. Robbins, *Power Electronics: Converters, Applications,
-  and Design*, 3rd ed., Wiley, 2003 (line-frequency diode rectifiers and commutation,
-  chapter 5).
+  and Design*, 3rd ed., Wiley, 2003, ISBN 978-0-471-22693-2 (line-frequency diode
+  rectifiers and commutation, chapter 5; chapter 23, "Thyristors", with an overview of
+  the devices in chapter 2: the turn-off time).
+- M. H. Rashid, *Power Electronics: Circuits, Devices, and Applications*, 4th ed.,
+  Pearson, 2014, ISBN 978-0-13-312590-0 (chapter 9, "Thyristors": the turn-off time;
+  the international edition is titled *Power Electronics: Devices, Circuits, and
+  Applications*). With Mohan, Undeland and Robbins above (chapter 23), the source of
+  `turn_off_time_s`.
+- IEC 61131-3:2013, *Programmable controllers – Part 3: Programming languages* (the
+  standard function blocks: bistables SR and RS, timers TON and TOF).
+- G. F. Franklin, J. D. Powell, M. L. Workman, *Digital Control of Dynamic Systems*, 3rd
+  ed., Addison-Wesley, 1998 (sampling and the zero-order hold).
 - C.-W. Ho, A. Ruehli, P. Brennan, "The modified nodal approach to network analysis,"
   IEEE Trans. Circuits and Systems, vol. CAS-22, no. 6, pp. 504–509, 1975,
   doi:10.1109/TCS.1975.1084079.

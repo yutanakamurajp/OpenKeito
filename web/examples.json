@@ -46,6 +46,13 @@
       "columns": ["V(b1.a)", "V(b2.a)", "V(b2.b)", "V(b2.c)", "I(LINE1.0.a)"]
     },
     {
+      "file": "ground_wire_line.json",
+      "group": "network",
+      "title": "Line with an overhead ground wire",
+      "description": "A line of four conductors (three phases and a ground wire) whose matrices come from the arrangement of the conductors and the earth (openkeito.line_constants): four modes travel at their own speeds, and the ground wire carries the current that the phases induce in it.",
+      "columns": ["V(b2.a)", "V(b2.b)", "V(b2.c)", "I(LINE1.0.4)", "I(RT2)"]
+    },
+    {
       "file": "line_areas.json",
       "group": "network",
       "title": "Three areas joined by two travelling-wave lines",

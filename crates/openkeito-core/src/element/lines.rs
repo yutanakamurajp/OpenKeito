@@ -1,11 +1,12 @@
-//! Lines with travelling waves: the constant-parameter (Bergeron) line.
+//! Lines with travelling waves: the constant-parameter (Bergeron) line of
+//! three phases or N conductors.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 
 use openkeito_model::{LineModes, TRAVEL_TIME_TOLERANCE};
 
-use super::{add, inject, phasor, stamp_conductance_matrix, volt, Element, Mat3, Node, Stage};
+use super::{add, inject, phasor, stamp_conductance_matrix, volt, Element, Mat, Node, Stage};
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
 
@@ -31,16 +32,16 @@ enum Delay {
 }
 
 /// The values of every mode at both ends: `[end][mode]`.
-type Waves = [[f64; 3]; 2];
+type Waves<const M: usize> = [[f64; M]; 2];
 
 /// What both ends sent into the line at one instant: a = v + rho z i of
 /// every mode (v the mode voltage at the end, i the mode current into the
 /// line), from the solution of a stage.
 #[derive(Debug, Clone, Copy)]
-struct Sample {
+struct Sample<const M: usize> {
     /// Place in its time step, in (0, 1]; 1 is the grid point at its end.
     fraction: f64,
-    a: Waves,
+    a: Waves<M>,
 }
 
 /// Where a value of the history is found.
@@ -70,16 +71,17 @@ enum Action {
 /// The history term of the stage that was solved last, so that the right-hand
 /// side, the recorded currents and `advance` compute it once.
 #[derive(Debug, Clone, Copy)]
-struct Cached {
+struct Cached<const M: usize> {
     alpha: u64,
     fraction: u64,
     /// E of every mode at both ends.
-    e: Waves,
-    /// The known currents out of the line, `[end][phase]`: W^T (E / z).
-    j: Waves,
+    e: Waves<M>,
+    /// The known currents out of the line, `[end][conductor]`: W^T (E / z).
+    j: Waves<M>,
 }
 
-/// Three-phase line with distributed constant parameters [Dommel 1969].
+/// Line of n conductors (n <= M; three phases are n = M = 3) with
+/// distributed constant parameters [Dommel 1969].
 ///
 /// Each mode k of `w` (v_mode = W v_phase, i_phase = W^T i_mode) is two
 /// lossless half lines with R/4, R/2 and R/4 in series at the ends and in the
@@ -104,20 +106,23 @@ struct Cached {
 /// whole number of steps reads the sample of the same stage of an earlier
 /// step, which exists when that step had the same stages: no interpolation.
 /// Before t = 0 the history is zero, or the sine of the steady state.
-pub(crate) struct BergeronLine {
+pub(crate) struct BergeronLine<const M: usize = 3> {
     name: String,
-    ends: [[Node; 3]; 2],
+    /// The number of conductors and of modes; the arrays hold M, of which
+    /// the first n are used.
+    n: usize,
+    ends: [[Node; M]; 2],
     /// Rows: the modes.
-    w: Mat3,
-    modes: [Mode; 3],
+    w: Mat<M>,
+    modes: [Mode; M],
     /// W^T diag(1/z) W.
-    g: Mat3,
+    g: Mat<M>,
     /// The time step, from `prepare`.
     step_s: f64,
-    delay: [Delay; 3],
+    delay: [Delay; M],
     /// The samples from t = 0 on, in the order of time. Sample number 0 (of
     /// all, `dropped` counts those removed at the front) is t = 0.
-    samples: VecDeque<Sample>,
+    samples: VecDeque<Sample<M>>,
     dropped: u64,
     /// Number of the first sample of every time step from `first_step` to
     /// the present one; the sample before it is the grid point at the start
@@ -130,22 +135,22 @@ pub(crate) struct BergeronLine {
     keep: u64,
     /// The steady state before t = 0: its angular frequency and the phasors
     /// (rms) of `a`.
-    steady: Option<(f64, [[Complex64; 3]; 2])>,
+    steady: Option<(f64, [[Complex64; M]; 2])>,
     /// The stages of a regular step, and for each of them where every mode
     /// reads, in steps from the start of the present step and a fraction in
     /// [0, 1): these do not change during a run.
     regular: [Option<Stage>; 2],
-    places: [[(i64, f64); 3]; 2],
+    places: [[(i64, f64); M]; 2],
     /// The history terms of the regular stages of the present step, computed
     /// when the step before it ended. Every stage reads at or before the
     /// start of its step, so they are known then; the places they read are
     /// neighbours in the history, which is read once per step this way and
     /// not once per stage with everything else of the circuit in between.
-    ahead: [Option<Cached>; 2],
+    ahead: [Option<Cached<M>>; 2],
     /// The first mode with the same travel time as mode k (k itself when
     /// there is none before it): they read at the same place.
-    same: [usize; 3],
-    cache: Cell<Option<Cached>>,
+    same: [usize; M],
+    cache: Cell<Option<Cached<M>>>,
     action: Action,
     /// (number of samples, step, `action`) stored by `save`.
     saved: (u64, u64, Action),
@@ -155,15 +160,15 @@ pub(crate) struct BergeronLine {
     part: Option<(f64, f64, bool)>,
 }
 
-/// W^T diag(d) W.
-fn in_phases<T>(w: &Mat3, d: [T; 3]) -> [[T; 3]; 3]
+/// W^T diag(d) W of the first n modes.
+fn in_phases<T, const M: usize>(w: &Mat<M>, d: [T; M], n: usize) -> [[T; M]; M]
 where
     T: crate::linalg::Scalar,
 {
-    let mut m = [[T::ZERO; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            for k in 0..3 {
+    let mut m = [[T::ZERO; M]; M];
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
                 m[i][j] = m[i][j] + d[k].scale(w[k][i] * w[k][j]);
             }
         }
@@ -171,24 +176,41 @@ where
     m
 }
 
-impl BergeronLine {
-    pub fn new(name: String, from: [Node; 3], to: [Node; 3], modes: &LineModes) -> Self {
-        let m = modes.modes.map(|m| {
-            let z = m.surge_impedance_ohm + m.resistance_ohm / 4.0;
-            Mode {
+impl<const M: usize> BergeronLine<M> {
+    /// The line of `modes` between the nodes `from` and `to`, of which the
+    /// first `modes.modes.len()` (at most M) are its conductors.
+    pub fn new(name: String, from: [Node; M], to: [Node; M], modes: &LineModes) -> Self {
+        let n = modes.modes.len();
+        assert!(n <= M, "a line of {n} conductors in an element of {M}");
+        // The modes beyond n are never read.
+        let mut m = [Mode {
+            z: 1.0,
+            rho: 0.0,
+            tau: 0.0,
+        }; M];
+        for (mode, given) in m.iter_mut().zip(&modes.modes) {
+            let z = given.surge_impedance_ohm + given.resistance_ohm / 4.0;
+            *mode = Mode {
                 z,
-                rho: (m.surge_impedance_ohm - m.resistance_ohm / 4.0) / z,
-                tau: m.travel_time_s,
+                rho: (given.surge_impedance_ohm - given.resistance_ohm / 4.0) / z,
+                tau: given.travel_time_s,
+            };
+        }
+        let mut w = [[0.0; M]; M];
+        for (row, given) in w.iter_mut().zip(&modes.transform) {
+            for (v, x) in row.iter_mut().zip(given) {
+                *v = *x;
             }
-        });
+        }
         BergeronLine {
             name,
+            n,
             ends: [from, to],
-            w: modes.transform,
+            w,
             modes: m,
-            g: in_phases(&modes.transform, m.map(|m| 1.0 / m.z)),
+            g: in_phases(&w, m.map(|m| 1.0 / m.z), n),
             step_s: 0.0,
-            delay: [Delay::Whole(1); 3],
+            delay: [Delay::Whole(1); M],
             samples: VecDeque::new(),
             dropped: 0,
             first: VecDeque::from([1]),
@@ -197,9 +219,9 @@ impl BergeronLine {
             keep: 3,
             steady: None,
             regular: [None; 2],
-            places: [[(0, 0.0); 3]; 2],
+            places: [[(0, 0.0); M]; 2],
             ahead: [None; 2],
-            same: [0, 1, 2],
+            same: std::array::from_fn(|k| k),
             cache: Cell::new(None),
             action: Action::None,
             saved: (0, 0, Action::None),
@@ -224,13 +246,17 @@ impl BergeronLine {
 
     /// The voltages of the modes at both ends in the solution `x`.
     #[inline]
-    fn mode_voltages(&self, x: &[f64]) -> Waves {
-        let mut v = [[0.0; 3]; 2];
+    fn mode_voltages(&self, x: &[f64]) -> Waves<M> {
+        let n = self.n;
+        let mut v = [[0.0; M]; 2];
         for (end, nodes) in self.ends.iter().enumerate() {
-            let phase = [volt(x, nodes[0]), volt(x, nodes[1]), volt(x, nodes[2])];
-            for k in 0..3 {
+            let mut phase = [0.0; M];
+            for (p, node) in nodes.iter().enumerate().take(n) {
+                phase[p] = volt(x, *node);
+            }
+            for k in 0..n {
                 v[end][k] =
-                    self.w[k][0] * phase[0] + self.w[k][1] * phase[1] + self.w[k][2] * phase[2];
+                    (1..n).fold(self.w[k][0] * phase[0], |s, p| s + self.w[k][p] * phase[p]);
             }
         }
         v
@@ -248,7 +274,7 @@ impl BergeronLine {
     }
 
     #[inline]
-    fn sample(&self, number: u64) -> &Sample {
+    fn sample(&self, number: u64) -> &Sample<M> {
         &self.samples[(number - self.dropped) as usize]
     }
 
@@ -352,7 +378,7 @@ impl BergeronLine {
 
     /// The history term of `stage` of the present step.
     #[inline]
-    fn history(&self, stage: &Stage) -> Cached {
+    fn history(&self, stage: &Stage) -> Cached<M> {
         // A regular step that is solved whole: computed when the step
         // before it ended. `begin_part` and `after_action` empty this, so
         // nothing here belongs to a step that is split.
@@ -368,7 +394,7 @@ impl BergeronLine {
     /// The history term of a stage that was not computed ahead: read on its
     /// own, and kept until the next solution is taken.
     #[inline(never)]
-    fn history_of_stage(&self, stage: &Stage) -> Cached {
+    fn history_of_stage(&self, stage: &Stage) -> Cached<M> {
         let key = (stage.alpha.to_bits(), self.place(stage).to_bits());
         if let Some(c) = self.cache.get() {
             if (c.alpha, c.fraction) == key {
@@ -390,10 +416,10 @@ impl BergeronLine {
 
     /// The history term of `stage` of the present step, from the history.
     /// `regular` is the number of the stage in a regular step.
-    fn read(&self, stage: &Stage, regular: Option<usize>) -> Cached {
-        let mut readings = [Reading::Before(0.0); 3];
-        let mut e = [[0.0; 3]; 2];
-        for (k, mode) in self.modes.iter().enumerate() {
+    fn read(&self, stage: &Stage, regular: Option<usize>) -> Cached<M> {
+        let mut readings = [Reading::Before(0.0); M];
+        let mut e = [[0.0; M]; 2];
+        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
             readings[k] = if self.same[k] < k {
                 readings[self.same[k]]
             } else {
@@ -412,24 +438,24 @@ impl BergeronLine {
         }
     }
 
-    /// The known currents out of the line at an end, per phase:
+    /// The known currents out of the line at an end, per conductor:
     /// W^T (E / z).
     #[inline]
-    fn sources(&self, e: &[f64; 3]) -> [f64; 3] {
-        let m = [
-            e[0] / self.modes[0].z,
-            e[1] / self.modes[1].z,
-            e[2] / self.modes[2].z,
-        ];
-        let mut j = [0.0; 3];
-        for (p, jp) in j.iter_mut().enumerate() {
-            *jp = self.w[0][p] * m[0] + self.w[1][p] * m[1] + self.w[2][p] * m[2];
+    fn sources(&self, e: &[f64; M]) -> [f64; M] {
+        let n = self.n;
+        let mut m = [0.0; M];
+        for k in 0..n {
+            m[k] = e[k] / self.modes[k].z;
+        }
+        let mut j = [0.0; M];
+        for (p, jp) in j.iter_mut().enumerate().take(n) {
+            *jp = (1..n).fold(self.w[0][p] * m[0], |s, k| s + self.w[k][p] * m[k]);
         }
         j
     }
 
     /// Starts the history at t = 0 with `a`.
-    fn begin(&mut self, a: Waves) {
+    fn begin(&mut self, a: Waves<M>) {
         self.action = Action::None;
         self.cache.set(None);
         self.ahead = [None; 2];
@@ -475,31 +501,36 @@ impl BergeronLine {
         Some(((Complex64::ONE - p) / common, common / opposite))
     }
 
-    /// The admittance matrices of the two-port per phase: the currents into
-    /// the line at an end are `own` times its voltages plus `transfer`
+    /// The admittance matrices of the two-port per conductor: the currents
+    /// into the line at an end are `own` times its voltages plus `transfer`
     /// times those of the other end. The same circuit as in the time domain:
     /// E(t) becomes e^{-j omega tau} ((1 + rho)/2 A_o + (1 - rho)/2 A_e).
-    fn admittance(&self, omega: f64) -> ([[Complex64; 3]; 3], [[Complex64; 3]; 3]) {
-        let mut own = [Complex64::ZERO; 3];
-        let mut transfer = [Complex64::ZERO; 3];
-        for k in 0..3 {
+    #[allow(clippy::type_complexity)]
+    fn admittance(&self, omega: f64) -> ([[Complex64; M]; M], [[Complex64; M]; M]) {
+        let mut own = [Complex64::ZERO; M];
+        let mut transfer = [Complex64::ZERO; M];
+        for k in 0..self.n {
             let (common, opposite) = self
                 .mode_response(k, omega)
                 .expect("phasor_singular was checked before the phasor solution");
             own[k] = (common + opposite) / (2.0 * self.modes[k].z);
             transfer[k] = (common - opposite) / (2.0 * self.modes[k].z);
         }
-        (in_phases(&self.w, own), in_phases(&self.w, transfer))
+        (
+            in_phases(&self.w, own, self.n),
+            in_phases(&self.w, transfer, self.n),
+        )
     }
 
-    /// The phasors of the currents into the line at both ends, per phase.
-    fn currents_phasor(&self, omega: f64, x: &[Complex64]) -> [[Complex64; 3]; 2] {
+    /// The phasors of the currents into the line at both ends, per
+    /// conductor.
+    fn currents_phasor(&self, omega: f64, x: &[Complex64]) -> [[Complex64; M]; 2] {
         let (own, transfer) = self.admittance(omega);
         let v = self.ends.map(|nodes| nodes.map(|n| phasor(x, n)));
-        let mut i = [[Complex64::ZERO; 3]; 2];
+        let mut i = [[Complex64::ZERO; M]; 2];
         for end in 0..2 {
-            for p in 0..3 {
-                for q in 0..3 {
+            for p in 0..self.n {
+                for q in 0..self.n {
                     i[end][p] += own[p][q] * v[end][q] + transfer[p][q] * v[1 - end][q];
                 }
             }
@@ -508,14 +539,14 @@ impl BergeronLine {
     }
 }
 
-impl Element for BergeronLine {
+impl<const M: usize> Element for BergeronLine<M> {
     fn name(&self) -> &str {
         &self.name
     }
     fn prepare(&mut self, stages: &Stages) -> Result<(), String> {
         let h = stages.time_step_s;
         let mut longest = 1.0_f64;
-        for (k, mode) in self.modes.iter().enumerate() {
+        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
             let steps = mode.tau / h;
             if steps < 1.0 - TRAVEL_TIME_TOLERANCE {
                 return Err(format!(
@@ -545,14 +576,14 @@ impl Element for BergeronLine {
         self.samples = VecDeque::with_capacity(room);
         self.first = VecDeque::with_capacity(self.keep as usize + 2);
         // No sample yet: the solution at t = 0+ brings the first.
-        self.begin([[0.0; 3]; 2]);
+        self.begin([[0.0; M]; 2]);
         self.samples.clear();
         self.steady = None;
         self.saved = (0, 0, Action::None);
         self.regular = [None; 2];
         for (j, stage) in stages.regular.iter().enumerate().take(2) {
             self.regular[j] = Some(*stage);
-            for k in 0..3 {
+            for k in 0..self.n {
                 self.places[j][k] = Self::back(self.delay[k], stage.time_fraction);
             }
         }
@@ -564,40 +595,47 @@ impl Element for BergeronLine {
                     _ => false,
                 }
         };
-        self.same = [0, 1, 2].map(|k| (0..k).find(|&first| read_alike(first, k)).unwrap_or(k));
+        let n = self.n;
+        self.same = std::array::from_fn(|k| {
+            if k < n {
+                (0..k).find(|&first| read_alike(first, k)).unwrap_or(k)
+            } else {
+                k
+            }
+        });
         Ok(())
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         for nodes in &self.ends {
-            stamp_conductance_matrix(m, nodes, &[None; 3], &self.g, 3);
+            stamp_conductance_matrix(m, nodes, &[None; M], &self.g, self.n);
         }
     }
     fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
         let j = self.history(stage).j;
         for (nodes, j) in self.ends.iter().zip(&j) {
-            for (node, j) in nodes.iter().zip(j) {
+            for (node, j) in nodes.iter().zip(j).take(self.n) {
                 inject(b, *node, None, -j);
             }
         }
     }
-    /// Currents 0 to 2: into the line at end 0, phases a, b, c; 3 to 5: at
-    /// end 1.
+    /// Currents 0 to n - 1: into the line at end 0, phases a, b, c (the
+    /// conductors); n to 2n - 1: at end 1.
     fn current(&self, k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
-        let (end, p) = (k / 3, k % 3);
+        let n = self.n;
+        let (end, p) = (k / n, k % n);
         let nodes = &self.ends[end];
         let j = self.history(stage).j[end];
-        self.g[p][0] * volt(x, nodes[0])
-            + self.g[p][1] * volt(x, nodes[1])
-            + self.g[p][2] * volt(x, nodes[2])
-            - j[p]
+        (1..n).fold(self.g[p][0] * volt(x, nodes[0]), |s, q| {
+            s + self.g[p][q] * volt(x, nodes[q])
+        }) - j[p]
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let e = self.history(stage).e;
         self.cache.set(None);
         let v = self.mode_voltages(x);
-        let mut a = [[0.0; 3]; 2];
+        let mut a = [[0.0; M]; 2];
         for end in 0..2 {
-            for (k, mode) in self.modes.iter().enumerate() {
+            for (k, mode) in self.modes.iter().enumerate().take(self.n) {
                 a[end][k] = (1.0 + mode.rho) * v[end][k] - mode.rho * e[end][k];
             }
         }
@@ -609,8 +647,8 @@ impl Element for BergeronLine {
             // state (nothing without one), which leaves a run that starts on
             // the steady state on it to rounding.
             let t = stage.time_fraction / stage.alpha;
-            for (k, mode) in [0, 1, 2].into_iter().enumerate() {
-                let (late, at_zero) = (self.before_start(mode, t), self.before_start(mode, 0.0));
+            for k in 0..self.n {
+                let (late, at_zero) = (self.before_start(k, t), self.before_start(k, 0.0));
                 a[0][k] -= late[0] - at_zero[0];
                 a[1][k] -= late[1] - at_zero[1];
             }
@@ -618,7 +656,14 @@ impl Element for BergeronLine {
             return;
         }
         if self.samples.is_empty() {
-            let at_zero = [0, 1, 2].map(|k| self.before_start(k, 0.0));
+            let n = self.n;
+            let at_zero: [[f64; 2]; M] = std::array::from_fn(|k| {
+                if k < n {
+                    self.before_start(k, 0.0)
+                } else {
+                    [0.0; 2]
+                }
+            });
             self.begin([0, 1].map(|end| at_zero.map(|a| a[end])));
         }
         let place = self.place(stage);
@@ -657,7 +702,7 @@ impl Element for BergeronLine {
                     let back = (first - at) / (position - first);
                     let after = &mut self.samples[(number - self.dropped) as usize].a;
                     for end in 0..2 {
-                        for k in 0..3 {
+                        for k in 0..self.n {
                             after[end][k] += (after[end][k] - a[end][k]) * back;
                         }
                     }
@@ -716,7 +761,7 @@ impl Element for BergeronLine {
         self.ahead = [None; 2];
     }
     fn phasor_singular(&self, omega: f64) -> Option<usize> {
-        if (0..3).all(|k| self.mode_response(k, omega).is_some()) {
+        if (0..self.n).all(|k| self.mode_response(k, omega).is_some()) {
             return None;
         }
         // Any of its nodes names the place; gnd has no unknown.
@@ -726,8 +771,8 @@ impl Element for BergeronLine {
         let (own, transfer) = self.admittance(omega);
         for end in 0..2 {
             let (here, there) = (&self.ends[end], &self.ends[1 - end]);
-            for p in 0..3 {
-                for q in 0..3 {
+            for p in 0..self.n {
+                for q in 0..self.n {
                     add(m, here[p], here[q], own[p][q]);
                     add(m, here[p], there[q], transfer[p][q]);
                 }
@@ -735,19 +780,20 @@ impl Element for BergeronLine {
         }
     }
     fn current_phasor(&self, k: usize, omega: f64, x: &[Complex64]) -> Complex64 {
-        self.currents_phasor(omega, x)[k / 3][k % 3]
+        self.currents_phasor(omega, x)[k / self.n][k % self.n]
     }
     fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
         // A = V + rho z I of every mode, with the mode currents
         // I_mode = W^-T I_phase written through the admittances of the modes.
-        let mut a = [[Complex64::ZERO; 3]; 2];
+        let n = self.n;
+        let mut a = [[Complex64::ZERO; M]; 2];
         let v = self.ends.map(|nodes| nodes.map(|n| phasor(x, n)));
-        for k in 0..3 {
+        for k in 0..n {
             let (common, opposite) = self
                 .mode_response(k, omega)
                 .expect("phasor_singular was checked before the phasor solution");
             let mode =
-                |end: usize| (0..3).fold(Complex64::ZERO, |s, p| s + v[end][p] * self.w[k][p]);
+                |end: usize| (0..n).fold(Complex64::ZERO, |s, p| s + v[end][p] * self.w[k][p]);
             let (v0, v1) = (mode(0), mode(1));
             // z times the mode currents into the line.
             let (sum, difference) = (common * (v0 + v1), opposite * (v0 - v1));
@@ -786,8 +832,12 @@ mod tests {
             resistance_ohm: resistance,
         };
         let modes = LineModes {
-            modes: [mode; 3],
-            transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            modes: vec![mode; 3],
+            transform: vec![
+                vec![1.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0],
+                vec![0.0, 0.0, 1.0],
+            ],
             resistance_coupling: 0.0,
         };
         BergeronLine::new(
@@ -1131,7 +1181,9 @@ mod tests {
             };
             let modes = line_modes(&per_km, 10.0).unwrap();
             let (r, l, c) = per_km.matrices();
-            let scale = |m: &Mat3, f: f64| m.map(|row| row.map(|v| v * f));
+            let scale = |m: &Vec<Vec<f64>>, f: f64| -> super::super::Mat3 {
+                std::array::from_fn(|i| std::array::from_fn(|j| m[i][j] * f))
+            };
             for kind in ["bergeron", "pi"] {
                 let mut elements: Vec<Box<dyn Element>> = Vec::new();
                 for k in 0..n {

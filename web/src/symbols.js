@@ -154,6 +154,9 @@ export const CIRCUIT = {
     right: 28,
     body: [["g", [15, -7, 15, 7, 28, 0]], ["l", 28, -7, 28, 7], ["p", [28, 3, W / 2, 9, W / 2, 10]], ["r", W / 2 - 3.5, 10, 7, 4]],
   },
+  // A resistor with a dashed link to an operating device: its value is a
+  // control signal.
+  controlled_resistor: { left: 8, right: 36, body: [["r", 8, -5, 28, 10], ["d", W / 2, 5, W / 2, 10], ["r", W / 2 - 3.5, 10, 7, 4]] },
   controlled_switch: {
     left: 12,
     right: 32,
@@ -317,6 +320,13 @@ export const CONTROL = {
   pi_dq: mark("PI dq", 8.5),
   expression: mark("expr", 8.5),
   dll: mark("DLL", 9),
+  timer: mark("timer", 8.5),
+  flip_flop: mark("S R", 8.5),
+  // The loop of a two-threshold switch.
+  hysteresis: [["p", [10, 5, 26, 5, 26, -5, 34, -5]], ["p", [34, -5, 18, -5, 18, 5]]],
+  sample_hold: mark("S/H", 9),
+  sampler: mark("ZOH", 9),
+  derivative: mark("d/dt", 9),
 };
 
 /// The types of the catalog (`openkeito components`) that have no symbol:

@@ -350,6 +350,7 @@ impl Simulator {
         steady: &mut Option<Steady>,
         stats: &mut RunStats,
     ) -> Result<GridPoint, SimError> {
+        self.set_time(t);
         let start = self.diode_states();
         let start_current = self.diode_currents(&w.x);
         let mut changed = false;
@@ -408,9 +409,18 @@ impl Simulator {
                     // changes its zero-crossing function: the value at the
                     // start of the next part is taken again.
                     SignalResponse::ValueChanged => self.crossings.start_valid = false,
+                    // Not reached: an element whose value changes its stamp
+                    // does not switch (`would_switch`), so it reads its
+                    // signals at grid points only.
+                    SignalResponse::Restamped => {
+                        self.crossings.start_valid = false;
+                        self.touch(i);
+                    }
                     SignalResponse::Unchanged => {}
                 }
             }
+            // The latches keep what set them at this instant.
+            self.controls.accept(tg, &w.preview);
         }
         let mut out = GridPoint {
             changed,

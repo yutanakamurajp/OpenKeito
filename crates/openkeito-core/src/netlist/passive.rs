@@ -3,7 +3,9 @@
 
 use openkeito_model as model;
 
-use super::{phase_differences, phase_quantities, Builder, Expansion};
+use super::{
+    by_conductors, conductor_differences, conductor_quantities, fixed, Builder, Expansion,
+};
 use crate::element;
 
 pub(super) fn resistor(b: &mut Builder, r: &model::Resistor) -> Expansion {
@@ -15,6 +17,22 @@ pub(super) fn resistor(b: &mut Builder, r: &model::Resistor) -> Expansion {
         g: 1.0 / r.resistance_ohm,
         changes: Vec::new(),
         next_change: 0,
+    }));
+    Expansion::two_terminal(e, a, bb)
+}
+
+pub(super) fn controlled_resistor(b: &mut Builder, r: &model::ControlledResistor) -> Expansion {
+    let (a, bb) = b.two_nodes(&r.nodes);
+    let signal = b.signal(&r.signal);
+    let e = b.push(Box::new(element::ControlledResistor {
+        name: r.name.clone(),
+        a,
+        b: bb,
+        signal,
+        r_min: r.minimum_resistance_ohm,
+        r_max: r.maximum_resistance_ohm.unwrap_or(f64::INFINITY),
+        g: 1.0 / r.initial_resistance(),
+        limited: element::LimitedSignal::default(),
     }));
     Expansion::two_terminal(e, a, bb)
 }
@@ -50,28 +68,36 @@ pub(super) fn capacitor(b: &mut Builder, k: &model::Capacitor) -> Expansion {
 }
 
 pub(super) fn coupled_rl(b: &mut Builder, c: &model::CoupledRl) -> Expansion {
-    let (from, to) = (b.bus(&c.buses[0]), b.bus(&c.buses[1]));
-    let (r, l) = c.impedance.matrices();
+    by_conductors!(c.ends().count(), coupled_rl_of(b, c))
+}
+
+fn coupled_rl_of<const M: usize>(b: &mut Builder, c: &model::CoupledRl) -> Expansion {
+    let ends = c.ends();
+    let labels = ends.labels();
+    let [from_names, to_names] = ends.node_lists();
+    let from: [_; M] = b.conductor_nodes(&from_names);
+    let to: [_; M] = b.conductor_nodes(&to_names);
+    let (r, l) = c.impedance.square_matrices();
     let changes = c
         .impedance_changes
         .iter()
         .map(|ch| {
-            let (cr, cl) = ch.impedance.matrices();
-            (ch.time_s, cr, cl)
+            let (cr, cl) = ch.impedance.square_matrices();
+            (ch.time_s, fixed::<M>(&cr), fixed::<M>(&cl))
         })
         .collect();
-    let e = b.push(Box::new(element::CoupledRl::with_changes(
+    let e = b.push(Box::new(element::CoupledRl::<M>::with_changes(
         c.name.clone(),
-        3,
+        labels.len(),
         from,
         to,
-        r,
-        l,
+        fixed(&r),
+        fixed(&l),
         changes,
         Some(c.name.clone()),
     )));
     Expansion {
-        currents: phase_quantities(e, "", 1.0).collect(),
-        voltages: phase_differences(from, to),
+        currents: conductor_quantities(e, "", 0, 1.0, &labels),
+        voltages: conductor_differences(&from, &to, &labels),
     }
 }

@@ -8,11 +8,12 @@ pub use crate::controls::*;
 pub const FORMAT: &str = "openkeito-model";
 /// Current value of the `version` field. What a model of this version may
 /// use beyond the previous one is listed in `VERSION_ADDITIONS` (validation).
-pub const VERSION: &str = "0.13";
+pub const VERSION: &str = "0.14";
 /// Every `version` this crate reads. A model of an older version is also a
 /// valid model of every newer one.
-pub const SUPPORTED_VERSIONS: [&str; 13] = [
+pub const SUPPORTED_VERSIONS: [&str; 14] = [
     "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13",
+    "0.14",
 ];
 /// The first version whose models have "switching": "interpolated" when
 /// `simulation.switching` is not given.
@@ -33,7 +34,10 @@ pub const GROUND: &str = "gnd";
 pub struct Model {
     /// Must be "openkeito-model".
     pub format: String,
-    /// Format version: "0.13"; "0.12" for a model without the additions of
+    /// Format version: "0.14"; "0.13" for a model without the additions of
+    /// 0.14 (controlled_resistor, turn_off_time_s on thyristor, the control
+    /// blocks timer, flip_flop, hysteresis, sample_hold, sampler and
+    /// derivative); "0.12" for a model without the additions of
     /// 0.13 (on_resistance_ohm and off_resistance_ohm on switch); "0.11" for a
     /// model without the additions of 0.12 (grid_forming_converter); "0.10" for
     /// a model without the additions of

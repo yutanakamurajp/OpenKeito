@@ -12,6 +12,7 @@ mod blocks;
 mod dll;
 mod dynamic;
 mod expression;
+mod logic;
 mod measurement;
 mod nonlinear;
 mod time;
@@ -27,6 +28,7 @@ pub use blocks::*;
 pub use dll::*;
 pub use dynamic::*;
 pub use expression::*;
+pub use logic::*;
 pub use measurement::*;
 pub use nonlinear::*;
 pub use time::*;
@@ -272,6 +274,12 @@ control_types! {
     DqLimiter,
     PiDq,
     Dll,
+    Timer,
+    FlipFlop,
+    Hysteresis,
+    SampleHold,
+    Sampler,
+    Derivative,
 }
 
 impl Control {

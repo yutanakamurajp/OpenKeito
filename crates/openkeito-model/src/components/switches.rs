@@ -418,8 +418,13 @@ impl ComponentSpec for ControlledSwitch {
 /// current is negative (as a diode). The signal computed at a grid point
 /// fires the thyristor over the following time step; with
 /// `simulation.switching` = "interpolated" the instant at which the gate
-/// starts or stops firing is placed within the step. No turn-off time and
-/// no holding current.
+/// starts or stops firing is placed within the step.
+///
+/// With `turn_off_time_s` t_q > 0 (format "0.14"), a thyristor whose current
+/// has just fallen to zero cannot block a forward voltage at once: a forward
+/// voltage within t_q after the instant it stopped conducting turns it on
+/// again, whatever the gate (a commutation failure). After t_q it needs its
+/// gate again. No holding current and no reverse recovery current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Thyristor {
@@ -437,9 +442,21 @@ pub struct Thyristor {
     #[serde(default = "default_off_resistance")]
     #[schemars(with = "f64")]
     pub off_resistance_ohm: TwoStateResistance,
+    /// Turn-off time t_q in seconds (>= 0, format "0.14"): a forward voltage
+    /// within t_q after the thyristor stopped conducting turns it on again,
+    /// whatever the gate. 0 when omitted (it blocks at once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_off_time_s: Option<f64>,
     /// Whether this component participates in `simulation.initialization = "steady_state"`.
     #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
     pub initialization: ComponentInitialization,
+}
+
+impl Thyristor {
+    /// The turn-off time in seconds, 0 when omitted.
+    pub fn turn_off_time(&self) -> f64 {
+        self.turn_off_time_s.unwrap_or(0.0)
+    }
 }
 
 impl ComponentSpec for Thyristor {
@@ -463,6 +480,19 @@ impl ComponentSpec for Thyristor {
             p,
             d,
         );
+        if let Some(t) = self.turn_off_time_s {
+            if !t.is_finite() || t < 0.0 {
+                range_error(
+                    d,
+                    p,
+                    &self.name,
+                    "turn_off_time_s",
+                    t,
+                    "The turn-off time must be >= 0 s (0 or omitted: the thyristor blocks a \
+                     forward voltage at once after its current fell to zero).",
+                );
+            }
+        }
     }
     fn signals(&self) -> Vec<(&'static str, &str)> {
         vec![("gate", self.gate.as_str())]
@@ -474,11 +504,12 @@ impl ComponentSpec for Thyristor {
         ComponentInfo {
             type_name: "thyristor",
             category: "circuit",
-            summary: "Thyristor as a resistor with two values: a diode that turns on only while its gate signal is >= 0.5. It turns on when its voltage is positive and the gate fires it, and stays on, whatever the gate, until its current is negative. The signal at a grid point fires it over the next time step; with switching \"interpolated\" the instant at which the gate starts or stops firing lies within the step. No turn-off time or holding current.",
+            summary: "Thyristor as a resistor with two values: a diode that turns on only while its gate signal is >= 0.5. It turns on when its voltage is positive and the gate fires it, and stays on, whatever the gate, until its current is negative. The signal at a grid point fires it over the next time step; with switching \"interpolated\" the instant at which the gate starts or stops firing lies within the step. With turn_off_time_s t_q (version 0.14), a forward voltage within t_q after it stopped conducting turns it on again whatever the gate (commutation failure). No holding current.",
             sign_convention: "nodes is [anode, cathode]; the forward current is a positive branch current. The element is a resistor of on_resistance_ohm or off_resistance_ohm.",
             parameters: with({
                 let mut v = vec![p("gate", "", true, "Name of the control signal (a control block) that fires the thyristor while >= 0.5.")];
                 v.extend(resistances());
+                v.push(p("turn_off_time_s", "s", false, "Turn-off time t_q, >= 0 (version 0.14): a forward voltage within t_q after the thyristor stopped conducting turns it on again, whatever the gate. 0 when omitted."));
                 v
             }),
             example: json!({"type": "thyristor", "name": "T1", "nodes": ["n1", "sw"], "gate": "fire", "on_resistance_ohm": 1e-3, "off_resistance_ohm": 1e6}),

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::three_phase::{
-    bus_and_neutral, check_bus_and_neutral, ground, neutral_pairs, BusRef, Impedance, PhaseMatrix,
+    bus_and_neutral, check_bus_and_neutral, ground, neutral_pairs, square, BusRef, Impedance,
+    SquareMatrix,
 };
 use super::{Branch, ComponentInitialization, ComponentSpec, SteadyState};
 use crate::catalog::{
@@ -292,15 +293,15 @@ impl ComponentSpec for ThreePhaseSource {
             );
         }
         if let Some(z) = &self.impedance {
-            check_impedance(z, &format!("{p}.impedance"), name, d);
+            check_impedance(z, &format!("{p}.impedance"), name, 3, d);
         }
     }
     fn connections(&self) -> Vec<(String, String)> {
         neutral_pairs(&self.bus, &self.neutral)
     }
-    fn series_impedance(&self) -> Option<(PhaseMatrix, PhaseMatrix, &'static str)> {
+    fn series_impedance(&self) -> Option<(SquareMatrix, SquareMatrix, &'static str)> {
         let (r, l) = self.impedance.as_ref()?.matrices();
-        Some((r, l, "impedance"))
+        Some((square(&r), square(&l), "impedance"))
     }
     fn steady_state(&self) -> SteadyState {
         SteadyState::Sine(self.frequency_hz)
@@ -602,7 +603,7 @@ impl ComponentSpec for ThreePhaseControlledSource {
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         let name = self.name.as_str();
         if let Some(z) = &self.impedance {
-            check_impedance(z, &format!("{p}.impedance"), name, d);
+            check_impedance(z, &format!("{p}.impedance"), name, 3, d);
         }
         if let Some(s) = &self.steady_state {
             check_steady(
@@ -617,9 +618,9 @@ impl ComponentSpec for ThreePhaseControlledSource {
     fn connections(&self) -> Vec<(String, String)> {
         neutral_pairs(&self.bus, &self.neutral)
     }
-    fn series_impedance(&self) -> Option<(PhaseMatrix, PhaseMatrix, &'static str)> {
+    fn series_impedance(&self) -> Option<(SquareMatrix, SquareMatrix, &'static str)> {
         let (r, l) = self.impedance.as_ref()?.matrices();
-        Some((r, l, "impedance"))
+        Some((square(&r), square(&l), "impedance"))
     }
     fn signals(&self) -> Vec<(&'static str, &str)> {
         vec![

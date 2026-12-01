@@ -7,6 +7,7 @@
 //! line to `component_types!` below. Validation, the catalog and the JSON
 //! Schema follow from that line.
 
+mod conductors;
 mod converters;
 mod dependent;
 mod grid_forming;
@@ -23,6 +24,7 @@ mod transformers;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use conductors::*;
 pub use converters::*;
 pub use dependent::*;
 pub use grid_forming::*;
@@ -220,13 +222,13 @@ pub(crate) trait ComponentSpec {
 
     /// Series resistance and inductance matrices that the solver inverts as
     /// R + alpha L, with the field they are written in (for E139).
-    fn series_impedance(&self) -> Option<(PhaseMatrix, PhaseMatrix, &'static str)> {
+    fn series_impedance(&self) -> Option<(SquareMatrix, SquareMatrix, &'static str)> {
         None
     }
 
     /// All series resistance and inductance matrices that the solver inverts
     /// (including scheduled changes), each with its field path.
-    fn series_impedances(&self) -> Vec<(PhaseMatrix, PhaseMatrix, String)> {
+    fn series_impedances(&self) -> Vec<(SquareMatrix, SquareMatrix, String)> {
         self.series_impedance()
             .into_iter()
             .map(|(r, l, f)| (r, l, f.to_string()))
@@ -284,6 +286,9 @@ macro_rules! component_types {
 /// current flows through the component from `nodes[0]` to `nodes[1]`, and the
 /// branch voltage is V(nodes[0]) - V(nodes[1]). Three-phase components connect
 /// to buses: bus "b1" stands for the nodes "b1.a", "b1.b" and "b1.c".
+// The grid-forming converter is the largest variant by far; a model holds
+// few components, and boxing would change every match on them.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Component {
@@ -355,6 +360,7 @@ component_types! {
     Cccs,
     Ccvs,
     GridFormingConverter,
+    ControlledResistor,
 }
 
 impl Component {

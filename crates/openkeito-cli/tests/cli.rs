@@ -271,7 +271,8 @@ fn schema_and_components_are_machine_readable() {
             "vccs",
             "cccs",
             "ccvs",
-            "grid_forming_converter"
+            "grid_forming_converter",
+            "controlled_resistor"
         ]
     );
     assert_eq!(
@@ -309,7 +310,13 @@ fn schema_and_components_are_machine_readable() {
             "three_phase_measurement",
             "dq_limiter",
             "pi_dq",
-            "dll"
+            "dll",
+            "timer",
+            "flip_flop",
+            "hysteresis",
+            "sample_hold",
+            "sampler",
+            "derivative"
         ]
     );
 }

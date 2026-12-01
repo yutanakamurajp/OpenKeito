@@ -39,6 +39,7 @@ pub(super) fn diode(b: &mut Builder, d: &model::Diode) -> Expansion {
         i_last: 0.0,
         saved: 0.0,
         stress: element::DefaultStress::of(d.on_resistance_ohm, d.off_resistance_ohm),
+        recovery: None,
     }));
     Expansion::two_terminal(e, a, bb)
 }
@@ -59,6 +60,7 @@ pub(super) fn controlled_switch(b: &mut Builder, s: &model::ControlledSwitch) ->
         i_last: 0.0,
         saved: 0.0,
         stress: element::DefaultStress::of(s.on_resistance_ohm, s.off_resistance_ohm),
+        recovery: None,
     }));
     Expansion::two_terminal(e, a, bb)
 }
@@ -80,6 +82,7 @@ pub(super) fn thyristor(b: &mut Builder, s: &model::Thyristor) -> Expansion {
         i_last: 0.0,
         saved: 0.0,
         stress: element::DefaultStress::of(s.on_resistance_ohm, s.off_resistance_ohm),
+        recovery: (s.turn_off_time() > 0.0).then(|| element::Recovery::new(s.turn_off_time())),
     }));
     Expansion::two_terminal(e, a, bb)
 }

@@ -25,6 +25,7 @@
 mod blocks;
 mod dll;
 mod dynamic;
+mod logic;
 mod nonlinear;
 mod time;
 mod transforms;
@@ -87,16 +88,28 @@ pub(crate) trait Block {
     /// (`simulation.switching` = "interpolated"). The block is not changed.
     fn preview(&self, _t: f64, _signals: &[f64], _out: &mut [f64]) {}
 
+    /// An instant `t` within a step at which the solver has switched
+    /// elements on the signals previewed there (`signals`). A block that
+    /// latches what its inputs were (a flip-flop, a hysteresis) takes them
+    /// into its state, so that the rest of the step and the next grid point
+    /// go on from it: a pulse that set a latch within a step keeps the
+    /// switch that it closed. The previews themselves change nothing.
+    fn accept(&mut self, _t: f64, _signals: &[f64]) {}
+
     /// True for a block whose output is a function of time that turns
-    /// within a step (a carrier); only these are asked for `vertices`.
+    /// within a step (a carrier), or that changes at a time it knows in
+    /// advance (a timer whose delay runs out); only these are asked for
+    /// `vertices`.
     fn has_vertices(&self) -> bool {
         false
     }
 
     /// Adds to `out` the times strictly between `ta` and `tb` at which the
-    /// output turns from rising to falling or back. A pulse that a carrier
-    /// makes and ends within one step is widest there, so the solver
-    /// previews these times as well as the end of the step.
+    /// output turns from rising to falling or back, or at which a delay
+    /// runs out. A pulse that a carrier makes and ends within one step is
+    /// widest there, and a pulse that a timer starts may end with its input
+    /// at the end of the step, so the solver previews these times as well
+    /// as the end of the step.
     fn vertices(&self, _ta: f64, _tb: f64, _out: &mut Vec<f64>) {}
 
     /// For a block that calls outside code (a DLL): the function that
@@ -227,6 +240,12 @@ fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
         }
         model::Control::DqLimiter(c) => Box::new(vector::DqLimiter::new(c, b)),
         model::Control::PiDq(c) => Box::new(vector::PiDq::new(c, b)),
+        model::Control::Timer(c) => Box::new(logic::Timer::new(c, b)),
+        model::Control::FlipFlop(c) => Box::new(logic::FlipFlop::new(c, b)),
+        model::Control::Hysteresis(c) => Box::new(logic::Hysteresis::new(c, b)),
+        model::Control::SampleHold(c) => Box::new(logic::SampleHold::new(c, b)),
+        model::Control::Sampler(c) => Box::new(logic::Sampler::new(c, b)),
+        model::Control::Derivative(c) => Box::new(logic::Derivative::new(c, b)),
         model::Control::Dll(_) => unreachable!("built with its DLL by Controls::with_dlls"),
     }
 }
@@ -531,6 +550,15 @@ impl Controls {
             .iter()
             .filter_map(|&i| self.blocks[i].finish())
             .collect()
+    }
+
+    /// The solver has switched elements at `t` within a step on the signals
+    /// previewed there (`signals`): the blocks with a state take them in
+    /// (see `Block::accept`).
+    pub fn accept(&mut self, t: f64, signals: &[f64]) {
+        for &i in &self.stateful {
+            self.blocks[i].accept(t, signals);
+        }
     }
 
     /// True when a block has vertices within steps (see `Block::vertices`).

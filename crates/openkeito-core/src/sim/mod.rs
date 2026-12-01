@@ -204,6 +204,8 @@ pub struct Simulator {
     operating_points: Vec<usize>,
     /// Elements that read control signals at the start of a step.
     signal_readers: Vec<usize>,
+    /// Elements that are told the time before their states change.
+    timed: Vec<usize>,
     /// The internal quantities that elements offer as signals.
     element_signals: Vec<ElementSignal>,
     /// Where switching instants lie.
@@ -581,6 +583,7 @@ impl Simulator {
             two_state: net.two_state,
             operating_points: net.roles.operating_points,
             signal_readers: net.roles.signal_readers,
+            timed: net.roles.timed,
             element_signals: net.roles.signals,
             method: m.simulation.method,
             h,
@@ -685,6 +688,14 @@ impl Simulator {
         }
     }
 
+    /// Tells the elements that need it the time `t` at which states are
+    /// about to change (`Element::set_time`).
+    fn set_time(&mut self, t: f64) {
+        for &i in &self.timed {
+            self.elements[i].set_time(t);
+        }
+    }
+
     /// Notes that the matrix of the part of element `e` changed.
     #[inline]
     fn touch(&mut self, e: usize) {
@@ -736,6 +747,7 @@ impl Simulator {
         self.layout.find_operating_points(&self.elements);
         self.simple = self.layout.is_whole() && self.operating_points.is_empty();
         self.signal_readers = roles.signal_readers;
+        self.timed = roles.timed;
         self.element_signals = roles.signals;
     }
 
@@ -1822,7 +1834,7 @@ impl Simulator {
                 } else {
                     self.evaluate_controls(0.0, &w.measured, stats)?;
                 }
-                let (switched, value_changed) = self.read_signals(0.0, stats);
+                let (switched, value_changed, _) = self.read_signals(0.0, stats);
                 if !(switched || value_changed) {
                     break;
                 }
@@ -2009,6 +2021,7 @@ impl Simulator {
         let mut opened_at_zero = false;
         // `matrix.lu` already holds the regular matrix of the present states.
         let mut fresh = false;
+        self.set_time(t0);
         // A diode contradicted by the solution at t0 (the end of the
         // last step) changes its state now, after the output of t0.
         let mut start = std::mem::take(&mut w.diode_states);
@@ -2036,8 +2049,11 @@ impl Simulator {
             changed = true;
             push_event(stats, t0, &name, action);
         }
-        let (switched, value_changed) = self.read_signals(t0, stats);
-        changed |= switched;
+        let (switched, value_changed, restamped) = self.read_signals(t0, stats);
+        // A changed stamp (a controlled resistor) is handled as a switching
+        // action without an event: the diode states are settled and the step
+        // after it has the stages that follow an action.
+        changed |= switched || restamped;
         if changed || value_changed {
             // A changed value can be the gate of a thyristor, which changes
             // its zero-crossing function (see `act`).
@@ -2277,6 +2293,40 @@ impl Simulator {
                 "The current did not cross zero after the opening time (a direct current never \
                  does). Set \"open_at_current_zero\": false (for a fault, \
                  \"clear_at_current_zero\": false) to open at the given time, or run longer.",
+            ));
+        }
+        let limited: Vec<(&str, crate::element::LimitedSignal)> = self
+            .signal_readers
+            .iter()
+            .filter_map(|&i| {
+                let e = &self.elements[i];
+                e.limited_signal().map(|l| (e.name(), l))
+            })
+            .filter(|(_, l)| l.below + l.above > 0)
+            .collect();
+        if !limited.is_empty() {
+            let list: Vec<String> = limited
+                .iter()
+                .map(|(name, l)| {
+                    format!(
+                        "{name} (below the minimum at {} and above the maximum at {} grid points)",
+                        l.below, l.above
+                    )
+                })
+                .collect();
+            let names: Vec<&str> = limited.iter().map(|(name, _)| *name).collect();
+            stats.warnings.push(Diagnostic::warning(
+                "W272",
+                names.join(", "),
+                format!(
+                    "the signal of a controlled resistor was outside its limits, and the \
+                     resistance was held at the limit: {}",
+                    list.join("; ")
+                ),
+                "Check the unit of the signal (ohm) and the range the controls give it. Widen \
+                 minimum_resistance_ohm or maximum_resistance_ohm if the resistance should go \
+                 further, or limit the signal in the controls (a limiter) to make the bound \
+                 part of the model.",
             ));
         }
         if stats.instant_limit_steps > 0 {

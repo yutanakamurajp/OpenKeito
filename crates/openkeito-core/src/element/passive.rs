@@ -3,7 +3,8 @@
 
 use super::{
     branch_voltages, inject, instant, matrix_currents, phasor, stamp_conductance,
-    stamp_conductance_matrix, volt, Element, Node, Stage, SwitchAction,
+    stamp_conductance_matrix, volt, Element, LimitedSignal, Node, SignalResponse, Stage,
+    SwitchAction,
 };
 use crate::linalg::{Complex64, Scalar, Stamp};
 use crate::sim::Stages;
@@ -46,6 +47,64 @@ impl Element for Resistor {
     }
     fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
         self.g * (phasor(x, self.a) - phasor(x, self.b))
+    }
+}
+
+/// Resistor whose value follows a control signal: the signal at a grid point,
+/// limited to [r_min, r_max], gives the conductance over the next time step.
+pub(crate) struct ControlledResistor {
+    pub name: String,
+    pub a: Node,
+    pub b: Node,
+    /// Index of the signal, in ohm.
+    pub signal: usize,
+    pub r_min: f64,
+    /// Infinity when the model gives no upper limit.
+    pub r_max: f64,
+    /// The conductance in use: 1 / initial_resistance_ohm until the
+    /// controls are first read.
+    pub g: f64,
+    /// Grid points at which the signal was below r_min or above r_max.
+    pub limited: LimitedSignal,
+}
+
+impl Element for ControlledResistor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
+        stamp_conductance(m, self.a, self.b, self.g);
+    }
+    fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
+        self.g * (volt(x, self.a) - volt(x, self.b))
+    }
+    fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
+        self.g * (phasor(x, self.a) - phasor(x, self.b))
+    }
+    fn reads_signals(&self) -> bool {
+        true
+    }
+    fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
+        let v = signals[self.signal];
+        let r = if v < self.r_min {
+            self.limited.below += 1;
+            self.r_min
+        } else if v > self.r_max {
+            self.limited.above += 1;
+            self.r_max
+        } else {
+            v
+        };
+        let g = 1.0 / r;
+        if g == self.g {
+            SignalResponse::Unchanged
+        } else {
+            self.g = g;
+            SignalResponse::Restamped
+        }
+    }
+    fn limited_signal(&self) -> Option<LimitedSignal> {
+        Some(self.limited)
     }
 }
 
@@ -190,11 +249,15 @@ impl Element for Capacitor {
 /// A 3x3 matrix of which the leading n x n block is used.
 pub(crate) type Mat3 = [[f64; 3]; 3];
 
+/// An M x M matrix of which the leading n x n block is used: the matrices
+/// of a coupled element of up to M branches (M = 3 for three phases).
+pub(crate) type Mat<const M: usize> = [[f64; M]; M];
+
 /// Inverse of the leading n x n block of `m` (Gauss-Jordan with partial
 /// pivoting); `None` when it is singular.
-pub(crate) fn invert<T: Scalar>(m: &[[T; 3]; 3], n: usize) -> Option<[[T; 3]; 3]> {
+pub(crate) fn invert<T: Scalar, const M: usize>(m: &[[T; M]; M], n: usize) -> Option<[[T; M]; M]> {
     let mut a = *m;
-    let mut inv = [[T::ZERO; 3]; 3];
+    let mut inv = [[T::ZERO; M]; M];
     for (k, row) in inv.iter_mut().enumerate().take(n) {
         row[k] = T::ONE;
     }
@@ -233,8 +296,8 @@ pub(crate) fn invert<T: Scalar>(m: &[[T; 3]; 3], n: usize) -> Option<[[T; 3]; 3]
     Some(inv)
 }
 
-fn mat_mul(a: &Mat3, b: &Mat3, n: usize) -> Mat3 {
-    let mut c = [[0.0; 3]; 3];
+fn mat_mul<const M: usize>(a: &Mat<M>, b: &Mat<M>, n: usize) -> Mat<M> {
+    let mut c = [[0.0; M]; M];
     for i in 0..n {
         for j in 0..n {
             c[i][j] = (0..n).map(|k| a[i][k] * b[k][j]).sum();
@@ -245,43 +308,43 @@ fn mat_mul(a: &Mat3, b: &Mat3, n: usize) -> Mat3 {
 
 /// G = (R + alpha L)^-1 and H = G L of a `CoupledRl` for one `alpha`.
 #[derive(Clone, Copy)]
-struct RlConductance {
+struct RlConductance<const M: usize> {
     alpha: f64,
-    g: Mat3,
-    h: Mat3,
+    g: Mat<M>,
+    h: Mat<M>,
 }
 
-/// n coupled series branches (n <= 3) with resistance and inductance
+/// n coupled series branches (n <= M) with resistance and inductance
 /// matrices: v = R i + L di/dt, where v[k] = V(a[k]) - V(b[k]) and i[k]
 /// flows from a[k] to b[k]. State: the currents.
 ///
 /// With the stage formula di/dt = alpha (i - i_start) - c f_prev the branch
 /// equation becomes (R + alpha L) i = v + L (alpha i_start + c f_prev), so
 /// i = G v + h with G = (R + alpha L)^-1 and h = G L (alpha i_start + c f_prev).
-pub(crate) struct CoupledRl {
+pub(crate) struct CoupledRl<const M: usize = 3> {
     pub name: String,
     pub n: usize,
-    pub a: [Node; 3],
-    pub b: [Node; 3],
-    pub r: Mat3,
-    pub l: Mat3,
-    pub i_start: [f64; 3],
-    pub f_prev: [f64; 3],
-    saved: ([f64; 3], [f64; 3]),
+    pub a: [Node; M],
+    pub b: [Node; M],
+    pub r: Mat<M>,
+    pub l: Mat<M>,
+    pub i_start: [f64; M],
+    pub f_prev: [f64; M],
+    saved: ([f64; M], [f64; M]),
     /// Initial (r, l) followed by scheduled changes.
-    states: Vec<(Mat3, Mat3)>,
+    states: Vec<(Mat<M>, Mat<M>)>,
     change_times: Vec<f64>,
     active: usize,
     /// Cached conductance sets per state: the stage coefficients of `prepare`,
     /// followed by at most one for the part of a split step (`prepare_alpha`).
-    caches: Vec<Vec<RlConductance>>,
+    caches: Vec<Vec<RlConductance<M>>>,
     /// Number of entries of `caches[k]` that `prepare` computed.
     prepared: usize,
     event_name: Option<String>,
 }
 
-impl CoupledRl {
-    pub fn new(name: String, n: usize, a: [Node; 3], b: [Node; 3], r: Mat3, l: Mat3) -> Self {
+impl<const M: usize> CoupledRl<M> {
+    pub fn new(name: String, n: usize, a: [Node; M], b: [Node; M], r: Mat<M>, l: Mat<M>) -> Self {
         Self::with_changes(name, n, a, b, r, l, Vec::new(), None)
     }
 
@@ -289,11 +352,11 @@ impl CoupledRl {
     pub fn with_changes(
         name: String,
         n: usize,
-        a: [Node; 3],
-        b: [Node; 3],
-        r: Mat3,
-        l: Mat3,
-        changes: Vec<(f64, Mat3, Mat3)>,
+        a: [Node; M],
+        b: [Node; M],
+        r: Mat<M>,
+        l: Mat<M>,
+        changes: Vec<(f64, Mat<M>, Mat<M>)>,
         event_name: Option<String>,
     ) -> Self {
         let mut states = Vec::with_capacity(1 + changes.len());
@@ -311,9 +374,9 @@ impl CoupledRl {
             b,
             r,
             l,
-            i_start: [0.0; 3],
-            f_prev: [0.0; 3],
-            saved: ([0.0; 3], [0.0; 3]),
+            i_start: [0.0; M],
+            f_prev: [0.0; M],
+            saved: ([0.0; M], [0.0; M]),
             states,
             change_times,
             active: 0,
@@ -327,8 +390,8 @@ impl CoupledRl {
     /// definite (validated), but a zero-sequence value many orders of
     /// magnitude above the positive-sequence one leaves no digits for the
     /// difference between the phases.
-    fn compute_for(n: usize, r: &Mat3, l: &Mat3, alpha: f64) -> Option<RlConductance> {
-        let mut m = [[0.0; 3]; 3];
+    fn compute_for(n: usize, r: &Mat<M>, l: &Mat<M>, alpha: f64) -> Option<RlConductance<M>> {
+        let mut m = [[0.0; M]; M];
         for i in 0..n {
             for j in 0..n {
                 m[i][j] = r[i][j] + alpha * l[i][j];
@@ -343,7 +406,7 @@ impl CoupledRl {
         // steps), where what is lost in h is a voltage error 1 / G larger.
         // It is used where the product loses more than two digits.
         const LOST: f64 = 100.0;
-        let largest = |a: &Mat3| a.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let largest = |a: &Mat<M>| a.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
         let mut h = mat_mul(&g, l, n);
         let mut terms = 0.0_f64;
         for gi in g.iter().take(n) {
@@ -364,8 +427,8 @@ impl CoupledRl {
     }
 
     /// (R + j omega L)^-1, or `None` when it is singular to rounding.
-    fn try_admittance(&self, omega: f64) -> Option<[[Complex64; 3]; 3]> {
-        let mut z = [[Complex64::ZERO; 3]; 3];
+    fn try_admittance(&self, omega: f64) -> Option<[[Complex64; M]; M]> {
+        let mut z = [[Complex64::ZERO; M]; M];
         for i in 0..self.n {
             for j in 0..self.n {
                 z[i][j] = Complex64::new(self.r[i][j], omega * self.l[i][j]);
@@ -376,14 +439,14 @@ impl CoupledRl {
 
     /// (R + j omega L)^-1. A phasor solution is only computed after
     /// `phasor_singular` returned `None` for every element.
-    fn admittance(&self, omega: f64) -> [[Complex64; 3]; 3] {
+    fn admittance(&self, omega: f64) -> [[Complex64; M]; M] {
         self.try_admittance(omega)
             .expect("phasor_singular was checked before the phasor solution")
     }
 
     /// The values for a stage coefficient given to `prepare` or
     /// `prepare_alpha`.
-    fn conductance(&self, alpha: f64) -> RlConductance {
+    fn conductance(&self, alpha: f64) -> RlConductance<M> {
         self.caches[self.active]
             .iter()
             .find(|c| c.alpha == alpha)
@@ -391,24 +454,24 @@ impl CoupledRl {
             .expect("prepare or prepare_alpha computed the stage coefficient")
     }
 
-    fn history(&self, cd: &RlConductance, stage: &Stage) -> [f64; 3] {
+    fn history(&self, cd: &RlConductance<M>, stage: &Stage) -> [f64; M] {
         let n = self.n;
-        let mut y = [0.0; 3];
+        let mut y = [0.0; M];
         for (j, yj) in y.iter_mut().enumerate().take(n) {
             *yj = stage.alpha * self.i_start[j] + stage.c * self.f_prev[j];
         }
-        let mut h = [0.0; 3];
+        let mut h = [0.0; M];
         for (k, hk) in h.iter_mut().enumerate().take(n) {
             *hk = (0..n).map(|j| cd.h[k][j] * y[j]).sum();
         }
         h
     }
 
-    fn currents(&self, stage: &Stage, x: &[f64]) -> [f64; 3] {
+    fn currents(&self, stage: &Stage, x: &[f64]) -> [f64; M] {
         let cd = self.conductance(stage.alpha);
         let h = self.history(&cd, stage);
         let v = branch_voltages(x, &self.a, &self.b, self.n);
-        let mut i = [0.0; 3];
+        let mut i = [0.0; M];
         for k in 0..self.n {
             i[k] = (0..self.n).map(|j| cd.g[k][j] * v[j]).sum::<f64>() + h[k];
         }
@@ -416,7 +479,7 @@ impl CoupledRl {
     }
 }
 
-impl Element for CoupledRl {
+impl<const M: usize> Element for CoupledRl<M> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -477,7 +540,7 @@ impl Element for CoupledRl {
     }
     fn structure(&self, m: &mut dyn Stamp) {
         // Every entry of the conductance matrix; asked for before `prepare`.
-        stamp_conductance_matrix(m, &self.a, &self.b, &[[1.0; 3]; 3], self.n);
+        stamp_conductance_matrix(m, &self.a, &self.b, &[[1.0; M]; M], self.n);
     }
     fn phasor_singular(&self, omega: f64) -> Option<usize> {
         if self.try_admittance(omega).is_some() {
@@ -536,45 +599,45 @@ impl Element for CoupledRl {
     }
 }
 
-/// n coupled capacitances (n <= 3): i = C dv/dt with a nodal capacitance
+/// n coupled capacitances (n <= M): i = C dv/dt with a nodal capacitance
 /// matrix C, v[k] = V(a[k]) - V(b[k]). State: the voltages.
 ///
 /// With dv/dt = alpha (v - v_start) - c f_prev, i = alpha C v - q with
 /// q = C (alpha v_start + c f_prev).
-pub(crate) struct CapacitanceMatrix {
+pub(crate) struct CapacitanceMatrix<const M: usize = 3> {
     pub name: String,
     pub n: usize,
-    pub a: [Node; 3],
-    pub b: [Node; 3],
-    pub c: Mat3,
-    pub v_start: [f64; 3],
-    pub f_prev: [f64; 3],
-    saved: ([f64; 3], [f64; 3]),
+    pub a: [Node; M],
+    pub b: [Node; M],
+    pub c: Mat<M>,
+    pub v_start: [f64; M],
+    pub f_prev: [f64; M],
+    saved: ([f64; M], [f64; M]),
 }
 
-impl CapacitanceMatrix {
-    pub fn new(name: String, n: usize, a: [Node; 3], b: [Node; 3], c: Mat3) -> Self {
+impl<const M: usize> CapacitanceMatrix<M> {
+    pub fn new(name: String, n: usize, a: [Node; M], b: [Node; M], c: Mat<M>) -> Self {
         CapacitanceMatrix {
             name,
             n,
             a,
             b,
             c,
-            v_start: [0.0; 3],
-            f_prev: [0.0; 3],
-            saved: ([0.0; 3], [0.0; 3]),
+            v_start: [0.0; M],
+            f_prev: [0.0; M],
+            saved: ([0.0; M], [0.0; M]),
         }
     }
 
     /// j omega C.
-    fn admittance(&self, omega: f64) -> [[Complex64; 3]; 3] {
+    fn admittance(&self, omega: f64) -> [[Complex64; M]; M] {
         self.c
             .map(|row| row.map(|c| Complex64::new(0.0, omega * c)))
     }
 
-    fn equivalent(&self, stage: &Stage) -> [f64; 3] {
+    fn equivalent(&self, stage: &Stage) -> [f64; M] {
         let n = self.n;
-        let mut q = [0.0; 3];
+        let mut q = [0.0; M];
         for (k, qk) in q.iter_mut().enumerate().take(n) {
             *qk = (0..n)
                 .map(|j| self.c[k][j] * (stage.alpha * self.v_start[j] + stage.c * self.f_prev[j]))
@@ -583,10 +646,10 @@ impl CapacitanceMatrix {
         q
     }
 
-    fn currents(&self, stage: &Stage, x: &[f64]) -> [f64; 3] {
+    fn currents(&self, stage: &Stage, x: &[f64]) -> [f64; M] {
         let v = branch_voltages(x, &self.a, &self.b, self.n);
         let q = self.equivalent(stage);
-        let mut i = [0.0; 3];
+        let mut i = [0.0; M];
         for k in 0..self.n {
             i[k] = stage.alpha * (0..self.n).map(|j| self.c[k][j] * v[j]).sum::<f64>() - q[k];
         }
@@ -594,12 +657,12 @@ impl CapacitanceMatrix {
     }
 }
 
-impl Element for CapacitanceMatrix {
+impl<const M: usize> Element for CapacitanceMatrix<M> {
     fn name(&self) -> &str {
         &self.name
     }
     fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
-        let mut g = [[0.0; 3]; 3];
+        let mut g = [[0.0; M]; M];
         for (gj, cj) in g.iter_mut().zip(&self.c) {
             for (gjk, cjk) in gj.iter_mut().zip(cj) {
                 *gjk = alpha * cjk;

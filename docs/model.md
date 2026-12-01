@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.13"` is the current version;
-`"0.1"` to `"0.12"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.14"` is the current version;
+`"0.1"` to `"0.13"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -49,7 +49,8 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.13"` is the cur
 | `resistor`, `inductor`, `capacitor` | linear R, L and C between two nodes |
 | `voltage_source`, `current_source` | ideal sources with a waveform (`dc`, `sine`, `step`) |
 | `switch` | time-controlled switch (ideal by default, or with `on_resistance_ohm` / `off_resistance_ohm` from `"0.13"`); opens at a current zero by default |
-| `diode`, `controlled_switch`, `thyristor` | resistors with two values; the diode by its voltage and current, the switch by a gate signal, the thyristor as a diode that a gate signal must fire to turn on |
+| `diode`, `controlled_switch`, `thyristor` | resistors with two values; the diode by its voltage and current, the switch by a gate signal, the thyristor as a diode that a gate signal must fire to turn on (with an optional turn-off time from `"0.14"`) |
+| `controlled_resistor` | a resistor whose value is a control signal, held over each time step ([below](#controlled-resistor), `"0.14"`) |
 | `nonlinear_resistor`, `nonlinear_inductor` | piecewise-linear characteristics: surge arresters, saturation |
 | `transformer` | single-phase two-winding transformer, with optional saturation |
 | `controlled_voltage_source`, `controlled_current_source` | sources whose value is a control signal (one time step late) |
@@ -57,9 +58,9 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.13"` is the cur
 | `three_phase_source` | balanced voltage source behind a coupled impedance |
 | `three_phase_current_source` | balanced current injection |
 | `three_phase_load` | constant impedance in star for a given P and Q |
-| `coupled_rl` | three coupled series branches |
-| `pi_line` | line as cascaded pi sections |
-| `bergeron_line` | line with distributed constant parameters (travelling waves) |
+| `coupled_rl` | three (or [N](#lines-and-coupled-branches-of-n-conductors)) coupled series branches |
+| `pi_line` | line as cascaded pi sections, of three phases or N conductors |
+| `bergeron_line` | line with distributed constant parameters (travelling waves), of three phases or N conductors |
 | `three_phase_transformer` | bank of three single-phase units with a vector group, with optional saturation |
 | `three_phase_ideal_transformer` | ideal ratio and symmetric phase shift |
 | `fault` | fault between phases and to ground, cleared at current zeros |
@@ -68,7 +69,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.13"` is the cur
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (32 components and 33 control blocks in format version `"0.13"`).
+complete list (33 components and 39 control blocks in format version `"0.14"`).
 
 ## Results of a run
 
@@ -231,8 +232,14 @@ only, and has neither a path nor a time in it.
   the gate fires it; fired while its voltage is negative, it turns on when the voltage
   becomes positive, if the gate still fires it then. Once on it stays on, whatever the
   gate, until its current is negative, and turns off as a diode does. It has the two
-  resistances of a diode with the same defaults, and no turn-off time and no holding
-  current. A pulse of the gate that starts and ends within one time step is seen only with
+  resistances of a diode with the same defaults, and no holding current. From format
+  `"0.14"`, `turn_off_time_s` (t_q, >= 0, default 0) is its turn-off time: a forward
+  voltage within t_q after the instant it stopped conducting turns it on again whatever
+  the gate (a commutation failure); after t_q it needs its gate again. The instant of the
+  turn-off and the instant of the forward voltage are those of the switching (grid points,
+  or instants within a step with `"switching": "interpolated"`), and t_q counts from a
+  turn-off after the thyristor had conducted at the end of a step (see
+  [numerical-method.md](numerical-method.md#switching-elements)). A pulse of the gate that starts and ends within one time step is seen only with
   `"switching": "interpolated"` and only when a `triangle_wave` turns within it (as for a
   `controlled_switch`; see
   [numerical-method.md](numerical-method.md#switching-instants-within-a-step)).
@@ -337,10 +344,14 @@ only, and has neither a path nor a time in it.
   `interpolated`; `"0.11"` adds `dc_nodes` on
   [`grid_following_converter`](#grid-following-converter), a signal name as `output_max`
   of `pi_dq` and the control block [`dll`](#control-dlls); `"0.12"` adds the
-  [`grid_forming_converter`](#grid-forming-converter); `"0.13"` (the current version) adds
+  [`grid_forming_converter`](#grid-forming-converter); `"0.13"` adds
   optional `on_resistance_ohm` and `off_resistance_ohm` on `switch`, and on
   `grid_forming_converter` the LC filter `filter`, the current limit `current_limit_method` and
-  the damping of the machine against a phase-locked loop (`damping_reference`). Models of an older
+  the damping of the machine against a phase-locked loop (`damping_reference`); `"0.14"` (the
+  current version) adds the [`controlled_resistor`](#controlled-resistor), `turn_off_time_s` on
+  `thyristor`, the control blocks `timer`, `flip_flop`, `hysteresis`, `sample_hold`,
+  `sampler` and `derivative`, and `nodes` on `pi_line`, `bergeron_line` and `coupled_rl`
+  for [N conductors](#lines-and-coupled-branches-of-n-conductors) with N×N matrices. Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`).
 
@@ -504,6 +515,9 @@ single-phase (three of them make a three-phase one).
     every node has a reference (E141), not to each other: within a time step each end is a
     resistance to gnd and a source that the other end set at least one step earlier.
   - `examples/line_energization.json` switches a source onto an open 100 km line.
+- `pi_line`, `bergeron_line` and `coupled_rl` can also have N conductors, written with
+  `nodes` (format `"0.14"`): see
+  [Lines and coupled branches of N conductors](#lines-and-coupled-branches-of-n-conductors).
 - `fault` connects the listed phases through `fault_resistance_ohm` to a fault point,
   which `ground` connects to gnd through `ground_resistance_ohm`. It starts in all phases at
   `start_time_s`; after `clear_time_s` each phase opens at its own current zero.
@@ -527,6 +541,53 @@ single-phase (three of them make a three-phase one).
   YNyn0 bank). `I(PST1.0.a)` … `I(PST1.1.c)` flow from each bus into it.
 - The windings of a transformer are not connected to each other: a delta side without any
   grounded component floats and is rejected (E141). Ground it through a large resistor.
+
+## Lines and coupled branches of N conductors
+
+From format `"0.14"`, `pi_line`, `bergeron_line` and `coupled_rl` take `nodes` in place of
+`buses`: two lists `[[from nodes], [to nodes]]` with one node per conductor at each end,
+1 to 12 conductors, in the same order at both ends. Their matrices are then N×N in that
+order (`per_km` of a line, `impedance` and `impedance_changes` of a `coupled_rl`), with the
+fields of three phases: `{"type": "matrix", "resistance_ohm_per_km", "inductance_h_per_km",
+"capacitance_f_per_km"}` for a line, `{"type": "matrix", "resistance_ohm", "inductance_h"}`
+for a `coupled_rl`. Sequence values describe three phases only (E232 otherwise).
+
+```json
+{"type": "bergeron_line", "name": "LINE1", "length_km": 50.0,
+ "nodes": [["b1.a", "b1.b", "b1.c", "gw1"], ["b2.a", "b2.b", "b2.c", "gw2"]],
+ "per_km": {"type": "matrix",
+            "resistance_ohm_per_km": [[...4 x 4...]],
+            "inductance_h_per_km": [[...4 x 4...]],
+            "capacitance_f_per_km": [[...4 x 4...]]}}
+```
+
+- One conductor (a tower, a single wire) is a list of one node at each end with 1×1
+  matrices; four or more are, for example, three phases and a ground wire, or two circuits.
+  A conductor grounded at one end has `"gnd"` there. A conductor with `"gnd"` at both ends
+  (a ground wire grounded directly at both ends) is refused (E123, as any conductor with
+  both ends at one node): connect the wire at each end to a node of its own and that node to
+  `gnd` through the tower footing resistance (a `resistor`), or leave it out of the line
+  and eliminate it in the matrices (`phase=0` in
+  [`openkeito.line_constants`](python.md#line-constants)).
+- The three phases of a bus written as nodes (`[["m.a", "m.b", "m.c"], ["r.a", "r.b",
+  "r.c"]]` with the same 3×3 matrices) give the same results as `buses` to the last bit
+  (`crates/openkeito-core/tests/n_conductors.rs`); only the names of the columns differ.
+- Columns: the conductors are numbered from 1 in the order of the nodes. A line has
+  `I(LINE1.0.1)` … `I(LINE1.0.N)` into the line at the first end and `I(LINE1.1.1)` …
+  `I(LINE1.1.N)` at the second, a `coupled_rl` `I(Z.1)` … `I(Z.N)` from the first end to
+  the second; the branch voltages are `U(LINE1.k)` = V(nodes[0][k−1]) − V(nodes[1][k−1]).
+- A `bergeron_line` of N conductors has N modes, those of L·C ([Numerical
+  method](numerical-method.md#travelling-wave-line)), with the checks of three phases:
+  every mode needs a travel time of at least `time_step_s` (E230), and the resistance
+  matrix must be nearly diagonal in the modes (E231 above 0.1, W231 above 0.01). The
+  resistance of an untransposed line with an earth return couples the modes more:
+  `openkeito.line_constants` gives `per_km(resistance="modal")` for it
+  ([Python](python.md#line-constants)), or use a `pi_line`.
+- E126 is a component with both `buses` and `nodes`, with neither, or with ends of
+  different lengths or of more than 12 nodes; E232 a matrix that is not N×N, or sequence
+  values for N ≠ 3. With three phases written as `buses` the matrices stay 3×3 (E232).
+- `examples/ground_wire_line.json` is a line of three phases and an overhead ground wire
+  whose matrices come from the arrangement of the conductors (`openkeito.line_constants`).
 
 ## Steady-state initialization
 
@@ -580,8 +641,8 @@ and every recorded quantity.
 ```
 
 `openkeito components` lists every block with its parameters and an example (format
-version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, and `"0.8"` for
-`expression`).
+version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0.8"` for
+`expression`, and `"0.14"` for the six blocks with a discrete state).
 
 | Blocks | |
 |---|---|
@@ -590,6 +651,7 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, and
 | `integrator`, `lag`, `lead_lag`, `transfer_function`, `pi`, `delay`, `rate_limiter`, `initial_value` | with a state, integrated with the trapezoidal rule. `transfer_function` has `numerator` and `denominator` in descending powers of s (`[1, 2]` over `[1, 3, 2]` is (s + 2)/(s² + 3s + 2)) |
 | `abc_to_dq0`, `dq0_to_abc`, `pll` | the rotating frame and the phase-locked loop |
 | `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude with a priority (`"d"`, `"q"` or `"proportional"`), and two PI controllers with feedforward and a common limit of their output (a number, or from `"0.11"` the name of a signal; below 0 it acts as 0), which holds the integrals at the limit |
+| `timer`, `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative` | with a discrete state (`"0.14"`), evaluated at the grid points; a logical input is true while it is >= 0.5 and a logical output is 0 or 1. `timer`: `"on_delay"` (default) gives 1 once the `input` has been true at every grid point for at least `delay_s`, 0 as soon as it is false; `"off_delay"` gives 1 while the input is true and until `delay_s` after the first grid point at which it is false. `flip_flop`: `set` alone gives 1, `reset` alone 0, neither keeps the output, both give the `dominant` one (`"reset"` by default); without `reset` a latch; `initial_output` (0 or 1) is the output before t = 0. `hysteresis`: 1 when the input is above `upper`, 0 when it is below `lower`, unchanged between (`initial_output` before t = 0). `sample_hold`: the input while `hold` is false; at the first grid point at which `hold` is true it takes the input there and keeps it. `sampler`: the input at the instants `offset_s` + n `period_s` (taken in a straight line between the grid points around an instant), held to the next one (`initial_output` before the first). `derivative`: (u − u at the grid point before) / `time_step_s`, `initial_output` at t = 0. With `"switching": "interpolated"` a `timer` whose delay runs out within a step, and a `flip_flop`, `hysteresis` or `sample_hold` whose inputs change within it, drive a gate at that instant, as a `comparator` does |
 | `measurement`, `three_phase_measurement` | circuit quantities |
 | `dll` | a control DLL with the IEEE/Cigre DLL interface (`"0.11"`, Windows x64, a build with the feature `dll`; see [Control DLLs](#control-dlls)) |
 
@@ -613,7 +675,9 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, and
   step. Such a loop is solved at every grid point (with the trapezoidal rule for the whole
   loop). Any other loop—including one through `piecewise_linear`, `expression` or through a
   signal-name limit on `integrator`, `lag`, `pi` or `limiter`, which depend on that signal at
-  the same instant—is an error (E171); a loop through the circuit (a measurement of what the
+  the same instant—is an error (E171); the blocks with a discrete state (`timer`,
+  `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative`) count as such blocks,
+  since their outputs follow their inputs at the same grid point; a loop through the circuit (a measurement of what the
   controls act on) is always possible and has one time step of delay. A proportional
   relation that must hold within the time step (an amplifier, an ideal transformer, a
   measuring transformer) is written with a [dependent source](#dependent-sources), not
@@ -840,6 +904,32 @@ build with the feature `dll` (off by default; `cargo build --release -p openkeit
   source is 0 there (warning W240). The run stays in the steady state when the signal gives
   the same waveform one step ahead: turn a set point in the rotating frame back into phase
   quantities with the angle θ + 2π·f·`time_step_s` (`examples/held_injection.json`).
+
+### Controlled resistor
+
+```json
+{"type": "controlled_resistor", "name": "Rarc", "nodes": ["n1", "n2"], "signal": "r_arc",
+ "minimum_resistance_ohm": 1e-3, "maximum_resistance_ohm": 1e6, "initial_resistance_ohm": 1e-3}
+```
+
+- The resistance in ohm is the control signal `signal` at a grid point, limited to
+  [`minimum_resistance_ohm`, `maximum_resistance_ohm`] (no upper limit when it is omitted),
+  and it holds over the next time step, as the state of a `controlled_switch` does: the
+  resistance is constant within a step and changes at grid points. An arc, the channel of a
+  leader or a resistance from a table is computed by the controls (an `expression`, the
+  blocks with a state) from measurements, and reaches the circuit one step later.
+- A change of the resistance is handled as a switching action without an event: the
+  matrix is factorized again, the diode states are settled, and the step after it has the
+  stages that follow an action (those of a regular step under 2S-DIRK; two backward-Euler
+  half steps under the trapezoidal rule). A signal that changes at every step therefore
+  makes the trapezoidal rule backward Euler; use `"2s-dirk"` (the default). A resistance
+  that the signal leaves unchanged costs nothing. A signal outside the limits is held at the
+  limit, and warning W272 counts the grid points at which it was below and above.
+- Before the controls are first evaluated at t = 0, and in the phasor solutions of the
+  steady-state initialization and of the frequency scan, the resistance is
+  `initial_resistance_ohm` (default `minimum_resistance_ohm`). For the run to start in the
+  steady state the signal must give the same value at t = 0.
+- Currents: `I(<name>)` from `nodes[0]` to `nodes[1]`, as for a `resistor`.
 
 ### Grid-following converter
 
@@ -1293,7 +1383,7 @@ errors, with W warnings.
 | E001 | reading | the text is not a model: JSON syntax, duplicate keys, an unknown field or value, a missing field, a number without its exponent letter. The hint is made from the text itself: `Write "capacitance_f" in place of "capacitance"`, `Write 4.7e-9, not 4.7-9`; `path` points at `"line X column Y"`, and `json_path` (when valid JSON syntax) at the JSON path such as `components[1]`. Syntax errors stop at the first error; duplicate keys and per-section / per-component schema errors are reported together |
 | E100–E102 | validation | `format` and `version`; a model that uses what its version does not have |
 | E110, E111, E113, W112, W114 | validation | `time_step_s`, `end_time_s`, the number of steps and of recorded rows |
-| E120–E125 | validation | names of components, nodes and buses |
+| E120–E126 | validation | names of components, nodes and buses; the ends of a component of N conductors (E126: both `buses` and `nodes`, neither, or ends of different lengths or of more than 12 nodes) |
 | E130–E138 | validation | values of components: not finite or out of range, orders of times and values, matrices that are not symmetric or positive definite, vector groups, phases of a fault |
 | E139 | validation | a coupled branch whose resistances and inductances differ by too many orders of magnitude between the sequences to be solved, checked for every stage coefficient that the run uses |
 | E140–E145, W142–W144 | validation | topology: no reference, nodes not connected to `gnd`, loops of ideal branches, nodes whose voltage nothing holds (now, or later in the run); gains of dependent sources that make the equations singular (E144), equations with dependent sources that are singular for any gains (E145: a loop of a `vcvs` output and a sense port whose measured current does not change the voltage that the `vcvs` measures, a node that only current sources and control ports reach), a loop of outputs and sense ports whose current only the gains determine (W144: the transresistance of a `ccvs`, or a measured current that changes the voltage that the `vcvs` of the loop measures) |
@@ -1306,10 +1396,11 @@ errors, with W warnings.
 | E210 | run | writing the result failed |
 | W220–W222 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222) |
 | E230, E231, W230, W231 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance |
+| E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
 | E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, lookup tables (`piecewise_linear`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260, W261 | validation, run | nonlinear characteristics and saturation |
-| W270, W271 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does |
+| W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor` outside its limits (W272) |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
 | E290, E291, W290–W297 | validation; run (W296) | grid-following and grid-forming converters: names of their signals, a field of a grid-forming converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |

@@ -11,6 +11,31 @@ use crate::model::GROUND;
 /// A 3x3 phase matrix, rows and columns in the order a, b, c.
 pub type PhaseMatrix = [[f64; 3]; 3];
 
+/// A square matrix as the model writes it: a list of rows. Three rows of
+/// three for the phases a, b, c; N rows of N for the N conductors of a
+/// component written with `nodes` (format "0.14"). The checks of the
+/// parameters say when the size is not the one expected (E232).
+pub type SquareMatrix = Vec<Vec<f64>>;
+
+/// The phase matrix `m` as a square matrix.
+pub fn square(m: &PhaseMatrix) -> SquareMatrix {
+    m.iter().map(|row| row.to_vec()).collect()
+}
+
+/// The 3x3 phase matrix of `m`; entries that `m` does not have are NaN
+/// (a matrix of another size is reported by the checks, E232).
+pub fn phase_matrix(m: &[Vec<f64>]) -> PhaseMatrix {
+    let mut p = [[f64::NAN; 3]; 3];
+    for (i, row) in p.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            if let Some(x) = m.get(i).and_then(|r| r.get(j)) {
+                *v = *x;
+            }
+        }
+    }
+    p
+}
+
 /// Names of the phases, in the order of the phase nodes of a bus.
 pub const PHASES: [&str; 3] = ["a", "b", "c"];
 
@@ -75,11 +100,13 @@ pub enum Impedance {
         r0_ohm: f64,
         l0_h: f64,
     },
-    /// Phase matrices, rows and columns in the order a, b, c. Both must be
-    /// symmetric; L positive definite, R positive semidefinite.
+    /// Phase matrices, rows and columns in the order a, b, c (3x3), or in
+    /// the order of the conductors of a `coupled_rl` written with `nodes`
+    /// (NxN). Both must be symmetric; L positive definite, R positive
+    /// semidefinite.
     Matrix {
-        resistance_ohm: [[f64; 3]; 3],
-        inductance_h: [[f64; 3]; 3],
+        resistance_ohm: SquareMatrix,
+        inductance_h: SquareMatrix,
     },
 }
 
@@ -92,7 +119,7 @@ pub fn sequence_matrix(x1: f64, x0: f64) -> PhaseMatrix {
 }
 
 impl Impedance {
-    /// (R, L) phase matrices in ohm and henry.
+    /// (R, L) phase matrices in ohm and henry, of three phases.
     pub fn matrices(&self) -> (PhaseMatrix, PhaseMatrix) {
         match self {
             Impedance::Sequence {
@@ -107,7 +134,21 @@ impl Impedance {
             Impedance::Matrix {
                 resistance_ohm,
                 inductance_h,
-            } => (*resistance_ohm, *inductance_h),
+            } => (phase_matrix(resistance_ohm), phase_matrix(inductance_h)),
+        }
+    }
+
+    /// (R, L) in ohm and henry as square matrices of any size.
+    pub fn square_matrices(&self) -> (SquareMatrix, SquareMatrix) {
+        match self {
+            Impedance::Sequence { .. } => {
+                let (r, l) = self.matrices();
+                (square(&r), square(&l))
+            }
+            Impedance::Matrix {
+                resistance_ohm,
+                inductance_h,
+            } => (resistance_ohm.clone(), inductance_h.clone()),
         }
     }
 }

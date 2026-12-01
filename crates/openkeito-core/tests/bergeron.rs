@@ -776,15 +776,16 @@ fn the_modes_of_an_untransposed_line_arrive_one_after_the_other() {
         [-2.0e-9, 10.5e-9, -2.0e-9],
         [-0.8e-9, -2.0e-9, 10.0e-9],
     ];
+    let rows = |m: [[f64; 3]; 3]| m.iter().map(|r| r.to_vec()).collect::<Vec<_>>();
     let per_km = LineParameters::Matrix {
-        resistance_ohm_per_km: [[0.0; 3]; 3],
-        inductance_h_per_km: l,
-        capacitance_f_per_km: cap,
+        resistance_ohm_per_km: vec![vec![0.0; 3]; 3],
+        inductance_h_per_km: rows(l),
+        capacitance_f_per_km: rows(cap),
     };
     let modes = line_modes(&per_km, 30.0).unwrap();
-    let tau = modes.modes.map(|m| m.travel_time_s);
+    let tau: Vec<f64> = modes.modes.iter().map(|m| m.travel_time_s).collect();
     eprintln!("travel times {tau:?}");
-    let w = modes.transform;
+    let w: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| modes.transform[i][j]));
     let w_inv = inverse(&w);
     let source = [100.0, -40.0, 25.0];
     let h = 5e-6;

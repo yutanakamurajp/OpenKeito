@@ -36,7 +36,8 @@ contributors.
   The Python package is `python/openkeito`: the run API,
   `schedule`, the converters `pandapower` and `powsybl` (with `convert` in common),
   `transition` (from one schedule time to the next, or through several), the grid-connection
-  tests `gridtest`, `metrics` and `requirements` (requirement files run and judged as a batch)
+  tests `gridtest`, `metrics` and `requirements` (requirement files run and judged as a batch),
+  the line constants from the arrangement of the conductors `line_constants`
   and the MCP server `mcp_server` (command `openkeito-mcp`).
 - `web/` is the browser page on `openkeito-wasm` (plain HTML, CSS and ES modules, no
   dependencies; [web/README.md](web/README.md)). `paper/` holds the scripts that reproduce
@@ -93,7 +94,7 @@ contributors.
 - The software follows SemVer 2.0.0. The single source of the version is `version` in
   `[workspace.package]` of `Cargo.toml`; every crate inherits it, and `openkeito --version`
   and `summary.json` report it.
-- The `version` field of the model format (now `"0.13"`) is separate from the software
+- The `version` field of the model format (now `"0.14"`) is separate from the software
   version. Change it only when the format changes, and say so in the CHANGELOG.
 - To release: take the commits since the last tag and choose the next version (while
   0.y.z, a breaking change or `feat` raises y, `fix` or `perf` raises z). Update `version`

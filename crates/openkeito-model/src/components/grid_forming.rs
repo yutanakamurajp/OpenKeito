@@ -43,8 +43,8 @@ use super::converters::{
     CurrentPriority, Setpoint, DEAD_TIME_RATIO, ZERO_SEQUENCE_RATIO,
 };
 use super::three_phase::{
-    bus_and_neutral, check_bus_and_neutral, ground, neutral_pairs, sequence_matrix, BusRef,
-    PhaseMatrix, PHASES,
+    bus_and_neutral, check_bus_and_neutral, ground, neutral_pairs, sequence_matrix, square, BusRef,
+    PhaseMatrix, SquareMatrix, PHASES,
 };
 use super::{Branch, ComponentInitialization, ComponentSpec, SteadyState, Terminal};
 use crate::catalog::{p, ComponentInfo, BUS};
@@ -2231,7 +2231,7 @@ impl ComponentSpec for GridFormingConverter {
             .map(|(a, b)| Branch::Conductance(a, b))
             .collect()
     }
-    fn series_impedance(&self) -> Option<(PhaseMatrix, PhaseMatrix, &'static str)> {
+    fn series_impedance(&self) -> Option<(SquareMatrix, SquareMatrix, &'static str)> {
         let ratings = [
             self.rated_power_mva,
             self.rated_voltage_kv,
@@ -2242,9 +2242,9 @@ impl ComponentSpec for GridFormingConverter {
             return None;
         }
         let (r, l) = self.reactor_matrices();
-        Some((r, l, "reactor_reactance_pu"))
+        Some((square(&r), square(&l), "reactor_reactance_pu"))
     }
-    fn series_impedances(&self) -> Vec<(PhaseMatrix, PhaseMatrix, String)> {
+    fn series_impedances(&self) -> Vec<(SquareMatrix, SquareMatrix, String)> {
         let mut v: Vec<_> = self
             .series_impedance()
             .into_iter()
@@ -2254,7 +2254,11 @@ impl ComponentSpec for GridFormingConverter {
             let lc = self.lc().expect("a filter");
             if positive(lc.r_g) && positive(lc.x_g) {
                 let (r, l) = fc.grid_side;
-                v.push((r, l, "filter.grid_side_reactance_pu".to_string()));
+                v.push((
+                    square(&r),
+                    square(&l),
+                    "filter.grid_side_reactance_pu".to_string(),
+                ));
             }
         }
         v

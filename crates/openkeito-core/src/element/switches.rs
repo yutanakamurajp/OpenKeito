@@ -409,6 +409,46 @@ pub(crate) struct TwoState {
     /// What the element blocked and carried, kept when the model leaves a
     /// resistance to its default.
     pub stress: Option<DefaultStress>,
+    /// For a thyristor with a turn-off time.
+    pub recovery: Option<Recovery>,
+}
+
+/// The turn-off time t_q of a thyristor: within t_q after it stopped
+/// conducting, a forward voltage turns it on again whatever its gate (a
+/// commutation failure). This is the textbook meaning of the turn-off time
+/// (Mohan, Undeland and Robbins, "Power Electronics: Converters,
+/// Applications, and Design", 3rd ed., Wiley 2003, ch. 23 "Thyristors";
+/// Rashid, "Power Electronics: Circuits, Devices, and Applications", 4th
+/// ed., Pearson 2014, ch. 9 "Thyristors"): the device regains its
+/// forward blocking only t_q after its current has fallen to zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Recovery {
+    /// t_q in seconds, > 0.
+    pub turn_off_time: f64,
+    /// The time the solver told last (`set_time`).
+    pub now: f64,
+    /// The instant at which the thyristor last stopped conducting after
+    /// it had conducted at the end of a committed stage.
+    pub off_at: f64,
+    /// Conducting at the end of the last committed stage.
+    pub committed_on: bool,
+}
+
+impl Recovery {
+    pub fn new(turn_off_time: f64) -> Recovery {
+        Recovery {
+            turn_off_time,
+            now: 0.0,
+            off_at: f64::NEG_INFINITY,
+            committed_on: false,
+        }
+    }
+
+    /// Within t_q after the last turn-off.
+    #[inline]
+    fn recovering(&self) -> bool {
+        self.now - self.off_at < self.turn_off_time
+    }
 }
 
 /// The largest voltage blocked and the largest current carried by a diode or
@@ -446,6 +486,13 @@ impl DefaultStress {
 }
 
 impl TwoState {
+    /// A thyristor within its turn-off time: a forward voltage turns it on
+    /// whatever its gate.
+    #[inline]
+    fn recovering(&self) -> bool {
+        self.recovery.is_some_and(|r| r.recovering())
+    }
+
     fn g(&self) -> f64 {
         if self.on {
             self.g_on
@@ -471,6 +518,9 @@ impl Element for TwoState {
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         if stage.commit {
             self.i_last = self.conduction_current(x);
+            if let Some(r) = self.recovery.as_mut() {
+                r.committed_on = self.on;
+            }
             if !stage.is_initial() {
                 if let Some(s) = self.stress.as_mut() {
                     if self.on {
@@ -539,12 +589,28 @@ impl Element for TwoState {
         if self.on {
             self.g_on * v < -tol.current
         } else {
-            // A thyristor that its gate does not fire keeps blocking.
-            (!self.latching || self.fired) && v > tol.voltage
+            // A thyristor that its gate does not fire keeps blocking, unless
+            // it is within its turn-off time.
+            (!self.latching || self.fired || self.recovering()) && v > tol.voltage
         }
     }
     fn flip(&mut self) {
+        if self.on {
+            if let Some(r) = self.recovery.as_mut() {
+                if r.committed_on {
+                    r.off_at = r.now;
+                }
+            }
+        }
         self.on = !self.on;
+    }
+    fn needs_time(&self) -> bool {
+        self.recovery.is_some()
+    }
+    fn set_time(&mut self, t: f64) {
+        if let Some(r) = self.recovery.as_mut() {
+            r.now = t;
+        }
     }
     fn would_switch(&self, signals: &[f64]) -> bool {
         self.gate.is_some_and(|gate| {
@@ -569,16 +635,95 @@ impl Element for TwoState {
         let v = volt(x, self.a) - volt(x, self.b);
         g[0] = if self.on {
             [self.g_on * v, tol.current]
-        } else if self.latching && !self.fired {
+        } else if self.latching && !self.fired && !self.recovering() {
             [f64::INFINITY, 0.0]
         } else {
             [-v, tol.voltage]
         };
     }
     fn take_event(&mut self, _k: usize, _actions: &mut Vec<(String, SwitchAction)>) {
+        // A forward voltage found within the turn-off time of a thyristor
+        // that its gate does not fire, at an instant after that time: it
+        // keeps blocking.
+        if !self.on && self.latching && !self.fired && !self.recovering() {
+            return;
+        }
         self.flip();
     }
     fn conducting(&self) -> Option<bool> {
         Some(self.on)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thyristor from node 0 (anode) to gnd with a turn-off time of 1 ms,
+    /// not fired by its gate.
+    fn thyristor() -> TwoState {
+        TwoState {
+            name: "T1".to_string(),
+            a: Some(0),
+            b: None,
+            g_on: 1e3,
+            g_off: 1e-6,
+            on: false,
+            gate: Some(0),
+            latching: true,
+            fired: false,
+            i_last: 0.0,
+            saved: 0.0,
+            stress: None,
+            recovery: Some(Recovery::new(1e-3)),
+        }
+    }
+
+    const TOL: Tolerance = Tolerance {
+        voltage: 1e-9,
+        current: 1e-9,
+    };
+
+    /// A committed step at which the thyristor has the voltage `v`.
+    fn commit(t: &mut TwoState, v: f64) {
+        let stage = Stage {
+            alpha: 1.0,
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: true,
+        };
+        t.advance(&stage, &[v]);
+    }
+
+    #[test]
+    fn the_turn_off_time_counts_from_a_turn_off_after_a_committed_conduction() {
+        let mut t = thyristor();
+        // Turned on and off again within one settling at 1 ms, never
+        // committed as conducting: no turn-off time follows.
+        t.set_time(1e-3);
+        t.flip();
+        t.flip();
+        assert!(!t.recovering());
+        assert!(!t.inconsistent(&[1.0], &TOL));
+        // Conducting at the end of a step, then off at 2 ms: a forward
+        // voltage turns it on again up to 3 ms (not at 3 ms).
+        t.flip();
+        commit(&mut t, 1.0);
+        t.set_time(2e-3);
+        t.flip();
+        for (now, again) in [(2.5e-3, true), (3e-3 - 1e-12, true), (3e-3, false)] {
+            t.set_time(now);
+            assert_eq!(t.inconsistent(&[1.0], &TOL), again, "{now}");
+            let mut g = [[0.0; 2]];
+            t.event_functions(&[1.0], &TOL, &mut g);
+            assert_eq!(g[0][0] == f64::INFINITY, !again, "{now}");
+        }
+        // A reverse voltage is not a reason to conduct.
+        t.set_time(2.5e-3);
+        assert!(!t.inconsistent(&[-1.0], &TOL));
+        // A crossing taken after the time is over leaves it blocking.
+        t.set_time(3.5e-3);
+        t.take_event(0, &mut Vec::new());
+        assert!(!t.on);
     }
 }

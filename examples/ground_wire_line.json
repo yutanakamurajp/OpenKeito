@@ -1,0 +1,27 @@
+{
+  "format": "openkeito-model",
+  "version": "0.14",
+  "name": "Line with an overhead ground wire as a fourth conductor",
+  "description": "66 kV, 50 Hz source with Z1 = 0.5 + j5 ohm and Z0 = 1 + j15 ohm, switched at t = 0 onto a 50 km line that is open at bus b2. The line has four conductors written with nodes (format 0.14): the phases a, b, c in flat formation, 14 m high and 5 m apart (radius 12.5 mm, 0.12 ohm/km), and an overhead ground wire 20 m high above phase b (radius 4.5 mm, 0.9 ohm/km), grounded through a tower footing of 10 ohm at each end. Its matrices per km come from openkeito.line_constants at 50 Hz over an earth of 100 ohm m (Carson's integral), with resistance='modal': the resistance that is diagonal in the modes, which the bergeron_line needs (E231). The four modes travel in 242 us (the ground mode, Zc = 1078 ohm) and in 170 to 171 us (Zc = 353 to 439 ohm). Phase a of b2 reaches about 2.4 times the peak of the source voltage; the ground wire carries the current that the phases induce in it.",
+  "simulation": {
+    "time_step_s": 5e-6,
+    "end_time_s": 0.02
+  },
+  "components": [
+    {"type": "three_phase_source", "name": "G1", "bus": "b1", "line_voltage_rms_v": 66000.0, "frequency_hz": 50.0,
+     "impedance": {"type": "sequence", "r1_ohm": 0.5, "l1_h": 0.015915, "r0_ohm": 1.0, "l0_h": 0.047746}},
+    {"type": "bergeron_line", "name": "LINE1", "nodes": [["b1.a", "b1.b", "b1.c", "gw1"], ["b2.a", "b2.b", "b2.c", "gw2"]], "length_km": 50.0,
+     "per_km": {"type": "matrix",
+                "resistance_ohm_per_km": [[2.313137e-1, 1.002913e-1, 1.106228e-1, -6.064794e-2], [1.002913e-1, 2.208781e-1, 1.002913e-1, -6.115099e-3], [1.106228e-1, 1.002913e-1, 2.313137e-1, -6.064794e-2], [-6.064794e-2, -6.115099e-3, -6.064794e-2, 7.154269e-1]],
+                "inductance_h_per_km": [[2.298869e-3, 1.050720e-3, 9.120963e-4, 9.626163e-4], [1.050720e-3, 2.298869e-3, 1.050720e-3, 1.015350e-3], [9.120963e-4, 1.050720e-3, 2.298869e-3, 9.626163e-4], [9.626163e-4, 1.015350e-3, 9.626163e-4, 2.505526e-3]],
+                "capacitance_f_per_km": [[7.789563e-9, -1.415966e-9, -6.083187e-10, -9.000492e-10], [-1.415966e-9, 8.093279e-9, -1.415966e-9, -1.082507e-9], [-6.083187e-10, -1.415966e-9, 7.789563e-9, -9.000492e-10], [-9.000492e-10, -1.082507e-9, -9.000492e-10, 6.618301e-9]]}},
+    {"type": "resistor", "name": "RT1", "nodes": ["gw1", "gnd"], "resistance_ohm": 10.0},
+    {"type": "resistor", "name": "RT2", "nodes": ["gw2", "gnd"], "resistance_ohm": 10.0}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "b2"},
+    {"type": "node_voltage", "node": "gw2"},
+    {"type": "branch_current", "component": "LINE1"},
+    {"type": "branch_current", "component": "RT2"}
+  ]
+}

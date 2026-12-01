@@ -161,7 +161,7 @@ Checked in Chromium 150 and Firefox 155 on Windows 11.
     drawn, with one line for all the components between two of them; the tab says so.
 - **Model.** Switch between `JSON` (a text area with line numbers) and `Form` mode (backed by
   the same JSON text as the single source of truth). `Form` mode builds structured parameter
-  forms from the 65-type catalog and JSON Schema (with units, descriptions, sign
+  forms from the 72-type catalog and JSON Schema (with units, descriptions, sign
   conventions, and `<datalist>` candidates for nodes, buses, and signals), lets you add or
   remove components, controls, and outputs, keeps Undo/Redo history, and shows `validate`
   diagnostics inline beside the matching field. 300 ms after the last edit the text goes to
@@ -237,6 +237,7 @@ database line by line.
 | `switch` | make contact | IEC |
 | `diode` | triangle and bar, anode at `nodes[0]` | IEC |
 | `controlled_switch` | make contact with a dashed link to an operating device | composed |
+| `controlled_resistor` | rectangle with a dashed link to an operating device | composed |
 | `thyristor` | triangle and bar with a gate at the cathode side, anode at `nodes[0]` | IEC |
 | `transformer` | two overlapping circles, the ends of each winding on its side | IEC |
 | `three_phase_transformer` | two overlapping circles; a star point that is brought out leaves below its winding | IEC |
@@ -255,10 +256,10 @@ database line by line.
 | `fault` | flash with an arrowhead | IEC (flashover) |
 | `nonlinear_resistor`, `nonlinear_inductor` | resistor, or inductor with a core, crossed by the line of a non-linear characteristic | IEC |
 | earth | a lead to three bars | IEC |
-| control blocks (33) | rectangle with a mark: `Σ`, `∫`, `K`, `PI`, `1/(1+sT)`, `G(s)`, `×`, `÷`, `f(u)`, `PLL`, `abc/dq0`, `DLL`, a small curve for a limiter, a dead band, a step, a ramp, a sine, a triangle wave, a time series, a piecewise linear curve | |
+| control blocks (39) | rectangle with a mark: `Σ`, `∫`, `K`, `PI`, `1/(1+sT)`, `G(s)`, `×`, `÷`, `f(u)`, `PLL`, `abc/dq0`, `DLL`, `timer`, `S R`, `S/H`, `ZOH`, `d/dt`, a small curve for a limiter, a dead band, a hysteresis loop, a step, a ramp, a sine, a triangle wave, a time series, a piecewise linear curve | |
 
 Every type of `openkeito components` has an entry in `CIRCUIT` or `CONTROL` of
-`src/symbols.js` (32 and 33). A type without one is drawn as a dashed box with its name;
+`src/symbols.js` (33 and 39). A type without one is drawn as a dashed box with its name;
 the tests and `build.mjs` fail while there is one, so a new component gets its symbol with
 it.
 
@@ -407,7 +408,7 @@ configuration, build image, headers, serving, limits; Wrangler: `pages`; compres
 of this has been run: deploying is done by the maintainer.
 
 What the page needs from a host is little: static files, `text/javascript` for `.js`, ideally
-`application/wasm` for `.wasm`. `web/dist` is 56 files and 4.88 MB (29 examples; limits of
+`application/wasm` for `.wasm`. `web/dist` is 57 files and 5.48 MB (30 examples; limits of
 Pages: 20 000 files, 25 MiB per file).
 
 ### Direct upload (recommended)

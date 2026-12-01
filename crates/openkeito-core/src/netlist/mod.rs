@@ -27,7 +27,7 @@ use std::ops::Range;
 
 use openkeito_model::{self as model, BusRef, Component, GROUND, PHASES};
 
-use crate::element::{Element, Mat3, Node};
+use crate::element::{Element, Mat, Mat3, Node};
 use crate::linalg::Solver;
 
 /// One term of a recorded quantity.
@@ -158,6 +158,9 @@ pub(crate) struct Roles {
     pub operating_points: Vec<usize>,
     /// Elements that read control signals at the start of a step.
     pub signal_readers: Vec<usize>,
+    /// Elements that are told the time before their states change
+    /// (`Element::needs_time`).
+    pub timed: Vec<usize>,
     /// The internal quantities that elements offer as signals.
     pub signals: Vec<ElementSignal>,
 }
@@ -171,6 +174,9 @@ impl Roles {
             }
             if e.reads_signals() {
                 roles.signal_readers.push(i);
+            }
+            if e.needs_time() {
+                roles.timed.push(i);
             }
             for (index, signal) in e.signal_names().into_iter().enumerate() {
                 roles.signals.push(ElementSignal {
@@ -268,6 +274,16 @@ impl Builder<'_> {
         [self.node(&n[0]), self.node(&n[1]), self.node(&n[2])]
     }
 
+    /// The nodes `names` of the conductors of a coupled element of up to M
+    /// branches; the rest are gnd and never used.
+    fn conductor_nodes<const M: usize>(&self, names: &[String]) -> [Node; M] {
+        let mut nodes = [None; M];
+        for (node, name) in nodes.iter_mut().zip(names) {
+            *node = self.node(name);
+        }
+        nodes
+    }
+
     /// A new inner node.
     fn inner(&mut self, label: String) -> Node {
         assert!(
@@ -336,8 +352,68 @@ impl Builder<'_> {
     }
 }
 
-fn scaled(m: &Mat3, f: f64) -> Mat3 {
+fn scaled<const M: usize>(m: &Mat<M>, f: f64) -> Mat<M> {
     m.map(|row| row.map(|v| v * f))
+}
+
+/// The matrix `m` of n <= M conductors in an M x M array (zeros beyond).
+fn fixed<const M: usize>(m: &[Vec<f64>]) -> Mat<M> {
+    let mut a = [[0.0; M]; M];
+    for (row, given) in a.iter_mut().zip(m) {
+        for (v, x) in row.iter_mut().zip(given) {
+            *v = *x;
+        }
+    }
+    a
+}
+
+/// Calls `$f::<M>(...)` with the size M of the arrays of a coupled element
+/// of `$n` conductors: 3 for three phases (and for one or two conductors),
+/// 6, or `MAX_CONDUCTORS`. Three phases keep the elements they always had.
+macro_rules! by_conductors {
+    ($n:expr, $f:ident($($arg:expr),*)) => {{
+        const _: () = assert!(openkeito_model::MAX_CONDUCTORS == 12);
+        let n: usize = $n;
+        if n <= 3 {
+            $f::<3>($($arg),*)
+        } else if n <= 6 {
+            $f::<6>($($arg),*)
+        } else {
+            $f::<12>($($arg),*)
+        }
+    }};
+}
+pub(super) use by_conductors;
+
+/// The currents `prefix.label` of the first `labels.len()` currents of
+/// element `e`, from current `first` on.
+fn conductor_quantities(
+    e: usize,
+    prefix: &str,
+    first: usize,
+    sign: f64,
+    labels: &[String],
+) -> Vec<Quantity> {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(p, label)| Quantity {
+            suffix: format!("{prefix}.{label}"),
+            terms: vec![Term::Current(e, first + p, sign)],
+        })
+        .collect()
+}
+
+/// U(<name>.label) = V(from[k]) - V(to[k]) of every conductor.
+fn conductor_differences(from: &[Node], to: &[Node], labels: &[String]) -> Vec<Quantity> {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(p, label)| Quantity {
+            suffix: format!(".{label}"),
+            terms: Builder::difference(from[p], to[p]),
+        })
+        .collect()
 }
 
 fn one(v: f64) -> Mat3 {
@@ -434,9 +510,7 @@ impl Division {
         };
         // The nodes of each end of the components with decoupled ends.
         let ends = |c: &Component| match c {
-            Component::BergeronLine(l) => {
-                Some([l.buses[0].nodes().to_vec(), l.buses[1].nodes().to_vec()])
-            }
+            Component::BergeronLine(l) => Some(l.ends().node_lists()),
             _ => None,
         };
         for c in &m.components {
@@ -625,6 +699,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         // One line per component type.
         let x = match c {
             Component::Resistor(c) => passive::resistor(&mut b, c),
+            Component::ControlledResistor(c) => passive::controlled_resistor(&mut b, c),
             Component::Inductor(c) => passive::inductor(&mut b, c),
             Component::Capacitor(c) => passive::capacitor(&mut b, c),
             Component::VoltageSource(c) => sources::voltage_source(&mut b, c),

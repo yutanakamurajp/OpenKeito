@@ -182,6 +182,17 @@ mod tests {
                     // example does not.
                     || (info.type_name == "grid_forming_converter"
                         && matches!(k, "filter" | "current_limit_method"))
+                    // The turn-off time of a thyristor needs format 0.14,
+                    // as the example does not.
+                    || (info.type_name == "thyristor" && k == "turn_off_time_s")
+                    // The ends of N conductors need format 0.14 and
+                    // replace buses, which the example has.
+                    || (matches!(info.type_name, "coupled_rl" | "pi_line" | "bergeron_line")
+                        && k == "nodes")
+                    // The defaults of the timer and the flip-flop are
+                    // not written back.
+                    || (info.type_name == "timer" && k == "mode")
+                    || (info.type_name == "flip_flop" && k == "dominant")
             };
             if info.category == "circuit" {
                 assert!(

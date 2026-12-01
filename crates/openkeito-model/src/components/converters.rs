@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::three_phase::{
-    bus_and_neutral, check_bus_and_neutral, ground, neutral_pairs, sequence_matrix, BusRef,
-    PhaseMatrix, PHASES,
+    bus_and_neutral, check_bus_and_neutral, ground, neutral_pairs, sequence_matrix, square, BusRef,
+    PhaseMatrix, SquareMatrix, PHASES,
 };
 use super::{Branch, Component, ComponentInitialization, ComponentSpec, SteadyState, Terminal};
 use crate::catalog::{p, ComponentInfo, BUS};
@@ -1058,7 +1058,7 @@ impl ComponentSpec for GridFollowingConverter {
             .map(|(a, b)| Branch::Conductance(a, b))
             .collect()
     }
-    fn series_impedance(&self) -> Option<(PhaseMatrix, PhaseMatrix, &'static str)> {
+    fn series_impedance(&self) -> Option<(SquareMatrix, SquareMatrix, &'static str)> {
         // Ratings that are wrong are reported on their own.
         let ratings = [
             self.rated_power_mva,
@@ -1070,7 +1070,7 @@ impl ComponentSpec for GridFollowingConverter {
             return None;
         }
         let (r, l) = self.reactor_matrices();
-        Some((r, l, "reactor_reactance_pu"))
+        Some((square(&r), square(&l), "reactor_reactance_pu"))
     }
     fn signals(&self) -> Vec<(&'static str, &str)> {
         fn named<'a>(field: &'static str, s: &'a Setpoint) -> Option<(&'static str, &'a str)> {

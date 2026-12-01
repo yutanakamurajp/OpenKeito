@@ -14,7 +14,8 @@ flow, and runs schedules as time slices and transitions. This page describes:
   ratio, disturbances of its voltage and a device attached to it, [response
   metrics](#response-metrics), and [requirement files](#requirement-files) that run and judge
   a set of such tests;
-- [diagram layout sidecars](#diagram-layout-sidecars) from bus coordinates or pandapower geodata.
+- [diagram layout sidecars](#diagram-layout-sidecars) from bus coordinates or pandapower geodata;
+- [line constants](#line-constants) from the arrangement of the conductors of an overhead line.
 
 The MCP server that comes with the package has [a page of its own](mcp.md). The model
 format is described in [model.md](model.md), the rules of the conversion and their checks
@@ -787,3 +788,140 @@ Path("model.layout.json").write_text(serialize_layout(sidecar), encoding="utf-8"
 - `serialize_layout(layout)` serializes the sidecar document as deterministically key-sorted
   JSON with a trailing newline. The browser page reads this file via `Import layout` without
   changing the model JSON (`"0.7"`).
+
+## Line constants
+
+`openkeito.line_constants` computes the series impedance and the shunt admittance per km of
+an overhead line from the positions, radii and resistances of its conductors and the
+resistivity of the earth, as N×N matrices of its N conductors. `per_km()` writes them as the
+`per_km` of a `pi_line` or `bergeron_line` written with `nodes` (format `"0.14"`,
+[model.md](model.md#lines-and-coupled-branches-of-n-conductors)):
+
+```python
+from openkeito.line_constants import Conductor, line_constants, frequency_table
+
+conductors = [
+    # phase (1 to N; 0: a ground wire eliminated), x_m, height_m, outer_radius_m, dc_resistance_ohm_per_km
+    Conductor(1, -5.0, 14.0, 0.0125, 0.12),
+    Conductor(2, 0.0, 14.0, 0.0125, 0.12),
+    Conductor(3, 5.0, 14.0, 0.0125, 0.12),
+    Conductor(4, 0.0, 20.0, 0.0045, 0.9),   # the ground wire kept as a fourth conductor
+]
+c = line_constants(conductors, frequency_hz=50.0, earth_resistivity_ohm_m=100.0)
+c.series_impedance_ohm_per_km      # 4 x 4 complex
+c.capacitance_f_per_km             # 4 x 4, the nodal (Maxwell) matrix
+c.earth                            # "Carson's integral (numerical), 100 ohm m"
+line = {"type": "bergeron_line", "name": "LINE1", "length_km": 50.0,
+        "nodes": [["b1.a", "b1.b", "b1.c", "gw1"], ["b2.a", "b2.b", "b2.c", "gw2"]],
+        "per_km": c.per_km(resistance="modal")}
+table = frequency_table(conductors, [50.0, 500.0, 5e3, 5e4])   # Z(f) and j omega C per km
+```
+
+- **Conductors.** `Conductor(phase, x_m, height_m, outer_radius_m, dc_resistance_ohm_per_km,
+  inner_radius_m=0, relative_permeability=1, gmr_m=None, bundle=1, bundle_spacing_m=0)`.
+  `phase` numbers the conductors of the line from 1; conductors with the same number are in
+  parallel (they share its voltage and carry its current); `phase=0` is a wire grounded at
+  every tower, eliminated. `height_m` is the average height over a span. A bundle has
+  `bundle` subconductors on a circle, neighbours `bundle_spacing_m` apart, with a
+  horizontal side at the bottom; each has the radius and the resistance given.
+- **Series impedance.** For every pair of subconductors,
+  Z_ij = Z_int (i = j) + jωμ0/(2π)·ln(D′_ij/d_ij) + ΔZ_ij, with d_ij their distance (the
+  radius for i = j), D′_ij the distance to the image of j and ΔZ the earth return.
+- **Internal impedance** of a round conductor, solid or a tube, with the return outside
+  [Schelkunoff 1934]: with m = √(jωμ/ρ), a = m·r_out, b = m·r_in,
+  Z_int = ρm/(2π r_out)·(I0(a)K1(b) + K0(a)I1(b))/(I1(a)K1(b) − I1(b)K1(a)), and
+  ρm/(2πr)·I0(a)/I1(a) for a solid conductor; ρ comes from the dc resistance and the cross
+  section. The modified Bessel functions are computed in the package (power series and the
+  integral K_n(z) = ∫₀^∞ e^(−z cosh t) cosh(nt) dt below |z| = 25, the asymptotic expansions
+  above [Abramowitz, Stegun, chapter 9]) for |arg z| ≤ π/4, the sector of a and b (arg π/4)
+  and of the real axis in which they are tested; `bessel_i0_i1_k0_k1` refuses other z
+  (`ValueError`). With `gmr_m` (the geometric mean radius of a
+  stranded conductor) Z_int = R_dc + jωμ0/(2π)·ln(r/GMR), the same at every frequency.
+- **Earth return** (`earth`): `"carson"` (the default) evaluates Carson's integral
+  ΔZ = jωμ0/π·∫₀^∞ e^(−(h_i+h_j)λ) cos(x_ij λ)/(λ + √(λ² + jωμ0/ρ)) dλ by Gauss–Legendre
+  quadrature [Carson 1926]; `"carson_series"` sums Carson's series in k = D′√(ωμ0/ρ) and
+  the angle θ of the image [Carson 1926; Dommel, EMTP Theory Book, chapter 4], all terms or
+  `series_terms` powers of k, up to k = 5 (`CARSON_SERIES_MAX_K`), the range in which
+  Dommel sums the series (beyond it he takes the asymptotic expansion): its terms grow
+  before they fall, and measured against the integral the sum keeps 4e-15 at k = 5, 7e-13 at
+  10, 9e-9 at 20, 1e-4 at 30 and no digit at 40, where k^i also comes near the overflow of
+  a float. Above k = 5 it raises `ValueError` (use `"carson"`; k = 5 is reached by the self impedance
+  of a conductor 10 m high over 100 ohm m at about 790 kHz). `series_terms=0`, without the
+  powers of k, is the approximation called the "modified" Carson equations in distribution
+  engineering [Kersting], which keeps only the first terms of Carson's series (not
+  Carson's own formula), and is not limited in k. `"complex_depth"` puts the image at the
+  complex depth p = √(ρ/(jωμ0)) [Deri, Tevan, Semlyen, Castanheira 1981], whose authors
+  give its difference from Carson's integral as a few percent or less in most cases;
+  `"perfect"` is a perfectly conducting earth. The earth has the permeability of free space and no displacement
+  current. The series takes the constants that the literature rounds (−0.0386 and
+  c₂ = 1.3659315) exactly, (1 − 2γ)/4 and 5/4 − γ + ln 2.
+- **Shunt admittance.** The potential coefficients P_ij = ln(D′_ij/d_ij)/(2πε0) over a
+  perfectly conducting earth (images), as is usual for overhead lines; C = P⁻¹.
+- **Reduction.** With A the matrix that gives the voltages of the subconductors from those
+  of the N conductors (1 where a subconductor belongs to a conductor, 0 for a grounded wire),
+  Z_N = (Aᵀ Z⁻¹ A)⁻¹ and C_N = Aᵀ P⁻¹ A (Kron's reduction).
+- **`per_km(resistance="matrix")`** gives R = Re Z, L = Im Z/ω and C at the frequency of
+  the constants. The earth return of an untransposed line gives a resistance matrix that
+  couples the modes of L·C, which a `bergeron_line` refuses above 0.1 (E231; 0.46 for the
+  line above). `resistance="modal"` keeps of R what is diagonal in the modes,
+  W⁻¹·diag(W R Wᵀ)·W⁻ᵀ with the transformation W of the solver: the modal resistances stay,
+  the exchange of losses between the modes is dropped, as in every constant-parameter line
+  with a real transformation. A `pi_line` takes the full matrix.
+- `examples/ground_wire_line.json` is the line above (50 km, `resistance="modal"`).
+
+**Checks** (`python/tests/test_line_constants.py`): Carson's series and the integral agree to
+1e-13 (measured: 2e-15) for k from 0.001 to 4 at three angles; the complex depth is within
+2.8 % of Carson's integral in the earth-return correction (conductors 10 to 30 m high, 0 to
+20 m apart, 1 Hz to 1 MHz, 100 ohm m; the largest difference near k = 0.5); one conductor
+over a perfect earth has L = μ0/(2π)·ln(2h/r) and C = 2πε0/ln(2h/r) to rounding; the internal
+impedance is R_dc·(1 + (r/δ)⁴/48) + jωμ0/(8π) at 1 mHz and the skin-effect asymptote
+(1 + j)ρ/(2πrδ) with the first correction 1/(2|m|r) (to 2 %) at 100 kHz and 10 MHz; the
+modified Bessel functions have the tabulated values at 1 and the Wronskian
+I0·K1 + I1·K0 = 1/z to 1e-13 from |z| = 1e-8 to 1e3; a grounded wire eliminated is Kron's
+reduction of the matrix that keeps it (1e-12), a bundle is its subconductors given one by
+one (1e-14) and has the equivalent radius √(r·s) of two subconductors high above the earth
+(1e-7); Carson's series is refused above k = 5 and the Bessel functions outside
+|arg z| ≤ π/4. With the modified Carson equations the four-wire line of the IEEE 4 Node
+Test Feeder [IEEE PES DSAS 2006] (phases 336,400 26/7 ACSR 28 ft high at 0, 2.5 and 7 ft,
+the neutral 4/0 6/1 ACSR 24 ft high at 4 ft, with the conductor data of the document,
+60 Hz, and 100 ohm m as for every solution of the test feeders [IEEE PES DSAS 2000]) gives
+the phase impedance matrix printed in the document to its digits in ohm/mile (every real
+and imaginary part within 5.4e-5; the largest, X_bc = 0.42365 printed 0.4236, comes from the
+rounded constants of the modified equations); Carson's integral differs from it by
+1.2e-3 ohm/mile. The `per_km` of a line of four conductors runs as a
+`pi_line`, is refused by a `bergeron_line` (E231) and runs as one with `resistance="modal"`.
+
+References:
+
+- J. R. Carson, "Wave propagation in overhead wires with ground return," Bell System
+  Technical Journal, vol. 5, no. 4, pp. 539–554, 1926, doi:10.1002/j.1538-7305.1926.tb00122.x.
+- A. Deri, G. Tevan, A. Semlyen, A. Castanheira, "The complex ground return plane: a
+  simplified model for homogeneous and multi-layer earth return," IEEE Trans. Power
+  Apparatus and Systems, vol. PAS-100, no. 8, pp. 3686–3693, 1981,
+  doi:10.1109/TPAS.1981.317011.
+- S. A. Schelkunoff, "The electromagnetic theory of coaxial transmission lines and
+  cylindrical shields," Bell System Technical Journal, vol. 13, no. 4, pp. 532–579, 1934,
+  doi:10.1002/j.1538-7305.1934.tb00679.x.
+- H. W. Dommel, *EMTP Theory Book*, as in [numerical-method.md](numerical-method.md#references),
+  chapter 4 (line parameters, Carson's series).
+- W. H. Kersting, *Distribution System Modeling and Analysis*, CRC Press (the chapter on
+  the series impedance of overhead lines: the "modified" Carson equations). The edition and
+  the example were not checked; the published matrix of the check above is that of the
+  IEEE 4 Node Test Feeder.
+- IEEE PES Distribution System Analysis Subcommittee, "IEEE 4 Node Test Feeder," revised
+  Sept. 19, 2006 (in `feeder4.zip` of the test feeder resources,
+  https://cmte.ieee.org/pes-testfeeders/resources/): the pole configuration, the conductor
+  data and the phase impedance matrix of the four-wire line.
+- IEEE PES Distribution System Analysis Subcommittee, "Radial distribution test feeders"
+  (report approved at the 2000 PES Summer Meeting; "Original Test Feeder Paper" of the same
+  resources): the impedance matrices of the solutions assume an earth of 100 ohm m.
+- L. M. Wedepohl, "Application of matrix methods to the solution of travelling-wave
+  phenomena in polyphase systems," Proceedings of the IEE, vol. 110, no. 12,
+  pp. 2200–2212, 1963, doi:10.1049/piee.1963.0314, and D. E. Galloway, W. B. Shorrocks,
+  L. M. Wedepohl, "Calculation of electrical parameters for short and long polyphase
+  transmission lines," Proceedings of the IEE, vol. 111, no. 12, pp. 2051–2059, 1964,
+  doi:10.1049/piee.1964.0331 (the impedance and admittance matrices of a line from the
+  arrangement of its conductors, with the earth return and Kron's elimination of ground
+  wires).
+- M. Abramowitz, I. A. Stegun (eds.), *Handbook of Mathematical Functions*, National Bureau
+  of Standards, 1964, chapter 9 (modified Bessel functions).

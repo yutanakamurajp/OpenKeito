@@ -114,6 +114,22 @@ pub enum SignalResponse {
     /// states are settled now (as after a switching action), and the diode
     /// logic turns it on and records the event.
     Fired,
+    /// A value that the element takes for the step changed its `stamp` (the
+    /// resistance of a controlled resistor). The solver handles it as a
+    /// switching action without an event: the matrix of its part is
+    /// factorized again, the diode states are settled, and the step has the
+    /// stages that follow an action (those of a regular step under 2S-DIRK,
+    /// two backward-Euler half steps under the trapezoidal rule, whose
+    /// derivatives of the states a change of the matrix makes inconsistent).
+    Restamped,
+}
+
+/// How often the signal of an element that limits it (a controlled
+/// resistor) was outside its limits, in grid points (for warning W272).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LimitedSignal {
+    pub below: u64,
+    pub above: u64,
 }
 
 /// An element is `Send`: the parts of a divided circuit are solved on
@@ -339,6 +355,22 @@ pub trait Element: Send {
     fn default_stress(&self) -> Option<DefaultStress> {
         None
     }
+    /// For an element that limits the value of its signal (a controlled
+    /// resistor): how often the signal was outside the limits (warning W272).
+    fn limited_signal(&self) -> Option<LimitedSignal> {
+        None
+    }
+    /// True for an element that needs the present time before its states
+    /// change at a grid point or an instant within a step (`set_time`). Fixed
+    /// for the run.
+    fn needs_time(&self) -> bool {
+        false
+    }
+    /// The time of the grid point or of the instant within a step at which
+    /// the solver is about to change states (`flip`, `take_event`) and
+    /// check them (`inconsistent`, `event_functions`). Only called for an
+    /// element that `needs_time`.
+    fn set_time(&mut self, _t: f64) {}
     /// For an element whose state follows from the solution (a diode): true
     /// when the solution `x` at the end of a step contradicts the state.
     fn inconsistent(&self, _x: &[f64], _tol: &Tolerance) -> bool {
@@ -430,11 +462,11 @@ pub(crate) fn stamp_conductance<T: Scalar>(m: &mut dyn Stamp<T>, a: Node, b: Nod
 
 /// Stamps the conductance matrix `g` (n x n) of n branches between the nodes
 /// `a[k]` and `b[k]`: i = g (v_a - v_b).
-pub(crate) fn stamp_conductance_matrix<T: Scalar>(
+pub(crate) fn stamp_conductance_matrix<T: Scalar, const M: usize>(
     m: &mut dyn Stamp<T>,
     a: &[Node],
     b: &[Node],
-    g: &[[T; 3]; 3],
+    g: &[[T; M]; M],
     n: usize,
 ) {
     for j in 0..n {
@@ -462,18 +494,18 @@ pub(crate) fn inject<T: Scalar>(rhs: &mut [T], a: Node, b: Node, i: T) {
 }
 
 /// Phasor branch currents y (v_a - v_b) of n coupled branches.
-pub(crate) fn matrix_currents(
-    y: &[[Complex64; 3]; 3],
-    a: &[Node; 3],
-    b: &[Node; 3],
+pub(crate) fn matrix_currents<const M: usize>(
+    y: &[[Complex64; M]; M],
+    a: &[Node; M],
+    b: &[Node; M],
     n: usize,
     x: &[Complex64],
-) -> [Complex64; 3] {
-    let mut v = [Complex64::ZERO; 3];
+) -> [Complex64; M] {
+    let mut v = [Complex64::ZERO; M];
     for k in 0..n {
         v[k] = phasor(x, a[k]) - phasor(x, b[k]);
     }
-    let mut i = [Complex64::ZERO; 3];
+    let mut i = [Complex64::ZERO; M];
     for k in 0..n {
         i[k] = (0..n).fold(Complex64::ZERO, |s, j| s + y[k][j] * v[j]);
     }
@@ -507,8 +539,13 @@ pub(crate) const PHASE_NAMES: [&str; 3] = ["a", "b", "c"];
 
 /// V(a[k]) - V(b[k]) of the first n branches in the solution `x`.
 #[inline]
-pub(crate) fn branch_voltages(x: &[f64], a: &[Node; 3], b: &[Node; 3], n: usize) -> [f64; 3] {
-    let mut v = [0.0; 3];
+pub(crate) fn branch_voltages<const M: usize>(
+    x: &[f64],
+    a: &[Node; M],
+    b: &[Node; M],
+    n: usize,
+) -> [f64; M] {
+    let mut v = [0.0; M];
     for (k, vk) in v.iter_mut().enumerate().take(n) {
         *vk = volt(x, a[k]) - volt(x, b[k]);
     }
