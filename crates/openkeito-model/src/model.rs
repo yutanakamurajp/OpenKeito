@@ -8,12 +8,12 @@ pub use crate::controls::*;
 pub const FORMAT: &str = "openkeito-model";
 /// Current value of the `version` field. What a model of this version may
 /// use beyond the previous one is listed in `VERSION_ADDITIONS` (validation).
-pub const VERSION: &str = "0.14";
+pub const VERSION: &str = "0.15";
 /// Every `version` this crate reads. A model of an older version is also a
 /// valid model of every newer one.
-pub const SUPPORTED_VERSIONS: [&str; 14] = [
+pub const SUPPORTED_VERSIONS: [&str; 15] = [
     "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13",
-    "0.14",
+    "0.14", "0.15",
 ];
 /// The first version whose models have "switching": "interpolated" when
 /// `simulation.switching` is not given.
@@ -34,7 +34,9 @@ pub const GROUND: &str = "gnd";
 pub struct Model {
     /// Must be "openkeito-model".
     pub format: String,
-    /// Format version: "0.14"; "0.13" for a model without the additions of
+    /// Format version: "0.15"; "0.14" for a model without the additions of
+    /// 0.15 (frequency_dependent_line, sparkover_voltage_v on nonlinear_resistor);
+    /// "0.13" for a model without the additions of
     /// 0.14 (controlled_resistor, turn_off_time_s on thyristor, the control
     /// blocks timer, flip_flop, hysteresis, sample_hold, sampler and
     /// derivative); "0.12" for a model without the additions of
@@ -354,6 +356,21 @@ impl Simulation {
         let mut alphas = vec![regular, half_step, initial];
         if self.switching() == Switching::Interpolated {
             alphas.push(regular.max(half_step) / SHORTEST_STEP_PART);
+        }
+        alphas
+    }
+
+    /// `stage_coefficients` and, with "switching": "interpolated", values
+    /// spaced logarithmically, `per_decade` to a decade, over the range of
+    /// the parts of a split step (from the smaller of the first two to the
+    /// largest): a part can have any value in it, so a quantity that is not
+    /// monotonic in alpha is checked between the ends too.
+    pub fn stage_coefficient_samples(&self, per_decade: usize) -> Vec<f64> {
+        let mut alphas = self.stage_coefficients();
+        if let [regular, half_step, _, largest] = alphas[..] {
+            let low = regular.min(half_step);
+            let count = ((largest / low).log10() * per_decade as f64).ceil() as usize;
+            alphas.extend((1..count).map(|i| low * (largest / low).powf(i as f64 / count as f64)));
         }
         alphas
     }

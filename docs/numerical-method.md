@@ -275,6 +275,8 @@ thresholds move a decision by nanoseconds, far less than a step.
   too low). That step is therefore solved with two backward-Euler half steps, which damp
   the mode without a change of sign. At a current zero the circuit varies slowly, so the
   first-order error of this one step is small.
+- **Both methods, after a gap sparks over**: backward-Euler half steps over a whole time step
+  ([arresters with a series gap](#arresters-with-a-series-gap)).
 
 ## Operating points within a stage
 
@@ -459,6 +461,78 @@ with a diode (the diode blocks when the flux is back at zero, in the segment of 
 agrees with the exact solution within the one step by which a diode switches late, and a
 switch closing onto a diode in series with an arrester finds the diode state and the
 segment, far up the table, at the same grid point.
+
+### Arresters with a series gap
+
+A `nonlinear_resistor` with `sparkover_voltage_v` V_s is a piecewise-linear resistor in series
+with a spark gap, the arrangement of gapped arresters [IEC 60099-1]: the gap sparks over when
+the voltage across it reaches its sparkover voltage and clears the follow current at a
+current zero. The element has two states that follow from the solution, as a diode's do,
+and is one of the diodes of [the section above](#diode-states):
+
+| State | Stamp | Contradicted when | Zero-crossing function |
+|---|---|---|---|
+| open | nothing (no current) | \|v\| − V_s > ε_v | V_s − \|v\| |
+| sparked over | g_k v + j_k of its segment, found within every stage | s·v < −ε_v | s·v |
+
+s is the sign of the voltage at the sparkover, the direction of the voltage and the current
+while the gap conducts (the element keeps the voltage of the last solution it was given and
+takes the sign from it when it changes to the sparked-over state). The current comes to zero
+where the voltage does: the characteristic passes through the origin and does not decrease,
+so i and v have the same sign, and a segment of zero current around the origin is an open
+circuit in which the gap may clear at any instant without a difference. The voltage is the
+better function: near the origin an arrester carries almost nothing (1 mA at 800 V against
+10 A at 1000 V in the test), so a current threshold of 1e-6 of the peak current (`ε_i`) is
+crossed only far beyond the zero, 20 µs late at 50 Hz in the test, while the voltage
+crosses its threshold within nanoseconds. On the grid the state changes at the grid point
+after the step in which it was contradicted; with `"switching": "interpolated"` the
+instant is placed by the straight line through the values of the function in the step
+(below), exact for a voltage that is a straight line in time and within h²/8·|v″|/|v′| for
+a curved one. Then the diode states are settled and both changes are recorded as events
+(`close`, `open`).
+
+The states of the diodes include the direction in which they conduct (0, +1 or −1; a diode
+only ever has +1). A gap whose clearing lets the voltage jump at once beyond the sparkover
+voltage the other way (a gap without a capacitance beside it, at the zero of a follow
+current that lags the voltage) sparks over again at the same instant; the settling of the
+diode states sees a new state, not one that comes back, and the instant has an `open` and a
+`close`. An instant that is handled more than once (`step_split`) takes back the changes
+that undo each other and keeps the open and the close of a change of direction.
+
+A sparkover discharges the capacitances beside the gap into its resistor in a mode far faster
+than the step (C/g = 10 ns for 1 nF beside 0.1 S). The 2S-DIRK step after it leaves the
+voltage beyond zero, since the stability function tends to zero from below (−97 V where the
+solution is +0.11 V, in the test below at h = 2 µs). The trapezoidal rule, whose stability
+function tends to −1, rings about zero with what the half steps after the action leave.
+Either way the gap would clear at a current zero that is not there and spark over again
+(151 events in 16 ms instead of one). After a sparkover both methods therefore take
+backward-Euler half steps over a whole time step: the rest of the step of the sparkover and
+the step after it, or only the step after it when the sparkover lies on a grid point.
+The damping lasts a step longer, and again, while the voltage of the gap fell in the last
+step by more than half its value. A characteristic of high conductance about the origin
+takes the voltage after the sparkover far below the sparkover voltage, and one step of
+backward Euler leaves more of the discharge than that voltage: with 40 nF beside 0.1 S
+(C/g = 0.4 µs, h = 2 µs) and 1 V after the discharge, 82 V of the 999 V were left, and the
+stages of the method took the gap through zero 2 to 3 steps after the sparkover (the
+trapezoidal rule at all 20 positions of the sparkover within the step that were tried,
+2S-DIRK at 5, both methods at every sparkover on the grid). With the longer damping that
+circuit takes four steps of backward Euler on the grid and, within the step, the rest of
+the step and three more. A voltage that falls slowly (the ramp below) or rises (a gap that
+sparks over again at a zero of its follow current) ends the damping after one step: of the
+numbers of the tests below only one moved (3.6e-3 V to 3.5e-3 V, the trapezoidal rule at
+2 µs behind the inductance).
+Backward Euler damps the mode without a change of sign (+1.2 V in the same step). Half steps
+over the rest of the step alone would leave the mode undamped when the sparkover lies near
+the end of the step. Where the mode is slow, the first-order step costs accuracy: in the
+ramp of the test below (C/g = 20 µs, h = 3.7 µs) the rows after the sparkover differ from
+those of the stages of the method by up to 0.45 V (5e-4 of V_s), a difference that decays
+with the discharge.
+
+The gap clears only where its voltage changes sign. A voltage that decays to zero without
+crossing it, as the tail of a unipolar surge does, keeps the gap conducting, with a current
+that decays with it: the model has no least arc current below which the arc goes out. A
+phasor solution takes the gap open (the steady state of a gap that does not spark over);
+W262 says when the steady-state voltage reaches V_s.
 
 ## Controls
 
@@ -1574,6 +1648,122 @@ whose sources are 1e-6 of a step late, is taken back to t = 0 along that sine. W
 whole number of steps and no other states, the run then stays on the steady state to
 rounding (2e-14 in the test); otherwise it departs by the interpolation error above and
 the error of the method in the rest of the circuit.
+
+### Frequency-dependent lines
+
+`frequency_dependent_line` (format `"0.15"`) is the line of [J. Marti 1982] in the form of
+[Gustavsen, Semlyen 1998a]: travelling waves in the modes of one constant real
+transformation, each mode with its characteristic admittance and its propagation function
+as rational functions of s fitted beforehand.
+
+**Modes.** v_mode = W·v and i = Wᵀ·i_mode as for the `bergeron_line`, with W the same at every
+frequency. `openkeito.line_constants.fit_line` takes the W of L·C at a reference frequency
+(L = Im Z/ω, C = Im Y/ω there; by default 10 kHz), so that without losses the modes are those
+of a `bergeron_line`. The impedance and admittance of mode k are the diagonals
+Z_k = (W·Z·Wᵀ)_kk and Y_k = (W⁻ᵀ·Y·W⁻¹)_kk; what is off the diagonal is dropped, and the fit
+records its largest size relative to the diagonals over the band (`transform_error`). Then
+
+```
+Yc(s) = sqrt(Y_k / Z_k)            A(s) = exp(-sqrt(Z_k Y_k) l) = exp(-s tau) P(s)
+```
+
+with Yc and P = A·e^{sτ} fitted as d + Σ r/(s − p) (P with d = 0 when it has poles) by vector
+fitting [Gustavsen, Semlyen 1999]; τ is the delay that leaves P closest to a rational
+function ([Python](python.md#frequency-dependent-line)).
+
+**Time domain.** With currents into the line, at end k of a mode whose other end is m,
+
+```
+i_k(t) = (yc * v_k)(t) − g_m(t − τ)
+f_m(t) = (yc * v_m)(t) + i_m(t)          the wave that enters at m
+g_m    = p * f_m                         that wave on its way to k
+```
+
+where * is the convolution with the inverse transforms of Yc and P. Without losses (Yc = 1/Z_c,
+P = 1) this is the `bergeron_line` without resistance: f = a/Z_c.
+
+- **Yc** is a sum of states x′ = p x + v of the mode voltage v, i = d·v + Σ Re(r·x) (a pair
+  counts twice), solved with the stage formula of the method like the states of an RC
+  network: at a stage with coefficient α the end is the conductance d + Σ r/(α − p),
+  which depends on α only, and a known current from the states at the start of the step
+  (and the derivative of the stage before). J. Marti realized his characteristic impedance
+  as an RC network in the same way. 2S-DIRK damps a pole with |p|·h ≫ 1 as it damps any
+  stiff state; the trapezoidal rule leaves it oscillating from step to step after a jump
+  (its factor (α + p)/(α − p) tends to −1), which validation reports (W234).
+- **P** is applied by recursive convolution [Semlyen, Dabuleanu 1975]: between two
+  solutions (two stages, or a stage and an action) f is taken as a straight line, and each
+  state z′ = q z + f moves exactly over the interval Δ:
+  z(t) = e^{qΔ}·z(t − Δ) + a₀·f(t − Δ) + a₁·f(t) with a₁ = (e^{qΔ} − 1 − qΔ)/(q²Δ) and
+  a₀ = (e^{qΔ} − 1)/q − a₁ (series in qΔ below |qΔ| = 1e-3). This is stable for every pole
+  and does not depend on the method. g = d·f + Σ Re(c·z) is computed at every stage.
+- **Delay.** g of both ends is kept and read one travel time later exactly as `a` of a
+  `bergeron_line` (the samples of every stage, linear interpolation between them, τ ≥ h,
+  E230, the steady state before t = 0, two samples at a switching action, the parts of a
+  split step). The element of the history is a `bergeron_line` without resistance and with
+  ρ = 1, which hands each end what the other recorded.
+- **Switching actions.** f can jump at an action. Until the second solution after it, the
+  first one stands for the interval from the action on; with the second one, the value of f
+  just after the action is taken on the straight line through the two (as a `bergeron_line`
+  takes `a`), and the interval is integrated again from it. g does not jump (`fit_line` gives P
+  no constant when it has poles; a constant written by hand makes g jump by d·Δf, which
+  d·f includes): g just after the action is d·f + Σ Re(r·z) with that f and
+  the states z of P at the action, and the delays keep it and g of the first solution as
+  they are. Taking g back along a straight line instead would miss the bend that the fast
+  poles of P give it right after the action (at the arrival of the front, 9.5e-3 of the
+  source voltage at h = 1 µs in the test below, 1.6e-2 with the trapezoidal rule). A step behind an inductance (f continuous) and a switch that closes into the line
+  (f jumps) are both of second order.
+- **Elements.** The line is three elements: each end (Yc from its nodes to gnd, in the part
+  of the circuit of its nodes) and the link between them, which injects Wᵀ·g(t − τ) and
+  solves the states of Yc of both ends again to know f (same operations, same values). The
+  link has no matrix entry, and its currents at every stage of a step follow from the
+  solutions up to its start, so the circuit is divided at the line as at a `bergeron_line`
+  ([Parts](#parts-of-a-circuit-that-are-solved-on-their-own)); the link also gives the
+  currents of the columns.
+
+**Phasors.** With A = e^{−jωτ}·P(jω), the two-port of a mode is
+Y_11 = Yc·(1 + A²)/(1 − A²) and Y_12 = −2·Yc·A/(1 − A²); the steady-state initialization
+and the frequency scan use it (singular where A² = 1, a lossless resonance). A run from the
+steady state starts with every state of Yc and P at its value of the steady state
+(x(0) = (√2/2)·(V/(jω − p) + V*/(−jω − p))) and the history of g before t = 0 as
+√2·Re(G·e^{jωt}).
+
+**Accuracy.** (`crates/openkeito-core/tests/fd_line.rs`, `python/tests/test_fd_line.py`.)
+Without losses the line gives the rows of the `bergeron_line` without resistance to 2e-14
+(1, 3 and 4 conductors, both methods, with and without the steady state, travel times of
+whole and of broken numbers of steps, a switch closing within a step, divided into
+parts). A line of one conductor with Yc of two real poles and a pair and P of a real pole
+and a pair, energized by a pulse behind 300 ohm with 1 kohm at the far end, follows the
+solution of the same functions in the frequency domain (a Fourier series of period 4 ms up
+to 40 MHz, compared at every row). With τ a whole number of steps the fronts (of the step
+at t = 0 and of the switching action at 200 µs) arrive at a row, where the taper of the
+reference rounds the corner (4.3e-4 of the source voltage at every step); at the other rows
+the difference is 5.7e-5, 1.4e-5 and 3.6e-6 at h = 1, 0.5 and 0.25 µs (2S-DIRK; 1.6e-4,
+4.1e-5 and 1.0e-5 with the trapezoidal rule). With τ = 50.3 steps it is 4.0e-3, 5.4e-4 and
+2.3e-4 (6.6e-3, 2.1e-3 and 3.5e-4), largest next to the fronts. A switch that closes at
+20.37 µs, within a step of 1 µs, gives 6.1e-5 (2.8e-4) off the front. The steady state is
+the two-port of the fitted functions to 1e-12, and a run from it stays within 2.23e-8 (the far
+end with the trapezoidal rule; 1.0e-8 with 2S-DIRK). Fitted lines
+of 50 km energized at one conductor behind 100 ohm and 2 mH (`test_fd_line.py`) follow the
+modal solution in the frequency domain (the same constant W, the exact Yc and A, no fit)
+within 1 ms after the arrival to 8.4e-4 of the source voltage for one conductor and
+5.6e-3 to 6.2e-3 for three phases with and without a ground wire at h = 1 µs; the largest
+differences are at the fronts and fall with the step (3 phases: 5.7e-3, 3.8e-3, 1.3e-3 and
+6.4e-4 at 1, 0.5, 0.25 and 0.1 µs). What the constant transformation leaves out is measured
+against the exact solution in the phase domain (the modes of Z·Y at every frequency): 3.4 %
+of the source voltage for the untransposed three phases (`transform_error` 0.049), the same
+with the ground wire eliminated (0.048), and 12.6 % with the ground wire kept as a fourth
+conductor (`transform_error` 0.58). A model in the phase domain [Morched, Gustavsen, Tartibi
+1999] would remove it (not done).
+
+**Steep fronts.** The delay is read by linear interpolation between the samples of g, as for
+a `bergeron_line`: when τ is not a whole number of steps, a reading at the fraction θ of a
+step is off by about ½·θ·(1 − θ)·h²·|g″|. g″ is largest at a front, where the fast poles of
+P shape it, so the step has to resolve the front: its rise time should span several steps.
+The 2 mH of the source above make the front rise in about 4 µs. A step behind the 100 ohm
+alone, whose front at the far end rises in well below a microsecond, differs from the modal
+solution at the first arrival by 21 % of the source voltage for the untransposed three
+phases at h = 1 µs and 5.4 % at 0.25 µs (1.0e-2 for one conductor at 1 µs; the taper of the
+reference, up to 5 MHz, rounds such a front too).
 
 ### Transformers
 
@@ -2746,6 +2936,13 @@ circuits, measurements of the currents of lines and transformers with the record
 voltage, a controlled source in steps that are split at switching instants, and a run with
 controls that starts in the steady state and stays there.
 
+`crates/openkeito-core/tests/fd_line.rs` checks the frequency-dependent line (format
+`"0.15"`): without losses against the `bergeron_line`, with rational functions against the
+frequency domain, a switch within a step, the steady state and the division into parts
+(the numbers are under [Frequency-dependent lines](#frequency-dependent-lines));
+`python/tests/test_fd_line.py` the fits and fitted lines of 1, 3 and 4 conductors against
+the frequency domain, in modes and in phases.
+
 `crates/openkeito-core/tests/n_conductors.rs` checks the lines and coupled branches of N
 conductors (format `"0.14"`). Three phases written as `nodes` give the same rows, steady
 state and events as `buses` to the bit, for `bergeron_line`, `pi_line` and `coupled_rl` (with
@@ -2778,6 +2975,61 @@ leakage drop) and the current 1.8660 pu, as the characteristic gives, and a sour
 lowers the peak by about two thirds of the bound R·i·t of its drop. The three units of a
 YNyn0 bank reach 1.866, −0.703 and −0.703 pu, each from its own flux. A transformer whose
 flux stays below the first point gives the waveforms of the linear one to rounding.
+
+`crates/openkeito-core/tests/gapped_arrester.rs` checks the arrester with a series gap
+(`sparkover_voltage_v`) against closed forms, with a characteristic of three points per side
+(1 mA at 800 V, 10 A at 1000 V, 1 kA at 1200 V) and a sparkover voltage of 900 V. A constant
+current of 2 A into 1 µF (a ramp of 2 V/µs) sparks the gap over at C·V_s/I = 450 µs within a
+step of 3.7 µs: 1.5e-18 s off with 2S-DIRK, 3.7e-12 s with the trapezoidal rule (the 1e-6 of
+a step by which the committed `t = 0+` solution moves its ramp); on the grid at the grid point
+after it. Every row after the sparkover lies on the characteristic, and the voltage ends
+where the arrester takes the 2 A. The same circuit with a resistor without a gap in series
+with a switch that closes at the instant of the sparkover gives the same rows before the
+sparkover, to rounding; after it the backward-Euler step of the gap differs from the stages
+of the switch by up to 0.45 V and 2.2e-2 A (2S-DIRK; 0.40 V and 2.0e-2 A with the
+trapezoidal rule), and the difference decays with the discharge to 3.4e-13 V at the end. A
+gap that never sparks over gives the rows of the circuit without the arrester to the bit
+(both methods, on the grid and within steps). A sine
+voltage of 1500 V at 50 Hz behind 20 Ω sparks the gap over in every half cycle where |e| =
+V_s and clears it at the zeros of e: at h = 30 µs the sparkovers lie within 1.3e-8 s (2S-DIRK)
+and 2.5e-8 s (trapezoidal) of arcsin(V_s/E)/ω (the straight line through a curved voltage)
+and the clearings within 7.5e-12 s and 3.3e-11 s of the zeros; the rows are those of the open
+gap and of the solution of v + R i(v) = e within 2.3e-13 V. `examples/gapped_arrester.json`
+(a surge on a line sparks the gap over and the follow current of the 50 Hz system clears at
+its zero) gives the same events and rows within 1e-9 when it is divided at its line.
+
+A sine voltage of 1500 V at 50 Hz behind 50 mH, with 1 nF beside the gap (a steeper
+characteristic: 10 A at 100 V, 1 kA at 200 V; V_s = 1000 V), sparks the gap over at 2.32 ms;
+at each zero of the follow current, which lags the voltage, the gap clears and sparks over
+the other way about 10 µs later, when the capacitor has charged to V_s. Both methods at
+h = 2 and 20 µs give these 11 events in 60 ms (before the damping: 151 events in 16 ms and
+685 in 60 ms at 2 µs with 2S-DIRK, 3 and 15 with the trapezoidal rule), clearings at less
+than 2e-3 A, rows of the forward direction up to the first clearing, and rows from three
+steps after the sparkover within 5.4e-3 V (2S-DIRK, 2 µs), 5.0e-3 V (2S-DIRK, 20 µs),
+3.5e-3 V (trapezoidal, 2 µs) and 2.6e-2 V (trapezoidal, 20 µs) of the resistor without a gap
+behind a switch, solved with a twentieth of the step (the switch at 2 µs, without the
+damping, has a row of −69 V after the closing and, under the trapezoidal rule, rings by
+1.3 V). Without the capacitor the gap clears and sparks over the other way at the same
+instant: an open and a close at each of the 5 reversals of the current in 60 ms, and rows
+within 2.2e-4 V (2 µs) and 3.0e-2 V (20 µs) of the resistor behind the switch (2S-DIRK;
+2.1e-4 and 2.9e-2 V with the trapezoidal rule), the difference that the backward-Euler step
+after each sparkover makes. Taking the clearing at a current threshold instead of the
+voltage, the sign of the sparkover away, the absolute value of the voltage away, the stamp
+of the open gap away, the damping after the sparkover away or the direction away from the
+diode states each makes a test fail.
+
+A dc current into a capacitor beside a characteristic of 0.1 S about the origin (10 A at
+100 V, 1 kA at 200 V, V_s = 1000 V, h = 2 µs) sparks the gap over and leaves it at I/g far
+below V_s. With 40 nF and 0.1 A (1 V after the discharge) and with 10 nF and 0.01 A (0.1 V),
+at 20 positions of the sparkover within the step, and with 1 nF to 1 µF (C/g from 0.005 to
+5 steps) and I/g from 1e-6 to 5e-2 of V_s at 10 positions, under both methods on the grid
+and within the step, none of the 1204 runs clears the gap, and each ends within 1 % of I/g.
+With the damping of one step only, 40 nF and 0.1 A cleared 2 to 3 steps after the sparkover
+(the trapezoidal rule at 20 of 20 positions within the step, 2S-DIRK at 5, both methods at
+all on the grid; 10 nF and 0.01 A: 11 and 1 within the step, all on the grid), and the test
+fails. Damping for a fixed three steps instead would also have kept these runs from
+clearing, but it doubled the first-order difference of the ramp (0.45 V to 0.85 V) and of
+the sine behind the inductance without a capacitor (2.2e-4 V to 6.0e-4 V at 2 µs).
 
 `crates/openkeito-core/tests/synchronous_machine.rs` checks the synchronous machine with the
 555 MVA generator of Kundur's examples: the steady state at rated output against the
@@ -2819,7 +3071,8 @@ can differ between operating systems.
 ## References
 
 The data of the journal papers (authors, title, journal, volume, issue, pages, year, DOI)
-were checked against the records of the publishers in November 2026, those of the books
+were checked against the records of the publishers in November 2026 (those of the
+frequency-dependent line in December 2026), those of the books
 against library catalogues. The chapters, sections and tables named in the text were not
 checked against the books and standards themselves.
 
@@ -2830,6 +3083,26 @@ checked against the books and standards themselves.
   phenomena in polyphase systems," Proceedings of the IEE, vol. 110, no. 12,
   pp. 2200–2212, 1963, doi:10.1049/piee.1963.0314 (the modes of a line of many conductors
   as the eigenvectors of the product of its impedance and admittance matrices).
+- J. R. Marti, "Accurate modelling of frequency-dependent transmission lines in
+  electromagnetic transient simulations," IEEE Trans. Power Apparatus and Systems,
+  vol. PAS-101, no. 1, pp. 147–157, 1982, doi:10.1109/TPAS.1982.317332 (the
+  frequency-dependent line in modes of a constant transformation, the characteristic
+  impedance as an RC network, the propagation function without its delay).
+- B. Gustavsen, A. Semlyen, "Simulation of transmission line transients using vector
+  fitting and modal decomposition," IEEE Trans. Power Delivery, vol. 13, no. 2,
+  pp. 605–614, 1998, doi:10.1109/61.660941 ([Gustavsen, Semlyen 1998a]: the line in modes
+  with fitted Yc and A).
+- B. Gustavsen, A. Semlyen, "Rational approximation of frequency domain responses by vector
+  fitting," IEEE Trans. Power Delivery, vol. 14, no. 3, pp. 1052–1061, 1999,
+  doi:10.1109/61.772353.
+- A. Semlyen, A. Dabuleanu, "Fast and accurate switching transient calculations on
+  transmission lines with ground return using recursive convolutions," IEEE Trans. Power
+  Apparatus and Systems, vol. PAS-94, no. 2, pp. 561–571, 1975,
+  doi:10.1109/T-PAS.1975.31884.
+- A. Morched, B. Gustavsen, M. Tartibi, "A universal model for accurate calculation of
+  electromagnetic transients on overhead lines and underground cables," IEEE Trans. Power
+  Delivery, vol. 14, no. 3, pp. 1032–1038, 1999 (the phase-domain line; not implemented;
+  its data were not checked with the publisher, unlike the other references).
 - R. Alexander, "Diagonally implicit Runge-Kutta methods for stiff O.D.E.'s," SIAM
   J. Numerical Analysis, vol. 14, no. 6, pp. 1006–1021, 1977, doi:10.1137/0714068.
 - T. Noda, K. Takenaka, T. Inoue, "Numerical integration by the 2-stage diagonally
@@ -2962,6 +3235,10 @@ checked against the books and standards themselves.
   blocks joined by transmission lines, each with its own matrix).
 - H. W. Dommel, *EMTP Theory Book* (as above), chapters 6 and 12: piecewise-linear
   representation of nonlinear resistances and inductances, saturation of transformers.
+- IEC 60099-1:1991+AMD1:1999 (edition 3.1), *Surge arresters – Part 1: Non-linear resistor
+  type gapped arresters for a.c. systems*, International Electrotechnical Commission, now
+  withdrawn (the series gap, its sparkover voltage and the follow current that it clears at
+  a current zero).
 - IEEE Working Group 3.4.11, "Modeling of metal oxide surge arresters," IEEE Trans. Power
   Delivery, vol. 7, no. 1, pp. 302–309, 1992, doi:10.1109/61.108922 (characteristics
   i = p (v/V_ref)^q).

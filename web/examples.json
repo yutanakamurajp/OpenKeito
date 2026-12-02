@@ -53,6 +53,13 @@
       "columns": ["V(b2.a)", "V(b2.b)", "V(b2.c)", "I(LINE1.0.4)", "I(RT2)"]
     },
     {
+      "file": "frequency_dependent_line.json",
+      "group": "network",
+      "title": "Frequency-dependent line under a steep front",
+      "description": "A steep front on one phase of a line whose characteristic admittances and propagation functions are fitted from 0.1 Hz to 1 MHz (openkeito.line_constants.fit_line), next to the same line with its constant parameters at 50 Hz: the frequency-dependent line brings the wave earlier, rounds and damps the front, and the coupled phases swing first.",
+      "columns": ["V(f2.a)", "V(c2.a)", "V(f2.b)", "V(c2.b)"]
+    },
+    {
       "file": "line_areas.json",
       "group": "network",
       "title": "Three areas joined by two travelling-wave lines",
@@ -184,6 +191,20 @@
       "title": "Surge arrester limiting a current surge",
       "description": "A 20 kA surge into a 400 Ω line protected by a metal-oxide arrester: 171 kV instead of 8 MV.",
       "columns": ["V(n1)", "I(MOV1)", "I(R1)"]
+    },
+    {
+      "file": "gapped_arrester.json",
+      "group": "nonlinear",
+      "title": "Arrester with a series gap",
+      "description": "A surge on a line sparks the gap over at 25 kV; the arrester then carries the follow current of the 50 Hz system until it clears at its zero (10 ms). The Events tab lists both.",
+      "columns": ["V(sub)", "I(A1)"]
+    },
+    {
+      "file": "skin_effect_ladder.json",
+      "group": "nonlinear",
+      "title": "Skin effect as an RL ladder",
+      "description": "An LC ring through 1 km of a conductor: with the RL ladder of its skin effect (from openkeito.ladder) it decays seven times faster than with the dc resistance.",
+      "columns": ["V(b1)", "V(b2)"]
     },
     {
       "file": "current_control.json",

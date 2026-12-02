@@ -1,0 +1,30 @@
+{
+  "format": "openkeito-model",
+  "version": "0.15",
+  "name": "Arrester with a series gap: sparkover and follow current",
+  "description": "A 6.6 kV-class 50 Hz system (5.39 kV peak phase voltage behind 5 mH) feeds a line of 2 km (Zc = 380 ohm, travel time 6.84 us) to a substation of 2 nF, protected by an arrester with a series gap (sparkover_voltage_v 25 kV, format 0.15) and a nonlinear resistor i = 5 kA (v / 20 kV)^4. At 3 ms an impulse generator (1 uF charged to 100 kV behind 400 ohm) is switched onto the line: a surge of about 49 kV travels to the substation, whose voltage reaches the sparkover voltage at 3.00706 ms, and the gap sparks over within the time step. The arrester discharges the surge (about 220 A) and then carries the follow current that the system voltage drives through its resistor (25.9 A at 5.2 ms) until the current comes to zero at 10.0004 ms, where the gap clears. Both instants are in events.csv (close: sparkover, open: clearing). The 25 kV of the sparkover lie within a time step and in no row of result.csv, whose rows are 2 us apart (output_interval_steps 20): the substation has 4.4 kV at 3.006 ms and, discharged by the arrester, 9.2 kV at 3.008 ms. Afterwards the substation has the system voltage again; the gap stays open below 25 kV.",
+  "simulation": {
+    "time_step_s": 1e-7,
+    "end_time_s": 0.012,
+    "initialization": "none",
+    "output_interval_steps": 20
+  },
+  "components": [
+    {"type": "voltage_source", "name": "E1", "nodes": ["e", "gnd"], "waveform": {"type": "sine", "amplitude": 5390.0, "frequency_hz": 50.0}},
+    {"type": "inductor", "name": "LS", "nodes": ["e", "bus"], "inductance_h": 0.005},
+    {"type": "bergeron_line", "name": "LINE1", "nodes": [["bus"], ["sub"]], "length_km": 2.0,
+     "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.2]], "inductance_h_per_km": [[1.3e-3]], "capacitance_f_per_km": [[9e-9]]}},
+    {"type": "capacitor", "name": "CG", "nodes": ["g", "gnd"], "capacitance_f": 1e-6, "initial_voltage_v": 100000.0},
+    {"type": "resistor", "name": "RG", "nodes": ["g", "m"], "resistance_ohm": 400.0},
+    {"type": "switch", "name": "SG", "nodes": ["m", "bus"], "close_time_s": 0.003},
+    {"type": "capacitor", "name": "CT", "nodes": ["sub", "gnd"], "capacitance_f": 2e-9},
+    {"type": "nonlinear_resistor", "name": "A1", "nodes": ["sub", "gnd"], "sparkover_voltage_v": 25000.0,
+     "characteristic": {"type": "power_law", "reference_voltage_v": 20000.0, "max_current_a": 20000.0,
+                        "segments": [{"coefficient_a": 5000.0, "exponent": 4.0, "from_voltage_pu": 0.05}]}}
+  ],
+  "outputs": [
+    {"type": "node_voltage", "node": "bus"},
+    {"type": "node_voltage", "node": "sub"},
+    {"type": "branch_current", "component": "A1"}
+  ]
+}

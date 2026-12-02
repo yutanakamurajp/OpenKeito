@@ -37,12 +37,22 @@ fn default_voltage_tolerance() -> f64 {
 /// A metal-oxide surge arrester is written either as a table or with the
 /// power-law segments i = p (v / V_ref)^q of its data sheet, which are
 /// converted into a table when the model is read.
+///
+/// With `sparkover_voltage_v` (format "0.15") the resistor is in series with
+/// a gap: an arrester with a series spark gap. The gap is open (no current)
+/// until |v| reaches the sparkover voltage; it then sparks over at once and
+/// the resistor follows its characteristic until its current comes to zero,
+/// where the gap clears and is open again (it can spark over again later).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NonlinearResistor {
     pub name: String,
     pub nodes: [String; 2],
     pub characteristic: Characteristic,
+    /// Sparkover voltage of a series gap in volt (a peak value, as v is),
+    /// > 0 (format "0.15"). Without it there is no gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparkover_voltage_v: Option<f64>,
     /// Whether this component participates in `simulation.initialization = "steady_state"`.
     #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
     pub initialization: ComponentInitialization,
@@ -596,11 +606,25 @@ impl ComponentSpec for NonlinearResistor {
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         self.characteristic
             .check(&format!("{p}.characteristic"), &self.name, d);
+        if let Some(v) = self.sparkover_voltage_v {
+            if !positive(v) {
+                range_error(
+                    d,
+                    p,
+                    &self.name,
+                    "sparkover_voltage_v",
+                    v,
+                    "The sparkover voltage of the series gap must be > 0 V (a peak value). Omit \
+                     the field for an arrester without a gap.",
+                );
+            }
+        }
     }
-    // In a segment of constant current the element is an open circuit: it
-    // does not hold a node that nothing else connects to gnd.
+    // In a segment of constant current the element is an open circuit, and
+    // a gap is open until it sparks over: it does not hold a node that
+    // nothing else connects to gnd.
     fn connections(&self) -> Vec<(String, String)> {
-        if self.characteristic.has_open_segment() {
+        if self.sparkover_voltage_v.is_some() || self.characteristic.has_open_segment() {
             return Vec::new();
         }
         let [a, b] = &self.nodes;
@@ -610,13 +634,18 @@ impl ComponentSpec for NonlinearResistor {
         ComponentInfo {
             type_name: "nonlinear_resistor",
             category: "circuit",
-            summary: "Nonlinear resistor with a piecewise-linear characteristic i(v), such as a metal-oxide surge arrester. The segment is found within each stage of a step (no delay); beyond the outermost points the outermost segments continue. Steady-state initialization and frequency scans use the segment through the origin (warning W260 when the steady state leaves it).",
+            summary: "Nonlinear resistor with a piecewise-linear characteristic i(v), such as a metal-oxide surge arrester. The segment is found within each stage of a step (no delay); beyond the outermost points the outermost segments continue. Steady-state initialization and frequency scans use the segment through the origin (warning W260 when the steady state leaves it). With sparkover_voltage_v (version 0.15) it is an arrester with a series gap: open until |v| reaches the sparkover voltage, then the characteristic until its current comes to zero (sparkover and clearing are events close and open).",
             sign_convention: COMMON_SIGN,
             parameters: with(vec![p(
                 "characteristic",
                 "V, A",
                 true,
                 "{\"type\":\"table\",\"voltage_v\":[..],\"current_a\":[..],\"symmetric\":false} (voltages strictly increasing, currents not decreasing; with symmetric true only the points of positive voltages, the origin implied and i(-v) = -i(v); without it the points must include 0 V, 0 A) | {\"type\":\"power_law\",\"reference_voltage_v\":..,\"segments\":[{\"coefficient_a\":p,\"exponent\":q,\"from_voltage_pu\":..}],\"max_current_a\":..,\"relative_voltage_tolerance\":1e-3} (i = p (v/V_ref)^q per segment, a straight line through the origin below the first from_voltage_pu, symmetric; converted into a table whose voltage is within relative_voltage_tolerance of the power law up to max_current_a).",
+            ), p(
+                "sparkover_voltage_v",
+                "V",
+                false,
+                "Sparkover voltage of a series gap, > 0, a peak value (version 0.15). The gap is open (no current) until |v| reaches it and sparks over at once; it clears at the next current zero and can spark over again. With switching \"interpolated\" both instants lie within the step. Steady-state initialization and frequency scans take the gap open (warning W262 when the steady-state voltage reaches the sparkover voltage). Without it there is no gap.",
             )]),
             example: json!({"type": "nonlinear_resistor", "name": "MOV1", "nodes": ["n1", "gnd"],
                 "characteristic": {"type": "table", "voltage_v": [200e3, 250e3, 300e3], "current_a": [1.0, 1000.0, 20000.0], "symmetric": true}}),

@@ -15,7 +15,10 @@ flow, and runs schedules as time slices and transitions. This page describes:
   metrics](#response-metrics), and [requirement files](#requirement-files) that run and judge
   a set of such tests;
 - [diagram layout sidecars](#diagram-layout-sidecars) from bus coordinates or pandapower geodata;
-- [line constants](#line-constants) from the arrangement of the conductors of an overhead line.
+- [line constants](#line-constants) from the arrangement of the conductors of an overhead line;
+- the fit of a [frequency-dependent line](#frequency-dependent-line);
+- [RL ladders](#rl-ladders) of impedances that depend on the frequency, such as the skin
+  effect of a conductor.
 
 The MCP server that comes with the package has [a page of its own](mcp.md). The model
 format is described in [model.md](model.md), the rules of the conversion and their checks
@@ -925,3 +928,158 @@ References:
   wires).
 - M. Abramowitz, I. A. Stegun (eds.), *Handbook of Mathematical Functions*, National Bureau
   of Standards, 1964, chapter 9 (modified Bessel functions).
+
+## Frequency-dependent line
+
+`openkeito.line_constants.fit_line` fits a
+[`frequency_dependent_line`](model.md#frequency-dependent-line) (format `"0.15"`) to the
+series impedance and the shunt admittance per km at many frequencies: the output of
+`frequency_table`, or arrays of one's own.
+
+```python
+from openkeito.line_constants import fit_frequencies, fit_line, frequency_table
+
+table = frequency_table(conductors, fit_frequencies())     # 0.1 Hz to 1 MHz, 10 per decade, + 50 Hz and 10 kHz
+line = fit_line(table, length_km=50.0)                       # or fit_line((f_hz, z, y), 50.0), arrays F x N x N
+line.within_tolerance                                        # every error <= 1e-3
+[(m.characteristic_admittance.order, m.propagation.order) for m in line.modes]
+component = line.component("LINE1", nodes=[["b1.a", "b1.b", "b1.c"], ["b2.a", "b2.b", "b2.c"]])
+```
+
+- **Modes.** One constant real transformation W [J. Marti 1982]: that of L·C at
+  `reference_frequency_hz` (default 10 kHz, which must be a point of the table), computed
+  as the solver does for a `bergeron_line` (rows of length 1, the slowest mode first).
+  Z_k = (W Z Wᵀ)_kk and Y_k = (W⁻ᵀ Y W⁻¹)_kk; `transform_error` is the largest
+  |M_jk|/√|M_jj M_kk| of these two matrices over the table, what the constant
+  transformation leaves out (0 for one conductor; 0.049 for the three untransposed phases
+  of `python/tests/test_fd_line.py`; 0.048 for the three phases of
+  `ground_wire_line.json` with the ground wire eliminated, 0.58 with it kept as a fourth
+  conductor).
+- **Fit.** Yc = √(Y_k/Z_k) and P = A·e^{sτ} with A = exp(−√(Z_k Y_k)·ℓ) are fitted by
+  vector fitting [Gustavsen, Semlyen 1999] (`openkeito.rational.vector_fit`: real starting
+  poles spaced logarithmically over the band, 20 relocations, unstable poles reflected into
+  the left half plane, complex pairs allowed), each with the fewest poles from 0 to
+  `max_poles` (default 30) whose error is within `tolerance` (default 1e-3,
+  `FIT_TOLERANCE`): relative for Yc, absolute for A (|A| ≤ 1 and small at high frequencies).
+  P has no constant when it has poles. τ is searched below the phase delay ℓ·Im γ/ω at the
+  highest frequency, on a logarithmic grid of shortfalls from 1e-4 to 0.2 and then by golden
+  sections, for the smallest error of a fit of 16 poles (or of a constant, for a line
+  without losses).
+- **Fundamental.** The point at `fundamental_frequency_hz` (default 50 Hz; `None` for no
+  weight) has the weight `fundamental_weight` (default 100) in every least-squares problem,
+  so that the steady state is close; the errors there are recorded. For the lines of
+  `python/tests/test_fd_line.py` the weight brings the errors at 50 Hz from 1e-5 to 3e-4
+  down to below 1e-6 (for the three phases and the ground wire 4.6e-9 to 4.0e-7, for all
+  four lines 4.6e-9 to 4.9e-7) and moves the largest error over the band by less than 10 %.
+- **Warnings.** A fit that misses the tolerance with `max_poles`, or that fails the
+  conditions of a passive mode on a dense grid from 1e-3 times the lowest to 1e3 times the
+  highest frequency (Re Yc ≤ 0 or |A| > 1), gives a Python warning; the validation repeats
+  both checks on the JSON (W232, W233). These conditions are necessary for the passivity
+  of the line, not sufficient (that depends on the admittances Yc·(1 ∓ A)/(1 ± A) of the
+  two-port), and nothing is done to enforce passivity.
+- `component(name, nodes=..., buses=...)` writes the JSON with `fit`: the length, the band,
+  the reference and fundamental frequencies, the errors per mode and `transform_error`.
+- `examples/frequency_dependent_line.json` is the three phases of `ground_wire_line.json`
+  with the ground wire eliminated (50 km): 8 to 15 poles per function, errors 2e-5 to
+  9e-4, next to the same line as a `bergeron_line` with its parameters at 50 Hz.
+
+**Checks** (`python/tests/test_fd_line.py`): vector fitting finds the poles of a rational
+function of three real poles and a pair to 1e-10 and the fewest poles within a tolerance;
+the fits of one conductor, three untransposed phases, three phases and a ground wire as a
+fourth conductor, and three phases with the ground wire eliminated (50 km, 100 ohm m) are
+within 1e-3 with at most 16 poles per function, within 2e-3 at 40 points per decade between
+the points of the fit, Re Yc > 0 and |A| < 1 on the dense grid, and within 1e-6 at 50 Hz; a lossless table gives a constant
+and a delay without poles (to 1e-12); a table without the reference or fundamental
+frequency is refused. In the time domain these lines, energized at one conductor, follow the
+solution in the frequency domain (numbers in
+[numerical-method.md](numerical-method.md#frequency-dependent-lines)).
+
+References: J. R. Marti 1982, B. Gustavsen and A. Semlyen 1998 and 1999 and A. Semlyen and
+A. Dabuleanu 1975, as in [numerical-method.md](numerical-method.md#references). The
+solutions in the frequency domain of the tests are Fourier series of a long period
+transformed back by an FFT, a form of the numerical Laplace transformation without damping
+[Wilcox 1978]; L. M. Wedepohl and D. J. Wilcox 1973 applied such transformations to lines
+given in the frequency domain:
+
+- D. J. Wilcox, "Numerical Laplace transformation and inversion," Int. J. Electrical
+  Engineering Education, vol. 15, no. 3, pp. 247–265, 1978,
+  doi:10.1177/002072097801500309.
+- L. M. Wedepohl, D. J. Wilcox, "Transient analysis of underground power-transmission
+  systems. System-model and wave-propagation characteristics," Proceedings of the IEE,
+  vol. 120, no. 2, pp. 253–260, 1973, doi:10.1049/piee.1973.0056.
+
+## RL ladders
+
+`openkeito.ladder` writes an impedance that depends on the frequency, such as the internal
+impedance of a conductor with its skin effect, as resistors and inductors that any model can
+hold:
+
+```python
+from openkeito.ladder import fit_rl_ladder, skin_effect_ladder
+
+lad = skin_effect_ladder(0.0125, 0.12, length_km=1.0)   # radius m, dc ohm/km; 1 Hz to 1 MHz
+lad = fit_rl_ladder(f_hz, z_ohm, dc_resistance_ohm=0.12)  # or a table of one's own
+lad.error, lad.within_tolerance, lad.passive               # largest |Z_fit - Z| / |Z|, <= 1e-3, all > 0
+lad.sections                                               # [(R_i, L_i), ...]
+components = lad.components("Z1", ["a", "b"])              # resistor and inductor components
+```
+
+- **Form.** Z(s) = R0 + s·L + Σ R_i·s/(s + R_i/L_i): the dc resistance R0, an inductance L
+  and sections of a resistor R_i in parallel with an inductor L_i, all in series: the first
+  Foster form, which Foster gave for networks of inductors and capacitors [Foster 1924],
+  applied to resistors and inductors as in Guillemin's treatment of RL impedances
+  [Guillemin 1957]. Its
+  resistance rises and its inductance falls with the frequency, from R0 and L + Σ L_i at dc.
+  `components(name, nodes)` writes `<name>.r0`, `<name>.r<k>` and `<name>.l<k>` in parallel
+  for section k, and `<name>.l`, joined at the inner nodes `<name>.n<k>`; it refuses a
+  ladder with an element that is not positive.
+- **Fit.** With R0 given (`dc_resistance_ohm`; otherwise Re Z at the lowest frequency),
+  (Z − R0)/s = L + Σ R_i/(s + R_i/L_i) is fitted by vector fitting [Gustavsen, Semlyen 1999]
+  (`openkeito.rational.vector_fit`, real starting poles, with a constant) with the weights
+  |s|/|Z|, so that the error is relative to |Z|. Every element is positive when the poles
+  are real and negative, the residues positive and the constant not negative. The number of
+  sections is the smallest (0 to `max_sections`, default 30) whose fit is within
+  `tolerance` (default 1e-3, `LADDER_TOLERANCE`) with positive elements; otherwise the
+  closest passive fit, or the closest fit at all, with a Python warning (`passive` then
+  says whether its elements are positive).
+- `skin_effect_ladder(outer_radius_m, dc_resistance_ohm_per_km, length_km, inner_radius_m=0,
+  relative_permeability=1, frequencies_hz=None)` fits the internal impedance of a solid or
+  tubular round conductor ([`internal_impedance`](#line-constants), Schelkunoff's formula)
+  over 1 Hz to 1 MHz with 10 points per decade, with R0 its dc resistance.
+- `examples/skin_effect_ladder.json` holds the ladder of 1 km of a conductor of 12.5 mm and
+  0.12 ohm/km in a ring of 1 mH and 0.1 µF, next to the same ring with the dc resistance
+  and the internal inductance at low frequency: at the ring frequency (15.9 kHz) the
+  resistance of the conductor is 0.80 ohm, and its ring decays at 399 1/s against 57 1/s.
+
+**Checks** (`python/tests/test_ladder.py`): the ladders of a solid conductor of 12.5 mm
+(0.12 ohm/km), one of 4.5 mm (0.9 ohm/km) and a tube of 10 mm and 4 mm (0.05 ohm/km) have 8, 6
+and 8 sections, all positive, within 4.9e-4, 4.8e-4 and 6.8e-4 of |Z| at the points of the
+table and within 5.34e-4, 5.21e-4 and 7.08e-4 at 40 points per decade between them, with the dc
+resistance exactly and the internal inductance at low frequency within 2e-3. For a solid
+conductor Z = R_dc·(x/2)·I0(x)/I1(x) with x² = sτ, τ = µ0 r²/ρ, has the partial fractions
+R_dc·(1 + Σ_k sτ/(sτ + j_k²)) at the zeros j_k of J1, an infinite ladder of sections R_k =
+R_dc and L_k = R_dc·τ/j_k²; the slowest section of the fit is the first of them within 2 %.
+A ladder of three sections is found again from its impedance to 1e-6, and an impedance with
+a negative reactance gives a warning. In the time domain, 1 V switched at t = 0 across the
+ladder of 1 km of the 12.5 mm conductor (h = 0.5 µs, 2S-DIRK) follows the current
+L⁻¹{1/(s·Z(s))} of the exact Z(s) within 1.8e-3 of its final value 1/R_dc (#109 asks for
+1 %): the inverse is the numerical Laplace transform along s = c + jω by an FFT [Wilcox
+1978] (a period of twice the 5 ms of the run, c·T = 13.8, a spacing of 0.1 µs and Lanczos'
+factor). The fit changes the inverse by 1.9e-5; the largest difference is at the first row,
+within which the fastest sections (time constants down to 0.03 µs) settle, and from 10 µs on
+the run follows the inverse of its own ladder within 1.6e-5, 3.9e-6 and 1.0e-6 at h = 1,
+0.5 and 0.25 µs (the trapezoidal rule, whose fast sections ring, within 2.4e-3, 1.7e-4 and
+2.2e-6). In the example the ring decays at the rate R/(2L) of the exact formula at its
+frequency within 2 % (399 1/s).
+
+References: B. Gustavsen and A. Semlyen 1999 as in
+[numerical-method.md](numerical-method.md#references), S. A. Schelkunoff 1934 and D. J.
+Wilcox 1978 as above, and
+
+- R. M. Foster, "A reactance theorem," Bell Syst. Tech. J., vol. 3, no. 2, pp. 259–267,
+  Apr. 1924, doi:10.1002/j.1538-7305.1924.tb01358.x (the partial fractions of the
+  driving-point reactance of a network of inductors and capacitors, as sections in series).
+- E. A. Guillemin, *Synthesis of Passive Networks: Theory and Methods Appropriate to the
+  Realization and Approximation Problems*, New York: Wiley, 1957 (impedances of resistors
+  and inductors, their poles and zeros on the negative real axis, and their Foster and
+  Cauer forms).

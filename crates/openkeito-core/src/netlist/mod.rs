@@ -284,6 +284,25 @@ impl Builder<'_> {
         nodes
     }
 
+    /// Runs `build` as if the component lay in the part of the nodes
+    /// `names` (of one end of a line that joins parts): its nodes are
+    /// numbered within that part and its elements belong to it. Without
+    /// ports (the component lies in one part) it is `build` itself.
+    fn within_part_of<T>(&mut self, names: &[String], build: impl FnOnce(&mut Self) -> T) -> T {
+        let ports = self.ports.borrow_mut().take();
+        if ports.is_none() {
+            return build(self);
+        }
+        let current = self.current;
+        if let Some(n) = names.iter().find(|n| *n != GROUND) {
+            self.current = self.node_index[n].0;
+        }
+        let made = build(self);
+        self.current = current;
+        *self.ports.borrow_mut() = ports;
+        made
+    }
+
     /// A new inner node.
     fn inner(&mut self, label: String) -> Node {
         assert!(
@@ -511,6 +530,7 @@ impl Division {
         // The nodes of each end of the components with decoupled ends.
         let ends = |c: &Component| match c {
             Component::BergeronLine(l) => Some(l.ends().node_lists()),
+            Component::FrequencyDependentLine(l) => Some(l.ends().node_lists()),
             _ => None,
         };
         for c in &m.components {
@@ -722,6 +742,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::NonlinearResistor(c) => nonlinear::nonlinear_resistor(&mut b, c),
             Component::NonlinearInductor(c) => nonlinear::nonlinear_inductor(&mut b, c),
             Component::BergeronLine(c) => lines::bergeron_line(&mut b, c),
+            Component::FrequencyDependentLine(c) => lines::frequency_dependent_line(&mut b, c),
             Component::ControlledVoltageSource(c) => sources::controlled_voltage_source(&mut b, c),
             Component::ControlledCurrentSource(c) => sources::controlled_current_source(&mut b, c),
             Component::ThreePhaseControlledSource(c) => {

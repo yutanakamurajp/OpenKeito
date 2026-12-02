@@ -11,6 +11,7 @@
 
 mod converters;
 mod dependent;
+mod fd_line;
 mod lines;
 mod machines;
 mod nonlinear;
@@ -21,6 +22,7 @@ mod transformers;
 
 pub(crate) use converters::*;
 pub(crate) use dependent::*;
+pub(crate) use fd_line::*;
 pub(crate) use lines::*;
 pub(crate) use machines::*;
 pub(crate) use nonlinear::*;
@@ -381,6 +383,25 @@ pub trait Element: Send {
     /// Conducting or not, for elements with two states.
     fn conducting(&self) -> Option<bool> {
         None
+    }
+    /// The direction in which a conducting element of two states conducts,
+    /// +1 or -1. A diode conducts one way; a gap the way of its sparkover,
+    /// and a gap that clears and sparks over the other way at one instant
+    /// has changed its state (an open and a close).
+    fn direction(&self) -> i8 {
+        1
+    }
+    /// True for an element of two states whose closing discharges the
+    /// capacitances beside it at once (a gap at its sparkover voltage): the
+    /// solver follows a closing with backward Euler for a time step or more
+    /// (see `Simulator::damping`).
+    fn damps_after_closing(&self) -> bool {
+        false
+    }
+    /// The voltage across an element that `damps_after_closing`, in the
+    /// solution `x`; the solver follows its change after the closing.
+    fn gap_voltage(&self, _x: &[f64]) -> f64 {
+        0.0
     }
     /// Adds the admittance of the element at angular frequency `omega` to a
     /// phasor solution. The default passes the real stamp on, which is right

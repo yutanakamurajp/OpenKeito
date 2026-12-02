@@ -32,7 +32,7 @@ enum Delay {
 }
 
 /// The values of every mode at both ends: `[end][mode]`.
-type Waves<const M: usize> = [[f64; M]; 2];
+pub(super) type Waves<const M: usize> = [[f64; M]; 2];
 
 /// What both ends sent into the line at one instant: a = v + rho z i of
 /// every mode (v the mode voltage at the end, i the mode current into the
@@ -161,7 +161,7 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
 }
 
 /// W^T diag(d) W of the first n modes.
-fn in_phases<T, const M: usize>(w: &Mat<M>, d: [T; M], n: usize) -> [[T; M]; M]
+pub(super) fn in_phases<T, const M: usize>(w: &Mat<M>, d: [T; M], n: usize) -> [[T; M]; M]
 where
     T: crate::linalg::Scalar,
 {
@@ -263,7 +263,7 @@ impl<const M: usize> BergeronLine<M> {
     }
 
     /// `a` of mode `k` at both ends at the time `t` < 0.
-    fn before_start(&self, k: usize, t: f64) -> [f64; 2] {
+    pub(super) fn before_start(&self, k: usize, t: f64) -> [f64; 2] {
         match &self.steady {
             Some((omega, a)) => {
                 let turn = Complex64::from_polar(std::f64::consts::SQRT_2, omega * t);
@@ -486,6 +486,180 @@ impl<const M: usize> BergeronLine<M> {
         }
     }
 
+    /// A line that only delays, between no nodes: mode k passes what one
+    /// end records (`record`) to the other end after `taus[k]` (rho = 1, no
+    /// resistance), read with `received`. The history of a
+    /// frequency-dependent line.
+    pub(crate) fn delays(name: String, taus: &[f64]) -> Self {
+        let n = taus.len();
+        let modes = LineModes {
+            modes: taus
+                .iter()
+                .map(|&tau| openkeito_model::LineMode {
+                    surge_impedance_ohm: 1.0,
+                    travel_time_s: tau,
+                    resistance_ohm: 0.0,
+                })
+                .collect(),
+            transform: (0..n)
+                .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
+                .collect(),
+            resistance_coupling: 0.0,
+        };
+        Self::new(name, [None; M], [None; M], &modes)
+    }
+
+    /// What every mode receives at each end for `stage` of the present
+    /// step: for a line that only delays, what the other end recorded one
+    /// travel time earlier.
+    #[inline]
+    pub(crate) fn received(&self, stage: &Stage) -> Waves<M> {
+        self.history(stage).e
+    }
+
+    /// The time of `stage` of the present step in time steps from t = 0.
+    #[inline]
+    pub(crate) fn position(&self, stage: &Stage) -> f64 {
+        self.step as f64 + self.place(stage)
+    }
+
+    /// True for the first solution after a switching action.
+    #[inline]
+    pub(crate) fn action_taken(&self) -> bool {
+        self.action == Action::Taken
+    }
+
+    /// The place (in time steps from t = 0) of the action and of the first
+    /// solution after it, while the value just after the action waits for
+    /// the second solution (see `record`).
+    #[inline]
+    pub(crate) fn action_sampled(&self) -> Option<(f64, f64)> {
+        match self.action {
+            Action::Sampled(_, at, first) => Some((at, first)),
+            _ => None,
+        }
+    }
+
+    /// Replaces what was recorded for the first solution after an action
+    /// by the value just after the action (`just_after`) and the value of
+    /// that solution (`first`), before the second solution is recorded:
+    /// both are known, so `record` does not take the value just after the
+    /// action back along the straight line through the two solutions.
+    pub(crate) fn amend_after_action(&mut self, just_after: Waves<M>, first: Waves<M>) {
+        if let Action::Sampled(number, _, _) = self.action {
+            for (k, a) in [(number, just_after), (number + 1, first)] {
+                if k >= self.dropped {
+                    if let Some(sample) = self.samples.get_mut((k - self.dropped) as usize) {
+                        sample.a = a;
+                    }
+                }
+            }
+            self.action = Action::None;
+            self.cache.set(None);
+            self.ahead = [None; 2];
+        }
+    }
+
+    /// The steady state before t = 0 of what is recorded: its angular
+    /// frequency and the phasors (rms) at both ends.
+    pub(crate) fn set_steady(&mut self, omega: f64, a: [[Complex64; M]; 2]) {
+        self.steady = Some((omega, a));
+        self.cache.set(None);
+        self.ahead = [None; 2];
+    }
+
+    /// Keeps `a` of both ends as the value of the solution of `stage`:
+    /// what `advance` does after it has computed `a` from the solution.
+    /// The frequency-dependent line keeps its own waves in a line of this
+    /// kind (`FdLink`).
+    pub(crate) fn record(&mut self, stage: &Stage, mut a: Waves<M>) {
+        self.cache.set(None);
+        if stage.is_initial() {
+            // The solutions at t = 0+ are the values at t = 0, whether the
+            // other states keep them or not; the last one is the first
+            // output row. Its sources are those of the end of the
+            // negligible step: it is taken back to t = 0 along the steady
+            // state (nothing without one), which leaves a run that starts on
+            // the steady state on it to rounding.
+            let t = stage.time_fraction / stage.alpha;
+            for k in 0..self.n {
+                let (late, at_zero) = (self.before_start(k, t), self.before_start(k, 0.0));
+                a[0][k] -= late[0] - at_zero[0];
+                a[1][k] -= late[1] - at_zero[1];
+            }
+            self.begin(a);
+            return;
+        }
+        if self.samples.is_empty() {
+            let n = self.n;
+            let at_zero: [[f64; 2]; M] = std::array::from_fn(|k| {
+                if k < n {
+                    self.before_start(k, 0.0)
+                } else {
+                    [0.0; 2]
+                }
+            });
+            self.begin([0, 1].map(|end| at_zero.map(|a| a[end])));
+        }
+        let place = self.place(stage);
+        let position = self.step as f64 + place;
+        match self.action {
+            Action::None => {}
+            Action::Taken => {
+                // The first solution after an action. The circuit changed at
+                // the start of this part, where the last sample (of the
+                // solution before the action) lies: a second sample there
+                // holds the value just after it. Readings up to that place
+                // see the old circuit and later ones the new one, so the
+                // front of the action is not spread over the stage, and a
+                // travel time of whole steps reads it without a step of
+                // delay. Until the next solution is known the value is that
+                // of this one.
+                let total = self.dropped + self.samples.len() as u64;
+                let in_step = total > self.first[(self.step - self.first_step) as usize];
+                let fraction = if in_step {
+                    self.samples.back().map_or(0.0, |s| s.fraction)
+                } else {
+                    0.0
+                };
+                self.samples.push_back(Sample { fraction, a });
+                self.action = Action::Sampled(total, self.step as f64 + fraction, position);
+            }
+            Action::Sampled(number, at, first) => {
+                // The second solution after the action: the value just
+                // after it is on the straight line through the two. A wave
+                // that jumps with the action and is then level stays as it
+                // is; one that starts to rise from the old value (a source
+                // behind an inductance) is taken back to it, to second
+                // order.
+                self.action = Action::None;
+                if number >= self.dropped && position > first {
+                    let back = (first - at) / (position - first);
+                    let after = &mut self.samples[(number - self.dropped) as usize].a;
+                    for end in 0..2 {
+                        for k in 0..self.n {
+                            after[end][k] += (after[end][k] - a[end][k]) * back;
+                        }
+                    }
+                }
+            }
+        }
+        self.samples.push_back(Sample { fraction: place, a });
+        if place >= 1.0 {
+            // The step is complete; the next one is whole unless
+            // `begin_part` says otherwise.
+            self.part = None;
+            self.step += 1;
+            self.forget();
+            self.first
+                .push_back(self.dropped + self.samples.len() as u64);
+            let regular = self.regular;
+            for (j, stage) in regular.iter().enumerate() {
+                self.ahead[j] = stage.map(|stage| self.read(&stage, Some(j)));
+            }
+        }
+    }
+
     /// (1 - p)/(1 + p rho) and (1 + p rho)/(1 - p rho^2) with
     /// p = e^{-j omega tau}: z times the admittance of mode `k` to equal
     /// voltages at both ends and to opposite ones. `None` at a resonance of a
@@ -631,7 +805,6 @@ impl<const M: usize> Element for BergeronLine<M> {
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let e = self.history(stage).e;
-        self.cache.set(None);
         let v = self.mode_voltages(x);
         let mut a = [[0.0; M]; 2];
         for end in 0..2 {
@@ -639,90 +812,7 @@ impl<const M: usize> Element for BergeronLine<M> {
                 a[end][k] = (1.0 + mode.rho) * v[end][k] - mode.rho * e[end][k];
             }
         }
-        if stage.is_initial() {
-            // The solutions at t = 0+ are the values at t = 0, whether the
-            // other states keep them or not; the last one is the first
-            // output row. Its sources are those of the end of the
-            // negligible step: it is taken back to t = 0 along the steady
-            // state (nothing without one), which leaves a run that starts on
-            // the steady state on it to rounding.
-            let t = stage.time_fraction / stage.alpha;
-            for k in 0..self.n {
-                let (late, at_zero) = (self.before_start(k, t), self.before_start(k, 0.0));
-                a[0][k] -= late[0] - at_zero[0];
-                a[1][k] -= late[1] - at_zero[1];
-            }
-            self.begin(a);
-            return;
-        }
-        if self.samples.is_empty() {
-            let n = self.n;
-            let at_zero: [[f64; 2]; M] = std::array::from_fn(|k| {
-                if k < n {
-                    self.before_start(k, 0.0)
-                } else {
-                    [0.0; 2]
-                }
-            });
-            self.begin([0, 1].map(|end| at_zero.map(|a| a[end])));
-        }
-        let place = self.place(stage);
-        let position = self.step as f64 + place;
-        match self.action {
-            Action::None => {}
-            Action::Taken => {
-                // The first solution after an action. The circuit changed at
-                // the start of this part, where the last sample (of the
-                // solution before the action) lies: a second sample there
-                // holds the value just after it. Readings up to that place
-                // see the old circuit and later ones the new one, so the
-                // front of the action is not spread over the stage, and a
-                // travel time of whole steps reads it without a step of
-                // delay. Until the next solution is known the value is that
-                // of this one.
-                let total = self.dropped + self.samples.len() as u64;
-                let in_step = total > self.first[(self.step - self.first_step) as usize];
-                let fraction = if in_step {
-                    self.samples.back().map_or(0.0, |s| s.fraction)
-                } else {
-                    0.0
-                };
-                self.samples.push_back(Sample { fraction, a });
-                self.action = Action::Sampled(total, self.step as f64 + fraction, position);
-            }
-            Action::Sampled(number, at, first) => {
-                // The second solution after the action: the value just
-                // after it is on the straight line through the two. A wave
-                // that jumps with the action and is then level stays as it
-                // is; one that starts to rise from the old value (a source
-                // behind an inductance) is taken back to it, to second
-                // order.
-                self.action = Action::None;
-                if number >= self.dropped && position > first {
-                    let back = (first - at) / (position - first);
-                    let after = &mut self.samples[(number - self.dropped) as usize].a;
-                    for end in 0..2 {
-                        for k in 0..self.n {
-                            after[end][k] += (after[end][k] - a[end][k]) * back;
-                        }
-                    }
-                }
-            }
-        }
-        self.samples.push_back(Sample { fraction: place, a });
-        if place >= 1.0 {
-            // The step is complete; the next one is whole unless
-            // `begin_part` says otherwise.
-            self.part = None;
-            self.step += 1;
-            self.forget();
-            self.first
-                .push_back(self.dropped + self.samples.len() as u64);
-            let regular = self.regular;
-            for (j, stage) in regular.iter().enumerate() {
-                self.ahead[j] = stage.map(|stage| self.read(&stage, Some(j)));
-            }
-        }
+        self.record(stage, a);
     }
     fn begin_part(&mut self, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
         let h = self.step_s;

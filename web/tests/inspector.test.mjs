@@ -1,4 +1,4 @@
-// Pure JS inspector core tests: catalog/schema metadata for all 72 types,
+// Pure JS inspector core tests: catalog/schema metadata for all 73 types,
 // round-trip JSON edits, edit history, and mapping validate diagnostics.
 //
 // The catalog, schema, and validation come from the WebAssembly module, which
@@ -112,7 +112,7 @@ function buildScaffoldModelText() {
   };
   return JSON.stringify({
     format: "openkeito-model",
-    version: "0.14",
+    version: "0.15",
     simulation: {
       time_step_s: 1e-6,
       end_time_s: 0.01,
@@ -163,16 +163,16 @@ function buildScaffoldModelText() {
   }, null, 2);
 }
 
-test("buildCatalogIndex builds metadata for all 72 types, simulation, and outputs", async () => {
+test("buildCatalogIndex builds metadata for all 73 types, simulation, and outputs", async () => {
   const wasm = await module();
   const catalog = JSON.parse(wasm.components());
   const schema = JSON.parse(wasm.schema());
   const index = buildCatalogIndex(catalog, schema);
 
-  assert.equal(index.all.length, 72);
-  assert.equal(index.components.length, 33);
+  assert.equal(index.all.length, 73);
+  assert.equal(index.components.length, 34);
   assert.equal(index.controls.length, 39);
-  assert.equal(index.byType.size, 72);
+  assert.equal(index.byType.size, 73);
 
   for (const entry of catalog) {
     const info = index.get(entry.type);
@@ -226,7 +226,7 @@ test("buildCatalogIndex builds metadata for all 72 types, simulation, and output
   );
 });
 
-test("every one of the 72 catalog examples passes wasm.validate after addItem (dll: E321)", async () => {
+test("every one of the 73 catalog examples passes wasm.validate after addItem (dll: E321)", async () => {
   const wasm = await module();
   const index = buildCatalogIndex(JSON.parse(wasm.components()), JSON.parse(wasm.schema()));
   const scaffold = buildScaffoldModelText();

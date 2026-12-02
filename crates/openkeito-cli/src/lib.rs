@@ -549,6 +549,32 @@ pub struct Rows {
     pub values: Vec<Vec<f64>>,
 }
 
+/// The frequency-dependent lines of a model for its summary: the number of
+/// poles (a pair counts two) and the travel time of every mode, and the
+/// record of the fit as the model gives it (its errors are what the fitting
+/// program measured; W232 says when they are above the tolerance).
+fn frequency_dependent_lines(model: &openkeito_model::Model) -> Vec<Value> {
+    let order = |poles: &[openkeito_model::PoleValue]| -> usize {
+        poles.iter().map(|p| if p.is_pair() { 2 } else { 1 }).sum()
+    };
+    model
+        .components
+        .iter()
+        .filter_map(|c| match c {
+            openkeito_model::Component::FrequencyDependentLine(l) => Some(json!({
+                "name": l.name,
+                "travel_times_s": l.modes.iter().map(|m| m.travel_time_s).collect::<Vec<_>>(),
+                "characteristic_admittance_poles": l.modes.iter()
+                    .map(|m| order(&m.characteristic_admittance.poles_per_s)).collect::<Vec<_>>(),
+                "propagation_poles": l.modes.iter()
+                    .map(|m| order(&m.propagation.poles_per_s)).collect::<Vec<_>>(),
+                "fit": l.fit,
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The summary of a run, its exit code and, if asked for, its rows.
 #[derive(Debug, Clone)]
 pub struct RunOutput {
@@ -1085,6 +1111,10 @@ where
     if !stats.dlls.is_empty() {
         // The DLLs of the dll blocks: what they are, their calls and messages.
         object.insert("control_dlls".into(), json!(stats.dlls));
+    }
+    let lines = frequency_dependent_lines(model);
+    if !lines.is_empty() {
+        object.insert("frequency_dependent_lines".into(), json!(lines));
     }
     let code = match &result {
         Ok(()) => {

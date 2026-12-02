@@ -1,0 +1,40 @@
+{
+  "format": "openkeito-model",
+  "version": "0.15",
+  "name": "Skin effect of a conductor as an RL ladder",
+  "description": "A 1 V step charges a capacitor of 0.1 uF through 1 km of a round conductor (radius 12.5 mm, 0.12 ohm/km dc) and an external inductance of 1 mH. In branch 1 the internal impedance of the conductor is the RL ladder Z.* that openkeito.ladder.skin_effect_ladder(0.0125, 0.12, 1.0) fits to Schelkunoff's formula over 1 Hz to 1 MHz (8 sections of a resistor and an inductor in parallel, within 4.9e-4 of |Z|); in branch 2 it is its dc resistance and its internal inductance at low frequency (0.12 ohm and mu0/(8 pi) per m, 50 uH). Branch 1 rings at 15.9 kHz, where the skin effect raises the resistance to 0.80 ohm and lowers the internal inductance to 7.7 uH, and its ring (V(b1)) decays at 399 1/s, as R/(2L) at that frequency gives; branch 2 rings at 15.5 kHz and decays at 57 1/s (0.12 ohm / 2.1 mH).",
+  "simulation": {"time_step_s": 2e-07, "end_time_s": 0.003, "initialization": "none", "output_interval_steps": 5},
+  "components": [
+    {"type": "voltage_source", "name": "E1", "nodes": ["e", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+    {"type": "resistor", "name": "Z.r0", "resistance_ohm": 0.12, "nodes": ["e", "Z.n1"]},
+    {"type": "resistor", "name": "Z.r1", "resistance_ohm": 0.12107897891460076, "nodes": ["Z.n1", "Z.n2"]},
+    {"type": "inductor", "name": "Z.l1", "inductance_h": 2.7405884412699135e-05, "nodes": ["Z.n1", "Z.n2"]},
+    {"type": "resistor", "name": "Z.r2", "resistance_ohm": 0.14408187333294623, "nodes": ["Z.n2", "Z.n3"]},
+    {"type": "inductor", "name": "Z.l2", "inductance_h": 9.136554396834249e-06, "nodes": ["Z.n2", "Z.n3"]},
+    {"type": "resistor", "name": "Z.r3", "resistance_ohm": 0.2305069092867942, "nodes": ["Z.n3", "Z.n4"]},
+    {"type": "inductor", "name": "Z.l3", "inductance_h": 5.318177464931265e-06, "nodes": ["Z.n3", "Z.n4"]},
+    {"type": "resistor", "name": "Z.r4", "resistance_ohm": 0.39237148489307605, "nodes": ["Z.n4", "Z.n5"]},
+    {"type": "inductor", "name": "Z.l4", "inductance_h": 3.2711594069577974e-06, "nodes": ["Z.n4", "Z.n5"]},
+    {"type": "resistor", "name": "Z.r5", "resistance_ohm": 0.6717697250861578, "nodes": ["Z.n5", "Z.n6"]},
+    {"type": "inductor", "name": "Z.l5", "inductance_h": 1.9840378424954052e-06, "nodes": ["Z.n5", "Z.n6"]},
+    {"type": "resistor", "name": "Z.r6", "resistance_ohm": 1.1734560262331761, "nodes": ["Z.n6", "Z.n7"]},
+    {"type": "inductor", "name": "Z.l6", "inductance_h": 1.200579794723414e-06, "nodes": ["Z.n6", "Z.n7"]},
+    {"type": "resistor", "name": "Z.r7", "resistance_ohm": 2.2374896124779156, "nodes": ["Z.n7", "Z.n8"]},
+    {"type": "inductor", "name": "Z.l7", "inductance_h": 7.517091904699176e-07, "nodes": ["Z.n7", "Z.n8"]},
+    {"type": "resistor", "name": "Z.r8", "resistance_ohm": 7.277098209963389, "nodes": ["Z.n8", "Z.n9"]},
+    {"type": "inductor", "name": "Z.l8", "inductance_h": 5.95946854186099e-07, "nodes": ["Z.n8", "Z.n9"]},
+    {"type": "inductor", "name": "Z.l", "inductance_h": 3.325248171340622e-07, "nodes": ["Z.n9", "a1"]},
+    {"type": "inductor", "name": "LE1", "nodes": ["a1", "b1"], "inductance_h": 0.001},
+    {"type": "capacitor", "name": "C1", "nodes": ["b1", "gnd"], "capacitance_f": 1e-07},
+    {"type": "resistor", "name": "RDC", "nodes": ["e", "a2"], "resistance_ohm": 0.12},
+    {"type": "inductor", "name": "LI", "nodes": ["a2", "x2"], "inductance_h": 5e-05},
+    {"type": "inductor", "name": "LE2", "nodes": ["x2", "b2"], "inductance_h": 0.001},
+    {"type": "capacitor", "name": "C2", "nodes": ["b2", "gnd"], "capacitance_f": 1e-07}
+  ],
+  "outputs": [
+    {"type": "node_voltage", "node": "b1"},
+    {"type": "node_voltage", "node": "b2"},
+    {"type": "branch_current", "component": "LE1"},
+    {"type": "branch_current", "component": "LE2"}
+  ]
+}

@@ -7,7 +7,7 @@ use super::{
     by_conductors, conductor_differences, conductor_quantities, fixed, scaled, Builder, Expansion,
     Quantity, Term,
 };
-use crate::element::{BergeronLine, CapacitanceMatrix, CoupledRl};
+use crate::element::{BergeronLine, CapacitanceMatrix, CoupledRl, FdEnd, FdLink, Rational};
 
 pub(super) fn pi_line(b: &mut Builder, l: &model::PiLine) -> Expansion {
     by_conductors!(l.ends().count(), pi_line_of(b, l))
@@ -101,6 +101,80 @@ fn bergeron_line_of<const M: usize>(b: &mut Builder, l: &model::BergeronLine) ->
     )));
     let mut currents = conductor_quantities(e, ".0", 0, 1.0, &labels);
     currents.extend(conductor_quantities(e, ".1", labels.len(), 1.0, &labels));
+    Expansion {
+        currents,
+        voltages: conductor_differences(&from, &to, &labels),
+    }
+}
+
+/// Three elements: an `FdEnd` at each end, in the part of its nodes, and the
+/// `FdLink` between them, which joins the parts when they differ. The link
+/// gives the currents into the line (it solves the states of the ends
+/// too).
+pub(super) fn frequency_dependent_line(
+    b: &mut Builder,
+    l: &model::FrequencyDependentLine,
+) -> Expansion {
+    by_conductors!(l.ends().count(), frequency_dependent_line_of(b, l))
+}
+
+fn frequency_dependent_line_of<const M: usize>(
+    b: &mut Builder,
+    l: &model::FrequencyDependentLine,
+) -> Expansion {
+    let ends = l.ends();
+    let labels = ends.labels();
+    let n = labels.len();
+    let [from_names, to_names] = ends.node_lists();
+    let mut w = [[0.0; M]; M];
+    for (row, given) in w.iter_mut().zip(&l.transform) {
+        for (v, x) in row.iter_mut().zip(given) {
+            *v = *x;
+        }
+    }
+    let yc: Vec<Rational> = l
+        .modes
+        .iter()
+        .map(|m| {
+            let y = &m.characteristic_admittance;
+            Rational::new(y.constant_s, &y.poles_per_s, &y.residues_s_per_s)
+        })
+        .collect();
+    let propagation: Vec<Rational> = l
+        .modes
+        .iter()
+        .map(|m| {
+            let p = &m.propagation;
+            Rational::new(p.constant, &p.poles_per_s, &p.residues_per_s)
+        })
+        .collect();
+    let taus: Vec<f64> = l.modes.iter().map(|m| m.travel_time_s).collect();
+    // The ends lie each in one part: their elements are built there, with
+    // the nodes numbered in it.
+    for (k, names) in [&from_names, &to_names].into_iter().enumerate() {
+        b.within_part_of(names, |b| {
+            let nodes: [_; M] = b.conductor_nodes(names);
+            b.push(Box::new(FdEnd::<M>::new(
+                format!("{}:end{k}", l.name),
+                nodes,
+                w,
+                yc.clone(),
+            )))
+        });
+    }
+    let from: [_; M] = b.conductor_nodes(&from_names);
+    let to: [_; M] = b.conductor_nodes(&to_names);
+    let link = b.push(Box::new(FdLink::<M>::new(
+        l.name.clone(),
+        from,
+        to,
+        w,
+        yc,
+        propagation,
+        taus,
+    )));
+    let mut currents = conductor_quantities(link, ".0", 0, 1.0, &labels);
+    currents.extend(conductor_quantities(link, ".1", n, 1.0, &labels));
     Expansion {
         currents,
         voltages: conductor_differences(&from, &to, &labels),

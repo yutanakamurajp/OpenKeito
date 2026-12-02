@@ -185,10 +185,16 @@ mod tests {
                     // The turn-off time of a thyristor needs format 0.14,
                     // as the example does not.
                     || (info.type_name == "thyristor" && k == "turn_off_time_s")
+                    // The series gap of an arrester needs format 0.15, as
+                    // the example does not.
+                    || (info.type_name == "nonlinear_resistor" && k == "sparkover_voltage_v")
                     // The ends of N conductors need format 0.14 and
                     // replace buses, which the example has.
                     || (matches!(info.type_name, "coupled_rl" | "pi_line" | "bergeron_line")
                         && k == "nodes")
+                    // The example of the frequency-dependent line has
+                    // nodes, which replace buses.
+                    || (info.type_name == "frequency_dependent_line" && k == "buses")
                     // The defaults of the timer and the flip-flop are
                     // not written back.
                     || (info.type_name == "timer" && k == "mode")

@@ -322,11 +322,11 @@ function withMockDom(fn) {
     });
 }
 
-test("InspectorPanel loads all 72 catalog types, edits rlc.json fields, and emits valid JSON", async () => {
+test("InspectorPanel loads all 73 catalog types, edits rlc.json fields, and emits valid JSON", async () => {
   const wasm = await loadWasm();
   const catalog = JSON.parse(wasm.components());
   const schema = JSON.parse(wasm.schema());
-  assert.equal(catalog.length, 72);
+  assert.equal(catalog.length, 73);
 
   await withMockDom(async (dom) => {
     const root = dom.document.createElement("div");
@@ -340,8 +340,8 @@ test("InspectorPanel loads all 72 catalog types, edits rlc.json fields, and emit
     panel.setCatalog(catalog, schema);
     panel.setModelText(rlcText);
 
-    // Header selects contain all 33 circuit components and 39 control blocks.
-    assert.equal(panel.addComponentSelect.querySelectorAll("option").length, 33);
+    // Header selects contain all 34 circuit components and 39 control blocks.
+    assert.equal(panel.addComponentSelect.querySelectorAll("option").length, 34);
     assert.equal(panel.addControlSelect.querySelectorAll("option").length, 39);
 
     // Simulation fields rendered with units and enums.

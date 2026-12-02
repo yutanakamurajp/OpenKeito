@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.14"` is the current version;
-`"0.1"` to `"0.13"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.15"` is the current version;
+`"0.1"` to `"0.14"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -51,7 +51,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.14"` is the cur
 | `switch` | time-controlled switch (ideal by default, or with `on_resistance_ohm` / `off_resistance_ohm` from `"0.13"`); opens at a current zero by default |
 | `diode`, `controlled_switch`, `thyristor` | resistors with two values; the diode by its voltage and current, the switch by a gate signal, the thyristor as a diode that a gate signal must fire to turn on (with an optional turn-off time from `"0.14"`) |
 | `controlled_resistor` | a resistor whose value is a control signal, held over each time step ([below](#controlled-resistor), `"0.14"`) |
-| `nonlinear_resistor`, `nonlinear_inductor` | piecewise-linear characteristics: surge arresters, saturation |
+| `nonlinear_resistor`, `nonlinear_inductor` | piecewise-linear characteristics: surge arresters (with a series gap: [`sparkover_voltage_v`](#nonlinear-elements), `"0.15"`), saturation |
 | `transformer` | single-phase two-winding transformer, with optional saturation |
 | `controlled_voltage_source`, `controlled_current_source` | sources whose value is a control signal (one time step late) |
 | `vcvs`, `vccs`, `cccs`, `ccvs` | [dependent sources](#dependent-sources): a constant gain from a voltage or a current of the circuit, within the time step |
@@ -61,6 +61,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.14"` is the cur
 | `coupled_rl` | three (or [N](#lines-and-coupled-branches-of-n-conductors)) coupled series branches |
 | `pi_line` | line as cascaded pi sections, of three phases or N conductors |
 | `bergeron_line` | line with distributed constant parameters (travelling waves), of three phases or N conductors |
+| `frequency_dependent_line` | line whose parameters depend on the frequency: modes of a constant transformation, each with fitted rational functions ([below](#frequency-dependent-line), `"0.15"`) |
 | `three_phase_transformer` | bank of three single-phase units with a vector group, with optional saturation |
 | `three_phase_ideal_transformer` | ideal ratio and symmetric phase shift |
 | `fault` | fault between phases and to ground, cleared at current zeros |
@@ -69,7 +70,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.14"` is the cur
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (33 components and 39 control blocks in format version `"0.14"`).
+complete list (34 components and 39 control blocks in format version `"0.15"`).
 
 ## Results of a run
 
@@ -89,7 +90,10 @@ complete list (33 components and 39 control blocks in format version `"0.14"`).
   run at their places by these) with the smallest, largest, largest absolute and last value
   of each (`result.statistics`), the first 100 switching events with `event_count` and counts per
   component, the solver counts (factorizations, solutions, re-solutions for diode states,
-  iterations) and the time spent per part (`timing`).
+  iterations) and the time spent per part (`timing`). A model with a
+  [`frequency_dependent_line`](#frequency-dependent-line) adds `frequency_dependent_lines`:
+  for each line its `name`, the delays `travel_times_s` and the numbers of poles
+  `characteristic_admittance_poles` and `propagation_poles` of its modes, and its `fit`.
 - Exit codes: 0 success, 1 the simulation failed, 2 the model or the request is invalid.
   Exit code 0 is necessary but not sufficient: read `status`, then the events and the
   warnings, before the CSV.
@@ -287,8 +291,9 @@ only, and has neither a path nor a time in it.
   there on), `dense` or `sparse`. The summary reports the solver used and the largest
   condition estimate of its factorizations.
 - `simulation.partitioning` and `simulation.threads` (format version `"0.5"`): a
-  `bergeron_line` has no matrix entry between its two ends, so a circuit whose areas only
-  such lines join is solved area by area, each part with its own matrix.
+  `bergeron_line` (and a `frequency_dependent_line`) has no matrix entry between its two ends,
+  so a circuit whose areas only such lines join is solved area by area, each part with its
+  own matrix.
   `partitioning` is `auto` (default: divided at these lines, where parts that a line joins
   stay together up to 48 named nodes, 16 three-phase buses), `every_line` (divided at
   every such line) or `off` (one matrix). A line whose buses another component also joins
@@ -347,11 +352,14 @@ only, and has neither a path nor a time in it.
   [`grid_forming_converter`](#grid-forming-converter); `"0.13"` adds
   optional `on_resistance_ohm` and `off_resistance_ohm` on `switch`, and on
   `grid_forming_converter` the LC filter `filter`, the current limit `current_limit_method` and
-  the damping of the machine against a phase-locked loop (`damping_reference`); `"0.14"` (the
-  current version) adds the [`controlled_resistor`](#controlled-resistor), `turn_off_time_s` on
+  the damping of the machine against a phase-locked loop (`damping_reference`); `"0.14"` adds
+  the [`controlled_resistor`](#controlled-resistor), `turn_off_time_s` on
   `thyristor`, the control blocks `timer`, `flip_flop`, `hysteresis`, `sample_hold`,
   `sampler` and `derivative`, and `nodes` on `pi_line`, `bergeron_line` and `coupled_rl`
-  for [N conductors](#lines-and-coupled-branches-of-n-conductors) with N×N matrices. Models of an older
+  for [N conductors](#lines-and-coupled-branches-of-n-conductors) with N×N matrices;
+  `"0.15"` (the current version) adds the
+  [`frequency_dependent_line`](#frequency-dependent-line) and `sparkover_voltage_v` on
+  `nonlinear_resistor` (an arrester with a [series gap](#nonlinear-elements)). Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`).
 
@@ -588,6 +596,62 @@ for a `coupled_rl`. Sequence values describe three phases only (E232 otherwise).
   values for N ≠ 3. With three phases written as `buses` the matrices stay 3×3 (E232).
 - `examples/ground_wire_line.json` is a line of three phases and an overhead ground wire
   whose matrices come from the arrangement of the conductors (`openkeito.line_constants`).
+
+## Frequency-dependent line
+
+`frequency_dependent_line` (format `"0.15"`) is a line whose series impedance and shunt
+admittance per km depend on the frequency (the earth return and the skin effect): it keeps
+the travelling waves of a `bergeron_line` and lets every mode be damped and distorted as the
+frequency asks. It is written with the ends of a `bergeron_line` (`buses` for three phases,
+or `nodes` for 1 to 12 conductors) and the result of a fit, which
+`openkeito.line_constants.fit_line` makes from the impedance and admittance per km at many
+frequencies ([Python](python.md#frequency-dependent-line)):
+
+```json
+{"type": "frequency_dependent_line", "name": "L1",
+ "nodes": [["s.a", "s.b", "s.c"], ["r.a", "r.b", "r.c"]],
+ "transform": [[...3 x 3...]],
+ "modes": [
+   {"travel_time_s": 1.69e-4,
+    "characteristic_admittance": {"constant_s": 2.9e-3, "poles_per_s": [-12.0, -3.4e3, [-2.0e4, 5.0e3]],
+                                  "residues_s_per_s": [-1.0e-4, -0.21, [-3.0, 1.5]]},
+    "propagation": {"constant": 0.0, "poles_per_s": [...], "residues_per_s": [...]}},
+   ...],
+ "fit": {"length_km": 50.0, "frequency_range_hz": [0.1, 1.0e6], "reference_frequency_hz": 1.0e4,
+         "characteristic_admittance_error": [...], "propagation_error": [...], "transform_error": 0.048,
+         "fundamental_frequency_hz": 50.0, "characteristic_admittance_error_at_fundamental": [...],
+         "propagation_error_at_fundamental": [...]}}
+```
+
+- `transform` is W, N×N: row k gives the voltage of mode k from those of the conductors
+  (v_mode = W v); the currents of the conductors are i = Wᵀ i_mode, as in a
+  `bergeron_line`. W is real and the same at every frequency ([J. Marti
+  1982](numerical-method.md#frequency-dependent-line)).
+- `modes` has one entry per conductor, in the order of the rows of W: the delay
+  `travel_time_s` (τ, at least `time_step_s`, E230), the characteristic admittance
+  Yc(s) = `constant_s` + Σ r/(s − p) in S, and the propagation function without its delay,
+  P(s) = A(s) e^{sτ} = `constant` + Σ r/(s − p). A pole and its residue are numbers, or
+  `[re, im]` for a conjugate pair (written once, with im > 0 for the pole). Every pole is in
+  the left half plane (E233).
+- `fit` is a record of how the line was fitted. The solver does not use it; it goes to the
+  summary (`frequency_dependent_lines`, with the number of poles and the delay of every
+  mode), and an error of the fit above 1e-3 (relative for Yc, absolute for A) is W232.
+- The validation also checks, on a dense grid of frequencies, conditions that every mode of
+  a passive line meets (Re Yc > 0 and |A| ≤ 1, W233): they are necessary, not sufficient, for
+  the passivity of the two-port (whose admittances are Yc·(1 ∓ A)/(1 ± A)), so a line that
+  passes may still not be passive. It checks that the conductance of every mode is above 0
+  at every stage coefficient of the run and, with `"switching": "interpolated"`, at 20 values
+  per decade between them, where the parts of a split step lie (E233), and, under the
+  trapezoidal rule, that no
+  pole of Yc is faster than 2/`time_step_s` (W234: such a state would oscillate from step to
+  step after a jump; the default 2S-DIRK damps it).
+- Columns: those of a `bergeron_line` (`I(L1.0.a)` … or `I(L1.0.1)` …, `U(L1.a)` …).
+- The circuit is divided at the line like at a `bergeron_line`; the steady state (phasors,
+  frequency scan) is the two-port of the fitted functions.
+- Without losses (Yc = 1/Zc, P = 1, no poles) it is a `bergeron_line` without resistance to
+  rounding (`crates/openkeito-core/tests/fd_line.rs`).
+- `examples/frequency_dependent_line.json` puts a steep front on such a line and on the same
+  line with its constant parameters at 50 Hz.
 
 ## Steady-state initialization
 
@@ -1286,6 +1350,24 @@ solutions (`solver.operating_point_iterations`); segment changes are not events.
   symmetric. It is converted into a table up to `max_current_a` whose voltage at any current
   is within `relative_voltage_tolerance` (default 1e-3) of the power law. Segments that do
   not meet give warning W261 with the voltage at which they would.
+- `sparkover_voltage_v` on `nonlinear_resistor` (format `"0.15"`, > 0 V, a peak value): the
+  resistor is in series with a spark gap, as in a gapped arrester. The gap is open (no
+  current) until |v| reaches the sparkover voltage, sparks over at once (no delay of the
+  sparkover and no voltage–time characteristic), and the resistor then follows its
+  characteristic until its current comes to zero, where the gap clears; it can spark over
+  again later, in either direction. Both are switching events of the component in
+  `events.csv`: `close` at the sparkover and `open` at the clearing; a gap that clears and
+  at the same instant sparks over the other way has both. With `"switching":
+  "interpolated"` they lie within the time step; on the grid they take effect at the grid
+  point after the step in which they happened, as a diode's do. While the gap is open the
+  component does not connect its nodes (E141 counts it as open). Steady-state
+  initialization and frequency scans take the gap open; a steady-state voltage that reaches
+  the sparkover voltage gives W262. The gap clears only where the voltage changes sign: a
+  voltage that decays to zero without crossing it (the tail of a unipolar surge) keeps it
+  conducting, as there is no least arc current. After a sparkover the solver takes a time
+  step of backward Euler, and more while the voltage of the gap still falls by more than
+  half in a step ([numerical-method.md](numerical-method.md#arresters-with-a-series-gap)).
+  Without the field there is no gap and nothing changes.
 - `nonlinear_inductor`: points of flux linkage (Wb = V·s, peak) against current, both > 0
   and strictly increasing; the origin is implied and the characteristic is symmetric.
   `initial_flux_linkage_wb` sets the flux at t = 0. There is no hysteresis and no remanence.
@@ -1305,8 +1387,9 @@ solutions (`solver.operating_point_iterations`); segment changes are not events.
   state leaves that segment, warning W260 says by how much: start such a run with
   `"initialization": "none"`.
 
-Examples: `examples/arrester.json`, `examples/saturable_reactor.json` (with a diode) and
-`examples/transformer_inrush.json`.
+Examples: `examples/arrester.json`, `examples/gapped_arrester.json` (a series gap that a
+surge sparks over and that clears the follow current at its zero),
+`examples/saturable_reactor.json` (with a diode) and `examples/transformer_inrush.json`.
 
 Integration methods (`simulation.method`): `2s-dirk` (default; two-stage diagonally
 implicit Runge-Kutta, second order, L-stable) and `trapezoidal`. See
@@ -1395,11 +1478,12 @@ errors, with W warnings.
 | E200–E205 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204) |
 | E210 | run | writing the result failed |
 | W220–W222 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222) |
-| E230, E231, W230, W231 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance |
+| E230, E231, W230, W231 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` |
+| E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
 | E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, lookup tables (`piecewise_linear`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
-| E260–E264, W260, W261 | validation, run | nonlinear characteristics and saturation |
+| E260–E264, W260–W262 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262) |
 | W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor` outside its limits (W272) |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
 | E290, E291, W290–W297 | validation; run (W296) | grid-following and grid-forming converters: names of their signals, a field of a grid-forming converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |

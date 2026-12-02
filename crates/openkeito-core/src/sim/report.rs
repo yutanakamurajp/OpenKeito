@@ -169,7 +169,17 @@ pub(super) fn push_event(stats: &mut RunStats, time_s: f64, component: &str, act
 /// instants within steps, the states at an instant are settled more than
 /// once when the part that follows contradicts them from its start
 /// (`step_split`); at a grid point they are compared once, before and after.
-pub(super) fn cancel_reversals(stats: &mut RunStats, time_s: f64, names: &[&str]) {
+/// `before` and `after` are the states of the components at the instant,
+/// before its first change and now (0: open, otherwise the direction of
+/// conduction). A gap that conducts the other way afterwards has changed:
+/// its first open and the close after it are left.
+pub(super) fn cancel_reversals(
+    stats: &mut RunStats,
+    time_s: f64,
+    names: &[&str],
+    before: &[i8],
+    after: &[i8],
+) {
     let first = stats
         .events
         .iter()
@@ -178,14 +188,22 @@ pub(super) fn cancel_reversals(stats: &mut RunStats, time_s: f64, names: &[&str]
     if stats.events.len() - first < 2 {
         return;
     }
-    for name in names {
+    for (k, name) in names.iter().enumerate() {
         let of_name = |e: &SwitchEvent| e.component == *name && e.action != "step";
         let count = stats.events[first..].iter().filter(|e| of_name(e)).count();
         if count < 2 {
             continue;
         }
-        // An odd number of changes is one change: the first.
-        let mut keep = count % 2;
+        // An odd number of changes is one change: the first. An even
+        // number is none, or a change of direction: the first two.
+        let turned = before[k] != 0 && after[k] != 0 && before[k] != after[k];
+        let mut keep: usize = if count % 2 == 1 {
+            1
+        } else if turned {
+            2
+        } else {
+            0
+        };
         let mut index = 0;
         stats.events.retain(|e| {
             index += 1;
@@ -193,7 +211,7 @@ pub(super) fn cancel_reversals(stats: &mut RunStats, time_s: f64, names: &[&str]
                 return true;
             }
             let kept = keep > 0;
-            keep = 0;
+            keep = keep.saturating_sub(1);
             kept
         });
     }
@@ -213,7 +231,7 @@ mod tests {
         push_event(&mut stats, 2.0, "D1", SwitchAction::Close);
         push_event(&mut stats, 2.0, "D2", SwitchAction::Close);
         push_event(&mut stats, 2.0, "D2", SwitchAction::Open(-0.03));
-        cancel_reversals(&mut stats, 2.0, &["D1", "D2"]);
+        cancel_reversals(&mut stats, 2.0, &["D1", "D2"], &[1, 1], &[1, 0]);
         let left: Vec<(f64, &str, &str, Option<f64>)> = stats
             .events
             .iter()
@@ -237,7 +255,29 @@ mod tests {
             ]
         );
         // Nothing to do when the last instant has one event.
-        cancel_reversals(&mut stats, 3.0, &["D1", "D2"]);
+        cancel_reversals(&mut stats, 3.0, &["D1", "D2"], &[0, 0], &[0, 0]);
         assert_eq!(stats.events.len(), 3);
+    }
+
+    #[test]
+    fn a_gap_that_conducts_the_other_way_after_an_instant_keeps_an_open_and_a_close() {
+        // A1 conducted forwards before the instant and backwards after it;
+        // its changes at the instant: open, close (the other way), open,
+        // close. A2 conducted forwards before and after: nothing.
+        let mut stats = RunStats::default();
+        for name in ["A1", "A2"] {
+            push_event(&mut stats, 2.0, name, SwitchAction::Open(0.5));
+            push_event(&mut stats, 2.0, name, SwitchAction::Close);
+        }
+        push_event(&mut stats, 2.0, "A1", SwitchAction::Open(-0.1));
+        push_event(&mut stats, 2.0, "A1", SwitchAction::Close);
+        cancel_reversals(&mut stats, 2.0, &["A1", "A2"], &[1, 1], &[-1, 1]);
+        let left: Vec<(&str, &str)> = stats
+            .events
+            .iter()
+            .map(|e| (e.component.as_str(), e.action))
+            .collect();
+        assert_eq!(left, [("A1", "open"), ("A1", "close")]);
+        assert_eq!(stats.events[0].interrupted_current_a, Some(0.5));
     }
 }

@@ -95,8 +95,13 @@ pub(in crate::sim) struct Work {
     /// asks for them in every step, and allocating the two vectors there
     /// took a fifth of the step of a circuit of four unknowns (214 against
     /// 172 ns for the buck converter of `tests/power_electronics.rs`).
-    diode_states: Vec<bool>,
+    diode_states: Vec<i8>,
     diode_currents: Vec<f64>,
+    /// The last instant at which the diode states were handled, and their
+    /// states before its first change: an instant that is handled more than
+    /// once keeps only the net changes (`cancel_reversals`).
+    instant_time: f64,
+    instant_states: Vec<i8>,
     /// Current zero-order-held controller overrides `(signal_index, value)`.
     overrides: Vec<(usize, f64)>,
     /// Scratch buffer for updates returned by one controller invocation.
@@ -227,6 +232,12 @@ pub struct Simulator {
     /// and the first of them that is still to come.
     action_times: Vec<f64>,
     next_action: usize,
+    /// The time up to which the steps are taken with backward Euler after
+    /// a gap sparked over (`damping`).
+    damp_until: f64,
+    /// The gaps that sparked over and are still followed by `damping`, with
+    /// their voltage at the sparkover, then at the last grid point.
+    damp_watch: Vec<(usize, f64)>,
     method: Method,
     h: f64,
     steps: u64,
@@ -567,6 +578,8 @@ impl Simulator {
             regular_condition: std::cell::Cell::new(1.0),
             action_times,
             next_action: 0,
+            damp_until: f64::NEG_INFINITY,
+            damp_watch: Vec::new(),
             elements: net.elements,
             steady_state_excluded: net.excluded_from_steady_state,
             labels: net.labels,
@@ -1699,6 +1712,8 @@ impl Simulator {
             staged: vec![0.0; self.outputs.as_ref().map_or(0, |o| o.destinations.len())],
             diode_states: Vec::with_capacity(self.diodes.len()),
             diode_currents: Vec::with_capacity(self.diodes.len()),
+            instant_time: f64::NAN,
+            instant_states: Vec::with_capacity(self.diodes.len()),
             overrides: Vec::new(),
             controller_updates: Vec::new(),
         };
@@ -1845,7 +1860,9 @@ impl Simulator {
             if !self.diodes.is_empty() {
                 let start = self.diode_states();
                 self.settle(&mut lu, &stages.probe, 0.0, w, stats)?;
-                self.diode_events(0.0, &start, &no_current, stats);
+                self.diode_events(0.0, &start, &no_current, &w.x, stats);
+                w.instant_time = 0.0;
+                w.instant_states = start;
             }
             widened_initial_eps = self.solve_initial(&mut lu, stages, w, stats)?;
         }
@@ -1991,6 +2008,64 @@ impl Simulator {
         unreachable!("the last candidate uses regular_alpha and returns its result")
     }
 
+    /// True when the part of a step from `t` follows a gap that sparked over
+    /// less than a time step before: it is taken with backward-Euler half
+    /// steps, under both methods. The sparkover discharges the capacitances
+    /// beside the gap into its resistor, a mode far faster than the step.
+    /// The 2S-DIRK stability function tends to zero from below there, and
+    /// the trapezoidal one to -1, so the voltage of the gap would overshoot
+    /// zero at the end of the step, or ring about it, and clear the gap at a
+    /// current zero that is not there. Backward Euler damps the mode without
+    /// a change of sign. A part that ends at the next grid point would leave
+    /// the mode undamped when the sparkover lies near its end, so the
+    /// damping lasts a whole step: the rest of the step of the sparkover and
+    /// the step after it (only that step when the sparkover lies on a grid
+    /// point), and longer while the voltage of the gap still falls fast
+    /// (`extend_damping`).
+    pub(super) fn damping(&self, t: f64) -> bool {
+        t < self.damp_until - self.action_tolerance(t)
+    }
+
+    /// At the grid point `t0`, with its solution `x`: the damping after a
+    /// sparkover lasts a step longer while the voltage of a gap that sparked
+    /// over still fell in the last step by more than half its value (a
+    /// voltage that rises, as after a sparkover at a zero of the follow
+    /// current, does not count). A
+    /// characteristic of high conductance about the origin takes the
+    /// capacitances down to a voltage far below the sparkover voltage, and
+    /// a step of backward Euler leaves more of the fast mode than that
+    /// voltage: the stages of the method would then take the gap through
+    /// zero. Where the mode is slow, or has decayed, the change in a step is
+    /// a small part of the voltage and the damping ends after one step.
+    fn extend_damping(&mut self, t0: f64, x: &[f64]) {
+        if self.damp_watch.is_empty() {
+            return;
+        }
+        let damping = self.damping(t0);
+        let mut extend = false;
+        let mut watch = std::mem::take(&mut self.damp_watch);
+        watch.retain_mut(|(e, last)| {
+            if self.elements[*e].conducting() != Some(true) {
+                return false;
+            }
+            let v = self
+                .layout
+                .with(*e, x, |x| self.elements[*e].gap_voltage(x));
+            let fast = last.abs() - v.abs() > 0.5 * v.abs();
+            *last = v;
+            if damping {
+                true
+            } else {
+                extend |= fast;
+                fast
+            }
+        });
+        self.damp_watch = watch;
+        if extend {
+            self.damp_until = self.damp_until.max(t0 + self.h);
+        }
+    }
+
     /// The time by which an action may lie after the instant `t` at which
     /// the elements are asked to act, and still be taken there. With
     /// switching at grid points it only absorbs rounding. With switching
@@ -2034,7 +2109,7 @@ impl Simulator {
             for k in 0..self.diodes.len() {
                 let e = self.diodes[k];
                 if self.inconsistent(e, &w.x, &tol_x) {
-                    if start[k] {
+                    if start[k] != 0 {
                         reversed.push(k);
                     }
                     self.elements[e].flip();
@@ -2071,12 +2146,15 @@ impl Simulator {
             self.settle(&mut matrix.lu, &stages.probe, t0, w, stats)?;
             fresh = true;
             matrix.alpha = stages.probe.alpha;
-            self.diode_events(t0, &start, &start_current, stats);
+            self.diode_events(t0, &start, &start_current, &w.x, stats);
+            w.instant_time = t0;
+            w.instant_states.clone_from(&start);
             let now = self.diode_states();
-            opened_at_zero = reversed.iter().any(|&k| !now[k]);
+            opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
         }
         w.diode_states = start;
         w.diode_currents = start_current;
+        self.extend_damping(t0, &w.x);
         Ok(GridPoint {
             changed,
             opened_at_zero,
@@ -2118,7 +2196,10 @@ impl Simulator {
         // below there, so the mode would change sign at the next grid point
         // and forward-bias the diode again (chattering). Backward Euler
         // damps it without a change of sign.
-        let stages_now = if opened_at_zero && self.method == Method::TwoStageDirk {
+        // A gap that sparked over discharges the capacitances beside it in
+        // a mode far faster than the step: see `damping`.
+        let damping = self.damping(t0);
+        let stages_now = if (opened_at_zero && self.method == Method::TwoStageDirk) || damping {
             self.refresh(&mut matrix.lu, stages.half_steps[0].alpha, t0, stats)?;
             matrix.alpha = stages.half_steps[0].alpha;
             &stages.half_steps
@@ -2133,7 +2214,7 @@ impl Simulator {
                 &stages.regular
             }
         };
-        if !changed && !opened_at_zero && self.plain && !self.layout.is_whole() {
+        if !changed && !opened_at_zero && !damping && self.plain && !self.layout.is_whole() {
             let t2 = (step + 2) as f64 * h;
             self.plain_step(&mut matrix.lu, stages_now, t0, t1, t2, w, stats)?;
         } else {

@@ -353,6 +353,10 @@ impl Simulator {
         self.set_time(t);
         let start = self.diode_states();
         let start_current = self.diode_currents(&w.x);
+        if w.instant_time != t {
+            w.instant_time = t;
+            w.instant_states.clone_from(&start);
+        }
         let mut changed = false;
         let mut reversed = Vec::new();
         if let Some(max) = theta_max {
@@ -361,7 +365,7 @@ impl Simulator {
                 if theta <= max {
                     let (i, k) = self.crossings.function(function);
                     let is_diode = if let Some(d) = self.diodes.iter().position(|&d| d == i) {
-                        if start[d] {
+                        if start[d] != 0 {
                             reversed.push(d);
                         }
                         changed = true;
@@ -447,9 +451,9 @@ impl Simulator {
             self.settle(&mut matrix.lu, probe, t, w, stats)?;
             matrix.alpha = probe.alpha;
             out.fresh = true;
-            self.diode_events(t, &start, &start_current, stats);
+            self.diode_events(t, &start, &start_current, &w.x, stats);
             let now = self.diode_states();
-            out.opened_at_zero = reversed.iter().any(|&k| !now[k]);
+            out.opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
             // A diode that was opened at this instant and whose state the
             // part after it contradicted from its start is closed here, at
             // the same instant (or the other way round): it has not
@@ -459,16 +463,17 @@ impl Simulator {
                 .iter()
                 .map(|&i| self.elements[i].name())
                 .collect();
-            cancel_reversals(stats, t, &names);
+            cancel_reversals(stats, t, &names, &w.instant_states, &now);
         }
         Ok(out)
     }
 
-    /// The stages of the part that follows what happened at its start.
-    pub(super) fn kind_after(&self, after_action: bool, opened_at_zero: bool) -> StepKind {
+    /// The stages of the part from `t` that follows what happened at its
+    /// start.
+    pub(super) fn kind_after(&self, t: f64, after_action: bool, opened_at_zero: bool) -> StepKind {
         // See `step`: backward Euler after a diode cut a current under
-        // 2S-DIRK.
-        if opened_at_zero && self.method == Method::TwoStageDirk {
+        // 2S-DIRK, and after a gap sparked over (`damping`).
+        if (opened_at_zero && self.method == Method::TwoStageDirk) || self.damping(t) {
             StepKind::HalfSteps
         } else if after_action {
             StepKind::AfterEvent
@@ -549,7 +554,7 @@ impl Simulator {
             }
             let whole = ta == t0 && te == t1;
             let length = te - ta;
-            let kind = self.kind_after(after_action, opened_at_zero);
+            let kind = self.kind_after(ta, after_action, opened_at_zero);
             let part = stages.part(kind, if whole { 1.0 } else { length / h });
             if !whole {
                 split = true;

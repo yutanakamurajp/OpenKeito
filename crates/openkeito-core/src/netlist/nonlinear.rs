@@ -7,12 +7,24 @@ use crate::element;
 
 pub(super) fn nonlinear_resistor(b: &mut Builder, r: &model::NonlinearResistor) -> Expansion {
     let (a, bb) = b.two_nodes(&r.nodes);
-    let e = b.push(Box::new(element::NonlinearResistor::new(
-        r.name.clone(),
-        a,
-        bb,
-        &r.characteristic.points(),
-    )));
+    let points = r.characteristic.points();
+    let e = match r.sparkover_voltage_v {
+        // A series gap: two states that follow from the solution, as a
+        // diode's.
+        Some(sparkover) => b.push_diode(Box::new(element::GappedResistor::new(
+            r.name.clone(),
+            a,
+            bb,
+            &points,
+            sparkover,
+        ))),
+        None => b.push(Box::new(element::NonlinearResistor::new(
+            r.name.clone(),
+            a,
+            bb,
+            &points,
+        ))),
+    };
     Expansion::two_terminal(e, a, bb)
 }
 

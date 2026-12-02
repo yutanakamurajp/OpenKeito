@@ -370,6 +370,11 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
                 v.push(("0.14", format!("components[{i}].turn_off_time_s")));
             }
         }
+        if let Component::NonlinearResistor(r) = c {
+            if r.sparkover_voltage_v.is_some() {
+                v.push(("0.15", format!("components[{i}].sparkover_voltage_v")));
+            }
+        }
         if let Component::Switch(s) = c {
             if s.on_resistance_ohm.is_some() {
                 v.push(("0.13", format!("components[{i}].on_resistance_ohm")));
@@ -441,7 +446,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 13] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 14] = [
     (
         "0.2",
         &[
@@ -576,6 +581,13 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 13] = [
             "sample_hold",
             "sampler",
             "derivative",
+        ],
+    ),
+    (
+        "0.15",
+        &[
+            "frequency_dependent_line",
+            "sparkover_voltage_v on nonlinear_resistor",
         ],
     ),
 ];
@@ -1383,7 +1395,8 @@ fn is_series_component(c: &Component) -> bool {
         | Component::ThreePhaseTransformer(_)
         | Component::ThreePhaseIdealTransformer(_)
         | Component::PiLine(_)
-        | Component::BergeronLine(_) => true,
+        | Component::BergeronLine(_)
+        | Component::FrequencyDependentLine(_) => true,
         Component::CoupledRl(r) => !r
             .ends()
             .node_lists()
@@ -2052,13 +2065,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.15"));
+        let d = validate(&model("0.16"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.14\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.15\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15"
             ),
             "{}",
             d[0].hint

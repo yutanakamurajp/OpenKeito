@@ -31,9 +31,12 @@ from __future__ import annotations
 import cmath
 import math
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import TYPE_CHECKING, Iterable, Sequence
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .rational import RationalFunction
 
 __all__ = [
     "Conductor",
@@ -44,6 +47,11 @@ __all__ = [
     "internal_impedance",
     "bessel_i0_i1_k0_k1",
     "CARSON_SERIES_MAX_K",
+    "FIT_TOLERANCE",
+    "FittedLine",
+    "FittedMode",
+    "fit_frequencies",
+    "fit_line",
     "MU0",
     "EPS0",
 ]
@@ -575,3 +583,338 @@ def frequency_table(
         line_constants(conductors, f, earth_resistivity_ohm_m, earth, series_terms)
         for f in frequencies_hz
     ]
+
+
+# --------------------------------------------------- frequency-dependent line
+
+#: The largest error of a fit that `fit_line` accepts without a warning
+#: (relative for the characteristic admittance, absolute for the
+#: propagation function, whose magnitude is at most 1).
+FIT_TOLERANCE = 1e-3
+#: The default band of `fit_frequencies` in Hz.
+FIT_BAND_HZ = (0.1, 1.0e6)
+
+
+def fit_frequencies(
+    low_hz: float = FIT_BAND_HZ[0],
+    high_hz: float = FIT_BAND_HZ[1],
+    per_decade: int = 10,
+    include: Iterable[float] = (50.0, 1.0e4),
+) -> np.ndarray:
+    """Frequencies for :func:`frequency_table` and :func:`fit_line`:
+    `per_decade` points per decade from `low_hz` to `high_hz`, and the
+    frequencies of `include` (the fundamental and the reference frequency
+    of the transformation, which `fit_line` needs among the points)."""
+    if not (0.0 < low_hz < high_hz) or per_decade < 1:
+        raise ValueError("fit_frequencies needs 0 < low_hz < high_hz and per_decade >= 1")
+    count = int(round(math.log10(high_hz / low_hz) * per_decade))
+    points = [low_hz * (high_hz / low_hz) ** (k / count) for k in range(count + 1)]
+    for f in include:
+        if not any(abs(f - p) <= 1e-9 * f for p in points):
+            points.append(float(f))
+    return np.array(sorted(points))
+
+
+@dataclass
+class FittedMode:
+    """One mode of a fitted line."""
+
+    #: The delay taken out of the propagation function, in seconds.
+    travel_time_s: float
+    #: Yc(s) in S.
+    characteristic_admittance: "RationalFunction"
+    #: P(s) = A(s) exp(s tau), dimensionless.
+    propagation: "RationalFunction"
+    #: Largest relative error of Yc and absolute error of A over the table.
+    characteristic_admittance_error: float
+    propagation_error: float
+    #: The same at the fundamental frequency.
+    characteristic_admittance_error_at_fundamental: float
+    propagation_error_at_fundamental: float
+    #: Smallest Re Yc(j omega) / |Yc(j omega)| and largest |A(j omega)| on a
+    #: dense grid from 1e-3 times the lowest to 1e3 times the highest
+    #: frequency of the table (> 0 and <= 1 in a passive line: necessary, not
+    #: sufficient).
+    least_conductance_ratio: float
+    largest_propagation_magnitude: float
+
+
+@dataclass
+class FittedLine:
+    """A line of N conductors fitted for a ``frequency_dependent_line``."""
+
+    length_km: float
+    #: W (N x N): the voltages of the modes from those of the conductors,
+    #: v_mode = W v; the currents of the conductors are i = W^T i_mode.
+    transform: np.ndarray
+    modes: list[FittedMode]
+    frequency_range_hz: tuple[float, float]
+    reference_frequency_hz: float
+    fundamental_frequency_hz: float | None
+    #: Largest |M_jk| / sqrt(|M_jj M_kk|) over the table of the impedance
+    #: and the admittance in modal quantities: what a constant real
+    #: transformation leaves out (0 when it diagonalizes both exactly).
+    transform_error: float
+    tolerance: float
+
+    @property
+    def within_tolerance(self) -> bool:
+        return all(
+            m.characteristic_admittance_error <= self.tolerance and m.propagation_error <= self.tolerance
+            for m in self.modes
+        )
+
+    def component(self, name: str, nodes: Sequence[Sequence[str]] | None = None, buses: Sequence | None = None) -> dict:
+        """The ``frequency_dependent_line`` (model format "0.15") between
+        `nodes` ([[from], [to]], one node per conductor) or `buses` (three
+        phases)."""
+        if (nodes is None) == (buses is None):
+            raise ValueError("give nodes or buses")
+        c: dict = {"type": "frequency_dependent_line", "name": name}
+        if nodes is not None:
+            c["nodes"] = [list(end) for end in nodes]
+        else:
+            c["buses"] = list(buses)
+        c["transform"] = [[float(v) for v in row] for row in self.transform]
+        c["modes"] = [
+            {
+                "travel_time_s": float(m.travel_time_s),
+                "characteristic_admittance": m.characteristic_admittance.to_json(
+                    "poles_per_s", "residues_s_per_s", "constant_s"
+                ),
+                "propagation": m.propagation.to_json("poles_per_s", "residues_per_s", "constant"),
+            }
+            for m in self.modes
+        ]
+        fit = {
+            "length_km": float(self.length_km),
+            "frequency_range_hz": [float(f) for f in self.frequency_range_hz],
+            "reference_frequency_hz": float(self.reference_frequency_hz),
+            "characteristic_admittance_error": [float(m.characteristic_admittance_error) for m in self.modes],
+            "propagation_error": [float(m.propagation_error) for m in self.modes],
+            "transform_error": float(self.transform_error),
+        }
+        if self.fundamental_frequency_hz is not None:
+            fit["fundamental_frequency_hz"] = float(self.fundamental_frequency_hz)
+            fit["characteristic_admittance_error_at_fundamental"] = [
+                float(m.characteristic_admittance_error_at_fundamental) for m in self.modes
+            ]
+            fit["propagation_error_at_fundamental"] = [float(m.propagation_error_at_fundamental) for m in self.modes]
+        c["fit"] = fit
+        return c
+
+
+def _line_modes_transform(r: np.ndarray, l: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """W of the modes of L C (rows of length 1, the slowest mode first),
+    as the solver computes it for a ``bergeron_line``: L = S S^T,
+    S^T C S = Q diag Q^T, W = Q^T S^-1; within modes of one velocity the
+    basis that diagonalizes R."""
+    s = np.linalg.cholesky(l)
+    s_inv = np.linalg.inv(s)
+    lam, q = np.linalg.eigh(s.T @ c @ s)
+    b = s_inv @ r @ s_inv.T
+    order = np.argsort(-lam)
+    lam, q = lam[order], q[:, order]
+    n = len(lam)
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and abs(lam[end] - lam[start]) <= 1e-9 * abs(lam).max():
+            end += 1
+        if end - start > 1:
+            block = q[:, start:end]
+            _, u = np.linalg.eigh(block.T @ b @ block)
+            q[:, start:end] = block @ u
+        start = end
+    w = q.T @ s_inv
+    return w / np.linalg.norm(w, axis=1)[:, None]
+
+
+def _off_diagonal(m: np.ndarray) -> float:
+    d = np.sqrt(np.abs(np.diag(m)))
+    ratio = np.abs(m) / np.outer(d, d)
+    np.fill_diagonal(ratio, 0.0)
+    return float(ratio.max()) if len(m) > 1 else 0.0
+
+
+def _table_arrays(table) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if isinstance(table, tuple):
+        f, z, y = table
+        return np.asarray(f, float), np.asarray(z, complex), np.asarray(y, complex)
+    table = list(table)
+    f = np.array([t.frequency_hz for t in table])
+    z = np.array([t.series_impedance_ohm_per_km for t in table], complex)
+    y = np.array([t.shunt_admittance_s_per_km for t in table], complex)
+    return f, z, y
+
+
+def _index_of(f: np.ndarray, value: float, what: str) -> int:
+    k = int(np.argmin(np.abs(f - value)))
+    if abs(f[k] - value) > 1e-9 * value:
+        raise ValueError(
+            f"the table has no point at the {what} {value:g} Hz; make it with fit_frequencies(include=...)"
+        )
+    return k
+
+
+def fit_line(
+    table,
+    length_km: float,
+    reference_frequency_hz: float = 1.0e4,
+    fundamental_frequency_hz: float | None = 50.0,
+    fundamental_weight: float = 100.0,
+    tolerance: float = FIT_TOLERANCE,
+    max_poles: int = 30,
+) -> FittedLine:
+    """Fits a frequency-dependent line of `length_km` to the series
+    impedance and shunt admittance per km of `table`: the output of
+    :func:`frequency_table`, or a tuple (frequencies in Hz, Z in ohm/km and
+    Y in S/km as arrays F x N x N) of one's own.
+
+    The modes [J. Marti 1982] use one constant real transformation W, that
+    of L C at `reference_frequency_hz` (L = Im Z / omega and C = Im Y /
+    omega there, as for a ``bergeron_line``); W Z W^T and W^-T Y W^-1 keep
+    their diagonals and `transform_error` says how much is dropped. Every
+    mode k has Yc = sqrt(Y_k / Z_k) and A = exp(-sqrt(Z_k Y_k) length); Yc
+    and P = A exp(s tau) are fitted by vector fitting [Gustavsen and
+    Semlyen 1999] with the fewest poles (0 to `max_poles`) that keep the
+    error within `tolerance`. The delay tau is searched below the phase
+    delay at the highest frequency for the smallest error of P. The point
+    at `fundamental_frequency_hz` (None: no weight) has the weight
+    `fundamental_weight` in the least-squares problems, so that the steady
+    state is close; its errors are recorded. A fit that misses the
+    tolerance, or is not passive (Re Yc <= 0 or |A| > 1 somewhere: these
+    are necessary conditions of passivity, not sufficient), gives a
+    warning."""
+    import warnings
+
+    from .rational import fit_order, vector_fit
+
+    f, z, y = _table_arrays(table)
+    if not (len(f) >= 2 and np.all(np.diff(f) > 0) and f[0] > 0):
+        raise ValueError("the table needs at least two frequencies above 0, ascending")
+    if z.ndim != 3 or z.shape[1] != z.shape[2] or y.shape != z.shape or z.shape[0] != len(f):
+        raise ValueError("Z and Y must be arrays of F x N x N")
+    if not length_km > 0.0:
+        raise ValueError("length_km must be > 0")
+    n = z.shape[1]
+    omega = 2.0 * math.pi * f
+    s = 1j * omega
+    k_ref = _index_of(f, reference_frequency_hz, "reference frequency")
+    sym = lambda m: 0.5 * (m + m.T)  # noqa: E731
+    w = _line_modes_transform(
+        sym(z[k_ref].real), sym(z[k_ref].imag) / omega[k_ref], sym(y[k_ref].imag) / omega[k_ref]
+    )
+    w_inv = np.linalg.inv(w)
+    zm = np.einsum("ij,fjk,lk->fil", w, z, w)
+    ym = np.einsum("ji,fjk,kl->fil", w_inv, y, w_inv)
+    transform_error = max(max(_off_diagonal(zm[k]), _off_diagonal(ym[k])) for k in range(len(f)))
+    weight = np.ones(len(f))
+    k_fund = None
+    if fundamental_frequency_hz is not None:
+        k_fund = _index_of(f, fundamental_frequency_hz, "fundamental frequency")
+        weight[k_fund] = fundamental_weight
+    dense = 1j * 2.0 * math.pi * np.logspace(math.log10(f[0]) - 3, math.log10(f[-1]) + 3, 2001)
+    modes = []
+    for k in range(n):
+        zk, yk = zm[:, k, k], ym[:, k, k]
+        yc = np.sqrt(yk / zk)
+        yc = np.where(yc.real < 0, -yc, yc)
+        gamma = np.sqrt(zk * yk)
+        gamma = np.where(gamma.real < 0, -gamma, gamma)
+        a = np.exp(-gamma * length_km)
+
+        def yc_error(fit, yc=yc):
+            return float(np.max(np.abs(fit(s) - yc) / np.abs(yc)))
+
+        yc_fit, yc_err, _ = fit_order(s, yc, yc_error, tolerance, max_poles, weight / np.abs(yc))
+
+        def p_of(tau, a=a):
+            return a * np.exp(s * tau)
+
+        def p_error(fit, tau, a=a):
+            return float(np.max(np.abs(fit(s) * np.exp(-s * tau) - a)))
+
+        tau_top = float(length_km * gamma[-1].imag / omega[-1])
+        search_order = min(max_poles, 16)
+
+        def trial(shortfall):
+            # The better of a constant (a line without losses) and a
+            # strictly proper fit.
+            tau = tau_top * (1.0 - shortfall)
+            p = p_of(tau)
+            return min(
+                p_error(vector_fit(s, p, 0, weight), tau),
+                p_error(vector_fit(s, p, search_order, weight, constant=False), tau),
+            )
+
+        # The delay lies below the phase delay at the highest frequency by a
+        # fraction that ranges over decades (1e-4 for a line mode to 0.1
+        # for the earth mode): a logarithmic grid, then golden sections
+        # between the neighbours of the best point.
+        grid = [0.0] + list(np.logspace(-4.0, math.log10(0.2), 27))
+        errors = [trial(x) for x in grid]
+        best = int(np.argmin(errors))
+        lo, hi = grid[max(best - 1, 0)], grid[min(best + 1, len(grid) - 1)]
+        g = (math.sqrt(5.0) - 1.0) / 2.0
+        x1, x2 = hi - g * (hi - lo), lo + g * (hi - lo)
+        e1, e2 = trial(x1), trial(x2)
+        for _ in range(20):
+            if e1 <= e2:
+                hi, x2, e2 = x2, x1, e1
+                x1 = hi - g * (hi - lo)
+                e1 = trial(x1)
+            else:
+                lo, x1, e1 = x1, x2, e2
+                x2 = lo + g * (hi - lo)
+                e2 = trial(x2)
+        tau = tau_top * (1.0 - min([(errors[best], grid[best]), (e1, x1), (e2, x2)])[1])
+        p_fit, p_err, _ = fit_order(
+            s, p_of(tau), lambda fit, tau=tau: p_error(fit, tau), tolerance, max_poles, weight, constant=False
+        )
+        yc_dense = yc_fit(dense)
+        modes.append(
+            FittedMode(
+                travel_time_s=tau,
+                characteristic_admittance=yc_fit,
+                propagation=p_fit,
+                characteristic_admittance_error=yc_err,
+                propagation_error=p_err,
+                characteristic_admittance_error_at_fundamental=(
+                    float(abs(yc_fit(s[k_fund]) - yc[k_fund]) / abs(yc[k_fund])) if k_fund is not None else math.nan
+                ),
+                propagation_error_at_fundamental=(
+                    float(abs(p_fit(s[k_fund]) * np.exp(-s[k_fund] * tau) - a[k_fund])) if k_fund is not None else math.nan
+                ),
+                least_conductance_ratio=float(
+                    min(np.min(yc_dense.real / np.abs(yc_dense)), 1.0 if yc_fit.constant > 0 else -1.0)
+                ),
+                largest_propagation_magnitude=float(
+                    max(np.max(np.abs(p_fit(dense))), abs(p_fit.constant))
+                ),
+            )
+        )
+    line = FittedLine(
+        length_km=float(length_km),
+        transform=w,
+        modes=modes,
+        frequency_range_hz=(float(f[0]), float(f[-1])),
+        reference_frequency_hz=float(f[k_ref]),
+        fundamental_frequency_hz=None if k_fund is None else float(f[k_fund]),
+        transform_error=transform_error,
+        tolerance=tolerance,
+    )
+    for k, m in enumerate(modes, 1):
+        if m.characteristic_admittance_error > tolerance or m.propagation_error > tolerance:
+            warnings.warn(
+                f"mode {k}: the fit misses the tolerance {tolerance:g} with {max_poles} poles "
+                f"(Yc {m.characteristic_admittance_error:.2e}, A {m.propagation_error:.2e})",
+                stacklevel=2,
+            )
+        if m.least_conductance_ratio <= 0.0 or m.largest_propagation_magnitude > 1.0:
+            warnings.warn(
+                f"mode {k}: the fit is not passive (least Re Yc/|Yc| {m.least_conductance_ratio:.2e}, "
+                f"largest |A| {m.largest_propagation_magnitude:.6f})",
+                stacklevel=2,
+            )
+    return line

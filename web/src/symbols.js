@@ -240,6 +240,12 @@ export const CIRCUIT = {
     right: 38,
     body: [["r", 6, -5, 32, 10], ["l", 10, -5, 10, 5], ["l", 34, -5, 34, 5], ["t", 22, 3, "τ", 9]],
   },
+  // A line with a travel time whose parameters depend on the frequency.
+  frequency_dependent_line: {
+    left: 6,
+    right: 38,
+    body: [["r", 6, -5, 32, 10], ["l", 10, -5, 10, 5], ["l", 34, -5, 34, 5], ["t", 22, 3, "τ(ω)", 7]],
+  },
   controlled_voltage_source: { left: 13, right: 31, body: [circle(9), lead(13, 31), ["t", 6, -3, "+", 9], ...controlled(9)] },
   controlled_current_source: {
     left: 13,

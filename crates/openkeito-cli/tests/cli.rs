@@ -272,7 +272,8 @@ fn schema_and_components_are_machine_readable() {
             "cccs",
             "ccvs",
             "grid_forming_converter",
-            "controlled_resistor"
+            "controlled_resistor",
+            "frequency_dependent_line"
         ]
     );
     assert_eq!(

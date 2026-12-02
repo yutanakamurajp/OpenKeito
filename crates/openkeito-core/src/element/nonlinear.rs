@@ -7,6 +7,7 @@ use openkeito_model::Diagnostic;
 
 use super::{
     inject, instant, phasor, stamp_conductance, volt, Element, Node, OperatingPoint, Stage,
+    Tolerance,
 };
 use crate::linalg::{Complex64, Stamp};
 
@@ -285,6 +286,197 @@ impl Element for NonlinearResistor {
                  source voltages.",
                 self.curve.slope[k]
             ),
+        ))
+    }
+}
+
+/// A nonlinear resistor in series with a spark gap: a gapped surge
+/// arrester. The gap is open (no current) until the magnitude of the
+/// voltage reaches the sparkover voltage; it then sparks over at once, and
+/// the resistor follows its characteristic, i = g v + j in the present
+/// segment, until its current comes to zero, where the gap clears. Its two
+/// states follow from the solution, as those of a diode do, so the solver
+/// changes them at grid points or, with switching instants within a step,
+/// at the zero crossings of `event_functions`, and records both as events
+/// (close: sparkover, open: clearing).
+///
+/// The characteristic passes through the origin and does not decrease, so
+/// the current comes to zero where the voltage does (or earlier, in a
+/// segment of zero current, where the element is open anyway). The current
+/// zero is taken as the zero of the voltage: near it an arrester carries
+/// almost nothing (1e-6 of its peak current is far up its characteristic),
+/// and the current would cross the threshold of a current zero long after
+/// it has changed its sign.
+pub(crate) struct GappedResistor {
+    name: String,
+    a: Node,
+    b: Node,
+    curve: Piecewise,
+    search: Search,
+    /// Sparkover voltage in volt, > 0.
+    sparkover: f64,
+    /// The gap has sparked over and not cleared yet.
+    on: bool,
+    /// Sign of the voltage at the sparkover: the direction of the voltage
+    /// and the current while the gap conducts.
+    sign: f64,
+    /// Voltage of the last solution the element was given: the sparkover
+    /// takes its direction from it.
+    v_seen: f64,
+    /// Peak of the steady-state voltage, when the run started from one.
+    steady_peak: Option<f64>,
+}
+
+impl GappedResistor {
+    /// `points`: [voltage, current] with strictly increasing voltage;
+    /// `sparkover`: > 0 V.
+    pub fn new(
+        name: String,
+        a: Node,
+        b: Node,
+        points: &[[f64; 2]],
+        sparkover: f64,
+    ) -> GappedResistor {
+        let curve = Piecewise::new(points);
+        let origin = curve.origin().0;
+        GappedResistor {
+            name,
+            a,
+            b,
+            search: Search::new(&curve, origin),
+            curve,
+            sparkover,
+            on: false,
+            sign: 1.0,
+            v_seen: 0.0,
+            steady_peak: None,
+        }
+    }
+
+    #[inline]
+    fn voltage(&self, x: &[f64]) -> f64 {
+        volt(x, self.a) - volt(x, self.b)
+    }
+
+    /// The current of the resistor in its present segment.
+    #[inline]
+    fn resistor_current(&self, x: &[f64]) -> f64 {
+        let k = self.search.segment;
+        self.curve.slope[k] * self.voltage(x) + self.curve.intercept[k]
+    }
+}
+
+impl Element for GappedResistor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
+        if self.on {
+            stamp_conductance(m, self.a, self.b, self.curve.slope[self.search.segment]);
+        }
+    }
+    fn structure(&self, m: &mut dyn Stamp) {
+        stamp_conductance(m, self.a, self.b, 1.0);
+    }
+    fn rhs(&self, _t: f64, _stage: &Stage, b: &mut [f64]) {
+        if self.on {
+            inject(b, self.a, self.b, self.curve.intercept[self.search.segment]);
+        }
+    }
+    fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
+        self.conduction_current(x)
+    }
+    fn conduction_current(&self, x: &[f64]) -> f64 {
+        if self.on {
+            self.resistor_current(x)
+        } else {
+            0.0
+        }
+    }
+    fn has_operating_point(&self) -> bool {
+        true
+    }
+    fn update_operating_point(&mut self, _t: f64, _stage: &Stage, x: &[f64]) -> OperatingPoint {
+        let v = self.voltage(x);
+        self.v_seen = v;
+        if self.on {
+            self.search.update(&self.curve, v)
+        } else {
+            OperatingPoint::Consistent
+        }
+    }
+    fn inconsistent(&self, x: &[f64], tol: &Tolerance) -> bool {
+        if self.on {
+            self.sign * self.voltage(x) < -tol.voltage
+        } else {
+            self.voltage(x).abs() - self.sparkover > tol.voltage
+        }
+    }
+    fn flip(&mut self) {
+        self.on = !self.on;
+        if self.on {
+            self.sign = if self.v_seen < 0.0 { -1.0 } else { 1.0 };
+            self.search = Search::new(&self.curve, self.curve.segment_of(self.v_seen));
+        }
+    }
+    fn conducting(&self) -> Option<bool> {
+        Some(self.on)
+    }
+    fn direction(&self) -> i8 {
+        if self.sign < 0.0 {
+            -1
+        } else {
+            1
+        }
+    }
+    fn damps_after_closing(&self) -> bool {
+        true
+    }
+    fn gap_voltage(&self, x: &[f64]) -> f64 {
+        self.voltage(x)
+    }
+    fn event_count(&self) -> usize {
+        1
+    }
+    fn event_functions(&self, x: &[f64], tol: &Tolerance, g: &mut [[f64; 2]]) {
+        // As `inconsistent`: the voltage in the direction of the sparkover
+        // while the gap conducts, the margin to the sparkover voltage while
+        // it is open.
+        g[0] = if self.on {
+            [self.sign * self.voltage(x), tol.voltage]
+        } else {
+            [self.sparkover - self.voltage(x).abs(), tol.voltage]
+        };
+    }
+    fn take_event(&mut self, _k: usize, _actions: &mut Vec<(String, super::SwitchAction)>) {
+        self.flip();
+    }
+    // The steady state and frequency scans take the gap open.
+    fn stamp_phasor(&self, _omega: f64, _m: &mut dyn Stamp<Complex64>) {}
+    fn current_phasor(&self, _k: usize, _omega: f64, _x: &[Complex64]) -> Complex64 {
+        Complex64::ZERO
+    }
+    fn init_from_phasor(&mut self, _omega: f64, x: &[Complex64]) {
+        let v = phasor(x, self.a) - phasor(x, self.b);
+        self.steady_peak = Some(std::f64::consts::SQRT_2 * v.norm());
+    }
+    fn steady_state_warning(&self) -> Option<Diagnostic> {
+        let peak = self.steady_peak?;
+        if peak < self.sparkover {
+            return None;
+        }
+        Some(Diagnostic::warning(
+            "W262",
+            self.name.clone(),
+            format!(
+                "the steady-state voltage across \"{}\" peaks at {peak:e} V, at or above the \
+                 sparkover voltage of its gap ({:e} V)",
+                self.name, self.sparkover
+            ),
+            "The steady state is computed with the gap open, so the run does not start in its \
+             steady state: the gap sparks over in the first cycle. Set \"initialization\": \
+             \"none\" and let the run reach its periodic state, or check the sparkover voltage \
+             (a peak value) and the source voltages.",
         ))
     }
 }

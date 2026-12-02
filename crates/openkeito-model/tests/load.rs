@@ -216,7 +216,7 @@ fn version_0_1_does_not_have_the_additions_of_0_2() {
         assert!(e[0].message.contains(what), "{}", e[0].message);
     }
     assert!(e[0].hint.contains("\"version\": \"0.2\""));
-    let e = errors(&BUCK.replace("\"0.2\"", "\"0.15\""));
+    let e = errors(&BUCK.replace("\"0.2\"", "\"0.16\""));
     assert_eq!(e[0].code, "E101");
     assert!(e[0].hint.contains("0.4"));
 }
@@ -1215,7 +1215,18 @@ fn validation_diagnostics_have_no_runs_of_spaces() {
         {"type": "constant", "name": "VSC1.extra", "value": 1.0}
       ]
     }"#;
-    for case in [&threads_zero, conv_prefix] {
+    // E130 for the sparkover voltage of a gap had 22 spaces (#108).
+    let sparkover_zero = r#"{
+      "format": "openkeito-model", "version": "0.15",
+      "simulation": {"time_step_s": 1e-6, "end_time_s": 1e-3},
+      "components": [
+        {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"],
+         "waveform": {"type": "dc", "value": 1.0}},
+        {"type": "nonlinear_resistor", "name": "A1", "nodes": ["n1", "gnd"], "sparkover_voltage_v": 0.0,
+         "characteristic": {"type": "table", "voltage_v": [100.0, 200.0], "current_a": [1.0, 10.0]}}
+      ]
+    }"#;
+    for case in [&threads_zero, conv_prefix, sparkover_zero] {
         let diags = load_str(case).unwrap_err();
         assert!(!diags.is_empty());
         for d in diags {
@@ -2203,10 +2214,10 @@ fn expression_block_reports_e243_with_paths_and_hints() {
 #[test]
 fn catalog_and_schema_include_version_0_8_additions() {
     let catalog = openkeito_model::component_catalog();
-    assert_eq!(catalog.len(), 72);
+    assert_eq!(catalog.len(), 73);
     let circuit_count = catalog.iter().filter(|c| c.category == "circuit").count();
     let control_count = catalog.iter().filter(|c| c.category == "control").count();
-    assert_eq!(circuit_count, 33);
+    assert_eq!(circuit_count, 34);
     assert_eq!(control_count, 39);
 
     let fn_pos = catalog

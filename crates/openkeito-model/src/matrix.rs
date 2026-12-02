@@ -137,6 +137,44 @@ pub(crate) fn is_square(m: &[Vec<f64>], n: usize) -> bool {
     m.len() == n && m.iter().all(|row| row.len() == n)
 }
 
+/// The inverse of the square matrix `a` by Gauss-Jordan elimination with
+/// partial pivoting; `None` when a pivot is below 1e-12 times the largest
+/// entry (singular to rounding).
+pub(crate) fn inverse(a: &[Vec<f64>]) -> Option<SquareMatrix> {
+    let n = a.len();
+    let scale = a.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if n == 0 || scale.is_nan() || scale <= 0.0 {
+        return None;
+    }
+    let mut m: SquareMatrix = a.to_vec();
+    let mut inv = identity(n);
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&i, &j| m[i][col].abs().total_cmp(&m[j][col].abs()))?;
+        if m[pivot][col].is_nan() || m[pivot][col].abs() <= 1e-12 * scale {
+            return None;
+        }
+        m.swap(col, pivot);
+        inv.swap(col, pivot);
+        let p = m[col][col];
+        for j in 0..n {
+            m[col][j] /= p;
+            inv[col][j] /= p;
+        }
+        for i in 0..n {
+            if i != col {
+                let f = m[i][col];
+                if f != 0.0 {
+                    for j in 0..n {
+                        m[i][j] -= f * m[col][j];
+                        inv[i][j] -= f * inv[col][j];
+                    }
+                }
+            }
+        }
+    }
+    Some(inv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

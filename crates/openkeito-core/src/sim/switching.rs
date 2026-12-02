@@ -75,20 +75,25 @@ impl Simulator {
         }
     }
 
-    pub(super) fn diode_states(&self) -> Vec<bool> {
+    /// The states of the diodes: 0 when blocking, otherwise the direction
+    /// in which they conduct (`Element::direction`).
+    pub(super) fn diode_states(&self) -> Vec<i8> {
         let mut states = Vec::new();
         self.diode_states_into(&mut states);
         states
     }
 
     /// `diode_states` into a vector that is kept.
-    pub(super) fn diode_states_into(&self, states: &mut Vec<bool>) {
+    pub(super) fn diode_states_into(&self, states: &mut Vec<i8>) {
         states.clear();
-        states.extend(
-            self.diodes
-                .iter()
-                .map(|&i| self.elements[i].conducting().unwrap_or(false)),
-        );
+        states.extend(self.diodes.iter().map(|&i| {
+            let e = &self.elements[i];
+            if e.conducting().unwrap_or(false) {
+                e.direction()
+            } else {
+                0
+            }
+        }));
     }
 
     /// Makes every diode state hold just after the grid point `t` at which
@@ -185,22 +190,36 @@ impl Simulator {
 
     /// Records the diodes whose state differs from `start` as switching
     /// events at time `t`; `current` holds their currents before the change.
+    /// A change of direction (a gap that cleared and sparked over the other
+    /// way) is an open and a close. An element that `damps_after_closing`
+    /// and closed starts the damping of `damping`, from its voltage in the
+    /// settled solution `x`.
     pub(super) fn diode_events(
-        &self,
+        &mut self,
         t: f64,
-        start: &[bool],
+        start: &[i8],
         current: &[f64],
+        x: &[f64],
         stats: &mut RunStats,
     ) {
         let end = self.diode_states();
-        for (k, (now, before)) in end.iter().zip(start).enumerate() {
-            if now != before {
-                let action = if *now {
-                    SwitchAction::Close
-                } else {
-                    SwitchAction::Open(current[k])
-                };
-                push_event(stats, t, self.elements[self.diodes[k]].name(), action);
+        for (k, (&now, &before)) in end.iter().zip(start).enumerate() {
+            if now == before {
+                continue;
+            }
+            let e = &self.elements[self.diodes[k]];
+            if before != 0 {
+                push_event(stats, t, e.name(), SwitchAction::Open(current[k]));
+            }
+            if now != 0 {
+                push_event(stats, t, e.name(), SwitchAction::Close);
+                if e.damps_after_closing() {
+                    self.damp_until = self.damp_until.max(t + self.h);
+                    let i = self.diodes[k];
+                    let v = self.layout.with(i, x, |x| self.elements[i].gap_voltage(x));
+                    self.damp_watch.retain(|&(j, _)| j != i);
+                    self.damp_watch.push((i, v));
+                }
             }
         }
     }
