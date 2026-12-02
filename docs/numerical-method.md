@@ -509,24 +509,44 @@ Either way the gap would clear at a current zero that is not there and spark ove
 backward-Euler half steps over a whole time step: the rest of the step of the sparkover and
 the step after it, or only the step after it when the sparkover lies on a grid point.
 The damping lasts a step longer, and again, while the voltage of the gap fell in the last
-step by more than half its value. A characteristic of high conductance about the origin
-takes the voltage after the sparkover far below the sparkover voltage, and one step of
-backward Euler leaves more of the discharge than that voltage: with 40 nF beside 0.1 S
-(C/g = 0.4 µs, h = 2 µs) and 1 V after the discharge, 82 V of the 999 V were left, and the
-stages of the method took the gap through zero 2 to 3 steps after the sparkover (the
-trapezoidal rule at all 20 positions of the sparkover within the step that were tried,
-2S-DIRK at 5, both methods at every sparkover on the grid). With the longer damping that
-circuit takes four steps of backward Euler on the grid and, within the step, the rest of
-the step and three more. A voltage that falls slowly (the ramp below) or rises (a gap that
-sparks over again at a zero of its follow current) ends the damping after one step: of the
-numbers of the tests below only one moved (3.6e-3 V to 3.5e-3 V, the trapezoidal rule at
-2 µs behind the inductance).
+step by more than a third: to below 2/3 of the voltage at the grid point before, or of the
+sparkover voltage V_s after the first step. The voltages are those of the solutions at the
+grid points (the ends of the steps), before the actions there. The solution that follows an
+action at a grid point, the sparkover itself or a source switched during the damping, is the
+trial solution of a step of backward Euler with which the states are settled, and its
+voltage depends on the method: compared with it, the damping after a discharge of 400 nF from
+1100 V lasted to the end of the run with 2S-DIRK and one step with the trapezoidal rule, and
+after a sparkover on the grid at 22 µs with the source of the ramp cut off there, 2S-DIRK
+reached the limit below and the trapezoidal rule stopped after one step (both stopped after
+two steps with the source cut off a step later); now both methods reach the limit, with the
+same rows. A characteristic of high conductance about the origin takes the voltage after the
+sparkover far below the sparkover voltage, and one step of backward Euler leaves more of the
+discharge than that voltage: with 40 nF beside 0.1 S (C/g = 0.4 µs, h = 2 µs) and 1 V after
+the discharge, 82 V of the 999 V were left, and the stages of the method took the gap
+through zero 2 to 3 steps after the sparkover (the trapezoidal rule at all 20 positions of
+the sparkover within the step that were tried, 2S-DIRK at 5, both methods at every sparkover
+on the grid). With the longer damping that circuit takes four steps of backward Euler on the
+grid and, within the step, the rest of the step and three or four more. A voltage that falls
+slowly (the ramp below) or rises (a gap that sparks over again at a zero of its follow
+current) ends the damping after one step: of the numbers of the tests below only one moved
+(3.6e-3 V to 3.5e-3 V, the trapezoidal rule at 2 µs behind the inductance).
 Backward Euler damps the mode without a change of sign (+1.2 V in the same step). Half steps
 over the rest of the step alone would leave the mode undamped when the sparkover lies near
 the end of the step. Where the mode is slow, the first-order step costs accuracy: in the
 ramp of the test below (C/g = 20 µs, h = 3.7 µs) the rows after the sparkover differ from
 those of the stages of the method by up to 0.45 V (5e-4 of V_s), a difference that decays
 with the discharge.
+A voltage that decays to zero, with nothing to hold it up, falls by the same part in every
+step, by more than a third when C/g is below about 2.2 h: the damping would last to
+underflow and keep the whole circuit at first order (an LC circuit beside it, not connected,
+ringing with 100 V, was left with 74 V after 20 ms with 40 nF from 1100 V beside 0.1 S at
+h = 2 µs). The damping therefore ends when the voltage falls below 1e-6 of V_s, and after at
+most eight steps more than the first; a gap that reaches that limit is warning W263. The
+method of the run then follows the rest of the discharge, which can take the gap through
+zero and clear it at a voltage far below V_s. In the test below the LC keeps 99.0 V to
+99.8 V (99.94 V to 100.0 V without a discharge; as little as 18.8 V before the limit) for
+C/g from 0.4 to 8 µs at h = 2 µs and 1 µs at h = 1 µs; the voltage of the gap reaches the
+limit from C/g = 2 µs to 4 µs at 2 µs, and 1 µs at 1 µs.
 
 The gap clears only where its voltage changes sign. A voltage that decays to zero without
 crossing it, as the tail of a unipolar surge does, keeps the gap conducting, with a current

@@ -451,7 +451,7 @@ impl Simulator {
             self.settle(&mut matrix.lu, probe, t, w, stats)?;
             matrix.alpha = probe.alpha;
             out.fresh = true;
-            self.diode_events(t, &start, &start_current, &w.x, stats);
+            self.diode_events(t, &start, &start_current, stats);
             let now = self.diode_states();
             out.opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
             // A diode that was opened at this instant and whose state the

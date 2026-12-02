@@ -3,7 +3,7 @@
 
 use super::parts::peak_magnitudes;
 use super::report::push_event;
-use super::{Lu, RunStats, SimError, Simulator, Work};
+use super::{DampWatch, Lu, RunStats, SimError, Simulator, Work};
 use crate::element::{SignalResponse, Stage, SwitchAction, Tolerance};
 
 impl Simulator {
@@ -192,14 +192,13 @@ impl Simulator {
     /// events at time `t`; `current` holds their currents before the change.
     /// A change of direction (a gap that cleared and sparked over the other
     /// way) is an open and a close. An element that `damps_after_closing`
-    /// and closed starts the damping of `damping`, from its voltage in the
-    /// settled solution `x`.
+    /// and closed starts the damping of `damping`, from its sparkover
+    /// voltage.
     pub(super) fn diode_events(
         &mut self,
         t: f64,
         start: &[i8],
         current: &[f64],
-        x: &[f64],
         stats: &mut RunStats,
     ) {
         let end = self.diode_states();
@@ -214,11 +213,18 @@ impl Simulator {
             if now != 0 {
                 push_event(stats, t, e.name(), SwitchAction::Close);
                 if e.damps_after_closing() {
+                    // The fall is followed from the sparkover voltage: the
+                    // settled solution is a trial solution at the end of a
+                    // step, whose voltage depends on the method.
                     self.damp_until = self.damp_until.max(t + self.h);
                     let i = self.diodes[k];
-                    let v = self.layout.with(i, x, |x| self.elements[i].gap_voltage(x));
-                    self.damp_watch.retain(|&(j, _)| j != i);
-                    self.damp_watch.push((i, v));
+                    let v = e.sparkover_voltage();
+                    self.damp_watch.retain(|w| w.element != i);
+                    self.damp_watch.push(DampWatch {
+                        element: i,
+                        last: v,
+                        extensions: 0,
+                    });
                 }
             }
         }

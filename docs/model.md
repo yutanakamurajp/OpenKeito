@@ -1365,8 +1365,9 @@ solutions (`solver.operating_point_iterations`); segment changes are not events.
   the sparkover voltage gives W262. The gap clears only where the voltage changes sign: a
   voltage that decays to zero without crossing it (the tail of a unipolar surge) keeps it
   conducting, as there is no least arc current. After a sparkover the solver takes a time
-  step of backward Euler, and more while the voltage of the gap still falls by more than
-  half in a step ([numerical-method.md](numerical-method.md#arresters-with-a-series-gap)).
+  step of backward Euler, and up to eight more while the voltage of the gap still falls by
+  more than a third in a step; a gap that reaches that limit is W263
+  ([numerical-method.md](numerical-method.md#arresters-with-a-series-gap)).
   Without the field there is no gap and nothing changes.
 - `nonlinear_inductor`: points of flux linkage (Wb = V·s, peak) against current, both > 0
   and strictly increasing; the origin is implied and the characteristic is symmetric.
@@ -1483,7 +1484,7 @@ errors, with W warnings.
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
 | E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, lookup tables (`piecewise_linear`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
-| E260–E264, W260–W262 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262) |
+| E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor` outside its limits (W272) |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
 | E290, E291, W290–W297 | validation; run (W296) | grid-following and grid-forming converters: names of their signals, a field of a grid-forming converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |

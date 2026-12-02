@@ -726,3 +726,174 @@ fn a_discharge_far_below_the_sparkover_voltage_does_not_clear_the_gap() {
     }
     println!("{runs} runs, none cleared");
 }
+
+// ---------------------------------------------------------------------------
+// A discharge to zero: C1 charged above the sparkover voltage, no source,
+// so the gap sparks over at t = 0 and the voltage decays to zero by the
+// same part in every step. Beside it, not connected, an LC circuit rings
+// with 100 V; the backward-Euler steps after the sparkover damp it too
+// (about 1e-3 a step at 2 us), so they must end.
+
+/// C1 = `c` from 1100 V beside A1 (`characteristic`, V_s = 1000 V), and
+/// L2 = 1 mH with C2 = 1 uF from 100 V, for `end` s.
+fn decay(c: f64, characteristic: Value, h: f64, end: f64, method: &str) -> Value {
+    let components = json!([
+        {"type": "capacitor", "name": "C1", "nodes": ["n1", "gnd"], "capacitance_f": c,
+         "initial_voltage_v": 1100.0},
+        {"type": "nonlinear_resistor", "name": "A1", "nodes": ["n1", "gnd"],
+         "characteristic": characteristic, "sparkover_voltage_v": STEEP_SPARKOVER},
+        {"type": "inductor", "name": "L2", "nodes": ["n2", "gnd"], "inductance_h": 1e-3},
+        {"type": "capacitor", "name": "C2", "nodes": ["n2", "gnd"], "capacitance_f": 1e-6,
+         "initial_voltage_v": 100.0},
+    ]);
+    let mut m = model("0.15", h, end, "interpolated", method, components);
+    m["outputs"] = json!([
+        {"type": "node_voltage", "node": "n1"},
+        {"type": "node_voltage", "node": "n2"},
+    ]);
+    m
+}
+
+#[test]
+fn a_discharge_to_zero_ends_its_damping_and_leaves_an_lc_beside_it_ringing() {
+    let steep = json!({"type": "table", "voltage_v": [100.0, 200.0],
+                       "current_a": [10.0, 1000.0], "symmetric": true});
+    // 1 ohm: g = 1 S.
+    let linear = json!({"type": "table", "voltage_v": [1000.0, 2000.0], "current_a": [1000.0, 2000.0],
+                        "symmetric": true});
+    // (C1, characteristic, h, W263): C/g = 0.4, 1, 2, 4 and 8 us at 2 us,
+    // and 1 us at 1 us. The first step takes the voltage below 100 V (55 V
+    // with 100 nF), where g = 0.1 S; a step of backward Euler then leaves
+    // (1 + h/(2 C/g))^-2 of it. At 0.4 us the voltage falls below 1e-6 of
+    // V_s within the limit, at 1 us (1/4 a step) just at it (0.8 mV after
+    // nine steps: no assertion); at 2 us (4/9), 4 us (0.64 < 2/3) and 1 us
+    // at 1 us (4/9) it reaches the limit; at 8 us (0.79) it no longer falls
+    // fast and the damping ends after one step.
+    let cases = [
+        (40e-9, &steep, 2e-6, Some(false)),
+        (100e-9, &steep, 2e-6, None),
+        (200e-9, &steep, 2e-6, Some(true)),
+        (400e-9, &steep, 2e-6, Some(true)),
+        (800e-9, &steep, 2e-6, Some(false)),
+        (1e-6, &linear, 1e-6, Some(true)),
+    ];
+    // The LC rings at 1/(2 pi sqrt(LC)) = 5.03 kHz; the last period of 20 ms.
+    let end = 20e-3;
+    let period = 2.0 * PI * (1e-3_f64 * 1e-6).sqrt();
+    for (c, characteristic, h, capped) in cases {
+        for method in METHODS {
+            let run = run_model(&decay(c, characteristic.clone(), h, end, method));
+            let v2 = column(&run, "V(n2)");
+            let amplitude = run
+                .t
+                .iter()
+                .zip(&v2)
+                .filter(|(&t, _)| t > end - period)
+                .map(|(_, v)| v.abs())
+                .fold(0.0, f64::max);
+            let v1 = *column(&run, "V(n1)").last().unwrap();
+            let w263: Vec<&str> = run
+                .stats
+                .warnings
+                .iter()
+                .filter(|w| w.code == "W263")
+                .map(|w| w.path.as_str())
+                .collect();
+            println!(
+                "{c} F, h = {h} s, {method}: LC amplitude {amplitude:.3} V, V(n1) {v1:e} V, \
+                 W263 {w263:?}, {} closes, {} opens",
+                events(&run, "close").len(),
+                events(&run, "open").len()
+            );
+            assert_eq!(events(&run, "close").len(), 1, "{c} {method}");
+            assert!(events(&run, "open").is_empty(), "{c} {h} {method}");
+            assert!(amplitude > 99.0, "{c} {h} {method}: {amplitude}");
+            assert!(v1.abs() < 1e-3, "{c} {h} {method}: {v1}");
+            match capped {
+                Some(true) => assert_eq!(w263, ["A1"], "{c} {h} {method}"),
+                Some(false) => assert!(w263.is_empty(), "{c} {h} {method}: {w263:?}"),
+                None => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A sparkover at a grid point after the start, followed by a discharge to
+// zero: J1 charges C1 = 400 nF (C/g = 4 us) at 5 V a step of 2 us from
+// 947.5 V, so with switching at grid points the gap sparks over at the grid
+// point of 22 us (1002.5 V), and J1 is cut off at that grid point or at the
+// next one. An action at a grid point (the sparkover, the cut) leaves the
+// trial solution of `settle` there, which depends on the method; the
+// damping follows the solutions at the ends of the steps.
+
+const CUT_H: f64 = 2e-6;
+const CUT_SPARKOVER_S: f64 = 22e-6;
+
+/// The circuit above with J1 cut off at `cut` s.
+fn cut(cut: f64, method: &str) -> Value {
+    let components = json!([
+        {"type": "current_source", "name": "J1", "nodes": ["gnd", "n1"],
+         "waveform": {"type": "step", "time_s": cut, "before": 1.0, "after": 0.0}},
+        {"type": "capacitor", "name": "C1", "nodes": ["n1", "gnd"], "capacitance_f": 400e-9,
+         "initial_voltage_v": 947.5},
+        {"type": "nonlinear_resistor", "name": "A1", "nodes": ["n1", "gnd"],
+         "characteristic": {"type": "table", "voltage_v": [100.0, 200.0],
+                            "current_a": [10.0, 1000.0], "symmetric": true},
+         "sparkover_voltage_v": STEEP_SPARKOVER},
+    ]);
+    model("0.15", CUT_H, 100.0 * CUT_H, "grid", method, components)
+}
+
+#[test]
+fn a_sparkover_at_a_later_grid_point_is_damped_alike_by_both_methods() {
+    // The voltage falls by the factor 0.64 (C/g = 2 h; with the source on in
+    // the first step, from 100 V) in every step of backward Euler, and the
+    // damping reaches its limit (W263) with both methods: nine steps of
+    // backward Euler after the sparkover. Before, the first comparison was
+    // with the trial solution of the sparkover (with the cut a step later,
+    // 134 V with the trapezoidal rule and 157 V with 2S-DIRK): with the cut
+    // at the sparkover, the damping ended after one step with the
+    // trapezoidal rule and reached the limit with 2S-DIRK; with the cut a
+    // step later, it ended after two steps (one extension) with both.
+    for t_cut in [CUT_SPARKOVER_S, CUT_SPARKOVER_S + CUT_H] {
+        let mut rows = Vec::new();
+        for method in METHODS {
+            let run = run_model(&cut(t_cut, method));
+            let w263: Vec<&str> = run
+                .stats
+                .warnings
+                .iter()
+                .filter(|w| w.code == "W263")
+                .map(|w| w.path.as_str())
+                .collect();
+            let close = events(&run, "close");
+            assert_eq!(close.len(), 1, "{t_cut} {method}");
+            assert!(
+                (close[0] - CUT_SPARKOVER_S).abs() < 1e-12,
+                "{t_cut} {method}: {close:?}"
+            );
+            assert!(events(&run, "open").is_empty(), "{t_cut} {method}");
+            assert_eq!(w263, ["A1"], "{t_cut} {method}");
+            let v = column(&run, "V(n1)");
+            assert!(v.last().unwrap().abs() < 1e-6, "{t_cut} {method}: {v:?}");
+            rows.push(run.t.iter().copied().zip(v).collect::<Vec<_>>());
+        }
+        // The rows of the nine steps of backward Euler are those of the same
+        // steps from the same state, under both methods.
+        let mut damped = 0;
+        for (a, b) in rows[0].iter().zip(&rows[1]) {
+            let t = a.0;
+            if t > CUT_SPARKOVER_S + 1e-12 && t < CUT_SPARKOVER_S + 9.5 * CUT_H {
+                assert!(
+                    (a.1 - b.1).abs() < 1e-7,
+                    "{t_cut}, {t}: {} against {}",
+                    a.1,
+                    b.1
+                );
+                damped += 1;
+            }
+        }
+        assert_eq!(damped, 9);
+    }
+}

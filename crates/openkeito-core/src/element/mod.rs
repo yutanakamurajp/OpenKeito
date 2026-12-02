@@ -403,6 +403,12 @@ pub trait Element: Send {
     fn gap_voltage(&self, _x: &[f64]) -> f64 {
         0.0
     }
+    /// The sparkover voltage of an element that `damps_after_closing`, in
+    /// volt (> 0): the voltage from which the solver follows the fall after
+    /// the closing.
+    fn sparkover_voltage(&self) -> f64 {
+        0.0
+    }
     /// Adds the admittance of the element at angular frequency `omega` to a
     /// phasor solution. The default passes the real stamp on, which is right
     /// for elements without states (their stamp does not use `alpha`).

@@ -60,6 +60,34 @@ const OUTPUT_BATCH: usize = 256;
 /// a window of a second would report it.
 const GRID_FORMING_LIMIT_WINDOW_S: f64 = 0.5;
 
+/// The damping after a sparkover (`Simulator::damping`) lasts at most this
+/// many steps longer than its first step (`Simulator::extend_damping`). A
+/// voltage that decays to zero by a factor below 2/3 a step (a discharge
+/// time constant C/g below about 2.2 time steps, with nothing to hold the
+/// voltage up) would otherwise keep it going to underflow, and keep the
+/// whole circuit at first order. Eight passed the tests of
+/// `gapped_arrester` and the cases of the sparkover at every position
+/// within the step that were tried; the gaps that reach it are W263.
+const MAX_DAMPING_EXTENSIONS: u32 = 8;
+
+/// Below this part of its sparkover voltage the voltage of a gap no longer
+/// extends the damping: what is left of the discharge is then of the order
+/// of the tolerance of the states (1e-6 of the largest voltage), and a step
+/// of the method takes the gap through zero by no more than that.
+const DAMPING_FLOOR: f64 = 1e-6;
+
+/// A gap that sparked over and is followed by `Simulator::damping`.
+#[derive(Clone, Copy)]
+pub(in crate::sim) struct DampWatch {
+    /// Index of the element.
+    pub element: usize,
+    /// Voltage of the gap at the last grid point; the sparkover voltage
+    /// before the first.
+    pub last: f64,
+    /// The steps by which the damping was extended for it.
+    pub extensions: u32,
+}
+
 /// Working vectors of a run.
 pub(in crate::sim) struct Work {
     b: Vec<f64>,
@@ -235,9 +263,11 @@ pub struct Simulator {
     /// The time up to which the steps are taken with backward Euler after
     /// a gap sparked over (`damping`).
     damp_until: f64,
-    /// The gaps that sparked over and are still followed by `damping`, with
-    /// their voltage at the sparkover, then at the last grid point.
-    damp_watch: Vec<(usize, f64)>,
+    /// The gaps that sparked over and are still followed by `damping`.
+    damp_watch: Vec<DampWatch>,
+    /// The gaps whose damping after a sparkover reached
+    /// `MAX_DAMPING_EXTENSIONS` (element, number of sparkovers), for W263.
+    damp_capped: Vec<(usize, u64)>,
     method: Method,
     h: f64,
     steps: u64,
@@ -580,6 +610,7 @@ impl Simulator {
             next_action: 0,
             damp_until: f64::NEG_INFINITY,
             damp_watch: Vec::new(),
+            damp_capped: Vec::new(),
             elements: net.elements,
             steady_state_excluded: net.excluded_from_steady_state,
             labels: net.labels,
@@ -1860,7 +1891,7 @@ impl Simulator {
             if !self.diodes.is_empty() {
                 let start = self.diode_states();
                 self.settle(&mut lu, &stages.probe, 0.0, w, stats)?;
-                self.diode_events(0.0, &start, &no_current, &w.x, stats);
+                self.diode_events(0.0, &start, &no_current, stats);
                 w.instant_time = 0.0;
                 w.instant_states = start;
             }
@@ -2020,23 +2051,29 @@ impl Simulator {
     /// the mode undamped when the sparkover lies near its end, so the
     /// damping lasts a whole step: the rest of the step of the sparkover and
     /// the step after it (only that step when the sparkover lies on a grid
-    /// point), and longer while the voltage of the gap still falls fast
-    /// (`extend_damping`).
+    /// point), and longer while the voltage of the gap still falls fast, by
+    /// at most `MAX_DAMPING_EXTENSIONS` steps (`extend_damping`).
     pub(super) fn damping(&self, t: f64) -> bool {
         t < self.damp_until - self.action_tolerance(t)
     }
 
-    /// At the grid point `t0`, with its solution `x`: the damping after a
-    /// sparkover lasts a step longer while the voltage of a gap that sparked
-    /// over still fell in the last step by more than half its value (a
-    /// voltage that rises, as after a sparkover at a zero of the follow
-    /// current, does not count). A
+    /// At the grid point `t0`, with its solution `x` (the end of the step,
+    /// before the actions at `t0`: the solution that follows an action is a
+    /// trial solution of `settle`, which depends on the method): the damping
+    /// after a sparkover lasts a step longer while the voltage of a gap that
+    /// sparked over still fell in the last step by more than a third, to
+    /// below 2/3 of its voltage at the grid point before (of the sparkover
+    /// voltage after the first step; a voltage that rises, as after a
+    /// sparkover at a zero of the follow current, does not count). A
     /// characteristic of high conductance about the origin takes the
-    /// capacitances down to a voltage far below the sparkover voltage, and
-    /// a step of backward Euler leaves more of the fast mode than that
-    /// voltage: the stages of the method would then take the gap through
-    /// zero. Where the mode is slow, or has decayed, the change in a step is
-    /// a small part of the voltage and the damping ends after one step.
+    /// capacitances down to a voltage far below the sparkover voltage, and a
+    /// step of backward Euler leaves more of the fast mode than that voltage:
+    /// the stages of the method would then take the gap through zero. Where
+    /// the mode is slow, or has decayed, the change in a step is a small part
+    /// of the voltage and the damping ends after one step. It also ends below `DAMPING_FLOOR` of the sparkover
+    /// voltage, and after `MAX_DAMPING_EXTENSIONS` steps: a voltage that
+    /// decays to zero falls by the same part in every step, and would keep
+    /// the damping on to underflow (such gaps are counted for W263).
     fn extend_damping(&mut self, t0: f64, x: &[f64]) {
         if self.damp_watch.is_empty() {
             return;
@@ -2044,23 +2081,37 @@ impl Simulator {
         let damping = self.damping(t0);
         let mut extend = false;
         let mut watch = std::mem::take(&mut self.damp_watch);
-        watch.retain_mut(|(e, last)| {
-            if self.elements[*e].conducting() != Some(true) {
+        let mut capped = Vec::new();
+        watch.retain_mut(|w| {
+            let e = &self.elements[w.element];
+            if e.conducting() != Some(true) {
                 return false;
             }
-            let v = self
-                .layout
-                .with(*e, x, |x| self.elements[*e].gap_voltage(x));
-            let fast = last.abs() - v.abs() > 0.5 * v.abs();
-            *last = v;
+            let v = self.layout.with(w.element, x, |x| e.gap_voltage(x));
+            let fast = w.last.abs() - v.abs() > 0.5 * v.abs()
+                && v.abs() > DAMPING_FLOOR * e.sparkover_voltage();
+            w.last = v;
             if damping {
-                true
-            } else {
-                extend |= fast;
-                fast
+                return true;
             }
+            if !fast {
+                return false;
+            }
+            if w.extensions == MAX_DAMPING_EXTENSIONS {
+                capped.push(w.element);
+                return false;
+            }
+            w.extensions += 1;
+            extend = true;
+            true
         });
         self.damp_watch = watch;
+        for e in capped {
+            match self.damp_capped.iter_mut().find(|(i, _)| *i == e) {
+                Some((_, n)) => *n += 1,
+                None => self.damp_capped.push((e, 1)),
+            }
+        }
         if extend {
             self.damp_until = self.damp_until.max(t0 + self.h);
         }
@@ -2097,6 +2148,9 @@ impl Simulator {
         // `matrix.lu` already holds the regular matrix of the present states.
         let mut fresh = false;
         self.set_time(t0);
+        // Before the actions: the solution of `settle` below is a trial
+        // solution, which depends on the method.
+        self.extend_damping(t0, &w.x);
         // A diode contradicted by the solution at t0 (the end of the
         // last step) changes its state now, after the output of t0.
         let mut start = std::mem::take(&mut w.diode_states);
@@ -2146,7 +2200,7 @@ impl Simulator {
             self.settle(&mut matrix.lu, &stages.probe, t0, w, stats)?;
             fresh = true;
             matrix.alpha = stages.probe.alpha;
-            self.diode_events(t0, &start, &start_current, &w.x, stats);
+            self.diode_events(t0, &start, &start_current, stats);
             w.instant_time = t0;
             w.instant_states.clone_from(&start);
             let now = self.diode_states();
@@ -2154,7 +2208,6 @@ impl Simulator {
         }
         w.diode_states = start;
         w.diode_currents = start_current;
-        self.extend_damping(t0, &w.x);
         Ok(GridPoint {
             changed,
             opened_at_zero,
@@ -2356,6 +2409,43 @@ impl Simulator {
                      \"off\". Remove \"partitioning\" (the default \"auto\" divides the circuit at \
                      its bergeron_line components), or remove \"threads\"."
                 },
+            ));
+        }
+        if !self.damp_capped.is_empty() {
+            let list: Vec<String> = self
+                .damp_capped
+                .iter()
+                .map(|&(e, n)| {
+                    let name = self.elements[e].name();
+                    if n == 1 {
+                        format!("{name} (once)")
+                    } else {
+                        format!("{name} ({n} times)")
+                    }
+                })
+                .collect();
+            let names: Vec<&str> = self
+                .damp_capped
+                .iter()
+                .map(|&(e, _)| self.elements[e].name())
+                .collect();
+            stats.warnings.push(Diagnostic::warning(
+                "W263",
+                names.join(", "),
+                format!(
+                    "after a sparkover the voltage of the gap still fell by more than a third \
+                     in a step when the backward-Euler steps that follow the sparkover reached \
+                     their limit ({} time steps); the run went on with its method: {}",
+                    MAX_DAMPING_EXTENSIONS + 1,
+                    list.join("; ")
+                ),
+                "The capacitances beside the gap discharge into its resistor with a time \
+                 constant C/g below about 2.2 time_step_s (C beside the gap, g the slope of the \
+                 characteristic about the origin), and nothing holds the voltage up. The \
+                 method of the run can take the gap through zero after the limit and clear it \
+                 early: look in the events for a clearing soon after the sparkover. To follow \
+                 the discharge, reduce time_step_s below C/(3g) (the damping is extended while \
+                 it is above about C/(2.2g)).",
             ));
         }
         let waiting: Vec<&str> = (0..self.elements.len())

@@ -435,6 +435,9 @@ impl Element for GappedResistor {
     fn gap_voltage(&self, x: &[f64]) -> f64 {
         self.voltage(x)
     }
+    fn sparkover_voltage(&self) -> f64 {
+        self.sparkover
+    }
     fn event_count(&self) -> usize {
         1
     }
