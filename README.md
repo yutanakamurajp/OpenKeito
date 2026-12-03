@@ -48,7 +48,8 @@ example that shows each, and what it cannot do yet.
 - **Grid-connection tests.** A device behind a grid equivalent of a given short-circuit
   ratio, disturbances (faults, phase jumps, voltage and frequency steps), response metrics,
   and requirement files that run a set of cases as one batch and judge each by criteria
-  whose limits name their source.
+  whose limits name their source. The impedance of a converter with its controls, measured
+  by small perturbations in the time domain, and the stability it predicts on a grid.
 
 ## Getting started
 
@@ -140,7 +141,7 @@ hosted yet: [web/README.md](web/README.md) says how to build and open it locally
 |---|---|
 | [docs/capabilities.md](docs/capabilities.md) | what OpenKeito can do, with the test or example for each, and what it cannot do yet |
 | [docs/model.md](docs/model.md) | the model format: conventions, settings, components, results, batch files, diagnostics |
-| [docs/python.md](docs/python.md) | the Python package: runs, conversion from pandapower and PowSyBl, schedules, transitions, grid-connection tests |
+| [docs/python.md](docs/python.md) | the Python package: runs, conversion from pandapower and PowSyBl, schedules, transitions, grid-connection tests, impedance by perturbation |
 | [docs/mcp.md](docs/mcp.md) | the MCP server: tools and the root folder |
 | [docs/numerical-method.md](docs/numerical-method.md) | the methods, their references and how each is verified |
 | [docs/performance.md](docs/performance.md) | measured run times |

@@ -2446,6 +2446,294 @@ Diodes and controlled switches have no state that a scan could know; they are ta
 `frequency_scan` and such components, so `validate`, `run` and `scan` report the same
 warning once.
 
+## Impedance by perturbation
+
+The frequency scan solves the network with phasors, so it knows nothing of the controls: a
+converter is an open circuit there. `openkeito.impedance` measures the impedance of a device
+with its controls in the time domain instead, as one measures a converter on a test bench
+[Sun 2009; Francis et al. 2011]: small sinusoids are added at its terminals, every run is
+taken to its periodic steady state, and the DFT of the terminal voltages and currents gives
+the transfer matrix at each frequency. The equations are those of the small-signal
+(linearized) device at its operating point, and they rest on three assumptions: the device
+is balanced (the 2 × 2 matrix at f_d then describes it; an unbalanced device couples f_d
+with other frequencies, and what returns through the network shows in the matrix); the runs
+reach a periodic steady state within `settle_s` (checked, below); and what that steady
+state has at the measured frequencies is not a response to the perturbation (true for an
+averaged model on a balanced network; the harmonics of a switching converter and an
+unbalance are taken off with a run without perturbation, below). Beyond these, the errors
+are those of the size of the perturbation, the length of the window and the integration of
+the run.
+
+**Set-up.** The components of the device are moved from `bus` to a bus of their own,
+`<name>_dev`, joined to `bus` by one source per phase. With `injection="voltage"` (the
+default) these are `controlled_voltage_source`s in series that carry the perturbation; with
+`injection="current"` they are voltage sources of 0 V (ammeters), and `current_source`s from
+`gnd` into `bus` carry it. The device voltage v (at `<name>_dev`), its current i (through the
+series sources, into the device) and the network voltage v_n (at `bus`) are recorded at
+every step. The series sources have the phasor 0 in the steady-state initialization; the
+current sources are left out of it (`"initialization": "exclude"`, a shunt branch: the
+phasor solution is that of the model without the perturbation). Control blocks that
+measure `bus` (`measurement`, `three_phase_measurement`) move to `<name>_dev` when their
+signal reaches a component of the device, directly or through other blocks (a name of a
+block in any field of a component or of a block that one depends on); those of the rest of
+the model, such as the controls of a compensator of the network, keep measuring `bus`, the
+network side.
+
+**Perturbation in the rotating frame.** The frame is θ(t) = ω₁t + θ₀, ω₁ = 2πf₁ the
+fundamental and θ₀ the angle of the voltage at `bus` in the steady state (from a run of one
+step), so that the d axis is that voltage. A perturbation at the dq frequency f_d on the d
+axis, x_d = A cos(2πf_d t + φ), x_q = 0, is in phase k (shift s_k = 0, −2π/3, 2π/3), by the
+inverse transformation of the `dq0_to_abc` block,
+
+```
+x_k(t) = A/2 cos((ω₁ + ω_d) t + θ₀ + s_k + φ) + A/2 cos((ω₁ − ω_d) t + θ₀ + s_k − φ)
+```
+
+and on the q axis the same with π/2 added to both phases: a positive-sequence component at
+f₁ + f_d and one at f₁ − f_d (negative sequence at f_d − f₁ when f_d > f₁). Each sinusoid is
+a `sine_wave` block (voltage: their sum is the signal of the series source) or a
+`current_source` of that sine. The amplitude A is a fraction (`amplitude`, default 1 %) of the
+peak phase voltage at `bus` (or of the peak current of the device) in the steady state.
+
+**Two runs per frequency.** Each dq frequency is run twice, once with the perturbation on
+the d axis and once on the q axis. The recorded phases are transformed to d and q with the
+same frame (its angle from the positive-sequence fundamental of v over the window of the run
+without perturbation) and the DFT at
+f_d gives the phasors (peak, cosine reference) of v, i and v_n in each run. With the two runs
+as the columns of 2 × 2 matrices,
+
+```
+Y_device(f_d) = [i_d-run  i_q-run] · [v_d-run  v_q-run]⁻¹                 (S)
+Z_network(f_d) = −[v_n,d-run  v_n,q-run] · [i_d-run  i_q-run]⁻¹            (voltage injection)
+Z_network(f_d) = [v_n] · [i_inj − i]⁻¹                                     (current injection)
+```
+
+the dq admittance matrix of the device (the current into it per voltage at its terminals)
+and the dq impedance matrix of the network at `bus` without the device [Wen et al. 2016].
+Measuring the dq impedance of a converter is the subject of [Francis et al. 2011] (that the
+2 × 2 matrix takes two independent injections is said in a patent of the same authors; see
+the references). The two runs only have to be independent: the matrix does not depend on
+where the perturbation enters or on the impedance of the network, as both sides of I = Y V
+are measured. The condition number of the voltage matrix is kept with the result (`condition`).
+The matrices are those of real transfer functions, so the value at −f_d is the complex
+conjugate of that at f_d.
+
+**Window.** The DFT is taken over `window_s` (default 1 s) after `settle_s` (default 0.5 s),
+with a rectangular window. All frequencies are rounded to multiples of the resolution
+1/`window_s` in the dq frame, and the fundamental must be one too: the window then holds a
+whole number of periods of every component (f₁ ± f_d, the fundamental, its harmonics), and
+the DFT of the periodic steady state has no leakage. What leaks is the rest of the
+transient of the start of the perturbation: settle for several times the slowest time
+constant of the device (the integrals of the current control of a converter take the
+resistive voltage with L/R = 95 ms; the default 0.5 s is 5.3 of them).
+
+**Run without perturbation** (`baseline`, the default). One more run, without perturbation
+and otherwise the same, is subtracted from every run with perturbation, phase by phase,
+before the DFT. A steady state that has something at a measured frequency would otherwise
+enter both columns of the matrices as if it were a response: the harmonics of a switching
+converter (the 6k ± 1 harmonics of a six-pulse bridge at the dq frequencies 6k f₁), a
+negative-sequence fundamental of an unbalanced network or device (at 2f₁), and in it the
+relation of voltage to current is that of the network, not that of the device. For an
+averaged model on a balanced network the subtraction changes nothing but the last digits;
+for a device that emits 50 A of negative sequence (below) it removes an error of 125 % of
+Z2 at 50 Hz. What the perturbation changes in the harmonics themselves (a switching
+converter is time-periodic, not time-invariant) stays.
+
+**Steady state.** The DFT assumes that every run is in its periodic steady state over the
+window. The admittance is also computed from each half of the window (by least squares on a
+constant and the sinusoids of the run, as a half need not hold whole periods), and `drift`
+is the norm of the difference of the two matrices over the norm of the matrix. Above
+`steady_tolerance` (default 0.05) at any frequency an `ImpedanceWarning` says that the runs
+had not settled: a `settle_s` too short for the slowest loop, too large an amplitude for
+`tones_per_run` (below), or a device that is not stable on the network of the model, whose
+oscillation grows over the window. Below 2/`window_s` a half holds less than one period, and
+the drift is not judged there. In the tests the drift of a stable device is 1.0e-2 at most
+(the converter with its phase-locked loop at 80 Hz behind a short-circuit ratio of 5, eight
+frequencies of 0.35 % per run; 7.3e-4 for the grid-following and 5.2e-4 for the
+grid-forming converter, one frequency per run); behind a ratio of 1.5, where that converter
+is not stable, it is 0.08 to 9 (median 1).
+
+The floor of the drift of a stable device rises with the number of frequencies per run and
+their amplitude, and does not fall with a longer `settle_s`. With `stability_frequencies`
+(259 dq frequencies, 1 s window, 50 µs) behind a ratio of 5: eight of 0.35 % per run give
+1.28e-2 for the grid-following converter (`grid_test/converter_device.json`) and 1.08e-2
+for the grid-forming one (`grid_forming_device.json`), eight of 1 % 3.7e-2 for the
+grid-following one; one per run gives 1e-3 or less (7.6e-4 and 5.4e-4 at 0.35 %, 2.2e-3 and
+1.5e-3 at 1 %). A weakly damped mode of the device raises it further: the grid-forming
+converter, whose admittance has a pole near 48 Hz that is less damped on a stiffer grid,
+gives 9.8e-2 behind a ratio of 10 with eight of 0.35 % (at 82 to 84 Hz; 9.7e-2 after 2 s of
+settling, 6.8e-3 with eight of 0.1 %, 1.5e-3 with one of 0.35 %) and 0.59 behind 20 (2.3e-2
+with one per run). The threshold stays 0.05: lower the amplitude or the frequencies per run
+when it is exceeded with a device that is stable.
+
+**Several frequencies at once.** `tones_per_run` perturbs that many dq frequencies in one
+pair of runs (a multisine [Pintelon, Schoukens 2012]) with the phases φ_j = πj(j − 1)/N of
+[Schroeder 1970], which keep the peak of the sum low. A device that is not exactly linear
+puts products of its frequencies into the other bins: of second order 2f_a and |f_a ± f_b|,
+of third order 3f_a, |2f_a ± f_b| and |f_a ± f_b ± f_c| (those in which a frequency cancels
+against itself, f_a + f_b − f_b, fall on its own bin as the distortion of a single sinusoid
+does). The frequencies are therefore grouped (first fit, ascending) so that no product of
+second or third order of a group falls on a frequency of the same group. Each frequency
+keeps the amplitude `amplitude`, so the sum is larger; lower it with the number of
+frequencies.
+
+**Sequence impedances.** A real dq matrix M acts on the complex vector x = x_d + j x_q as
+M₊ x + M₋ x̄ (complex transfer functions [Harnefors 2007]) with, from x_d = (x + x̄)/2 and
+x_q = (x − x̄)/(2j),
+
+```
+M₊ = (M_dd + M_qq)/2 + j (M_qd − M_dq)/2,     M₋ = (M_dd − M_qq)/2 + j (M_qd + M_dq)/2.
+```
+
+A positive-sequence component at f is x = X e^{j2π(f−f₁)t} in the frame; a negative-sequence
+one at f is the conjugate of a component at the dq frequency −(f + f₁). The direct terms of
+the admittance are therefore
+
+```
+Y₁(f) = Y₊ at f_d = f − f₁,     Y₂(f) = conj(Y₊ at f_d = −(f + f₁))
+      = (Y_dd + Y_qq)/2 − j (Y_qd − Y_dq)/2 at f_d = f + f₁,
+```
+
+and `Z1(device)` = 1/Y₁, `Z2(device)` = 1/Y₂: the sequence impedances as measured with an
+ideal voltage at the coupled frequency [Sun 2009; Cespedes, Sun 2014], the diagonal of the
+modified sequence-domain matrix [Rygg et al. 2016]. The off-diagonal term Y₋ couples f with
+f − 2f₁ (the phase-locked loop makes it nonzero); it stays in the dq matrices. For the
+network the same terms of Z are given. For a balanced passive network Z1 and Z2 are the
+positive- and negative-sequence impedances of the frequency scan.
+
+**Stability.** `generalized_nyquist` applies the generalized Nyquist criterion
+[MacFarlane, Postlethwaite 1977] to the dq matrices of the device and the network
+[Belkhayat 1997] (the impedance-based criterion of a grid-connected inverter in one sequence
+is [Sun 2011]): with the device stable on an ideal voltage and the network stable on its
+own, the two are stable when det(I + Z_network Y_device) has no zero in the right half
+plane, that is, when its curve for s = jω, ω from −∞ to ∞, does not encircle the origin.
+The curve for ω < 0 is the mirror image of that for ω > 0, so it is continuous through 0,
+and the number of encirclements is (θ(ω_max) − θ(0) − Σᵢ arg(1 + λᵢ(ω_max)))/π, θ the
+unwrapped angle of the determinant and λᵢ the eigenvalues of the loop, whose factors 1 + λᵢ
+must lie in the right half plane at the highest frequency (as for a converter whose
+admittance there is inductive or set by the delay of its controls, (1 − e^{−sh})/(sL)). The
+frequencies must start near 0 and be dense enough that θ moves by less than π between two
+of them: `stability_frequencies` gives every 1 Hz to 200 Hz and 60 up to 0.45/h − f₁. The
+unwrapping cannot see a step of more than π, so an `ImpedanceWarning` names the two
+frequencies of a step above 3π/4, or above π/2 where the chord between them passes nearer the
+origin than the median of |det| over the frequencies, and says when the determinant at the
+first frequency is more than π/4 from the real axis (it is real at 0); the result gives the
+largest step and the offset (`largest_step_rad`, `start_offset_rad`). A large step far from
+the origin is not in doubt: the grid-forming converter (`grid_test/grid_forming_device.json`)
+has a weakly damped pole of its admittance near 48 Hz, and at 1 Hz spacing the angle steps by
+1.65 to 1.86 rad from 48 to 49 Hz behind ratios of 1 to 10 (measured with eight frequencies
+of 0.35 % per run; margin 0.83 to 0.97), on a loop where |det| is 7 to 750 against a median
+of 2 to 37. Close to the critical point the curve passes the origin closely and its angle
+turns fast: for the converter with its phase-locked loop at 80 Hz the step exceeds π/2 at
+1 Hz spacing from 106 to 107 Hz, within 0.003 of the origin, where the margin is below about
+0.003 (ratios of about 1.625 to 1.63; 1.44 rad at 1.62).
+
+**Choices and their errors.** Measured against the frequency scan and against linearized
+models (`python/tests/test_impedance.py`, below):
+
+- *Time step.* The measurement is exact to 1e-7 (passive R-L ∥ C, 10 Hz); what differs from
+  the scan is the integration error of the run, which grows as (2πfh)²: about (2πfh)²/24 with
+  `"2s-dirk"` (6.6e-4 at 2 kHz and 10 µs, 1.6e-2 at 50 µs) and (2πfh)²/12 with the
+  trapezoidal rule (1.4e-3 at 2 kHz and 10 µs). For 0.1 % up to 2 kHz take 10 µs.
+- *Amplitude.* The products of the controls (powers, the division by the voltage, the
+  rotation by the angle of the phase-locked loop) give an error that grows as the square
+  of the amplitude. For the grid-following converter behind a short-circuit ratio of 5 at
+  10 µs, Z1 and Z2 at the 30 frequencies of `frequency_grid(10, 1000, 30)` (without Z1 from
+  45 to 55 Hz), compared as the largest |Z_a/Z_b − 1| of the complex values: 1 % and 0.5 % of
+  the voltage differ by 1.4e-4 (9.3e-5 in magnitude), 1 % and 5 % by 0.44 %; Z1 at 49 Hz
+  (the dq frequency 1 Hz, where the slow loops act) differs by 9.8e-4 and 3.1 %. Eight
+  frequencies per run with 1 % each (`tones_per_run=8`, 17 runs instead of 119) are within
+  0.13 % of the linearized model (8.7e-4 in magnitude, 0.055°) and 0.11 % of one frequency
+  per run; groups of eight consecutive frequencies instead differ from one frequency per run
+  by 4.1 % (products of second and third order on the other frequencies of the group). With
+  0.25 % each the grouped ones are within 3.5e-4 of the linearized model, as one frequency per
+  run is (the error of the integration), and within 7.0e-5 of one frequency per run.
+- *Injection.* The series voltage is the default. A current injected at a bus that only
+  inductances hold (a converter behind a grid equivalent) makes the voltage there the
+  derivative of currents, which the integration gives only to O(h) within a step; the
+  admittance of a converter at high frequency is itself of order h/L (its one step of delay,
+  above), so the current injection misjudges it by 17 % at 1 kHz behind a short-circuit
+  ratio of 5 (16 % at 5 µs, 18 % at 20 µs: not an error that a smaller step removes). With
+  5 µF at the bus (a cable, a filter) the voltage is a state and the two injections agree
+  within 0.3 %. For passive devices both agree with the scan (current: 2.0e-4 at 2 kHz and
+  10 µs).
+- *Frequency range.* Up to the Nyquist frequency of the step: f₁ + f_d < 0.5/h. Close to the
+  fundamental (|f − f₁| of a few hertz) the device's slowest loops (voltage filter,
+  phase-locked loop, frequency control of a grid-forming converter) need a window of several
+  of their periods: the resolution 1/`window_s` must be below |f − f₁|.
+
+**Linearized models of the converters** (`python/tests/linear_models.py`, per unit, in the
+frame of the terminal voltage; the current from the converter into the bus is i, the device
+admittance is −di/dv). Grid-following converter: the phase-locked loop dθ =
+G(s) dv_q with G = (K_p s + K_i)/(s² + V K_p s + V K_i); in its frame dv^c = dv − jV dθ,
+di^c = di − jI₀ dθ; the references i_ref = −(I₀/V) dv_d^c/(1 + T_v s) (powers over the
+filtered voltage); the current control e^c = v^c + jx i^c + (K_p,c + K_i,c/s)(i_ref − i^c);
+the source e = e^{−sh}(e^c + jE₀ dθ) (one step late, at the angle of the next grid point);
+the reactor (r + x s/ω₀ + jx) i = e − v. Grid-forming converter without a filter: the droop
+dω = −m e^{−sh} dp_v/(1 + T s) on the virtual power p_v = v^c · i_cmd of the last grid point,
+dθ = ω₀ dω/s, dE = −n_q dq/(1 + T_q s), the reference circuit (x_t s/ω₀ + r_t + jx_t) i_cmd =
+E − v^c, the current control as above following i_cmd, and the source e^{−sh}(e^c + jE₀(dθ +
+ω₀h dω)). The structure is that of the dq model of [Wen et al. 2016]
+with the one step of delay of these converters. Neither discretizes the controls; the
+agreement therefore improves as h² (below).
+
+**Verification** (`python/tests/test_impedance.py`):
+
+- A balanced R-L ∥ C (resonance at 252 Hz) at a bus fed through an R-L: Z1 and Z2 against the
+  frequency scan of the device from 10 Hz to 2 kHz (25 frequencies) within 6.6e-4 at 10 µs
+  (magnitude and angle, as a complex ratio) and 1.6e-2 at 50 µs; the network within 2e-3 of
+  0.5 Ω + j2πf·10 mH (3.3e-4 at 1031 Hz); with current injection within 2.0e-4 at 10 µs.
+- The grid-following converter of `examples/grid_test/converter_device.json` (default
+  constants, 0.8 per unit) behind a short-circuit ratio of 5: Z1 and Z2 from 10 Hz to 1 kHz
+  (without 45 to 55 Hz) against its linearized model within 3.5e-4 in magnitude and 0.010°
+  at 10 µs (the dq matrix within 4.1e-4 of its norm), and 0.91 % and 0.077° at 50 µs
+  (matrix 1.1 %).
+- The grid-forming converter of `examples/grid_test/grid_forming_device.json` (droop 5 %,
+  20 ms) at 10 µs: within 9.6e-4 and 0.004°.
+- The grid-forming converter with the default LC filter (`"filter": {"type": "lc"}`, the
+  same device, format `"0.13"`) behind a ratio of 5 at 10 µs, Z1 and Z2 in per unit of
+  21.78 Ω (no linearized model of the filter and its voltage control is written; halving
+  the amplitude changes the values by 0.13 % and 0.08° at most, at Z1 of 100 Hz, whose dq
+  frequency 50 Hz is that of a direct voltage in the phases, and 5 µs by 0.16 % and 0.5° at
+  1 kHz):
+
+  | f (Hz) | 10 | 30 | 45 | 55 | 70 | 100 | 300 | 1000 |
+  |---|---|---|---|---|---|---|---|---|
+  | \|Z1\| | 0.0696 | 0.0355 | 0.277 | 0.437 | 0.251 | 0.423 | 1.505 | 2.736 |
+  | ∠Z1 (°) | −50.8 | 39.4 | 124.1 | 54.7 | 74.8 | 80.9 | 84.7 | 53.5 |
+  | \|Z2\| | 0.195 | 0.278 | 0.351 | 0.400 | 0.476 | 0.631 | 1.796 | 2.593 |
+  | ∠Z2 (°) | 69.5 | 75.6 | 78.2 | 79.5 | 80.8 | 82.4 | 82.6 | 55.2 |
+
+  Z1 has a negative resistance below the fundamental (−50.8° at 10 Hz, 124° at 45 Hz), the
+  power and frequency loops acting against the positive-sequence voltage there.
+- Stability against runs: the grid-following converter with its phase-locked loop at 80 Hz
+  (`examples/grid_test/converter_fast_pll_device.json`), measured once behind a ratio of 5 at
+  259 dq frequencies (`stability_frequencies`, 8 per run: 67 runs with the one without
+  perturbation), and the grid equivalent of X/R 10 at other ratios: the criterion turns
+  unstable between ratios 1.6256 and 1.6257 (two zeros, near 106 Hz in the dq frame), the
+  same measured behind a ratio of 10 and with one frequency per run (519 runs), and at 1.6259
+  with the linearized model. In runs (a voltage step of 2 % for 20 ms, the swing of the
+  power over the last 0.5 s of 3 s against that from 1.0 to 1.5 s) the oscillation decays at
+  1.6266 and grows at 1.625: the two agree within 0.1 % (#56 asks for 10 %).
+- The same pair of runs at any number of jobs gives the same matrices, bit for bit.
+- Zeros of det(I + Z Y) of the linearized loop, found by Newton's method from the frequency of
+  the smallest margin, lie in the right half plane exactly where the criterion counts
+  encirclements (ratios 2 and 1.5).
+- Products of second and third order (with 3f_a, 2f_a ± f_b and f_a ± f_b ± f_c) fall on no
+  frequency of their own group (groups of 8 of 1 to 200 Hz and of `stability_frequencies`).
+- The run without perturbation: a balanced R-L ∥ C that also emits 50 A of negative sequence
+  at 50 Hz (current sources in the device), Z1 and Z2 at 50, 150 and 160 Hz against the R-L ∥ C
+  within 1e-5; without the run Z2 at 50 Hz is off by 125 % and the others are not changed.
+- The steady state: the converter with its phase-locked loop at 80 Hz measured behind a ratio
+  of 1.5, where it is not stable, gives `ImpedanceWarning` (drift above 0.5 at 20, 106 and
+  300 Hz); behind 5 its drift is below 0.01. The requirement file measures it behind
+  max(10, the largest ratio) and judges the ratios alike in any order.
+- `generalized_nyquist` warns of a step of the angle above π/2 near the origin (the
+  converter with its phase-locked loop at 80 Hz behind 1.625 to 1.63, from 106 to 107 Hz)
+  but not of one far from it (the linearized grid-forming converter behind 1 to 10, 1.66 to
+  1.89 rad from 48 to 49 Hz), and of a first frequency far from 0; the plot leaves the
+  backend of matplotlib as it is.
+
 ## Error of switching at grid points
 
 With `"switching": "grid"` (the default) switching instants are grid points. The error of
@@ -3094,7 +3382,12 @@ The data of the journal papers (authors, title, journal, volume, issue, pages, y
 were checked against the records of the publishers in November 2026 (those of the
 frequency-dependent line in December 2026), those of the books
 against library catalogues. The chapters, sections and tables named in the text were not
-checked against the books and standards themselves.
+checked against the books and standards themselves. The references of the impedance by perturbation (Sun 2009 and
+2011, Cespedes and Sun, Wen et al., Rygg et al., Harnefors, Francis et al., MacFarlane and
+Postlethwaite, Belkhayat, Schroeder, Pintelon and Schoukens) were checked against the
+records of the publishers and of the Purdue library in December 2026; two statements that
+the text takes from them were not found in the text of the papers themselves, as noted at
+Harnefors and Francis et al.
 
 - H. W. Dommel, "Digital computer solution of electromagnetic transients in single- and
   multiphase networks," IEEE Trans. Power Apparatus and Systems, vol. PAS-88, no. 4,
@@ -3339,3 +3632,44 @@ checked against the books and standards themselves.
   (thyristor exciter with a high gain and its ceilings): the controls of a transition.
 - IEEE Std 421.5, *IEEE Recommended Practice for Excitation System Models for Power System
   Stability Studies* (type ST1A; non-windup limits).
+
+- J. Sun, "Small-signal methods for AC distributed power systems — a review," IEEE Trans.
+  Power Electronics, vol. 24, no. 11, pp. 2545–2554, 2009, doi:10.1109/TPEL.2009.2029859
+  (impedances of ac systems, their
+  measurement and the harmonic linearization of the sequence impedances).
+- J. Sun, "Impedance-based stability criterion for grid-connected inverters," IEEE Trans.
+  Power Electronics, vol. 26, no. 11, pp. 3075–3078, 2011, doi:10.1109/TPEL.2011.2136439.
+- M. Cespedes, J. Sun, "Impedance modeling and analysis of grid-connected voltage-source
+  converters," IEEE Trans. Power Electronics, vol. 29, no. 3, pp. 1254–1261, 2014,
+  doi:10.1109/TPEL.2013.2262473 (the positive- and negative-sequence impedances in the
+  phase domain by harmonic linearization; not the dq frame).
+- B. Wen, D. Boroyevich, R. Burgos, P. Mattavelli, Z. Shen, "Analysis of D-Q small-signal
+  impedance of grid-tied inverters," IEEE Trans. Power Electronics, vol. 31, no. 1,
+  pp. 675–687, 2016, doi:10.1109/TPEL.2015.2398192 (the dq admittance with the phase-locked
+  loop).
+- A. Rygg, M. Molinas, C. Zhang, X. Cai, "A modified sequence-domain impedance definition and
+  its equivalence to the dq-domain impedance definition for the stability analysis of AC
+  power electronic systems," IEEE J. Emerging and Selected Topics in Power Electronics,
+  vol. 4, no. 4, pp. 1383–1396, 2016, doi:10.1109/JESTPE.2016.2588733.
+- L. Harnefors, "Modeling of three-phase dynamic systems using complex transfer functions and
+  transfer matrices," IEEE Trans. Industrial Electronics, vol. 54, no. 4, pp. 2239–2248,
+  2007, doi:10.1109/TIE.2007.894769 (complex transfer functions of three-phase systems; the
+  formulas of M₊ and M₋ of a real dq matrix as written in the text were not checked against
+  the paper).
+- G. Francis, R. Burgos, D. Boroyevich, F. Wang, K. Karimi, "An algorithm and implementation
+  system for measuring impedance in the D-Q domain," Proc. IEEE Energy Conversion Congress
+  and Exposition (ECCE), 2011, pp. 3221–3228, doi:10.1109/ECCE.2011.6064203 (the measurement
+  of the dq impedance; that it takes two independent injections for the 2 × 2 matrix was not
+  checked in the paper itself; US patent 9,140,731 B2 of the same authors describes it).
+- A. G. J. MacFarlane, I. Postlethwaite, "The generalized Nyquist stability criterion and
+  multivariable root loci," Int. J. Control, vol. 25, no. 1, pp. 81–127, 1977,
+  doi:10.1080/00207177708922217.
+- M. Belkhayat, *Stability Criteria for AC Power Systems with Regulated Loads*, Ph.D.
+  dissertation, Purdue University, 1997, https://docs.lib.purdue.edu/dissertations/AAI9821703
+  (the generalized Nyquist criterion on the dq impedances of a source and a load).
+- M. R. Schroeder, "Synthesis of low-peak-factor signals and binary sequences with low
+  autocorrelation (Corresp.)," IEEE Trans. Information Theory, vol. 16, no. 1, pp. 85–89,
+  1970, doi:10.1109/TIT.1970.1054411.
+- R. Pintelon, J. Schoukens, *System Identification: A Frequency Domain Approach*, 2nd ed.,
+  Wiley-IEEE Press, 2012, doi:10.1002/9781118287422 (multisines and the products of a nonlinear system on their
+  frequencies).

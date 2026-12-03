@@ -667,7 +667,19 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
   of a bus has values from the end of the first period, and `pre` is its mean over the
   period before the disturbance; the other metrics need its values only after the
   disturbance: from `from` on, over the last `last_s` of the run for `swing`). The
-  device's power is found once (as `attach` does) and given to every case.
+  device's power is found once (as `attach` does) and given to every case. A disturbance
+  of the type `impedance` (no `time_s`; optional `dq_frequencies_hz`, `amplitude`,
+  `window_s`, `settle_s`, `tones_per_run`, as for `openkeito.impedance.measure`) is not a
+  run: the admittance of the device is measured once, behind a strong grid, of the
+  short-circuit ratio max(10, the largest of `scr`) (`measurement_scr`; on a grid on which
+  the device is not stable the runs would not reach its operating point, so the order of
+  `scr` does not matter), with `out` into `out/impedance/<name>`, and every ratio is judged
+  with the impedance of its grid equivalent by the generalized Nyquist criterion
+  ([Impedance by perturbation](#impedance-by-perturbation)). Its cases carry the warnings
+  of the measurement but W183 and W220, which the perturbation itself causes, and fail
+  (criterion `measurement`) when the measurement did not reach a periodic steady state (its
+  reason: make `settle_s` longer, lower `amplitude` (too large an amplitude for
+  `tones_per_run`), or check that the device is stable on a strong grid).
 - **Criteria.** A `metric` on one quantity: `signal` (a control signal, added to the
   outputs), `column` (a column of result.csv) or `bus` (the positive-sequence voltage of a
   bus by the one-period DFT, per unit of the rated voltage of the grid; not for `thd`, which
@@ -686,6 +698,8 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
   | `swing` | `last_s` (default 0.1) | max − min over the end of the run: a loop that does not settle |
   | `rocof` | `window_s`; `from` (default `start`), `delay_s`, `within_s` | the largest \|q(t + w) − q(t)\|/w over windows that start from then to `within_s` later (default to the end), per second |
   | `pole_slips` | `reference` (`"grid"`, default, or a signal); `from` (default `start`), `delay_s` | the number of pole slips of the angle (a signal in rad, such as `<converter>.theta`) against the reference from then to the end (`metrics.pole_slips`: the crossings, so a swing past π and back is 2; `"max": 0` for none); only of a `signal` |
+  | `nyquist_encirclements` | — (no quantity; impedance disturbances only) | the number of zeros of det(I + Z_grid Y_device) in the right half plane (`"max": 0` for stable) |
+  | `nyquist_margin` | — (no quantity; impedance disturbances only) | the smallest distance from −1 of an eigenvalue of Z_grid Y_device over the measured frequencies |
 
   The reference `"grid"` is the internal voltage of the grid equivalent: ω0·t plus its angle
   in the steady state, plus, with a disturbance of its waveform, the change of the signal
@@ -714,7 +728,10 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
 - **Validation.** `load_requirements` raises `RequirementsError` and
   `validate_requirements(doc, base)` returns the diagnostics, each with a hint: E510 format
   or version, E511 a field of the file, device, grid, simulation or `scr`, E512 a
-  disturbance (its `time_s` included), E513 an unknown metric, E514 a criterion (quantity,
+  disturbance (its `time_s` included; the `dq_frequencies_hz`, `amplitude`, `window_s`,
+  `settle_s` and `tones_per_run` of an impedance disturbance, which has no `time_s`), E513
+  an unknown metric, E514 a criterion (quantity, a metric of the impedance with a quantity,
+  naming a disturbance of the other kind or with no disturbance of its kind in the file,
   `thd` of a `bus`, `pole_slips` of anything but a `signal`, limits, a `window_s` of
   `rocof` that is not a whole number of rows (when the device is read), fields of its metric, disturbances it names), E515 a criterion
   without a source (or with an empty document, edition, clause or note), E516
@@ -755,6 +772,121 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
   1.027 Hz/s at most (`rocof` over 100 ms, windows that start 0.1 to 0.3 s after the start of
   the ramp, SCR 3). A jump of the phase of the grid of 100° for 0.3 s and a step of its
   frequency of 0.5 Hz are no slip, and the reference follows the source within 1e-9 rad.
+  `examples/grid_test/impedance_requirements.json` judges the converter with its
+  phase-locked loop at 80 Hz behind ratios of 3, 2, 1.7, 1.6 and 1.5 by its impedance and by
+  runs (`test_impedance.py`): the criterion counts no encirclement at 3, 2 and 1.7 (margin
+  0.457, 0.186 and 0.044, the last below the example limit of 0.1) and two at 1.6 and 1.5,
+  and the runs swing by less than 1e-10 per unit at 1.7 and above and by 0.20 at 1.6 and
+  1.5 (5 of the 10 cases pass; the table and the measured matrices are the same bytes with
+  8 and 1 jobs).
+
+### Impedance by perturbation
+
+`openkeito scan` gives the impedance of the network without the controls (a converter is an
+open circuit there). `openkeito.impedance` measures that of a device with its controls in
+the time domain: small sinusoids at its terminals, one run per frequency and axis (or a few
+frequencies at once), the DFT of the response, and the 2 × 2 matrices in the rotating frame
+from two independent runs (the method, its sources and its errors are in
+[numerical-method.md](numerical-method.md#impedance-by-perturbation)):
+
+```python
+from openkeito import impedance
+from openkeito.gridtest import GridEquivalent, attach
+
+grid = GridEquivalent(rated_power_mva=2.0, rated_voltage_kv=6.6, scr=5.0, x_over_r=10.0)
+test = attach("examples/grid_test/converter_device.json", "poi", grid, end_time_s=1.0, time_step_s=1e-5)
+z = impedance.measure(test.model, "poi", ["PV1"], frequencies_hz=impedance.frequency_grid(10, 1000, 30),
+                      jobs=8, out="z")
+z.device_impedance(240.0)                   # Z1 of the converter at 240 Hz, ohm (complex)
+z.device_impedance(240.0, "negative")       # Z2
+z.device_admittance[k]                      # the dq admittance matrix at z.frequencies_hz[k], S
+```
+
+- **What is measured.** `measure(model, bus, device, ...)` moves the components named in
+  `device` from `bus` to a bus of their own (`<name>_dev`, `name` default `"zscan"`) and
+  joins the two by one source per phase. The model must start in the steady state
+  (`"initialization": "steady_state"`), unless `amplitude_si` is given. The result holds the
+  admittance of the device (`device_admittance`, current into it per voltage at its
+  terminals) and the impedance of the rest of the model at `bus` (`network_impedance`), both
+  as dq matrices at the dq frequencies `frequencies_hz` (d axis on the voltage at `bus`), and
+  gives the sequence impedances from them: `device_impedance(f, "positive")` (Z1) and
+  `("negative")` (Z2), `network_sequence_impedance(f, ...)`. Control blocks that measure the
+  bus (`measurement`, `three_phase_measurement`) move with the device when their signal
+  reaches a component of it (directly or through other blocks); those of the rest of the
+  model keep measuring the bus.
+- **Frequencies.** `frequencies_hz` are those of the sequence table (Hz in the phases);
+  `sequences` (default both) which impedances: positive at f needs the dq frequency f − f₁,
+  negative f + f₁. `dq_frequencies_hz` adds dq frequencies for the matrices only. All are
+  rounded to multiples of 1/`window_s`; the fundamental has no positive-sequence value; the
+  highest frequency in the phases must be below half the sampling rate (`ValueError`
+  otherwise). `frequency_grid(start, stop, points, spacing)` spaces them as the scan does.
+- **Settings** (`settings` of the result and `impedance.json`): `injection` (`"voltage"`,
+  default: a `controlled_voltage_source` in series per phase; `"current"`: an ammeter in
+  series and `current_source`s into `bus`, which need format `"0.7"` for their
+  `"initialization": "exclude"`), `amplitude` (default 0.01: of the peak phase voltage at
+  `bus`, or of the peak current of the device, in the steady state) or `amplitude_si` (V or
+  A), `window_s` (default 1 s: the DFT window and the resolution 1/`window_s`), `settle_s`
+  (default 0.5 s before it), `time_step_s` (replaces the model's), `tones_per_run`
+  (default 1), `baseline` (default true: one more run without perturbation, subtracted from
+  the others before the DFT, so that what the steady state has at a measured frequency, the
+  harmonics of a switching converter or an unbalance, is not taken for a response),
+  `steady_tolerance` (default 0.05: see below), `jobs` (the runs go through `run_batch` in
+  chunks of twice the jobs; the result does not depend on them, bit for bit),
+  `fundamental_hz` (default: that of a three-phase source or the rated frequency of a
+  component). Each run lasts `settle_s` + `window_s`; a run that does not complete raises
+  `OpenKeitoError`.
+- **Steady state.** `drift` of the result is, per dq frequency, the difference of the
+  admittances from the two halves of the window over its norm (NaN below 2/`window_s`).
+  Above `steady_tolerance` an `ImpedanceWarning` says that the runs had not settled
+  (`unsteady_frequencies_hz`): settle longer, lower `amplitude` (too large an amplitude for
+  `tones_per_run`: the floor of the drift rises with both, to 1.3e-2 with eight of 0.35 % and
+  3.7e-2 with eight of 1 % per run for a grid-following converter behind a ratio of 5, and to
+  9.8e-2 for the grid-forming one behind 10, against 1e-3 or less with one per run), or the
+  device is not stable on the network of the model. The method assumes a balanced device, a periodic steady state and, without
+  `baseline`, nothing of that steady state at the measured frequencies.
+- **Choosing them.** Take a time step of 10 µs for 0.1 % up to 2 kHz (the integration error
+  of the run grows as (2πfh)²), an amplitude of 1 % or less (the error of a converter grows
+  as its square: 1.4e-4 between 1 % and 0.5 % and 0.44 % between 1 % and 5 %, 9.8e-4 and
+  3.1 % at Z1 of 49 Hz), a `settle_s`
+  of several times the slowest time constant of the device, and the voltage injection for a
+  converter behind a grid equivalent (a current injected at a bus that only inductances hold
+  misjudges a converter by 17 % at 1 kHz, whatever the time step). With `tones_per_run` the frequencies of a run
+  are grouped so that no product of second or third order (2f_a, f_a ± f_b, 3f_a,
+  2f_a ± f_b, f_a ± f_b ± f_c) falls on another of them; lower the amplitude with their number
+  (for the grid-following converter, 8 at 1 % each are within 0.11 % of one at a time, 8 at
+  0.25 % within 7.0e-5; Z1 and Z2 at `frequency_grid(10, 1000, 30)`, as complex ratios).
+- **Output.** `write(out)` (or `out=` of `measure`): `impedance.csv` (`frequency_hz`,
+  `Z1mag(device)`, `Z1deg(device)`, `Z1mag(network)`, `Z1deg(network)`, then the same for Z2,
+  ohm and degrees, as the columns of `scan.csv`), `impedance_dq.csv` (`frequency_hz` in the
+  dq frame, the real and imaginary parts of `Ydd` ... `Yqq` of the device and `Zdd` ...
+  `Zqq` of the network), `impedance.json` (the settings, the warnings of the runs by code,
+  the frequencies, the condition numbers of the voltage matrices and the drift) and, with
+  matplotlib (drawn without pyplot, so the backend of the process stays),
+  `impedance.png` (a Bode plot of Z1 and Z2, or of the dq admittance when no sequence
+  impedance was asked for). Every run with perturbation has W220 (it departs from the steady
+  state on purpose) and, with the voltage injection, every run W183 (the control blocks of
+  the series sources).
+- **Stability.** `generalized_nyquist(f, device_admittance, network_impedance)` counts the
+  zeros of det(I + Z Y) in the right half plane (`encirclements`; 0 is stable when the device
+  is stable on an ideal voltage and the network on its own) and the smallest distance of an
+  eigenvalue of Z Y from −1 (`margin`), and warns (`ImpedanceWarning`, with the two
+  frequencies) when the angle of the determinant steps by more than 3π/4 between two
+  frequencies, or by more than π/2 where it passes nearer the origin than the median of
+  |det| (a large step far from the origin, at a weakly damped pole of the device, is not in
+  doubt), or does not start near the real axis; `rl_dq(f, r, l, f1)` is the dq impedance of a balanced series R-L (a grid
+  equivalent) and `stability_frequencies(h, f1)` the default dq frequencies for it (every
+  1 Hz to 200 Hz and 60 above). The device needs to be measured
+  once: its admittance does not depend on the network as long as its operating point is
+  the same, as `attach` keeps it.
+- **Checks** (`python/tests/test_impedance.py`): a passive R-L ∥ C against the frequency
+  scan within 6.6e-4 from 10 Hz to 2 kHz at 10 µs (Z1 and Z2, both injections); the
+  grid-following converter against its linearized model within 3.5e-4 and 0.010° at 10 µs
+  (0.91 % and 0.077° at 50 µs) from 10 Hz to 1 kHz without 45 to 55 Hz, the grid-forming
+  converter within 9.6e-4; half the amplitude within 9.8e-4 (1.4e-4 without Z1 from 45 to
+  55 Hz); the critical short-circuit
+  ratio of the converter with its phase-locked loop at 80 Hz, 1.626 from the measured
+  admittance and between 1.625 and 1.627 in runs. The numbers and their derivation are in
+  [numerical-method.md](numerical-method.md#impedance-by-perturbation).
 
 ## Diagram layout sidecars
 

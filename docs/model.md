@@ -1321,6 +1321,10 @@ Frequencies are `start_hz` to `stop_hz` with `points` values (`"spacing": "linea
 `"log"`), or a list `frequencies_hz`. A frequency at which the equations are singular gets
 an empty row and warning W193.
 
+The scan knows no controls: converters are open circuits in it. The impedance of a device
+with its controls (a converter, its phase-locked loop and current control) is measured in
+the time domain by `openkeito.impedance` (Python; [python.md](python.md#impedance-by-perturbation)).
+
 ## Nonlinear elements
 
 ```json

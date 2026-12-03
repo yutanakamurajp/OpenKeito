@@ -37,6 +37,7 @@ contributors.
   `schedule`, the converters `pandapower` and `powsybl` (with `convert` in common),
   `transition` (from one schedule time to the next, or through several), the grid-connection
   tests `gridtest`, `metrics` and `requirements` (requirement files run and judged as a batch),
+  the impedance of a device with its controls by perturbation in the time domain `impedance`,
   the line constants from the arrangement of the conductors and the fit of
   frequency-dependent lines `line_constants` (with vector fitting in `rational`), the RL
   ladders of impedances that depend on the frequency `ladder`

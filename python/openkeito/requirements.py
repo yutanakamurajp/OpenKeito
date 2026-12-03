@@ -13,7 +13,13 @@ equivalent (``openkeito.gridtest.GridEquivalent`` without the short-circuit
 ratio), the short-circuit ratios and the disturbances (every pair is a
 case), and the criteria: a metric of ``openkeito.metrics`` on a signal, a
 column or the positive-sequence voltage of a bus, with its limits and the
-source of the limits. OpenKeito does not ship thresholds of grid codes: a
+source of the limits. A disturbance of the type ``impedance`` is not a
+run: the admittance of the device is measured once by perturbation
+(``openkeito.impedance``), behind a grid of the short-circuit ratio
+max(10, the largest ratio) (``measurement_scr``), and each short-circuit
+ratio is judged by the
+generalized Nyquist criterion with the impedance of its grid equivalent
+(metrics ``nyquist_encirclements`` and ``nyquist_margin``). OpenKeito does not ship thresholds of grid codes: a
 criterion without a source is refused (E515), and a value that has no
 clause to cite is declared as the user's own (``{"kind": "user", "note":
 ...}``). ``validate_requirements`` returns the diagnostics (E510 to E517,
@@ -35,7 +41,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,7 +49,7 @@ from typing import Any
 import numpy as np
 
 import openkeito
-from openkeito import metrics
+from openkeito import impedance, metrics
 from openkeito.gridtest import (Fault, FrequencyRamp, FrequencyStep, GridEquivalent, PhaseJump, VoltageStep,
                                 attach)
 
@@ -73,7 +79,12 @@ DISTURBANCES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "frequency_step": (("change_hz",), ("duration_s",)),
     "frequency_ramp": (("rate_hz_per_s",), ("duration_s",)),
     "fault": (("duration_s",), ("phases", "ground", "resistance_ohm", "residual_voltage_pu")),
+    "impedance": ((), ("dq_frequencies_hz", "amplitude", "window_s", "settle_s", "tones_per_run")),
 }
+
+#: The metrics of the impedance (on the cases of an impedance disturbance,
+#: without a quantity).
+IMPEDANCE_METRICS = ("nyquist_encirclements", "nyquist_margin")
 
 #: The metrics of a criterion: their fields (required, optional) and what the value is.
 METRICS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
@@ -103,6 +114,12 @@ METRICS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
                    "voltage of the grid equivalent, the default; or the name of a signal in rad) from the start (or "
                    "end) of the disturbance plus delay_s to the end of the run: the crossings of their difference "
                    "through odd multiples of pi"),
+    "nyquist_encirclements": ((), (), "(impedance disturbances) the number of zeros in the right half plane of "
+                                      "det(I + Z_grid Y_device) by the generalized Nyquist criterion, Y_device "
+                                      "measured by perturbation and Z_grid the impedance of the grid equivalent; "
+                                      "0 is stable"),
+    "nyquist_margin": ((), (), "(impedance disturbances) the smallest distance from -1 of an eigenvalue of "
+                               "Z_grid Y_device over the measured frequencies"),
 }
 
 _QUANTITIES = ("signal", "column", "bus")
@@ -223,8 +240,12 @@ def validate_requirements(doc: Any, base: str | os.PathLike | None = None) -> li
                       f"Write one of: {', '.join(DISTURBANCES)}.")
                 continue
             required, optional = DISTURBANCES[kind]
-            c.fields("E512", path, d, {"name", "type", "time_s", "description", *required, *optional},
-                     ("name", "time_s", *required))
+            if kind == "impedance":
+                c.fields("E512", path, d, {"name", "type", "description", *required, *optional}, ("name",))
+                _check_impedance(c, path, d)
+            else:
+                c.fields("E512", path, d, {"name", "type", "time_s", "description", *required, *optional},
+                         ("name", "time_s", *required))
             name = d.get("name")
             if isinstance(name, str) and _NAME.match(name):
                 if name in names:
@@ -271,9 +292,11 @@ def validate_requirements(doc: Any, base: str | os.PathLike | None = None) -> li
 
     crits = doc.get("criteria")
     seen: set[str] = set()
+    kinds = {d.get("name"): d.get("type") for d in dists if isinstance(d, Mapping)} if isinstance(dists, list) else {}
     if isinstance(crits, list) and crits:
         for k, cr in enumerate(crits):
             _check_criterion(c, f"criteria[{k}]", cr, names, seen)
+            _check_kind(c, f"criteria[{k}]", cr, kinds)
         if isinstance(dists, list):
             _check_bus_start(c, dists, crits, frequency)
     elif "criteria" in doc:
@@ -300,6 +323,46 @@ def validate_requirements(doc: Any, base: str | os.PathLike | None = None) -> li
             _check_names(c, doc["criteria"], model, buses)
             _check_windows(c, doc, model)
     return c.out
+
+
+def _check_impedance(c: _Checker, path: str, d: Mapping[str, Any]) -> None:
+    """The settings of the measurement of an impedance disturbance."""
+    fs = d.get("dq_frequencies_hz")
+    if fs is not None and not (isinstance(fs, list) and len(fs) >= 2 and all(_number(f) and f > 0 for f in fs)
+                               and all(b > a for a, b in zip(fs, fs[1:]))):
+        c.add("E512", f"{path}.dq_frequencies_hz", "dq_frequencies_hz is not a list of ascending frequencies "
+              "above 0", "List the dq frequencies in Hz, ascending and dense from near 0 (or leave it out: 1 to "
+              "200 Hz in steps of 1 Hz, then 60 up to the highest frequency the time step allows).")
+    for key in ("amplitude", "window_s"):
+        if key in d:
+            c.positive("E512", f"{path}.{key}", d[key])
+    if "settle_s" in d:
+        c.positive("E512", f"{path}.settle_s", d["settle_s"], zero=True)
+    if "tones_per_run" in d and not (isinstance(d["tones_per_run"], int) and not isinstance(d["tones_per_run"], bool)
+                                     and d["tones_per_run"] >= 1):
+        c.add("E512", f"{path}.tones_per_run", f"{d['tones_per_run']!r} is not a whole number of at least 1",
+              "Write 1 (one frequency per run) or more (several at once).")
+
+
+def _check_kind(c: _Checker, path: str, cr: Any, kinds: Mapping[Any, Any]) -> None:
+    """A metric of the impedance applies to impedance disturbances, the
+    others to the runs: a criterion that names a disturbance of the other
+    kind, or that has none of its kind to apply to, is an error."""
+    if not isinstance(cr, Mapping) or cr.get("metric") not in METRICS:
+        return
+    wants = cr["metric"] in IMPEDANCE_METRICS
+    named = cr.get("disturbances")
+    if isinstance(named, list):
+        for x in named:
+            if x in kinds and (kinds[x] == "impedance") != wants:
+                c.add("E514", f"{path}.disturbances", f"{cr['metric']} does not apply to the disturbance {x!r} "
+                      f"(type {kinds[x]})",
+                      "Name impedance disturbances for nyquist_encirclements and nyquist_margin, and the others "
+                      "for the metrics of a run.")
+    elif kinds and not any((k == "impedance") == wants for k in kinds.values()):
+        c.add("E514", f"{path}.metric", f"no disturbance of the file is one {cr['metric']} applies to",
+              'Add a disturbance of type "impedance" for nyquist_encirclements and nyquist_margin, or one of the '
+              "other types for the metrics of a run.")
 
 
 def _check_windows(c: _Checker, doc: Mapping[str, Any], model: Mapping[str, Any]) -> None:
@@ -409,7 +472,11 @@ def _check_criterion(c: _Checker, path: str, cr: Any, names: set[str], seen: set
     required, optional, _ = METRICS[metric]
     c.fields("E514", path, cr, _CRITERION_FIELDS | set(required) | set(optional), ("name", "metric", *required))
     given = [q for q in _QUANTITIES if q in cr]
-    if len(given) != 1:
+    if metric in IMPEDANCE_METRICS:
+        if given:
+            c.add("E514", f"{path}.{given[0]}", f"{metric} judges the device and the grid, not a quantity",
+                  f'Leave out "{given[0]}".')
+    elif len(given) != 1:
         c.add("E514", path, "the criterion names " + ("no quantity" if not given else "more than one quantity"),
               'Give one of "signal" (a control signal), "column" (a column of result.csv) or "bus" (the '
               "positive-sequence voltage of a bus, per unit).")
@@ -566,6 +633,8 @@ class Requirements:
     def disturbance(self, name: str) -> Any:
         d = next(x for x in self.doc["disturbances"] if x["name"] == name)
         kind = d["type"]
+        if kind == "impedance":
+            return None
         if kind == "voltage_step":
             return VoltageStep(d["time_s"], d["change_pu"], d.get("duration_s"))
         if kind == "phase_jump":
@@ -680,6 +749,8 @@ class SuiteResult:
 
 
 def _quantity_name(cr: Mapping[str, Any]) -> str:
+    if cr.get("metric") in IMPEDANCE_METRICS:
+        return "Z_grid Y_device"
     if "signal" in cr:
         return f"S({cr['signal']})"
     if "column" in cr:
@@ -700,6 +771,8 @@ def _add_outputs(model: dict[str, Any], criteria: list[Mapping[str, Any]], grid_
             outputs.append({"type": "signal", "signal": name})
 
     for cr in criteria:
+        if cr.get("metric") in IMPEDANCE_METRICS:
+            continue
         if "signal" in cr:
             signal(cr["signal"])
         ref = _reference(cr)
@@ -832,16 +905,34 @@ def _judge(req: Requirements, name: str, scr: float, dist: str, result: Any,
                    "reason": f"{w['code']} at {w.get('path')}: {w.get('message')}", "source": "fail_on_warnings"}
             rows.append(row)
             fail(row)
-    data = _Case(req, result, next(d for d in doc["disturbances"] if d["name"] == dist), test)
+    disturbance = next(d for d in doc["disturbances"] if d["name"] == dist)
+    stability = None
+    if disturbance["type"] == "impedance":
+        stability = test
+        data = None
+        if "unsteady" in stability:
+            row = {**base, "criterion": "measurement", "value": None, "result": "fail",
+                   "reason": stability["unsteady"] + ": make settle_s longer, lower amplitude (too large an "
+                   "amplitude for tones_per_run), or check that the device is stable on a strong grid"}
+            rows.append(row)
+            fail(row)
+    else:
+        data = _Case(req, result, disturbance, test)
     for cr in doc["criteria"]:
         if "disturbances" in cr and dist not in cr["disturbances"]:
+            continue
+        if (cr["metric"] in IMPEDANCE_METRICS) != (stability is not None):
             continue
         lo, hi = cr.get("min"), cr.get("max")
         row = {**base, "criterion": cr["name"], "metric": cr["metric"], "quantity": _quantity_name(cr),
                "min": None if lo is None else float(lo), "max": None if hi is None else float(hi),
                "source": _source_text(cr["source"])}
         try:
-            v = float(data.value(cr))
+            if stability is not None:
+                v = float(stability["encirclements"] if cr["metric"] == "nyquist_encirclements"
+                          else stability["margin"])
+            else:
+                v = float(data.value(cr))
         except (KeyError, ValueError) as e:
             row.update(value=None, result="fail", reason=f"cannot be evaluated: {e}")
             rows.append(row)
@@ -864,20 +955,97 @@ def _judge(req: Requirements, name: str, scr: float, dist: str, result: Any,
     return case, rows
 
 
+#: The warnings that the perturbation of a measurement of the impedance
+#: causes itself (its blocks start on their own; it departs from the steady
+#: state), which fail_on_warnings does not take.
+_PERTURBATION_WARNINGS = ("W183", "W220")
+
+
+class _Measured:
+    """The status and the warnings of a measurement, as a run gives them."""
+
+    def __init__(self, z: Any):
+        self.status = "completed"
+        self.summary: dict[str, Any] = {}
+        self.warnings = [{"code": code, "path": "impedance", "message": f"{n} of the runs of the measurement"}
+                         for code, n in z.warnings.items() if code not in _PERTURBATION_WARNINGS]
+
+
+#: The short-circuit ratio of the grid behind which the admittance of an
+#: impedance disturbance is measured, at least (or the largest of the file).
+MEASUREMENT_SCR = 10.0
+
+
+def measurement_scr(scr: Sequence[float]) -> float:
+    """The short-circuit ratio of the grid behind which the device is
+    measured: ``MEASUREMENT_SCR`` or the largest ratio of the file, whichever
+    is larger."""
+    return max(MEASUREMENT_SCR, *(float(x) for x in scr))
+
+
+def _measure(req: Requirements, d: Mapping[str, Any], jobs: int | None, out: Path | None,
+             force: bool) -> tuple[Any, dict[str, Any]]:
+    """The admittance of the device, measured once behind a strong grid
+    (``measurement_scr``), where it is stable, whatever the order of the
+    ratios: the device stays at its operating point for every ratio (attach
+    holds the voltage at its bus), so its admittance is the same, but on a
+    grid on which it is not stable the runs never reach that operating
+    point."""
+    sim = req.doc.get("simulation", {})
+    test = attach(req.device, req.bus, req.grid(measurement_scr(req.doc["scr"])),
+                  end_time_s=1.0, time_step_s=sim.get("time_step_s"))
+    h = float(test.model["simulation"]["time_step_s"])
+    f1 = req.frequency_hz
+    window = float(d.get("window_s", 1.0))
+    dq = d.get("dq_frequencies_hz") or impedance.stability_frequencies(h, f1, resolution_hz=1.0 / window)
+    names = [c["name"] for c in req.device["components"]]
+    settings = {k: d[k] for k in ("amplitude", "window_s", "settle_s", "tones_per_run") if k in d}
+    z = impedance.measure(test.model, req.bus, names, dq_frequencies_hz=dq, sequences=("positive",), jobs=jobs,
+                          out=out, force=force, **settings)
+    return z, settings
+
+
+def _stability(req: Requirements, z: Any, scr: float) -> dict[str, Any]:
+    zg = req.grid(scr).impedance_ohm
+    f = z.frequencies_hz
+    net = impedance.rl_dq(f, zg.real, zg.imag / (2.0 * math.pi * req.frequency_hz), req.frequency_hz)
+    out = impedance.generalized_nyquist(f, z.device_admittance, net)
+    unsteady = z.unsteady_frequencies_hz
+    if unsteady:
+        out["unsteady"] = (f"the runs of the measurement were not in a periodic steady state at {len(unsteady)} "
+                           f"of {len(f)} dq frequencies (from {unsteady[0]!r} Hz; drift up to "
+                           f"{float(np.nanmax(z.drift)):.3g}, tolerance {z.settings['steady_tolerance']!r})")
+    return out
+
+
 def run_suite(requirements: Any, *, jobs: int | None = None, out: str | os.PathLike | None = None,
               force: bool = False) -> SuiteResult:
     """Makes every case of the requirement file (each short-circuit ratio
     with each disturbance), runs them as one batch (``openkeito.run_batch``;
     with ``out``, into ``out/cases``) and judges them. With ``out`` the
     table is also written to ``out/suite.csv`` and the cases to
-    ``out/suite.json``."""
+    ``out/suite.json``. An impedance disturbance is measured once (with
+    ``out``, into ``out/impedance/<name>``) and judged for every ratio."""
     req = requirements if isinstance(requirements, Requirements) else load_requirements(requirements)
     doc = req.doc
     sim = doc.get("simulation", {})
     cases: dict[str, dict[str, Any]] = {}
     tests: dict[str, Any] = {}
     injection = None
+    kinds = {d["name"]: d["type"] for d in doc["disturbances"]}
+    if out is not None:
+        Path(out).mkdir(parents=True, exist_ok=True)
+        for f in ("suite.csv", "suite.json"):
+            if (Path(out) / f).exists() and not force:
+                raise FileExistsError(f"{Path(out) / f} exists; pass force=True or another out")
+    measured: dict[str, tuple[Any, Any]] = {}
+    for d in doc["disturbances"]:
+        if d["type"] == "impedance":
+            measured[d["name"]] = _measure(req, d, jobs, None if out is None else Path(out) / "impedance" / d["name"],
+                                           force)
     for name, scr, dist in req.cases():
+        if kinds[dist] == "impedance":
+            continue
         test = attach(req.device, req.bus, req.grid(scr), [req.disturbance(dist)], injection_mva=injection,
                       end_time_s=sim.get("end_time_s"), time_step_s=sim.get("time_step_s"))
         injection = test.injection_mva
@@ -885,15 +1053,14 @@ def run_suite(requirements: Any, *, jobs: int | None = None, out: str | os.PathL
         cases[name] = test.model
         tests[name] = test
     batch_out = None if out is None else Path(out) / "cases"
-    if out is not None:
-        Path(out).mkdir(parents=True, exist_ok=True)
-        for f in ("suite.csv", "suite.json"):
-            if (Path(out) / f).exists() and not force:
-                raise FileExistsError(f"{Path(out) / f} exists; pass force=True or another out")
-    batch = openkeito.run_batch(cases, batch_out, jobs=jobs, force=force, keep_rows=True)
+    batch = openkeito.run_batch(cases, batch_out, jobs=jobs, force=force, keep_rows=True) if cases else None
     judged, rows = [], []
     for name, scr, dist in req.cases():
-        case, case_rows = _judge(req, name, scr, dist, batch[name], tests[name])
+        if kinds[dist] == "impedance":
+            z = measured[dist][0]
+            case, case_rows = _judge(req, name, scr, dist, _Measured(z), _stability(req, z, scr))
+        else:
+            case, case_rows = _judge(req, name, scr, dist, batch[name], tests[name])
         judged.append(case)
         rows += case_rows
     suite = SuiteResult(requirements=req, cases=judged, rows=rows, batch=batch)

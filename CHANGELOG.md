@@ -3,6 +3,23 @@
 OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもとに書き、バージョンは SemVer 2.0.0 に従う。
 バージョンの正は `Cargo.toml` の `[workspace.package]` の `version`。手順は `AGENTS.md` の「Versions and releases」を参照。
 
+## 0.22.0 (2026-12-03)
+
+M13 の段 1（#56 の、変換器と制御を含むインピーダンスを時間領域の摂動で測る道具）。Python だけの変更で、モデル形式は `0.15` のまま、Rust のコードと既存の例は変えていない。v0.21.1 の例（`examples/` の 33 件と `grid_test/` の機器モデル 2 件）の `validate` の出力 35 と `run` の CSV 81 ファイルは v0.21.1 とバイト単位で同じ（summary の status・warnings・events も同じ）。
+
+### Features
+
+* **py:** `openkeito.impedance` を足した。機器（名前で指す部品）を母線から外して相ごとの電源でつなぎ直し、回転座標の d 軸・q 軸に小さな正弦の摂動（既定は直列の電圧、母線の電圧の 1 %。`injection="current"` で母線への電流）を入れて、周波数ごとに 2 回（d と q）走らせ、窓の DFT から機器の dq アドミタンス行列と網の dq インピーダンス行列を出す。正相・逆相のインピーダンス（Z1・Z2、`scan.csv` に近い列の `impedance.csv`）、dq 行列の `impedance_dq.csv`、設定の `impedance.json` と図（matplotlib があれば。pyplot を使わず描くのでプロセスのバックエンドは変えない）。摂動のない 1 回（`baseline`、既定で入れる）を摂動のある走らせ方から相ごとに引いてから DFT をとるので、定常の状態が測る周波数に持つもの（スイッチングする変換器の高調波、不平衡の逆相）を応答と取り違えない。窓の前半と後半から出したアドミタンスの差（`drift`）が `steady_tolerance`（既定 0.05）を超えると、定常に入っていない（settle が短い、`tones_per_run` に対して振幅が大きい、機器が網の上で安定でない）と `ImpedanceWarning` で知らせる。機器の部品の制御が使う母線の計測だけを機器の側に移し、網の側の制御の計測は母線に残す。1 回に複数の周波数を入れられ（Schroeder の位相、2 次・3 次の相互変調（3f_a、2f_a ± f_b、f_a ± f_b ± f_c を含む）が同じ組の周波数に乗らない組分け）、走らせるのは `run_batch` で並列（jobs によらずビット一致）。`generalized_nyquist`（det(I + Z_grid Y_device) の右半面の零点の数と −1 からの余裕。偏角の隣どうしの差が 3π/4 を超えるか、π/2 を超えてその 2 点の弦が |det| の中央値より原点の近くを通るとき（段の 2 つの周波数を書く。原点から遠い大きな段、たとえば GFM の 48 Hz 付近の弱く減衰した極の段は疑わない）と、最初の周波数で実軸から π/4 より離れるときは `ImpedanceWarning`）、`rl_dq`、`stability_frequencies`、`frequency_grid` も。
+* **py:** 要件ファイルに摂動の種類 `impedance`（走らせる場合ではなく、機器を 1 度、短絡比 max(10, ファイルの最大の比) の強い系統の後ろで測って、短絡比ごとに系統の等価の Z で判定。比の並べ方によらない。測った走らせ方が定常に入っていなければその場合を不合格に）と指標 `nyquist_encirclements`・`nyquist_margin` を足した。例 `examples/grid_test/impedance_requirements.json`（PLL 80 Hz の変換器 `converter_fast_pll_device.json`、短絡比 3〜1.5）で、インピーダンスの判定と時間領域の走らせ方がどちらも 1.7 以上で安定、1.6 以下で振動。
+
+### Documentation
+
+* **docs:** numerical-method に「Impedance by perturbation」（摂動と 2 回の走らせ方、正相・逆相への変換、窓、組分け、一般化ナイキスト、刻み・振幅・入れ方の誤差、線形化モデル、確かめた数字、出典 11 件（出版社と Purdue の図書館の記録と照合して DOI・URL を足した。Harnefors の M₊・M₋ の式と Francis ほかの 2 つの独立な注入は論文の本文で確かめていないと注記）。前提（平衡の機器、定常、測る周波数に定常の成分がないか摂動のない 1 回を引く）も書いた。`drift` の下限が 1 回の本数と振幅で上がること（`stability_frequencies`、短絡比 5 の後ろで、8 本・0.35 % で GFL 1.28e-2・GFM 1.08e-2、8 本・1 % の GFL で 3.7e-2、1 本ずつなら 1e-3 以下。弱く減衰した極を持つ GFM は短絡比 10 の後ろで 8 本・0.35 % で 9.8e-2（0.1 % で 6.8e-3、settle を 2 s にしても変わらない）。閾値は 0.05 のまま）も書いた）、python に使い方と要件ファイルの追加、model の周波数スキャンからの案内、capabilities、README、AGENTS。
+
+### Tests
+
+* **py:** `python/tests/test_impedance.py`（25 件）と線形化モデル `python/tests/linear_models.py`。受動の R-L ∥ C は周波数スキャンと 10 Hz〜2 kHz で 6.6e-4（10 µs）、GFL（既定の定数）は線形化モデルと 10 Hz〜1 kHz（45〜55 Hz を除く）で 3.5e-4・0.010°（10 µs）、0.91 %・0.077°（50 µs）、GFM（垂下）は 9.6e-4。振幅を半分にした差は 9.8e-4（49 Hz の Z1。45〜55 Hz の Z1 を除けば複素の比で 1.4e-4）、1 回に 8 本ずつ 1 % で線形化モデルと 0.13 %（`frequency_grid(10, 1000, 30)` の Z1・Z2）。PLL 80 Hz の変換器の不安定になる短絡比は、測ったアドミタンスから 1.626、時間領域で 1.625〜1.627。LC フィルタつき GFM の値を記録。負相 50 A を出す R-L ∥ C で、摂動のない 1 回を引けば 50 Hz の Z2 が R-L ∥ C と 1e-5 以内（引かなければ 125 % 違う）。PLL 80 Hz の変換器を短絡比 1.5 の後ろで測ると `ImpedanceWarning`（5 の後ろでは drift 0.01 未満）。要件ファイルの比を並べ替えても判定は同じ。電流の注入はインダクタンスだけが支える母線では変換器を 1 kHz で 17 % 見誤る（刻みによらない。5 µF のコンデンサがあれば 0.3 % で一致）ことも確かめた。一般化ナイキストの段の警告は、線形化した GFM の短絡比 1〜10（48→49 Hz で 1.66〜1.89 rad、原点から遠い）では出ず、PLL 80 Hz の変換器の臨界の近く（1.625〜1.63、106→107 Hz で原点から 0.003 以内）では段の周波数を書いて出る。
+
 ## 0.21.1 (2026-12-02)
 
 v0.21.0 の直列ギャップ付き避雷器（#108）の放電のあとの後退オイラーの延長の不具合の直し。モデル形式は `0.15` のまま。v0.21.0 の例（`examples/` の 33 件と `grid_test/` の機器モデル 2 件）の `validate` の出力 35 と `run` の CSV 81 ファイルは v0.21.0 とバイト単位で同じ（summary の status・warnings・events も同じ）。

@@ -1,0 +1,26 @@
+{
+  "format": "openkeito-requirements",
+  "version": "0.1",
+  "name": "converter with a fast phase-locked loop: its impedance and runs at short-circuit ratios from 3 to 1.5",
+  "description": "Ten cases: the converter of converter_fast_pll_device.json behind a grid of short-circuit ratio 3, 2, 1.7, 1.6 and 1.5 (X/R 10). The disturbance z is not a run: the admittance of the converter is measured once, behind a grid of short-circuit ratio 10 (the larger of 10 and the largest ratio), by small sinusoidal perturbations of its voltage (openkeito.impedance, eight frequencies per run) and each ratio is judged by the generalized Nyquist criterion with the impedance of its grid. The disturbance dip is a run with a voltage step of -5 % for 50 ms; the criterion stable judges that run by the swing of the active power at its end. Both say that the converter is stable at 1.7 and above and oscillates at 1.6 and below. Every limit is an example value of the user, not a threshold of a grid code.",
+  "device": {"model": "converter_fast_pll_device.json", "bus": "poi"},
+  "grid": {"rated_power_mva": 2.0, "rated_voltage_kv": 6.6, "frequency_hz": 50.0, "x_over_r": 10.0},
+  "simulation": {"end_time_s": 2.0},
+  "scr": [3, 2, 1.7, 1.6, 1.5],
+  "disturbances": [
+    {"name": "z", "type": "impedance", "tones_per_run": 8, "amplitude": 0.0035,
+     "description": "The admittance of the converter, 1 to 200 Hz in steps of 1 Hz and 60 frequencies up to 8.4 kHz in the dq frame, perturbed by 0.35 % of the voltage per frequency."},
+    {"name": "dip", "type": "voltage_step", "time_s": 0.2, "change_pu": -0.05, "duration_s": 0.05}
+  ],
+  "criteria": [
+    {"name": "nyquist", "metric": "nyquist_encirclements", "max": 0,
+     "description": "det(I + Z_grid Y_device) has no zero in the right half plane.",
+     "source": {"kind": "user", "note": "Stability: no encirclement, as the generalized Nyquist criterion has it."}},
+    {"name": "margin", "metric": "nyquist_margin", "min": 0.1,
+     "description": "The eigenvalues of Z_grid Y_device stay at least 0.1 from -1.",
+     "source": {"kind": "user", "note": "Example value for this example, not from a grid code."}},
+    {"name": "stable", "metric": "swing", "signal": "PV1.p", "last_s": 0.1, "max": 0.01,
+     "description": "The active power does not swing by more than 0.01 per unit in the last 0.1 s of the run.",
+     "source": {"kind": "user", "note": "Example value for this example, not from a grid code."}}
+  ]
+}
