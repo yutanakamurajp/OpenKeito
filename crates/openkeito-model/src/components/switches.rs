@@ -1,5 +1,5 @@
-//! Switching components: the time-controlled switch, the diode, the switch
-//! driven by a control signal, the thyristor and the fault.
+//! Switching components: the switch (one phase and three), the diode, the
+//! switch driven by a control signal, the thyristor and the fault.
 
 use std::collections::BTreeSet;
 
@@ -7,19 +7,28 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::three_phase::{BusRef, Phase};
+use super::three_phase::{BusRef, Phase, PHASES};
 use super::{Branch, ComponentInitialization, ComponentSpec, SteadyState};
 use crate::catalog::{self, p, resistances, with, ComponentInfo, BUS, COMMON_SIGN, TWO_STATE};
 use crate::check::{bus_ref as bus, order_error, positive, range_error, same_node as same};
 use crate::diagnostic::Diagnostic;
 use crate::model::GROUND;
 
-/// Time-controlled switch: ideal by default (0 ohm closed, open circuit when
-/// open), or with finite `on_resistance_ohm` and/or `off_resistance_ohm`
-/// (format `"0.13"`).
+/// Switch commanded by times or by a control signal (`command`, format
+/// `"0.16"`): ideal by default (0 ohm closed, open circuit when open), or
+/// with finite `on_resistance_ohm` and/or `off_resistance_ohm` (format
+/// `"0.13"`). It opens at the first current zero after the command unless
+/// `open_at_current_zero` is false, and closes at the command, or with
+/// `close_at_voltage_zero` (format `"0.16"`) at the first zero of the
+/// voltage across it after the command.
 ///
 /// A switching action takes effect at the first time grid point at or after
-/// its time, right after the output of that grid point.
+/// its time, right after the output of that grid point; with
+/// `simulation.switching` = "interpolated", at its time within the step, and
+/// a current or voltage zero at its instant within the step. The signal
+/// `command` is read like the gate of a controlled switch: at grid points,
+/// and with "interpolated" at the instant within a step at which its preview
+/// crosses 0.5.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Switch {
@@ -39,6 +48,20 @@ pub struct Switch {
     /// it opens at the command, chopping the current.
     #[serde(default = "default_true")]
     pub open_at_current_zero: bool,
+    /// Name of a control signal that commands the switch: closed while it
+    /// is at least 0.5, open while it is below. Not together with `close_time_s` or
+    /// `open_time_s`; `initially_closed` is the state before the first grid
+    /// point and in the steady-state initialization. Added in format
+    /// `"0.16"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// When true, a closing command waits for the first zero of the voltage
+    /// across the switch, V(nodes[0]) - V(nodes[1]) (a sign change since the
+    /// command, or a voltage below 1e-9 of its peak since the switch opened).
+    /// Default false: the switch closes at the command. Added in format
+    /// `"0.16"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_at_voltage_zero: bool,
     /// Resistance while closed, in ohm (>= 0). Default 0 (ideal short circuit).
     /// Added in format `"0.13"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +78,8 @@ pub struct Switch {
 impl Switch {
     /// The state the switch is commanded to at time `t`: the last of its
     /// actions at or before `t` (the opening when both are at one time),
-    /// `initially_closed` before them.
+    /// `initially_closed` before them. A switch commanded by a signal is
+    /// taken in `initially_closed` (the signal is known only in the run).
     pub fn commanded_closed(&self, t: f64) -> bool {
         let mut events = [(self.close_time_s, true), (self.open_time_s, false)];
         events.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -84,6 +108,22 @@ impl ComponentSpec for Switch {
     }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         let s = self;
+        if s.command.is_some() {
+            if let Some(field) = [
+                ("close_time_s", s.close_time_s),
+                ("open_time_s", s.open_time_s),
+            ]
+            .into_iter()
+            .find_map(|(f, t)| t.is_some().then_some(f))
+            {
+                d.push(Diagnostic::error(
+                    "E270",
+                    format!("{p}.{field}"),
+                    format!("\"{}\" has both a command signal and {field}", s.name),
+                    "Command a switch by times or by a signal, not both: remove close_time_s and open_time_s, or command.",
+                ));
+            }
+        }
         for (field, t) in [
             ("close_time_s", s.close_time_s),
             ("open_time_s", s.open_time_s),
@@ -168,11 +208,17 @@ impl ComponentSpec for Switch {
         let times = self.close_time_s.into_iter().chain(self.open_time_s);
         times.collect()
     }
+    fn signals(&self) -> Vec<(&'static str, &str)> {
+        self.command
+            .iter()
+            .map(|c| ("command", c.as_str()))
+            .collect()
+    }
     fn info() -> ComponentInfo {
         ComponentInfo {
             type_name: "switch",
             category: "circuit",
-            summary: "Time-controlled switch (ideal by default: 0 ohm closed, open circuit when open; optional on_resistance_ohm and off_resistance_ohm from format 0.13). An action takes effect at the first time grid point at or after its time, right after the output of that grid point.",
+            summary: "Switch (circuit breaker) commanded by times or, from format 0.16, by a control signal (ideal by default: 0 ohm closed, open circuit when open; optional on_resistance_ohm and off_resistance_ohm from format 0.13). It opens at the first current zero after the command (open_at_current_zero) and closes at the command, or at the first zero of its voltage (close_at_voltage_zero, format 0.16). An action takes effect at the first time grid point at or after its time, right after the output of that grid point; with switching \"interpolated\" at its instant within the step.",
             sign_convention: COMMON_SIGN,
             parameters: with(vec![
                 p("initially_closed", "", false, "State at t = 0. Default false."),
@@ -182,7 +228,19 @@ impl ComponentSpec for Switch {
                     "open_at_current_zero",
                     "",
                     false,
-                    "true (default): open at the first grid point after the command at which the current has crossed zero. false: open at the command.",
+                    "true (default): open at the first current zero after the command (the first grid point after it, or its instant within the step with switching \"interpolated\"). false: open at the command.",
+                ),
+                p(
+                    "command",
+                    "",
+                    false,
+                    "Name of a control signal: closed while >= 0.5, open while below (read as the gate of a controlled switch). Not with close_time_s or open_time_s (E270); initially_closed is the state in the steady-state initialization. Format 0.16.",
+                ),
+                p(
+                    "close_at_voltage_zero",
+                    "",
+                    false,
+                    "true: a closing command waits for the first zero of the voltage across the switch (synchronous closing). Default false: close at the command. Format 0.16.",
                 ),
                 p(
                     "on_resistance_ohm",
@@ -198,6 +256,158 @@ impl ComponentSpec for Switch {
                 ),
             ]),
             example: json!({"type": "switch", "name": "SW1", "nodes": ["n1", "n2"], "initially_closed": false, "close_time_s": 0.001, "open_time_s": 0.05, "open_at_current_zero": true}),
+        }
+    }
+}
+
+/// Three-phase switch (circuit breaker) between two buses (format
+/// `"0.16"`): one `switch` per phase, `<name>.a` etc. from `buses[0].p` to
+/// `buses[1].p`, all with the fields below. Each phase opens at its own
+/// current zero and, with `close_at_voltage_zero`, closes at the zero of its
+/// own voltage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreePhaseSwitch {
+    pub name: String,
+    /// [from, to]: each a bus or three node names.
+    pub buses: [BusRef; 2],
+    /// State at t = 0 before any action. Default false (open).
+    #[serde(default)]
+    pub initially_closed: bool,
+    /// Time of the closing command in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_time_s: Option<f64>,
+    /// Time of the opening command in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_time_s: Option<f64>,
+    /// As `switch.open_at_current_zero`, for each phase. Default true.
+    #[serde(default = "default_true")]
+    pub open_at_current_zero: bool,
+    /// As `switch.command`: a control signal that commands all three phases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// As `switch.close_at_voltage_zero`, for each phase. Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_at_voltage_zero: bool,
+    /// As `switch.on_resistance_ohm`. Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_resistance_ohm: Option<f64>,
+    /// As `switch.off_resistance_ohm`. Default: an ideal open circuit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_resistance_ohm: Option<f64>,
+    /// Whether this component participates in `simulation.initialization = "steady_state"`.
+    #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
+    pub initialization: ComponentInitialization,
+}
+
+impl ThreePhaseSwitch {
+    /// The `switch` of each phase, `<name>.a` to `<name>.c`, as the solver
+    /// builds them.
+    pub fn phases(&self) -> [Switch; 3] {
+        let (from, to) = (self.buses[0].nodes(), self.buses[1].nodes());
+        let mut k = 0;
+        [0, 1, 2].map(|_| {
+            let s = Switch {
+                name: format!("{}.{}", self.name, PHASES[k]),
+                nodes: [from[k].clone(), to[k].clone()],
+                ..self.like_a_switch()
+            };
+            k += 1;
+            s
+        })
+    }
+
+    /// One switch with the name and parameters of this one (for the checks
+    /// of the parameters and the catalog of what a phase is).
+    fn like_a_switch(&self) -> Switch {
+        Switch {
+            name: self.name.clone(),
+            nodes: [String::new(), String::new()],
+            initially_closed: self.initially_closed,
+            close_time_s: self.close_time_s,
+            open_time_s: self.open_time_s,
+            open_at_current_zero: self.open_at_current_zero,
+            command: self.command.clone(),
+            close_at_voltage_zero: self.close_at_voltage_zero,
+            on_resistance_ohm: self.on_resistance_ohm,
+            off_resistance_ohm: self.off_resistance_ohm,
+            initialization: self.initialization,
+        }
+    }
+}
+
+impl ComponentSpec for ThreePhaseSwitch {
+    fn current_suffixes(&self) -> Option<Vec<String>> {
+        Some(super::phase_suffixes(&[""]))
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn type_name(&self) -> &'static str {
+        "three_phase_switch"
+    }
+    fn since(&self) -> &'static str {
+        "0.16"
+    }
+    fn node_names(&self) -> Vec<String> {
+        self.buses.iter().flat_map(BusRef::nodes).collect()
+    }
+    fn terminals(&self) -> Vec<super::Terminal> {
+        super::three_phase::series_terminals(&self.buses)
+    }
+    fn check_terminals(&self, p: &str, d: &mut Vec<Diagnostic>) {
+        for (k, b) in self.buses.iter().enumerate() {
+            bus(d, b, format!("{p}.buses[{k}]"));
+        }
+        let [a, b] = [self.buses[0].nodes(), self.buses[1].nodes()];
+        if let Some(k) = (0..3).find(|&k| a[k] == b[k]) {
+            same(
+                d,
+                format!("{p}.buses[1]"),
+                format!(
+                    "phase {} of \"{}\" connects node \"{}\" to itself",
+                    PHASES[k], self.name, a[k]
+                ),
+            );
+        }
+    }
+    fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
+        self.like_a_switch().check_parameters(p, d);
+    }
+    fn connections(&self) -> Vec<(String, String)> {
+        super::three_phase::phase_pairs(&self.buses)
+    }
+    fn branches(&self, t: f64) -> Vec<Branch> {
+        self.phases().iter().flat_map(|s| s.branches(t)).collect()
+    }
+    fn switching_times(&self) -> Vec<f64> {
+        self.like_a_switch().switching_times()
+    }
+    fn signals(&self) -> Vec<(&'static str, &str)> {
+        self.command
+            .iter()
+            .map(|c| ("command", c.as_str()))
+            .collect()
+    }
+    fn info() -> ComponentInfo {
+        ComponentInfo {
+            type_name: "three_phase_switch",
+            category: "circuit",
+            summary: "Three-phase switch (circuit breaker) between two buses (format 0.16): one switch per phase, <name>.a to <name>.c, with the fields of switch. Each phase opens at its own current zero after the command and, with close_at_voltage_zero, closes at the zero of its own voltage.",
+            sign_convention: "Phase currents I(<name>.a) etc. flow from buses[0] to buses[1]; branch voltages U(<name>.a) are V(buses[0].p) - V(buses[1].p). Events are named <name>.a etc.",
+            parameters: vec![
+                catalog::name(),
+                p("buses", "", true, "[from, to]; each a bus or three node names. See bus."),
+                p("initially_closed", "", false, "State at t = 0. Default false."),
+                p("close_time_s", "s", false, "Time of the closing command."),
+                p("open_time_s", "s", false, "Time of the opening command."),
+                p("command", "", false, "Name of a control signal: closed while >= 0.5, open while below; commands all three phases. Not with close_time_s or open_time_s (E270)."),
+                p("open_at_current_zero", "", false, "true (default): each phase opens at its first current zero after the command. false: at the command."),
+                p("close_at_voltage_zero", "", false, "true: each phase closes at the first zero of its voltage after the closing command (synchronous closing). Default false."),
+                p("on_resistance_ohm", "ohm", false, "Resistance while closed, >= 0. Default 0 (ideal short circuit)."),
+                p("off_resistance_ohm", "ohm", false, "Resistance while open, > on_resistance_ohm and finite. Omit for an ideal open circuit."),
+            ],
+            example: json!({"type": "three_phase_switch", "name": "CB1", "buses": ["b1", "b2"], "initially_closed": true, "open_time_s": 0.05, "close_time_s": 0.1, "open_at_current_zero": true, "close_at_voltage_zero": true}),
         }
     }
 }
@@ -257,14 +467,14 @@ impl<'de> Deserialize<'de> for TwoStateResistance {
     }
 }
 
-fn default_on_resistance() -> TwoStateResistance {
+pub fn default_on_resistance() -> TwoStateResistance {
     TwoStateResistance {
         ohm: DEFAULT_ON_RESISTANCE_OHM,
         given: false,
     }
 }
 
-fn default_off_resistance() -> TwoStateResistance {
+pub fn default_off_resistance() -> TwoStateResistance {
     TwoStateResistance {
         ohm: DEFAULT_OFF_RESISTANCE_OHM,
         given: false,
@@ -518,7 +728,7 @@ impl ComponentSpec for Thyristor {
 }
 
 /// The two resistances of a diode, controlled switch or thyristor.
-fn check_resistances(name: &str, on: f64, off: f64, p: &str, d: &mut Vec<Diagnostic>) {
+pub(super) fn check_resistances(name: &str, on: f64, off: f64, p: &str, d: &mut Vec<Diagnostic>) {
     let mut range =
         |field: &str, value: f64, what: &str| range_error(d, p, name, field, value, what);
     if !positive(on) {

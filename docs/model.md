@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.15"` is the current version;
-`"0.1"` to `"0.14"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.16"` is the current version;
+`"0.1"` to `"0.15"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -48,7 +48,8 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.15"` is the cur
 |---|---|
 | `resistor`, `inductor`, `capacitor` | linear R, L and C between two nodes |
 | `voltage_source`, `current_source` | ideal sources with a waveform (`dc`, `sine`, `step`) |
-| `switch` | time-controlled switch (ideal by default, or with `on_resistance_ohm` / `off_resistance_ohm` from `"0.13"`); opens at a current zero by default |
+| `switch` | switch (circuit breaker) commanded by times or, from `"0.16"`, by a control signal ([`command`](#breakers)); ideal by default, or with `on_resistance_ohm` / `off_resistance_ohm` from `"0.13"`; opens at a current zero by default and closes at a voltage zero with `close_at_voltage_zero` (`"0.16"`) |
+| `three_phase_switch` | three-phase switch between two buses: a `switch` per phase, each opening and closing at its own zero ([below](#breakers), `"0.16"`) |
 | `diode`, `controlled_switch`, `thyristor` | resistors with two values; the diode by its voltage and current, the switch by a gate signal, the thyristor as a diode that a gate signal must fire to turn on (with an optional turn-off time from `"0.14"`) |
 | `controlled_resistor` | a resistor whose value is a control signal, held over each time step ([below](#controlled-resistor), `"0.14"`) |
 | `nonlinear_resistor`, `nonlinear_inductor` | piecewise-linear characteristics: surge arresters (with a series gap: [`sparkover_voltage_v`](#nonlinear-elements), `"0.15"`), saturation |
@@ -68,9 +69,11 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.15"` is the cur
 | `three_phase_controlled_source`, `three_phase_controlled_current_source` | three-phase sources whose values are control signals |
 | `synchronous_machine` | Park's model with rotor windings and the swing equation |
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
+| `two_level_bridge` | two-level three-phase bridge: a `controlled_switch` with an antiparallel `diode` in each of the six arms, with an optional dead time ([below](#two-level-bridge), `"0.16"`) |
+| `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (34 components and 39 control blocks in format version `"0.15"`).
+complete list (37 components and 40 control blocks in format version `"0.16"`).
 
 ## Results of a run
 
@@ -222,7 +225,10 @@ only, and has neither a path nor a time in it.
   is reported as warning W221. From format version `"0.13"`, `switch` accepts optional
   `on_resistance_ohm` (finite, `>= 0`; default `0`, ideal short circuit) and
   `off_resistance_ohm` (finite, `> on_resistance_ohm`; omit for an ideal open circuit);
-  either may be set on its own, and W271 does not apply to `switch`.
+  either may be set on its own, and W271 does not apply to `switch`. With `switching`
+  `interpolated` an action at a time within a step takes effect at that time, and a switch
+  opens at the instant of its current zero within the step. From `"0.16"` a switch can
+  follow a control signal and close at a voltage zero ([Breakers](#breakers)).
 - A `step` waveform acts like a switch: the source takes its `after` value at the first
   grid point at or after `time_s`, right after the output of that grid point (the row at
   that time still shows `before`), and the change is listed in the events as `step`.
@@ -300,10 +306,21 @@ only, and has neither a path nor a time in it.
   (a `pi_line` beside it, a transformer) does not divide. `threads` (default 1) is the
   largest number of threads that solve the parts side by side; the solver uses fewer when
   the parts are few or small, and `openkeito run --threads N` overrides the model. The
-  rows, events and counts do not depend on the number of threads (to the last bit);
-  divided and undivided runs agree to rounding. A switching action factorizes only the
-  matrix of its part. The summary reports `solver.parts`, `solver.largest_part_unknowns`,
-  `solver.links` (lines between parts) and `solver.threads` (the number used); W301 says
+  rows, events and counts do not depend on the number of threads (to the last bit). Every
+  part takes its own switching actions and instants within a step, and a part in which
+  nothing happens takes a regular step (`solver.switching_by_parts`; not when a line
+  between parts has a travel time of one step or is a `frequency_dependent_line`, or with
+  a `flip_flop` or `hysteresis` block, or with `interpolated` a `timer` with `count_from`
+  `"instant"` such as the dead time of a `two_level_bridge`): divided and undivided runs then differ by the
+  error of the method of the order of a step (1e-13 to 5e-2 of the largest values in the
+  tests; 1.3e-6 in `line_areas.json`), and with the variable `OPENKEITO_WHOLE_SWITCHING`
+  set, which solves the steps with actions over the whole circuit, they agree to rounding.
+  A switching action factorizes only the matrix of its part. The summary reports
+  `solver.parts`, `solver.largest_part_unknowns`, `solver.links` (lines between parts),
+  `solver.threads` (the number used), `solver.switching_by_parts` with
+  `solver.switching_whole_reason` (why not), and `solver.steps_with_actions` with
+  `timing.action_steps_s` (the steps not solved as steps without an action, and their
+  time); W301 says
   when `threads` asks for more than one thread in a circuit that is one part. In
   `openkeito batch`, cases that run at the same time use one thread each. See
   [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)
@@ -357,11 +374,23 @@ only, and has neither a path nor a time in it.
   `thyristor`, the control blocks `timer`, `flip_flop`, `hysteresis`, `sample_hold`,
   `sampler` and `derivative`, and `nodes` on `pi_line`, `bergeron_line` and `coupled_rl`
   for [N conductors](#lines-and-coupled-branches-of-n-conductors) with N×N matrices;
-  `"0.15"` (the current version) adds the
+  `"0.15"` adds the
   [`frequency_dependent_line`](#frequency-dependent-line) and `sparkover_voltage_v` on
-  `nonlinear_resistor` (an arrester with a [series gap](#nonlinear-elements)). Models of an older
+  `nonlinear_resistor` (an arrester with a [series gap](#nonlinear-elements)); `"0.16"` (the
+  current version) adds the [`two_level_bridge`](#two-level-bridge), the
+  [`three_phase_switch`](#breakers), `command` and `close_at_voltage_zero` on `switch`, the
+  control block [`table_2d`](#controls), `count_from` on `timer`, the
+  [`electrolyzer_stack`](#electrolyzer-stack) and the fault ride-through fields of the
+  [grid-following converter](#grid-following-converter) (`block`, `blocked_behavior`,
+  `pll_freeze_voltage_pu`, `pll_release_voltage_pu`, a signal as `priority` and
+  `current_limit_pu`) with `priority_signal` and a signal as `maximum` of `dq_limiter` and
+  `hold` of `pi_dq` and `pll`, and the steady-state initialization solves the
+  [dc part](#steady-state-initialization) of a model of this version. Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
-  variables of an `expression`).
+  variables of an `expression`). A field of a later version written at its default value
+  (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
+  since `"0.6"`) is not an addition: it changes nothing, and an older version accepts it
+  without E102.
 
 ## Dependent sources
 
@@ -653,14 +682,144 @@ frequencies ([Python](python.md#frequency-dependent-line)):
 - `examples/frequency_dependent_line.json` puts a steep front on such a line and on the same
   line with its constant parameters at 50 Hz.
 
+## Two-level bridge
+
+`two_level_bridge` (format `"0.16"`) is the three-phase bridge of a voltage-source converter
+written as one component: in each phase leg a `controlled_switch` with an antiparallel
+`diode` from `dc_nodes[0]` to the phase (upper arm) and from the phase to `dc_nodes[1]`
+(lower arm). It is a shorthand and nothing more: the solver builds the twelve elements
+that a model could write itself, each as the `controlled_switch` or `diode` of the same
+name, nodes, gate and resistances, and nothing is approximated.
+
+```json
+{"type": "two_level_bridge", "name": "VSC", "bus": "inv", "dc_nodes": ["dcp", "dcn"],
+ "gates": ["g_a", "g_b", "g_c"], "dead_time_s": 2e-6}
+```
+
+- `bus`: the ac terminal (a bus, or three nodes). `dc_nodes`: [positive, negative].
+- `gates`: the gate signals of the upper arms of phases a, b and c; a switch is on while its
+  gate is ≥ 0.5. `lower_gates` (optional) gives those of the lower arms; without it the
+  lower arms follow the complement of `gates` (on while the gate is < 0.5).
+- `dead_time_s` (optional, ≥ 0; 0 or omitted: none): every switch turns on only after its
+  gate has been true for that time; it turns off at once.
+- `on_resistance_ohm`, `off_resistance_ohm`: of every switch and diode, with the defaults
+  and the warning W271 of the `controlled_switch` and the `diode`.
+- The elements are `<name>.<device>.<phase>` with the device `upper_switch`, `upper_diode`,
+  `lower_switch` or `lower_diode`, built in this order: the upper switches of phases a, b
+  and c, the upper diodes, the lower switches, the lower diodes. An upper switch is
+  [`dc_nodes[0]`, phase], an upper diode [phase, `dc_nodes[0]`] (anode, cathode), a lower
+  switch [phase, `dc_nodes[1]`], a lower diode [`dc_nodes[1]`, phase].
+- Columns: `branch_current` and `branch_voltage` of the bridge give the twelve columns
+  `I(VSC.upper_switch.a)` … `I(VSC.lower_diode.c)` (and `U(…)`) in that order, each with the
+  sign of its element. `events.csv` lists each action by its element (`VSC.upper_switch.a`).
+- The gates of the switches come from control blocks that the bridge adds after the blocks
+  of the model, named `<name>.<...>` (a block of the model may not take such a name, E290):
+  without `lower_gates` the constant `<name>.threshold` (0.5) and the comparators
+  `<name>.complement.<phase>` with inputs [`<name>.threshold`, the gate]; with a dead time
+  the on-delay [`timer`](#controls)s `<name>.upper_gate.<phase>` (input: the gate) and
+  `<name>.lower_gate.<phase>` (input: the lower gate or the complement), the upper ones
+  first, with `count_from` `"instant"`. The switches read these, or the gates themselves.
+- A model that writes these twelve elements in their order, at the place of the bridge in
+  `components`, and these blocks in their order after its own gives the same `result.csv`
+  and `events.csv` to the last bit, with `switching` `grid` and `interpolated`, with and
+  without a dead time and in a circuit divided at its lines
+  (`crates/openkeito-cli/tests/bridge.rs`).
+- With `switching` `interpolated` the dead time counts from the instant within the step at
+  which the gate changed (the timers count from the instant at which the solver turns the
+  other switch of the leg off): the turn-on comes `dead_time_s` after that turn-off, to
+  1e-12 s in `examples/two_level_bridge.json` (2 µs) at steps of 1, 5 and 10 µs
+  (`the_dead_time_counts_from_the_instant_of_the_gate` in `bridge.rs`). The fundamental of
+  `V(out.a)` over the last period is then 269.0 V, against 276.7 V without a dead time.
+  A bridge with a dead time and `interpolated` solves its switching steps over the whole
+  circuit, not part by part (`solver.switching_whole_reason` `"a latch"`, see
+  [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)).
+  With `grid` both instants lie on grid points, so the dead time is `dead_time_s` rounded up
+  to a whole number of steps, ⌈T_d/h⌉·h: always 5 µs in that example with `grid` (a
+  fundamental of 253.2 V).
+- `topology` draws the bridge as one component with the terminals `dc_nodes[0]`, `bus` and
+  `dc_nodes[1]`; its blocks are listed with `owner` the bridge.
+- `examples/two_level_bridge.json` is a sine-PWM inverter with an LC filter.
+
+## Breakers
+
+A `switch` is a circuit breaker: it opens at the first current zero after its opening
+command (`open_at_current_zero`, default true) and closes at its closing command. From
+format `"0.16"` the commands can come from a control signal, and a closing can wait for a
+voltage zero:
+
+```json
+{"type": "switch", "name": "CB", "nodes": ["n1", "n2"], "initially_closed": true,
+ "command": "cb_command", "close_at_voltage_zero": true}
+```
+
+- `command`: the name of a control signal; the switch is commanded closed while it is
+  ≥ 0.5 and open while it is below. The signal is read like the gate of a
+  `controlled_switch`: at every grid point (the value computed there acts over the next
+  step), and with `switching` `interpolated` at the instant within a step at which its
+  preview crosses 0.5 (a signal that follows a measurement is held over the step, so its
+  change acts at the next grid point). `close_time_s` and `open_time_s` cannot be given
+  with it (E270). `initially_closed` is the state before the first grid point and in the
+  [steady-state initialization](#steady-state-initialization). A signal that falls at a
+  grid point opens the switch exactly as `open_time_s` at that time would: the same
+  `result.csv` and `events.csv` to the last bit (`crates/openkeito-cli/tests/breaker.rs`).
+- Protection is made of control blocks: a [`timer`](#controls) for the pickup and the
+  delay, a `flip_flop` that keeps the trip, and a timer that resets it to reclose
+  (`examples/breaker_reclose.json`).
+- `close_at_voltage_zero` (default false): after the closing command the switch closes at
+  the first zero of the voltage across it, `V(nodes[0]) - V(nodes[1])` (a change of sign
+  since the command, or a voltage below 1e-9 of its peak since the switch opened). With
+  `interpolated` it closes at the instant of the zero within the step, with `grid` at the
+  first grid point after it. A source closed at its zero onto an uncharged capacitor
+  through an inductance draws only the natural oscillation of the two on top of the steady
+  current: in `breaker.rs` the current agrees with the closed form
+  Vm ω C / (1 − ω²LC) · (cos ω(t − t₀) − cos ω₀(t − t₀)) to 2e-3 of its peak at a step
+  of 1 µs, and the peak is 4.19 times smaller than when closed near the peak of the voltage.
+- `three_phase_switch` (format `"0.16"`) is a switch in each phase between `buses[0]` and
+  `buses[1]` (each a bus or three nodes), with the fields of `switch` for all three
+  phases. The solver builds the three switches `<name>.a`, `<name>.b` and `<name>.c`: each
+  opens at its own current zero and closes at its own voltage zero, and `events.csv` lists
+  them by these names. Columns: `I(<name>.a)` … from `buses[0]` to `buses[1]`, and
+  `U(<name>.a)` …. A model that writes the three switches by hand gives the same files to
+  the last bit, also in a circuit divided at a line on one and two threads (`breaker.rs`).
+  `examples/capacitor_bank_sync.json` closes a capacitor bank with and without
+  `close_at_voltage_zero`.
+
 ## Steady-state initialization
 
 `"simulation": {..., "initialization": "steady_state"}` starts the run from the
 sinusoidal steady state instead of from rest. The circuit is solved once with phasors at the
-frequency of the sources (every source must be a sine of that frequency without offset; a
-dc source of 0 is allowed), with switches in their initial state and faults not started;
-inductor currents and capacitor voltages at t = 0 are taken from it. Diodes and controlled
-switches are not allowed (their steady state is not a sine). Control blocks are not part of
+frequency of the sources (every sine source must be of that frequency without offset), with
+switches in their initial state and faults not started; inductor currents and capacitor
+voltages at t = 0 are taken from it. Diodes and controlled switches are not allowed (their
+steady state is not a sine), except diodes on the dc part below.
+
+**Dc part (format `"0.16"`).** In a model of version `"0.16"` the steady state is the
+phasor solution plus a dc solution: the solution at zero frequency of the sources that
+have a constant value at t = 0 (a `dc` waveform, the value `before` of a `step`), of the dc
+sides of the converters (`dc_nodes`) and of the [electrolyzer stacks](#electrolyzer-stack).
+On a linear network the sum is exact. The dc solution covers the dc part: the sets of
+nodes that the conducting paths of the included components join (gnd does not join them)
+and that hold such a source and a component besides the dc sides of converters. In it a
+capacitor is open, an inductor a short circuit (a conductance set so that its voltage is
+1e-8 of that of its nodes, which leaves about 1e-8 of error in its current), a
+`nonlinear_resistor` takes the segment of its dc voltage, a `diode` the state of its dc
+voltage and current, and the dc side of a converter draws the power that the sources of the
+converter deliver in the phasor solution (the power of its operating point plus R·|i|² of
+its reactor; the value of `<name>.p_dc` at t = 0) as a constant power, solved by Newton's
+method from the rated dc voltage: where two voltages give that power (a source behind a
+resistance) the higher one, and none at or below a tenth of the rated dc voltage. These
+operating points are iterated until they agree with the solution (at most 50 solutions,
+E206 otherwise, also for a direct current into a node of the dc part that only capacitors
+reach, which has no steady state). After the dc solution, the dc side of a converter whose
+solved voltage limits its source below the voltage its operating point needs
+(`modulation_limit`·V_dc/2) gives W293, as the rated dc voltage does in validation. A component on
+the dc part must have a dc model: resistors, inductors, capacitors, sources, switches,
+diodes, nonlinear resistors, dependent sources, electrolyzer stacks and the dc sides of
+converters (E184 otherwise). A sine source on the same set of nodes adds its phasor
+solution there; a diode there is E182, and a nonlinear resistor W186 (the phasor solution
+takes the segment through the origin). Controlled sources are not on the dc part: their
+value at t = 0 comes from the controls, after the steady state. Before `"0.16"` a dc source
+is E180 and dc components on the dc nodes of a converter are W294, as before. Control blocks are not part of
 the phasor solution: they start from their own initial values on the circuit's steady state
 (warning W183; see [Controls](#controls) for how to make them start in theirs). Actions at
 t = 0 take effect after the row at t = 0 as usual.
@@ -689,7 +848,11 @@ a converter, are at) and the current of an excluded component start from their o
 values and are left out. It is of the size of the integration error,
 (2πf·time_step_s)² or less; above 1e-3 a warning W220 is given. `phasors.csv` lists the
 phasors (rms, angle with cosine reference, real and imaginary parts) of every node voltage
-and every recorded quantity.
+and every recorded quantity. With a dc part, the node voltages there are compared with
+their dc value plus the sine (`max_dc_voltage_deviation_v` and
+`relative_dc_voltage_deviation`, relative to the largest dc value of a node of the dc part,
+written only for a model with a dc part), and the currents of its components are left out of
+the comparison of the currents; W220 looks at both.
 
 ## Controls
 
@@ -706,23 +869,27 @@ and every recorded quantity.
 
 `openkeito components` lists every block with its parameters and an example (format
 version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0.8"` for
-`expression`, and `"0.14"` for the six blocks with a discrete state).
+`expression`, `"0.14"` for the six blocks with a discrete state and `"0.16"` for
+`table_2d`).
 
 | Blocks | |
 |---|---|
-| `constant`, `gain`, `sum`, `product`, `quotient`, `function`, `limiter`, `dead_band`, `comparator`, `selector`, `piecewise_linear`, `expression` | without a state (direct feedthrough). `function` is sin, cos, tan, atan, atan2, abs, sqrt, exp, ln, sign, min, max or hypot (angles in radians); `selector` gives `inputs[0]` while `condition` >= 0.5, otherwise `inputs[1]`; `piecewise_linear` (`"0.7"`) takes `x` (strictly ascending finite breakpoints, at least one point) and `y` (finite values of the same length, E242 otherwise), interpolating linearly between adjacent `(x[k], y[k])` and holding `y[0]` for `input <= x[0]` and `y[last]` for `input >= x[last]` (a single-point table holds `y[0]` everywhere); `expression` (`"0.8"`) evaluates an algebraic expression string over its input signals (see below) |
+| `constant`, `gain`, `sum`, `product`, `quotient`, `function`, `limiter`, `dead_band`, `comparator`, `selector`, `piecewise_linear`, `expression` | without a state (direct feedthrough). `function` is sin, cos, tan, atan, atan2, abs, sqrt, exp, ln, sign, min, max or hypot (angles in radians); `selector` gives `inputs[0]` while `condition` >= 0.5, otherwise `inputs[1]`; `piecewise_linear` (`"0.7"`) takes `x` (strictly ascending finite breakpoints, at least one point) and `y` (finite values of the same length, E242 otherwise), interpolating linearly between adjacent `(x[k], y[k])` and holding `y[0]` for `input <= x[0]` and `y[last]` for `input >= x[last]` (a single-point table holds `y[0]` everywhere); `table_2d` (`"0.16"`) is the table of two inputs `input_x` and `input_y` over the grids `x` and `y` (strictly ascending, at least one point each) with the values `z`, one row per point of `y` (`z[j][i]` at `x[i]`, `y[j]`; E242 otherwise), interpolating bilinearly and holding each input at the edge of its grid outside it (with one point of `y` it is the `piecewise_linear` of its row, to the last bit); `expression` (`"0.8"`) evaluates an algebraic expression string over its input signals (see below) |
 | `step`, `ramp`, `sine_wave`, `triangle_wave`, `time_series` | functions of time. `time_series` holds each value until the next time (`"interpolation": "step"`, default) or joins them by straight lines (`"linear"`) |
 | `integrator`, `lag`, `lead_lag`, `transfer_function`, `pi`, `delay`, `rate_limiter`, `initial_value` | with a state, integrated with the trapezoidal rule. `transfer_function` has `numerator` and `denominator` in descending powers of s (`[1, 2]` over `[1, 3, 2]` is (s + 2)/(s² + 3s + 2)) |
 | `abc_to_dq0`, `dq0_to_abc`, `pll` | the rotating frame and the phase-locked loop |
-| `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude with a priority (`"d"`, `"q"` or `"proportional"`), and two PI controllers with feedforward and a common limit of their output (a number, or from `"0.11"` the name of a signal; below 0 it acts as 0), which holds the integrals at the limit |
-| `timer`, `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative` | with a discrete state (`"0.14"`), evaluated at the grid points; a logical input is true while it is >= 0.5 and a logical output is 0 or 1. `timer`: `"on_delay"` (default) gives 1 once the `input` has been true at every grid point for at least `delay_s`, 0 as soon as it is false; `"off_delay"` gives 1 while the input is true and until `delay_s` after the first grid point at which it is false. `flip_flop`: `set` alone gives 1, `reset` alone 0, neither keeps the output, both give the `dominant` one (`"reset"` by default); without `reset` a latch; `initial_output` (0 or 1) is the output before t = 0. `hysteresis`: 1 when the input is above `upper`, 0 when it is below `lower`, unchanged between (`initial_output` before t = 0). `sample_hold`: the input while `hold` is false; at the first grid point at which `hold` is true it takes the input there and keeps it. `sampler`: the input at the instants `offset_s` + n `period_s` (taken in a straight line between the grid points around an instant), held to the next one (`initial_output` before the first). `derivative`: (u − u at the grid point before) / `time_step_s`, `initial_output` at t = 0. With `"switching": "interpolated"` a `timer` whose delay runs out within a step, and a `flip_flop`, `hysteresis` or `sample_hold` whose inputs change within it, drive a gate at that instant, as a `comparator` does |
+| `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude (a number, or from `"0.16"` the name of a signal; below 0 it acts as 0) with a priority (`"d"`, `"q"` or `"proportional"`, or from `"0.16"` a `priority_signal`: `"q"` while it is >= 0.5, `"d"` below), and two PI controllers with feedforward and a common limit of their output (a number, or from `"0.11"` the name of a signal; below 0 it acts as 0), which holds the integrals at the limit and, from `"0.16"`, while its `hold` signal is >= 0.5 |
+| `timer`, `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative` | with a discrete state (`"0.14"`), evaluated at the grid points; a logical input is true while it is >= 0.5 and a logical output is 0 or 1. `timer`: `"on_delay"` (default) gives 1 once the `input` has been true at every grid point for at least `delay_s`, 0 as soon as it is false; `"off_delay"` gives 1 while the input is true and until `delay_s` after the first grid point at which it is false; `count_from` (`"0.16"`) `"grid"` (default) counts the delay from that grid point, `"instant"` with `"switching": "interpolated"` from the instant within the step at which the solver switched an element on a gate signal and the input changed with it (a dead time between two gates; a model with such a timer solves its switching steps over the whole circuit, as with a latch). `flip_flop`: `set` alone gives 1, `reset` alone 0, neither keeps the output, both give the `dominant` one (`"reset"` by default); without `reset` a latch; `initial_output` (0 or 1) is the output before t = 0. `hysteresis`: 1 when the input is above `upper`, 0 when it is below `lower`, unchanged between (`initial_output` before t = 0). `sample_hold`: the input while `hold` is false; at the first grid point at which `hold` is true it takes the input there and keeps it. `sampler`: the input at the instants `offset_s` + n `period_s` (taken in a straight line between the grid points around an instant), held to the next one (`initial_output` before the first). `derivative`: (u − u at the grid point before) / `time_step_s`, `initial_output` at t = 0. With `"switching": "interpolated"` a `timer` whose delay runs out within a step, and a `flip_flop`, `hysteresis` or `sample_hold` whose inputs change within it, drive a gate at that instant, as a `comparator` does |
 | `measurement`, `three_phase_measurement` | circuit quantities |
 | `dll` | a control DLL with the IEEE/Cigre DLL interface (`"0.11"`, Windows x64, a build with the feature `dll`; see [Control DLLs](#control-dlls)) |
 
 - **Signals.** A block with one output gives the signal `<name>`. `abc_to_dq0` gives
   `<name>.d`, `<name>.q` and `<name>.zero`; `dq0_to_abc` and `three_phase_measurement` give
   `<name>.a`, `<name>.b` and `<name>.c`; `pll` gives `<name>.theta` (rad, in [0, 2π)),
-  `<name>.frequency_hz`, `<name>.d` and `<name>.q`. An input, a `gate` or an output names
+  `<name>.frequency_hz`, `<name>.d` and `<name>.q`; with `hold` (`"0.16"`), a signal >= 0.5
+  holds its frequency (the integral and the proportional term stop; the held frequency is that
+  of the integral, ω0 + I, without the proportional term Kp·e of the grid point before, and the
+  angle advances at it: θ(t + h) − θ(t) = 2π·f·h to 3.3e-16 rad). An input, a `gate` or an output names
   one of them: `{"type": "signal", "signal": "pll.theta"}` gives the column `S(pll.theta)`.
   Under `"switching": "interpolated"` the angle of a `pll` advances within a step at the
   frequency of the last grid point, so that every gate made from it through blocks without
@@ -1038,6 +1205,56 @@ zero-sequence current (its reactor has 1000 times the impedance for it).
   to `modulation_limit`·`dc_voltage_kv`/2 (1.2 per unit when `dc_voltage_kv` is omitted;
   `modulation_limit` is 1, or 1.155 with third-harmonic injection), and the integrals are
   held while the limit acts.
+- **Fault ride-through (format `"0.16"`).** `current_limit_pu` can be the name of a signal
+  (below 0 it acts as 0), and `priority` the name of a signal (the reactive current has the
+  priority while it is >= 0.5, the active current below; in format `"0.16"` a `priority` of
+  `"active"` or `"reactive"` beside a control block of that name is E292, and `"Active"` is
+  E292 unless it names a block). Written as signals of constant value, the run is the same to the last
+  bit as with the numbers. `block` names a signal that blocks the converter while it is >=
+  0.5: the current control holds its integrals, the dc side draws nothing, and the source is
+  cut from the reactor. `blocked_behavior` says what the blocked converter is: `"diodes"`
+  (the default with `dc_nodes`) connects the inner end of the reactor to the dc nodes through
+  six diodes (`PV1.upper_diode.a`, `PV1.lower_diode.a` ...; the antiparallel diodes of a
+  bridge whose switches are off) by the switches `PV1.bridge.a` ..., so a terminal voltage
+  above the dc voltage is rectified; `"open"` (the default without `dc_nodes`) opens the
+  switch `PV1.source.a` ... of each phase at its next current zero. With `block` the columns
+  `I(PV1.a)` ... are the currents of the reactor, `I(PV1.source.a)` ... those of the sources,
+  and `PV1.blocked`, `PV1.unblocked` the state. The diodes join the ac and the dc side, as
+  the antiparallel diodes of a real converter do: an ac side grounded where the dc side is
+  grounded is short-circuited through them, so ground the two sides apart (the dc side
+  through a high resistance, or a transformer winding between). Blocked into R ∥ C, the mean
+  dc voltage is that of a six-pulse bridge with the overlap of the commutation,
+  (3√2/π)·V_LL/(1 + 3X/(πR)), within 0.8 % (the resistances of the reactor and the diodes);
+  blocked from t = 0, the converter gives the dc voltage of the same six diodes written by
+  hand within 8e-7 and the current within 5e-6 (away from the steps that hold an instant of
+  a diode), the action at t = 0 taking its backward-Euler half steps; held above the peak of
+  the line voltage, the phases carry only the leakage of the diodes (1.5e-3 A at 1200 V).
+  Unblocked, the diodes still leak through their blocking resistance (two of 1 MΩ across the
+  dc side per phase): within 1e-4 of the converter without `block`. Without `dc_nodes`
+  each phase opens at its current zero (the third one, alone, through the zero sequence of
+  the reactor, later); with `dc_nodes`, `"open"` draws the power of the sources from the dc
+  side until each phase has opened. `pll_freeze_voltage_pu` holds the frequency of the
+  phase-locked loop from the first grid point at which the magnitude of the terminal voltage,
+  √(2/3·(v_a² + v_b² + v_c²)) in per unit (signal `PV1.v_magnitude`, made only with this
+  field), is below it, until the magnitude has stayed above `pll_release_voltage_pu` (by
+  default the same) for a period of the rated frequency (signal `PV1.pll_hold`). The period
+  keeps the hold through an unbalanced fault, in which the magnitude of the phases swings
+  at twice the frequency (from 0.01 to 1.09 pu in a fault of two phases to ground: the hold
+  starts once and ends once). In a fault of 0.1 pu the loop keeps 50.0007 Hz where it swings
+  by 7.3 Hz without the hold, and after the clearing it locks again within a swing of 1.03
+  Hz (`crates/openkeito-core/tests/frt.rs`, `examples/frt.json`). The held frame keeps the
+  angle that the voltage had before the fault: the jump of the angle at the start of the
+  fault stays as an error of the frame while the hold lasts (to follow the angle of the
+  positive sequence while holding the frequency is issue #134). The held frequency is ω0 + I,
+  that of the integral of the loop: a hold that starts in a transient of the loop does not
+  keep its proportional term (in the case of a rectifier below, a fault between two phases
+  held 47.2 Hz of a 60 Hz grid with it, 58.4 Hz without it). In a rectifier whose active
+  current is 0 in a fault that leaves about 0.42 pu at the converter, the dc voltage fell to
+  1113 V with the hold (0.5/0.6 pu) and to 1743 V without it, from 3058 V; in a fault
+  between two phases of the same case to 2674 V with the hold and to 2655 V without it. In the steady-state initialization the diodes
+  of a converter on the [dc part](#steady-state-initialization) are part of the dc solution
+  (blocking, with their leakage): a rectifier that can be blocked starts at its dc operating
+  point to rounding.
 - **Dc side (`dc_nodes`, format `"0.11"`).** With `"dc_nodes": ["dcp", "dcn"]` the converter
   draws the current i_dc = P/V_dc from `dcp` through itself to `dcn` (column `I(PV1.dc)`), P
   being the power of its source, p_dc = e_d·i_d + e_q·i_q, and V_dc = V(dcp) − V(dcn); a
@@ -1052,13 +1269,19 @@ zero-sequence current (its reactor has 1000 times the impedance for it).
   unit), `PV1.p_dc` (per unit) and `PV1.i_dc` (A) can be read like the others. Like the
   source, the dc current follows its signal one time step late: it is a current source
   between the dc nodes, which something else must hold (a capacitor, a voltage source; else
-  E143). In the steady-state initialization the dc side carries no phasor, so its
-  components need `"initialization": "exclude"` and their initial values (a capacitor's
-  `initial_voltage_v`): the phasor solution knows no direct current. The dc nodes are then
-  left out of the phasor solution and of the comparison with it (no W220 for their direct
-  voltage). A dc component left included puts the dc nodes at 0 V in the phasor solution:
-  the converter then starts without voltage and its dc side never charges, which warning
-  W294 reports (a nonzero dc source left included is E180). In the steady state the dc power equals the power at the bus plus
+  E143). In the steady-state initialization of format `"0.16"` the dc side is part of the
+  [dc part](#steady-state-initialization): its operating point is solved at the power of
+  the operating point of the converter (a rectifier into 96 Ω starts at √(−P_dc·96 Ω)
+  within 1e-9, an inverter on 12.5 kV behind 2 Ω at the higher root of
+  V(E − V)/R = P_dc), and the dc current starts at P_dc/V_dc. Before `"0.16"` the dc side
+  carries no phasor, so its components need `"initialization": "exclude"` and their initial
+  values (a capacitor's `initial_voltage_v`), which also works in `"0.16"` (the excluded
+  components are then not on the dc part, and the same circuit started by hand at the
+  solved voltage gives the same waveforms within 1e-9). The dc nodes are then left out of
+  the phasor solution and of the comparison with it (no W220 for their direct voltage). A
+  dc component left included before `"0.16"` puts the dc nodes at 0 V in the phasor
+  solution: the converter then starts without voltage and its dc side never charges, which
+  warning W294 reports (a nonzero dc source left included is E180). In the steady state the dc power equals the power at the bus plus
   R·|i|² of the reactor within 2.9e-10 of the rating with the trapezoidal rule (the
   L-stable `2s-dirk` damps the energy of the reactor slightly: 1.4e-5 at 50 µs);
   built from blocks and a `controlled_current_source` the same dc side gives the same dc
@@ -1400,6 +1623,64 @@ Integration methods (`simulation.method`): `2s-dirk` (default; two-stage diagona
 implicit Runge-Kutta, second order, L-stable) and `trapezoidal`. See
 [numerical-method.md](numerical-method.md#integration-as-one-stage-formula).
 
+## Electrolyzer stack
+
+```json
+{"type": "electrolyzer_stack", "name": "EL1", "nodes": ["dc", "gnd"],
+ "cells_in_series": 600, "electrode_area_m2": 0.68, "reversible_voltage_v": 1.18,
+ "ohmic_coefficients": [2.18e-4, -4.25e-7], "overvoltage_coefficients": [0.11793, 0.0, 0.0],
+ "current_density_coefficients": [-0.14529, 11.794, 395.68], "temperature_c": 70.0,
+ "double_layer_capacitance_f_per_m2": 2.0}
+```
+
+A stack of electrolysis cells in series (format `"0.16"`). The voltage of a cell at the
+current density j = I/A (I the current of the stack in A, A `electrode_area_m2`, the area of
+a cell times the number of cells in parallel) and the temperature T (`temperature_c`, °C)
+has the empirical form of Ulleberg (2003):
+
+u(j) = u_rev + (r1 + r2 T) j + (s1 + s2 T + s3 T²) log10((t1 + t2/T + t3/T²) j + 1),
+
+and the stack of N = `cells_in_series` cells has N u(I/A). The circuit, from `nodes[0]` to
+`nodes[1]`, is the ohmic resistance N (r1 + r2 T)/A, the reversible voltage N u_rev and the
+overvoltage of activation N s log10(t I/A + 1), with the double layer capacitance
+c A/N across the overvoltage when `double_layer_capacitance_f_per_m2` (c) is given. The
+overvoltage is solved within every stage as a branch whose current is the unknown: a line
+through the operating point that Newton's method moves until it agrees with the curve to
+1e-10 of N s (no table; a step that would change the sign of the current stops at zero
+first), so the current at a voltage agrees with the equation solved by bisection within
+2.9e-11 (two sets of coefficients, two temperatures each, 0.01 to 2 A/cm²). Steps of the
+voltage of −15 % and to below N u_rev, with and without the capacitance, and a three-phase
+fault on the ac side of a rectifier that pulls the dc voltage from 1098 V to 866 V, take at
+most 6 iterations in a stage. Below zero current the overvoltage continues as an odd
+function; put a diode in front of a stack whose voltage can fall below N u_rev. In the steady-state initialization the stack is on the dc part: its operating point
+is solved (at the power of the operating point of a converter on its nodes). A step of 1 %
+of the current jumps the voltage by R_ohm ΔI (2.8e-14 of the closed form; the capacitance
+holds the overvoltage) and the rest rises with the time constant R_act C_dl (9.93 ms
+against the 10 ms of the linearized circuit, the difference being the curvature of the
+overvoltage) to the voltage of the equation at the new current (4.1e-12). The same stack
+written as a resistor, a `nonlinear_resistor` of 2000 points, a capacitor and a dc source
+gives the same voltage within 5.4e-8 through a step of 30 % of the load
+(`crates/openkeito-core/tests/electrolyzer.rs`).
+
+- The signals `<name>.i` (A), `<name>.v` (V), `<name>.p` (W) and `<name>.h2_mol_per_s`
+  (the hydrogen made, `faraday_efficiency`·N·I/(2F), F = 96485.33212 C/mol) are control
+  blocks of the component, named like those of a converter (a block of the model named
+  `<name>.<...>` is E290).
+- The coefficients come from a fit to measured cells; Ulleberg (2003) gives the method. The
+  example uses the values tabulated by Cantisani et al. (arXiv:2311.09882, Table I, from
+  Rizwan et al. 2021), which do not state the base of their logarithm: check the base of a
+  set of coefficients before use (for a natural logarithm, multiply s1, s2 and s3 by ln 10).
+- `openkeito.electrolyzer` (Python) gives the voltage, the current and the power of the
+  stack in the steady state, and the dc voltages at given powers as the points of a
+  `piecewise_linear` block that turns a power reference into a dc voltage reference
+  ([python.md](python.md#electrolyzer-stacks)).
+
+Example: `examples/electrolyzer.json` (a stack behind a rectifier, started in its steady
+state without excluded components).
+
+Ulleberg, Ø. (2003). Modeling of advanced alkaline electrolyzers: a system simulation
+approach. *Int. J. Hydrogen Energy* 28(1), 21–33.
+
 ## Synchronous machines
 
 ```json
@@ -1478,20 +1759,21 @@ errors, with W warnings.
 | E150–E155 | validation | outputs: nodes, components and buses that do not exist, quantities that are not defined, an output listed twice |
 | E160 | validation | a model without components |
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
-| E180–E183, W183–W185 | validation | steady-state initialization: sources that are not sines of one frequency, components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185) |
+| E180–E184, W183–W186 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186) |
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular |
-| E200–E205 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204) |
+| E200–E206 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206) |
 | E210 | run | writing the result failed |
 | W220–W222 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222) |
 | E230, E231, W230, W231 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
-| E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, lookup tables (`piecewise_linear`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
+| E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, lookup tables (`piecewise_linear`, `table_2d`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
+| E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
 | W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor` outside its limits (W272) |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
-| E290, E291, W290–W297 | validation; run (W296) | grid-following and grid-forming converters: names of their signals, a field of a grid-forming converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
+| E290–E292, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |

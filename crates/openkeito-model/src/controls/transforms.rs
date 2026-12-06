@@ -166,6 +166,13 @@ pub struct Pll {
     /// t = 0, so that the loop starts locked (q = 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_angle_rad: Option<f64>,
+    /// Name of a control signal that holds the frequency while it is >= 0.5
+    /// (format 0.16): the integral and the proportional term stop, the held
+    /// frequency is that of the integral, omega0 + I (without the
+    /// proportional term Kp e of the grid point before), and the angle
+    /// advances at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
 }
 
 impl ControlSpec for Pll {
@@ -176,10 +183,18 @@ impl ControlSpec for Pll {
         "pll"
     }
     fn since(&self) -> &'static str {
-        "0.5"
+        if self.hold.is_some() {
+            "0.16"
+        } else {
+            "0.5"
+        }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
-        input_list(&self.inputs)
+        let mut v = input_list(&self.inputs);
+        if let Some(h) = &self.hold {
+            v.push(("hold".to_string(), h.as_str()));
+        }
+        v
     }
     fn outputs(&self) -> Vec<&str> {
         vec!["theta", "frequency_hz", "d", "q"]
@@ -226,6 +241,7 @@ impl ControlSpec for Pll {
                 p("proportional_gain", "rad/s", true, "Kp: damping Kp/(2 sqrt(Ki))."),
                 p("integral_gain_per_s", "rad/s^2", true, "Ki: natural frequency sqrt(Ki) rad/s."),
                 p("initial_angle_rad", "rad", false, "theta at t = 0. When omitted: the angle of the inputs at t = 0 (the loop starts locked)."),
+                p("hold", "", false, "Name of a signal that holds the frequency while it is >= 0.5 (version 0.16): the integral and the proportional term stop, the held frequency is that of the integral, omega0 + I (without the proportional term Kp e of the grid point before), and the angle advances at it."),
             ]),
             example: json!({"type": "pll", "name": "pll", "inputs": ["v.a", "v.b", "v.c"], "nominal_frequency_hz": 50.0, "rated_amplitude": 5389.0, "proportional_gain": 177.7, "integral_gain_per_s": 15791.0, "initial_angle_rad": 0.0}),
         }

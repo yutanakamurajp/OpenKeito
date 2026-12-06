@@ -1,5 +1,6 @@
 //! The time loop: builds the circuit of a model and runs it.
 
+mod each;
 mod error;
 mod operating_point;
 mod parts;
@@ -134,6 +135,12 @@ pub(in crate::sim) struct Work {
     overrides: Vec<(usize, f64)>,
     /// Scratch buffer for updates returned by one controller invocation.
     controller_updates: Vec<(usize, f64)>,
+    /// The grid point of every part, when the parts take their own
+    /// switching actions (`each.rs`).
+    points: Vec<GridPoint>,
+    /// The time of the control signals in `preview` within the present
+    /// step (`each.rs`), NaN when none.
+    preview_time: f64,
 }
 
 pub(in crate::sim) trait ControllerHook {
@@ -206,6 +213,8 @@ struct GridPoint {
 pub struct Simulator {
     elements: Vec<Box<dyn Element>>,
     steady_state_excluded: Vec<bool>,
+    /// True for the elements of the dc part of the steady state.
+    dc_part: Vec<bool>,
     /// Name of every unknown, for error messages.
     labels: Vec<String>,
     /// Unknowns that are node voltages (named or inner nodes).
@@ -318,6 +327,12 @@ pub struct Simulator {
     simple: bool,
     /// Measure control evaluation time (`Timing::control_s`).
     detail_timing: bool,
+    /// The parts take their own switching actions (`each.rs`); `None` when
+    /// the steps with actions are solved over the whole circuit.
+    each: Option<each::Each>,
+    /// Steps with actions are solved over the whole circuit even where the
+    /// parts could take their own (for comparisons).
+    whole_switching: bool,
 }
 
 impl std::fmt::Debug for Simulator {
@@ -600,6 +615,8 @@ impl Simulator {
             divide: m.simulation.partitioning() != model::Partitioning::Off,
             simple: !divided && net.roles.operating_points.is_empty(),
             detail_timing: false,
+            each: None,
+            whole_switching: false,
             switching: m.simulation.switching(),
             crossings,
             stage_history: net.elements.iter().any(|e| e.decoupled_ends().is_some()),
@@ -613,6 +630,7 @@ impl Simulator {
             damp_capped: Vec::new(),
             elements: net.elements,
             steady_state_excluded: net.excluded_from_steady_state,
+            dc_part: net.dc_part,
             labels: net.labels,
             voltage_unknowns,
             current_unknowns,
@@ -680,6 +698,15 @@ impl Simulator {
     /// Measures the time spent evaluating control blocks (`Timing::control_s`).
     pub fn with_detail_timing(mut self, enabled: bool) -> Self {
         self.detail_timing = enabled;
+        self
+    }
+
+    /// Solves the steps with switching actions over the whole circuit, as
+    /// before the parts took their own (`each.rs`): for comparisons. The
+    /// environment variable `OPENKEITO_WHOLE_SWITCHING` does the same for
+    /// every run.
+    pub fn with_whole_switching(mut self, whole: bool) -> Self {
+        self.whole_switching = whole;
         self
     }
 
@@ -1164,8 +1191,39 @@ impl Simulator {
             }
         }
         w.ahead_ready = true;
+        self.place_outputs(w, false);
+        stats.solves += count as u64;
+        if !counts.is_empty() {
+            self.count(&counts, stats);
+        }
+        if !self.diodes.is_empty() {
+            self.peaks = (
+                self.peaks.0.max(counts.peaks.0),
+                self.peaks.1.max(counts.peaks.1),
+            );
+        }
+        self.measure_signals(w);
+        Ok(())
+    }
 
-        // The outputs and measured quantities, in their places.
+    /// Puts the outputs and measured quantities that the parts and links of
+    /// a divided circuit computed (`Work::staged`) in their places, and
+    /// computes those of node voltages of several parts. With `link_ends`,
+    /// the links compute theirs from the currents at their ends
+    /// (`LinkEnds::current_at_grid`) first.
+    fn place_outputs(&self, w: &mut Work, link_ends: bool) {
+        let outputs = self.outputs.as_ref().expect("a divided circuit");
+        if link_ends {
+            for (l, owned) in outputs.of_links.iter().enumerate() {
+                let ends = self.elements[self.layout.links[l].element]
+                    .link_ends_ref()
+                    .expect("a link with separate ends");
+                let staged = &mut w.staged[outputs.staged_of_links[l].clone()];
+                for o in owned {
+                    staged[o.staged] = eval_terms(&o.terms, &w.x, |_, k| ends.current_at_grid(k));
+                }
+            }
+        }
         let rows = self.probes.len();
         for (&v, &destination) in w.staged.iter().zip(&outputs.destinations) {
             if destination < rows {
@@ -1182,18 +1240,6 @@ impl Simulator {
                 w.measured[*destination - rows] = v;
             }
         }
-        stats.solves += count as u64;
-        if !counts.is_empty() {
-            self.count(&counts, stats);
-        }
-        if !self.diodes.is_empty() {
-            self.peaks = (
-                self.peaks.0.max(counts.peaks.0),
-                self.peaks.1.max(counts.peaks.1),
-            );
-        }
-        self.measure_signals(w);
-        Ok(())
     }
 
     /// Updates the states of every element from the solution `w.x` of
@@ -1722,6 +1768,7 @@ impl Simulator {
                 })?;
         }
         self.boundary_regular = self.layout.boundary(&self.elements, stages.alpha());
+        self.prepare_each(stats);
         let mut w = Work {
             b: vec![0.0; n],
             x: vec![0.0; n],
@@ -1747,6 +1794,8 @@ impl Simulator {
             instant_states: Vec::with_capacity(self.diodes.len()),
             overrides: Vec::new(),
             controller_updates: Vec::new(),
+            points: Vec::new(),
+            preview_time: f64::NAN,
         };
         // The threads of the run and their tasks: several groups of parts
         // per thread, so that a thread on a slower core holds up less.
@@ -1762,9 +1811,11 @@ impl Simulator {
 
         // The steady state before t = 0: switches in their initial state,
         // faults not started. Actions at t = 0 then take effect as usual.
-        let mut steady = match self.init_frequency {
-            Some(f) => Some(self.steady_state(f, stats)?),
-            None => None,
+        let has_dc_part = self.dc_part.iter().any(|&d| d);
+        let mut steady = if self.init_frequency.is_some() || has_dc_part {
+            Some(self.steady_state(self.init_frequency, stats)?)
+        } else {
+            None
         };
 
         let run_result = self.run_steps(
@@ -1808,9 +1859,24 @@ impl Simulator {
             alpha: stages.alpha(),
         };
         self.refresh(&mut matrix.lu, stages.alpha(), 0.0, stats)?;
+        let divided = !self.layout.is_whole();
         for step in 0..self.steps {
             let call_controller = C::ENABLED && (step + 1) % interval_steps == 0;
-            if self.switching == model::Switching::Interpolated {
+            // In a divided circuit, the time of the steps with actions: what
+            // solving the parts side by side in those steps could shorten.
+            let watch = divided.then(|| (stats.steps_solved_by_parts, Stopwatch::start()));
+            if self.each.is_some() {
+                self.step_each(
+                    step,
+                    call_controller,
+                    stages,
+                    &mut matrix,
+                    w,
+                    steady,
+                    controller,
+                    stats,
+                )?;
+            } else if self.switching == model::Switching::Interpolated {
                 self.step_split(
                     step,
                     call_controller,
@@ -1832,6 +1898,12 @@ impl Simulator {
                     controller,
                     stats,
                 )?;
+            }
+            if let Some((plain, started)) = watch {
+                if stats.steps_solved_by_parts == plain {
+                    stats.steps_with_actions += 1;
+                    stats.timing.action_steps_s += started.elapsed_s();
+                }
             }
             if (step + 1) % self.interval == 0 {
                 self.emit((step + 1) as f64 * h, w, sink, stats)?;
@@ -2555,8 +2627,8 @@ impl Simulator {
             ));
         }
         self.warn_of_default_resistances(stats);
-        if let (Some(s), Some(f)) = (steady, self.init_frequency) {
-            self.report_steady(s, f, stats);
+        if let Some(s) = steady {
+            self.report_steady(s, self.init_frequency.unwrap_or(0.0), stats);
         }
     }
 }

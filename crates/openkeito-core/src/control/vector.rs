@@ -38,8 +38,10 @@ pub(super) fn limited(d: f64, q: f64, max: f64, priority: model::DqPriority) -> 
 pub(super) struct DqLimiter {
     d: usize,
     q: usize,
-    max: f64,
+    max: Bound,
     priority: model::DqPriority,
+    /// A signal that chooses the priority: q while >= 0.5, d below.
+    priority_signal: Option<usize>,
 }
 
 impl DqLimiter {
@@ -47,16 +49,34 @@ impl DqLimiter {
         DqLimiter {
             d: b.signal(&l.d),
             q: b.signal(&l.q),
-            max: l.maximum,
+            max: Bound::from_limit(Some(&l.maximum), b).expect("a limit"),
             priority: l.priority,
+            priority_signal: l.priority_signal.as_deref().map(|s| b.signal(s)),
         }
     }
 
     /// The outputs for the inputs in `signals`.
     fn write(&self, signals: &[f64], out: &mut [f64]) {
         let (d, q) = (signals[self.d], signals[self.q]);
+        // A limit from a signal below 0 acts as 0; one that is not finite
+        // makes the output not a number (E251), as for pi_dq.
+        let max = self.max.get(signals);
+        let max = if max.is_finite() {
+            max.max(0.0)
+        } else {
+            f64::NAN
+        };
+        let priority = match self.priority_signal {
+            Some(k) if signals[k] >= 0.5 => model::DqPriority::Q,
+            Some(_) => model::DqPriority::D,
+            None => self.priority,
+        };
+        if max.is_nan() {
+            out.copy_from_slice(&[max, max]);
+            return;
+        }
         // f64::clamp keeps NaN, so a signal that is not a number is reported.
-        out.copy_from_slice(&limited(d, q, self.max, self.priority));
+        out.copy_from_slice(&limited(d, q, max, priority));
     }
 }
 
@@ -87,6 +107,8 @@ pub(super) struct PiDq {
     previous: Option<([f64; 2], f64)>,
     /// The integrals at the grid point being evaluated.
     pending: [f64; 2],
+    /// A signal that holds the integrals while it is >= 0.5.
+    hold: Option<usize>,
 }
 
 impl PiDq {
@@ -112,6 +134,7 @@ impl PiDq {
             initial,
             previous: None,
             pending: integral,
+            hold: p.hold.as_deref().map(|s| b.signal(s)),
         }
     }
 }
@@ -145,8 +168,9 @@ impl Block for PiDq {
             let delta = [half * (e[0] + e_prev[0]), half * (e[1] + e_prev[1])];
             let stepped = [integral[0] + delta[0], integral[1] + delta[1]];
             let u = output(stepped);
-            let held = max.is_some_and(|m| u[0].hypot(u[1]) > m)
-                && delta[0] * u[0] + delta[1] * u[1] > 0.0;
+            let held = (max.is_some_and(|m| u[0].hypot(u[1]) > m)
+                && delta[0] * u[0] + delta[1] * u[1] > 0.0)
+                || self.hold.is_some_and(|k| signals[k] >= 0.5);
             if !held {
                 integral = stepped;
             }
@@ -206,6 +230,34 @@ mod tests {
         // A value that is not a number is not hidden.
         assert!(limited(f64::NAN, 0.0, 1.0, D)[0].is_nan());
         assert!(limited(f64::NAN, 0.0, 1.0, Proportional)[0].is_nan());
+    }
+
+    #[test]
+    fn a_priority_from_a_signal_and_a_limit_from_a_signal_take_effect_at_once() {
+        // (0.8, -0.9) against a limit that a signal gives, with the priority
+        // that another signal chooses: the outputs are those of `limited`
+        // with that limit and priority, at every grid point.
+        let h = 1e-3;
+        let mut k = controls(
+            h,
+            serde_json::json!([
+                {"type": "constant", "name": "d", "value": 0.8},
+                {"type": "constant", "name": "q", "value": -0.9},
+                {"type": "step", "name": "prio", "time_s": 0.005, "before": 0.0, "after": 1.0},
+                {"type": "ramp", "name": "lim", "slope_per_s": 50.0, "initial": 0.5},
+                {"type": "dq_limiter", "name": "i", "d": "d", "q": "q", "maximum": "lim",
+                 "priority": "proportional", "priority_signal": "prio"},
+            ]),
+        );
+        use model::DqPriority::{D, Q};
+        for n in 0..10 {
+            let t = n as f64 * h;
+            k.evaluate(t, &[0.0]).unwrap();
+            let v = &k.values;
+            let (prio, lim) = (v[2], v[3]);
+            let expected = limited(0.8, -0.9, lim, if prio >= 0.5 { Q } else { D });
+            assert_eq!([v[4], v[5]], expected, "at step {n}");
+        }
     }
 
     #[test]

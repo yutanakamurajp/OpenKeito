@@ -21,6 +21,7 @@ fn try_model_of(components: Vec<Value>) -> serde_json::Result<Model> {
         for key in [
             "signal",
             "gate",
+            "command",
             "field_voltage_signal",
             "mechanical_torque_signal",
         ] {

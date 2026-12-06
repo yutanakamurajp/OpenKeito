@@ -144,6 +144,9 @@ export const CIRCUIT = {
   current_source: { left: 11, right: 33, body: [circle(11), ["l", 22, -11, 22, 11], arrowOnLead] },
   // Make contact.
   switch: { left: 12, right: 32, body: [], off: [contactOpen], on: contactClosed },
+  // The contact of a switch of three poles between two buses (single-line):
+  // marked "3" as the three-phase sources are.
+  three_phase_switch: { left: 12, right: 32, body: [["t", 22, 9, "3", 7]], off: [contactOpen], on: contactClosed },
   // Anode at nodes[0].
   diode: { left: 15, right: 28, body: [["g", [15, -7, 15, 7, 28, 0]], ["l", 28, -7, 28, 7]] },
   // A diode with a gate at the cathode side (reverse-blocking triode
@@ -229,6 +232,12 @@ export const CIRCUIT = {
   },
   // The line of a characteristic that is not linear.
   nonlinear_resistor: { left: 8, right: 36, body: [["r", 8, -5, 28, 10], ["p", [11, 10, 31, -10, 36, -10]]] },
+  // A stack of cells in a case.
+  electrolyzer_stack: {
+    left: 8,
+    right: 36,
+    body: [["r", 8, -7, 28, 14], ["l", 15, -4, 15, 4], ["l", 22, -4, 22, 4], ["l", 29, -4, 29, 4]],
+  },
   nonlinear_inductor: {
     left: 8,
     right: 36,
@@ -282,6 +291,23 @@ export const CIRCUIT = {
       ["t", 28.5, -3, "V", 6.5],
     ],
   },
+  // A two-level bridge: the converter with its dc terminals on the left
+  // (`+` above, `−` below) and its ac bus on the right.
+  two_level_bridge: {
+    tracks: 2,
+    ports: { "dc_nodes[0]": ["L", 0], "dc_nodes[1]": ["L", 1], bus: ["R", 0] },
+    body: [
+      ["r", 11, -8, 22, 32],
+      ["l", 11, 24, 33, -8],
+      ["t", 17.5, 5, "=", 9],
+      ["t", 27, 19, "~", 10],
+      lead(0, 11),
+      lead(0, 11, TRACK),
+      lead(33, W),
+      ["t", 5, -3, "+", 7],
+      ["t", 5, TRACK - 3, "−", 7],
+    ],
+  },
   vcvs: dependent(true, false),
   vccs: dependent(false, false),
   cccs: dependent(false, true),
@@ -318,6 +344,7 @@ export const CONTROL = {
   sine_wave: [["w", 22, 0, 6]],
   time_series: [["p", [10, 5, 16, 5, 16, 0, 24, 0, 24, -5, 34, -5]]],
   piecewise_linear: [["p", [10, 5, 16, 5, 22, -3, 28, -5, 34, -5]]],
+  table_2d: mark("z(x,y)", 8.5),
   abc_to_dq0: mark("abc/dq0", 8),
   dq0_to_abc: mark("dq0/abc", 8),
   pll: mark("PLL", 9),

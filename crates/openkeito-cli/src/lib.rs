@@ -373,24 +373,31 @@ pub fn compare_with_netlist(
             ));
         }
         for (suffix, terms) in &b.voltages {
-            let [first, second] = &c.terminals[..] else {
-                found.push(format!(
-                    "\"{}\" has a branch voltage in the circuit and {} terminals",
-                    c.name,
-                    c.terminals.len()
-                ));
-                break;
-            };
             // "" of a component with two nodes, ".a" of a phase.
             let phase = openkeito_model::PHASES
                 .iter()
                 .position(|p| suffix.strip_prefix('.') == Some(p));
             // A voltage at inner nodes (the filter capacitor of a
-            // grid-forming converter, U(<name>.filter.a)) is not one of the
-            // terminals.
+            // grid-forming converter, U(<name>.filter.a)) or of one of the
+            // elements of a component (U(<name>.upper_switch.a) of a
+            // two-level bridge) is not one between two of its terminals.
             if !suffix.is_empty() && phase.is_none() {
                 continue;
             }
+            // The phase voltages of a converter with dc nodes are those
+            // between its first two terminals (the bus and the star point).
+            let (first, second) = match &c.terminals[..] {
+                [first, second] => (first, second),
+                [first, second, ..] if phase.is_some() => (first, second),
+                _ => {
+                    found.push(format!(
+                        "\"{}\" has a branch voltage in the circuit and {} terminals",
+                        c.name,
+                        c.terminals.len()
+                    ));
+                    break;
+                }
+            };
             let at = |t: &openkeito_model::TerminalTopology| match (phase, t.nodes.len()) {
                 (_, 1) | (None, _) => t.nodes.first().cloned(),
                 (Some(p), _) => t.nodes.get(p).cloned(),
@@ -1076,6 +1083,18 @@ where
             "largest_part_unknowns": stats.largest_part_unknowns,
             "links": stats.links,
             "threads": stats.threads,
+            // The parts take their own switching actions and instants
+            // within a step (false: the steps with actions are solved over
+            // the whole circuit).
+            "switching_by_parts": stats.switching_by_parts,
+            // Why not: "one part", "asked for" (OPENKEITO_WHOLE_SWITCHING),
+            // "a latch", "a travel time of one step", "a link without
+            // separate ends", "a line end in two parts", "a line end without
+            // nodes"; null when the parts take their own.
+            "switching_whole_reason": stats.switching_whole_reason,
+            // In a divided circuit, the steps not solved as steps without an
+            // action, and their time (timing.action_steps_s).
+            "steps_with_actions": stats.steps_with_actions,
             "max_condition_estimate": stats.max_condition_estimate,
             "steps": stats.steps,
             "factorizations": stats.factorizations,
@@ -1101,6 +1120,7 @@ where
             "solve_s": stats.timing.solve_s,
             "output_s": stats.timing.output_s,
             "run_s": stats.timing.total_s,
+            "action_steps_s": stats.timing.action_steps_s,
         },
         "events": &stats.events[..stats.events.len().min(SUMMARY_EVENTS)],
         "event_count": stats.events.len(),

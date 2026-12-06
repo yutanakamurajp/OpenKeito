@@ -54,6 +54,19 @@ pub struct Expression {
 }
 
 /// Stack-machine instruction of a [`CompiledExpression`].
+impl Expression {
+    /// The block `name` that evaluates `expression` of the one input
+    /// `input` (`u0`).
+    pub(crate) fn of(name: String, input: &str, expression: &str) -> Expression {
+        Expression {
+            name,
+            inputs: vec![input.to_string()],
+            variables: BTreeMap::new(),
+            expression: expression.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ExprOp {
     PushConst(f64),

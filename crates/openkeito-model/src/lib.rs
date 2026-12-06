@@ -12,6 +12,7 @@ mod catalog;
 mod check;
 mod components;
 mod controls;
+mod dc;
 mod diagnostic;
 mod matrix;
 mod model;
@@ -24,6 +25,7 @@ pub use batch::{
     check_case_names, validate_batch, Batch, BatchCase, ModelRef, BATCH_FORMAT, BATCH_VERSION,
 };
 pub use catalog::{component_catalog, ComponentInfo, ParameterInfo};
+pub use dc::{dc_part, solves_dc_part, DcPart, DC_INITIALIZATION_SINCE};
 use diagnostic::DocumentKind;
 pub use diagnostic::{Diagnostic, Severity, Subject};
 pub use model::*;

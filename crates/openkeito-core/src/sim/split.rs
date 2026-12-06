@@ -34,7 +34,7 @@ use crate::element::{Element, SignalResponse, Stage, Tolerance};
 /// impedances for the stage coefficient of such a part (E139).
 const MIN_PART: f64 = openkeito_model::SHORTEST_STEP_PART;
 /// The fraction above which a part is never refused.
-const SAFE_PART: f64 = 0.05;
+pub(super) const SAFE_PART: f64 = 0.05;
 /// The largest condition estimate allowed for the matrix of a part. A part
 /// that covers the fraction f of a step has the stage coefficient alpha / f;
 /// conductances alpha C grow and 1/(alpha L) shrink against the blocking and
@@ -106,8 +106,14 @@ fn crossing(start: Option<f64>, stage: Option<(f64, f64)>, end: f64) -> f64 {
 
 impl Crossings {
     pub fn of(elements: &[Box<dyn Element>]) -> Crossings {
+        Crossings::of_some(elements, 0..elements.len())
+    }
+
+    /// The functions of the elements `which` (numbered among `elements`).
+    pub fn of_some(elements: &[Box<dyn Element>], which: impl Iterator<Item = usize>) -> Crossings {
         let mut c = Crossings::default();
-        for (i, e) in elements.iter().enumerate() {
+        for i in which {
+            let e = &elements[i];
             let n = e.event_count();
             if n > 0 {
                 c.owners.push((i, c.functions.len(), n));

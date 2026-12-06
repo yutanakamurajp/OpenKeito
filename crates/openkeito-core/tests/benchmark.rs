@@ -419,11 +419,24 @@ fn bergeron_ring_per_step() {
 /// "every_line") and solved by `threads` threads: the time per step without the output,
 /// the statistics and the rows.
 fn timed(model: &Value, partitioning: &str, threads: usize) -> (f64, RunStats, Vec<Vec<f64>>) {
+    timed_switching(model, partitioning, threads, false)
+}
+
+/// `timed`, with the steps with switching actions solved over the whole
+/// circuit when `whole` (`Simulator::with_whole_switching`).
+fn timed_switching(
+    model: &Value,
+    partitioning: &str,
+    threads: usize,
+    whole: bool,
+) -> (f64, RunStats, Vec<Vec<f64>>) {
     let mut model = model.clone();
     model["simulation"]["partitioning"] = partitioning.into();
     model["version"] = "0.5".into();
     let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
-    let mut sim = Simulator::from_model(&loaded.model).expect("builds");
+    let mut sim = Simulator::from_model(&loaded.model)
+        .expect("builds")
+        .with_whole_switching(whole);
     sim.use_threads(threads);
     let mut rows = Vec::new();
     let stats = sim
@@ -1014,5 +1027,108 @@ fn pwm_inverters_per_step() {
                 stats.events.len()
             );
         }
+    }
+}
+
+/// Issue #51, stage 1 (M13 stage 2): the time per step on one thread with
+/// the steps with switching actions solved over the whole circuit, as
+/// before, and with every part taking its own switching actions and
+/// instants, and the ratio of the two. The rows of both are compared with
+/// the undivided run ("off"). The rounds take the two in turn, and the best
+/// of each is kept. Pin the process to one P core:
+/// `cmd /c start /b /wait /affinity 400 <test executable> --ignored --nocapture switching_by_parts_per_step`.
+/// `OPENKEITO_BENCH_ROUNDS` sets the rounds (3).
+#[test]
+#[ignore = "run by hand with --release"]
+fn switching_by_parts_per_step() {
+    let rounds = numbers("OPENKEITO_BENCH_ROUNDS", "3")[0].max(1);
+    println!(
+        "| Case | Switching | h (us) | Partitioning | Parts (largest) | Over the whole (us) | By parts (us) | Ratio | Steps with actions (share of the time by parts) | Split steps (whole / by parts) | Events | Apart from off: whole / by parts |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    let mut cases: Vec<(String, Value, &str, f64)> = Vec::new();
+    for (switching, h) in [
+        ("interpolated", 10e-6),
+        ("interpolated", 20e-6),
+        ("grid", 10e-6),
+        ("grid", 20e-6),
+    ] {
+        cases.push((
+            "8 PWM inverters".into(),
+            pwm_inverters_on_lines(h, 0.06, switching),
+            switching,
+            h,
+        ));
+    }
+    for n in numbers("OPENKEITO_BENCH_BUSES", "1000") {
+        if n > 0 {
+            let mut m = ring_of(n, 10e-6, 0.2, "bergeron_line");
+            m["simulation"]["switching"] = "interpolated".into();
+            cases.push((format!("ring of {n} buses"), m, "interpolated", 10e-6));
+        }
+    }
+    for (name, model, switching, h) in &cases {
+        let (_, _, off) = timed(model, "off", 1);
+        for partitioning in ["auto", "every_line"] {
+            let (mut whole, mut own) = (f64::INFINITY, f64::INFINITY);
+            let mut last = None;
+            for _ in 0..rounds {
+                let (w, ws, wr) = timed_switching(model, partitioning, 1, true);
+                let (p, ps, pr) = timed_switching(model, partitioning, 1, false);
+                whole = whole.min(w);
+                own = own.min(p);
+                last = Some((ws, wr, ps, pr));
+            }
+            let (ws, wr, ps, pr) = last.unwrap();
+            if ps.parts == 1 {
+                continue;
+            }
+            println!(
+                "| {name} | {switching} | {:.0} | {partitioning} | {} ({}) | {:.2} | {:.2} | {:.2} | {:.1} % ({:.0} %) | {:.1} / {:.1} % | {} / {} | {:.1e} / {:.1e} |",
+                h * 1e6,
+                ps.parts,
+                ps.largest_part_unknowns,
+                whole * 1e6,
+                own * 1e6,
+                whole / own,
+                100.0 * ps.steps_with_actions as f64 / ps.steps as f64,
+                100.0 * ps.timing.action_steps_s / (ps.timing.total_s - ps.timing.output_s),
+                100.0 * ws.split_steps as f64 / ws.steps as f64,
+                100.0 * ps.split_steps as f64 / ps.steps as f64,
+                ws.events.len(),
+                ps.events.len(),
+                relative_difference(&off, &wr),
+                relative_difference(&off, &pr),
+            );
+        }
+    }
+}
+
+/// Writes the models of `switching_by_parts_per_step` (with "every_line") to
+/// the folder `OPENKEITO_BENCH_OUT`, for `scripts/switching_by_parts.py`,
+/// which runs them with `openkeito run` and can compare with an older
+/// version of the program.
+#[test]
+#[ignore = "run by hand"]
+fn write_switching_models() {
+    let dir = std::path::PathBuf::from(std::env::var("OPENKEITO_BENCH_OUT").expect("a folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut models = Vec::new();
+    for (switching, h) in [
+        ("interpolated", 10e-6),
+        ("interpolated", 20e-6),
+        ("grid", 10e-6),
+        ("grid", 20e-6),
+    ] {
+        let name = format!("pwm_inverters_{switching}_{:.0}us", h * 1e6);
+        models.push((name, pwm_inverters_on_lines(h, 0.06, switching)));
+    }
+    let mut ring = ring_of(1000, 10e-6, 0.2, "bergeron_line");
+    ring["simulation"]["switching"] = "interpolated".into();
+    models.push(("ring_1000_interpolated".into(), ring));
+    for (name, mut model) in models {
+        model["simulation"]["partitioning"] = "every_line".into();
+        model["version"] = "0.5".into();
+        std::fs::write(dir.join(format!("{name}.json")), model.to_string()).unwrap();
     }
 }

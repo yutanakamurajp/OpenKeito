@@ -9,7 +9,7 @@ mod common;
 
 use std::f64::consts::PI;
 
-use common::{diagnostics, run_model, Run};
+use common::{diagnostics, run_model, run_whole_switching, Run};
 use openkeito_model::Severity;
 use serde_json::{json, Value};
 
@@ -522,18 +522,26 @@ fn a_gap_that_clears_and_sparks_over_the_other_way_at_one_instant_records_both()
 // The example: a surge on a line sparks the gap over, and the follow current
 // of the system clears at its zero.
 
-fn example(partitioning: &str) -> Run {
+fn example_model(partitioning: &str) -> Value {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/gapped_arrester.json"
     );
     let mut m: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     m["simulation"]["partitioning"] = json!(partitioning);
-    run_model(&m)
+    m
+}
+
+fn example(partitioning: &str) -> Run {
+    run_model(&example_model(partitioning))
+}
+
+fn example_whole(partitioning: &str) -> Run {
+    run_whole_switching(&example_model(partitioning))
 }
 
 #[test]
-fn the_example_clears_the_follow_current_at_its_zero_and_divides_to_rounding() {
+fn the_example_clears_the_follow_current_at_its_zero_and_divides() {
     let (on, off) = (example("every_line"), example("off"));
     assert!(on.stats.parts > 1 && off.stats.parts == 1);
     let (closes, opens) = (events(&off, "close"), events(&off, "open"));
@@ -550,14 +558,26 @@ fn the_example_clears_the_follow_current_at_its_zero_and_divides_to_rounding() {
     assert!((opens[0] - 0.01).abs() < 1e-5, "{opens:?}");
     assert_eq!(events(&on, "close"), closes);
     assert_eq!(events(&on, "open"), opens);
-    for name in ["V(bus)", "V(sub)", "I(A1)"] {
-        let (a, b) = (column(&on, name), column(&off, name));
+    // Solved over the whole circuit at every action, the divided circuit
+    // gives the undivided one to rounding. When the parts take their own
+    // actions, the parts without the gap no longer take the half steps of
+    // backward Euler that follow its sparkover, nor the second value of
+    // the lines at its instant: 3.1e-6, 1.6e-6 and 3.3e-6 of the largest
+    // value.
+    let whole = example_whole("every_line");
+    assert!(on.stats.switching_by_parts && !whole.stats.switching_by_parts);
+    for (name, bound) in [("V(bus)", 5e-6), ("V(sub)", 3e-6), ("I(A1)", 5e-6)] {
+        let b = column(&off, name);
         let scale = b.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let diff = a
-            .iter()
-            .zip(&b)
-            .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()));
-        assert!(diff <= 1e-9 * scale, "{name}: {diff:e}");
+        let diff = |a: Vec<f64>| {
+            a.iter()
+                .zip(&b)
+                .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()))
+                / scale
+        };
+        let (by_parts, over_whole) = (diff(column(&on, name)), diff(column(&whole, name)));
+        assert!(over_whole <= 1e-9, "{name}: {over_whole:e}");
+        assert!(by_parts <= bound, "{name}: {by_parts:e}");
     }
 }
 

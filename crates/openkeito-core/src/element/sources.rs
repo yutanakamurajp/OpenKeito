@@ -30,6 +30,17 @@ pub(crate) fn waveform_phasor(w: &model::Waveform, omega: f64) -> Complex64 {
     }
 }
 
+/// Value of a source in the dc solution of the steady state: its value at
+/// t = 0 (that of a dc waveform, or the value before a step). A sine has
+/// none: validation lets only one without offset into the steady state.
+pub(crate) fn waveform_dc(w: &model::Waveform) -> f64 {
+    match *w {
+        model::Waveform::Dc { value } => value,
+        model::Waveform::Step { before, .. } => before,
+        model::Waveform::Sine { .. } => 0.0,
+    }
+}
+
 /// Value of a source at time `t`. A step is not a function of `t` alone:
 /// like a switch, it acts at a grid point, after the output of that point
 /// (`stepped`, set by `step_due`). A stage that ends at the grid point of the
@@ -113,6 +124,9 @@ impl Element for VoltageSource {
     fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
         b[self.k] += waveform_phasor(&self.waveform, omega);
     }
+    fn rhs_dc(&self, b: &mut [f64]) {
+        b[self.k] += waveform_dc(&self.waveform);
+    }
     fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
         x[self.k]
     }
@@ -149,6 +163,9 @@ impl Element for CurrentSource {
     }
     fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
         inject(b, self.a, self.b, waveform_phasor(&self.waveform, omega));
+    }
+    fn rhs_dc(&self, b: &mut [f64]) {
+        inject(b, self.a, self.b, waveform_dc(&self.waveform));
     }
     fn current_phasor(&self, _k: usize, omega: f64, _x: &[Complex64]) -> Complex64 {
         waveform_phasor(&self.waveform, omega)

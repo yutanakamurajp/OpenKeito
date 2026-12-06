@@ -193,6 +193,7 @@ impl Waveform {
                 ..
             } if *offset == 0.0 && *frequency_hz > 0.0 => SteadyState::Sine(*frequency_hz),
             Waveform::Dc { value } if *value == 0.0 => SteadyState::Linear,
+            Waveform::Dc { .. } | Waveform::Step { .. } => SteadyState::Dc("waveform"),
             _ => SteadyState::NotSine("waveform"),
         }
     }

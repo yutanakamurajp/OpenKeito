@@ -102,6 +102,18 @@ pub fn try_run(model: &Value) -> Result<Run, SimError> {
     try_run_sim(sim, loaded.model.simulation.time_step_s)
 }
 
+/// Runs a model with its steps with switching actions solved over the
+/// whole circuit, as before the parts took their own
+/// (`Simulator::with_whole_switching`).
+pub fn run_whole_switching(model: &Value) -> Run {
+    let loaded = openkeito_model::load_str(&model.to_string())
+        .unwrap_or_else(|e| panic!("model is valid: {e:#?}"));
+    let sim = Simulator::from_model(&loaded.model)
+        .expect("circuit builds")
+        .with_whole_switching(true);
+    run_sim(sim, loaded.model.simulation.time_step_s)
+}
+
 /// Runs a model as it is.
 pub fn run_model(model: &Value) -> Run {
     try_run(model).unwrap_or_else(|e| panic!("run fails: {:?}", e.to_diagnostic()))

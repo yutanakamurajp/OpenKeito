@@ -1,0 +1,31 @@
+{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "name": "Capacitor bank closed at the voltage zeros",
+  "description": "Two identical 6.6 kV systems each switch on a grounded star of 100 uF per phase (about 1.4 Mvar) behind a source inductance of 4 mH, with a closing command at 12 ms. CB_SYNC has close_at_voltage_zero: each phase closes at the next zero of the voltage across it (a at 15 ms, c at 18.3 ms, b at 21.7 ms), and the inrush is the natural oscillation of L and C (about 250 Hz) on top of the steady current: 318 A at most, against a steady 50 Hz current of 176 A peak (Vm / (1/(w C) - w L)); the oscillation of 250 Hz is hardly damped by the 0.05 ohm of the source. CB_PLAIN closes all three phases at the command, near the peaks of the voltages of phases a and c, which draw 889 and 951 A.",
+  "simulation": {
+    "time_step_s": 1e-5,
+    "end_time_s": 0.06,
+    "switching": "interpolated"
+  },
+  "components": [
+    {"type": "three_phase_source", "name": "G1", "bus": "s1", "line_voltage_rms_v": 6600.0, "frequency_hz": 50.0,
+     "impedance": {"type": "sequence", "r1_ohm": 0.05, "l1_h": 0.004, "r0_ohm": 0.05, "l0_h": 0.004}},
+    {"type": "three_phase_switch", "name": "CB_SYNC", "buses": ["s1", "bank1"], "close_time_s": 0.012, "close_at_voltage_zero": true},
+    {"type": "capacitor", "name": "C1a", "nodes": ["bank1.a", "gnd"], "capacitance_f": 1e-4},
+    {"type": "capacitor", "name": "C1b", "nodes": ["bank1.b", "gnd"], "capacitance_f": 1e-4},
+    {"type": "capacitor", "name": "C1c", "nodes": ["bank1.c", "gnd"], "capacitance_f": 1e-4},
+    {"type": "three_phase_source", "name": "G2", "bus": "s2", "line_voltage_rms_v": 6600.0, "frequency_hz": 50.0,
+     "impedance": {"type": "sequence", "r1_ohm": 0.05, "l1_h": 0.004, "r0_ohm": 0.05, "l0_h": 0.004}},
+    {"type": "three_phase_switch", "name": "CB_PLAIN", "buses": ["s2", "bank2"], "close_time_s": 0.012},
+    {"type": "capacitor", "name": "C2a", "nodes": ["bank2.a", "gnd"], "capacitance_f": 1e-4},
+    {"type": "capacitor", "name": "C2b", "nodes": ["bank2.b", "gnd"], "capacitance_f": 1e-4},
+    {"type": "capacitor", "name": "C2c", "nodes": ["bank2.c", "gnd"], "capacitance_f": 1e-4}
+  ],
+  "outputs": [
+    {"type": "branch_current", "component": "CB_SYNC"},
+    {"type": "branch_current", "component": "CB_PLAIN"},
+    {"type": "bus_voltage", "bus": "bank1"},
+    {"type": "bus_voltage", "bus": "bank2"}
+  ]
+}

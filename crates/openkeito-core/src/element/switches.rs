@@ -4,12 +4,13 @@
 
 use super::{
     add, instant, phasor, stamp_branch_current, stamp_conductance, volt, Element, Node,
-    SignalResponse, Stage, SwitchAction, Tolerance,
+    OperatingPoint, SignalResponse, Stage, SwitchAction, Tolerance,
 };
 use crate::linalg::{Complex64, Stamp};
 
-/// State of an ideal contact that closes at once and opens either at once
-/// or at the first current zero after the command.
+/// State of an ideal contact that opens either at once or at the first
+/// current zero after the command, and closes either at once or at the first
+/// zero of the voltage across it after the command.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Breaker {
     pub closed: bool,
@@ -19,8 +20,16 @@ pub(crate) struct Breaker {
     pub i_peak: f64,
     /// Sign of the current when the opening command was first seen.
     pub pending_sign: Option<f64>,
-    /// (i_last, i_peak) stored by `save`.
-    pub saved: (f64, f64),
+    /// (i_last, i_peak, v_last, v_peak) stored by `save`.
+    pub saved: (f64, f64, f64, f64),
+    /// Voltage across the contact at the end of the last completed step
+    /// (kept only by a contact that closes at a voltage zero).
+    pub v_last: f64,
+    /// Largest |voltage| since the contact opened.
+    pub v_peak: f64,
+    /// Sign of the voltage when the closing command was first seen, while a
+    /// contact that closes at a voltage zero waits for it.
+    pub pending_close_sign: Option<f64>,
 }
 
 impl Breaker {
@@ -36,16 +45,38 @@ impl Breaker {
     /// the current has changed sign since the command, or is negligible
     /// (below 1e-9 of its peak since closing, or 1e-12 A).
     pub fn command(&mut self, closed: bool, at_current_zero: bool) -> Option<SwitchAction> {
+        self.command_both(closed, at_current_zero, false)
+    }
+
+    /// `command`, where a closing waits for a zero of the voltage across the
+    /// contact when `at_voltage_zero`: the voltage has changed sign since
+    /// the command, or is negligible (below 1e-9 of its peak since opening,
+    /// or 1e-12 V).
+    pub fn command_both(
+        &mut self,
+        closed: bool,
+        at_current_zero: bool,
+        at_voltage_zero: bool,
+    ) -> Option<SwitchAction> {
         if closed == self.closed {
             self.pending_sign = None;
+            self.pending_close_sign = None;
             return None;
         }
         if closed {
-            self.closed = true;
-            self.pending_sign = None;
-            self.i_last = 0.0;
-            self.i_peak = 0.0;
-            return Some(SwitchAction::Close);
+            if at_voltage_zero {
+                let v = self.v_last;
+                let negligible = (1e-9 * self.v_peak).max(1e-12);
+                let close_now =
+                    v.abs() <= negligible || self.pending_close_sign.is_some_and(|s| s * v < 0.0);
+                if !close_now {
+                    if self.pending_close_sign.is_none() {
+                        self.pending_close_sign = Some(v.signum());
+                    }
+                    return None;
+                }
+            }
+            return Some(self.close());
         }
         let i = self.i_last;
         let open_now = if at_current_zero {
@@ -57,6 +88,7 @@ impl Breaker {
         if open_now {
             self.closed = false;
             self.pending_sign = None;
+            self.v_peak = 0.0;
             Some(SwitchAction::Open(i))
         } else {
             if self.pending_sign.is_none() {
@@ -76,12 +108,30 @@ impl Breaker {
         }
     }
 
+    /// Records the voltage across the contact at the end of a step, for a
+    /// closing at a voltage zero (as `commit`).
+    pub fn commit_voltage(&mut self, v: f64, record_peak: bool) {
+        self.v_last = v;
+        if record_peak && !self.closed {
+            self.v_peak = self.v_peak.max(v.abs());
+        }
+    }
+
     pub fn save(&mut self) {
-        self.saved = (self.i_last, self.i_peak);
+        self.saved = (self.i_last, self.i_peak, self.v_last, self.v_peak);
     }
 
     pub fn restore(&mut self) {
-        (self.i_last, self.i_peak) = self.saved;
+        (self.i_last, self.i_peak, self.v_last, self.v_peak) = self.saved;
+    }
+
+    fn close(&mut self) -> SwitchAction {
+        self.closed = true;
+        self.pending_sign = None;
+        self.pending_close_sign = None;
+        self.i_last = 0.0;
+        self.i_peak = 0.0;
+        SwitchAction::Close
     }
 
     /// The zero-crossing function of a contact that waits for a current
@@ -99,11 +149,29 @@ impl Breaker {
     pub fn open_at_zero(&mut self) -> SwitchAction {
         self.closed = false;
         self.pending_sign = None;
+        self.v_peak = 0.0;
         SwitchAction::Open(self.i_last)
+    }
+
+    /// The zero-crossing function of a contact that waits for a voltage
+    /// zero to close: the voltage `v` across it, counted in the direction it
+    /// had when the closing was commanded. Infinity for a contact that is not
+    /// waiting.
+    pub fn close_event_function(&self, v: f64) -> [f64; 2] {
+        match self.pending_close_sign {
+            Some(sign) if !self.closed => [sign * v, 0.0],
+            _ => [f64::INFINITY, 0.0],
+        }
+    }
+
+    /// Closes the contact at the voltage zero it waited for.
+    pub fn close_at_zero(&mut self) -> SwitchAction {
+        self.close()
     }
 }
 
-/// Time-controlled switch: ideal by default (V(a) - V(b) = 0 when closed,
+/// Switch commanded by times or by a control signal (`command`): ideal by
+/// default (V(a) - V(b) = 0 when closed,
 /// i = 0 when open), or with finite conductances `g_on = 1 / on_resistance_ohm`
 /// and/or `g_off = 1 / off_resistance_ohm`.
 ///
@@ -112,6 +180,12 @@ impl Breaker {
 /// `g_off` (if given). When `g_on` is `Some`, no auxiliary unknown is needed
 /// and the switch stamps a conductance in closed (and in open if `g_off` is
 /// given).
+///
+/// With `command`, the signal is read at the start of every step (and at an
+/// instant within a step at which its preview crosses 0.5) and the times
+/// are not used. With `close_at_voltage_zero`, a closing waits for the zero
+/// of V(a) - V(b), which is then its zero-crossing function after the one of
+/// the current.
 pub(crate) struct Switch {
     pub name: String,
     pub a: Node,
@@ -121,6 +195,12 @@ pub(crate) struct Switch {
     pub close_time: Option<f64>,
     pub open_time: Option<f64>,
     pub open_at_current_zero: bool,
+    /// Index of the control signal that commands the switch.
+    pub command: Option<usize>,
+    pub close_at_voltage_zero: bool,
+    /// The state the signal last commanded (`initially_closed` before it is
+    /// read).
+    pub signal_closed: bool,
     /// Conductance when closed (`None` for 0 ohm ideal short).
     pub g_on: Option<f64>,
     /// Conductance when open (`None` for infinite-resistance ideal open).
@@ -141,6 +221,15 @@ impl Switch {
             }
         }
         state
+    }
+
+    /// Moves the breaker towards the state `closed`.
+    fn act(&mut self, closed: bool) -> Option<SwitchAction> {
+        self.breaker.command_both(
+            closed,
+            self.open_at_current_zero,
+            self.close_at_voltage_zero,
+        )
     }
 
     #[inline]
@@ -210,6 +299,10 @@ impl Element for Switch {
         if stage.commit {
             self.breaker
                 .commit(self.branch_current(x), !stage.is_initial());
+            if self.close_at_voltage_zero {
+                self.breaker
+                    .commit_voltage(volt(x, self.a) - volt(x, self.b), !stage.is_initial());
+            }
         }
     }
     fn save(&mut self) {
@@ -242,27 +335,75 @@ impl Element for Switch {
         let i = self.current_phasor(0, omega, x);
         self.breaker.i_last = instant(i);
         self.breaker.i_peak = std::f64::consts::SQRT_2 * i.norm();
+        if self.close_at_voltage_zero {
+            // The voltage at t = 0 and its peak, for a closing at its zero.
+            let v = phasor(x, self.a) - phasor(x, self.b);
+            self.breaker.v_last = instant(v);
+            self.breaker.v_peak = if self.breaker.closed {
+                0.0
+            } else {
+                std::f64::consts::SQRT_2 * v.norm()
+            };
+        }
     }
     fn pre_step(&mut self, t: f64, tol: f64, actions: &mut Vec<(String, SwitchAction)>) {
-        let command = self.commanded(t + tol);
-        if let Some(a) = self.breaker.command(command, self.open_at_current_zero) {
+        let command = if self.command.is_some() {
+            self.signal_closed
+        } else {
+            self.commanded(t + tol)
+        };
+        if let Some(a) = self.act(command) {
             actions.push((self.name.clone(), a));
         }
     }
     fn waiting_to_open(&self) -> bool {
         self.breaker.pending_sign.is_some()
     }
+    fn reads_signals(&self) -> bool {
+        self.command.is_some()
+    }
+    fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
+        let Some(command) = self.command else {
+            return SignalResponse::Unchanged;
+        };
+        self.signal_closed = signals[command] >= 0.5;
+        match self.act(self.signal_closed) {
+            Some(a) => SignalResponse::Switched(a),
+            None => SignalResponse::Unchanged,
+        }
+    }
+    fn would_switch(&self, signals: &[f64]) -> bool {
+        self.command
+            .is_some_and(|c| (signals[c] >= 0.5) != self.signal_closed)
+    }
     fn action_times(&self) -> Vec<f64> {
+        if self.command.is_some() {
+            return Vec::new();
+        }
         self.close_time.into_iter().chain(self.open_time).collect()
     }
     fn event_count(&self) -> usize {
-        usize::from(self.open_at_current_zero)
+        usize::from(self.open_at_current_zero) + usize::from(self.close_at_voltage_zero)
     }
     fn event_functions(&self, x: &[f64], _tol: &Tolerance, g: &mut [[f64; 2]]) {
-        g[0] = self.breaker.event_function(self.branch_current(x));
+        let mut k = 0;
+        if self.open_at_current_zero {
+            g[0] = self.breaker.event_function(self.branch_current(x));
+            k = 1;
+        }
+        if self.close_at_voltage_zero {
+            g[k] = self
+                .breaker
+                .close_event_function(volt(x, self.a) - volt(x, self.b));
+        }
     }
-    fn take_event(&mut self, _k: usize, actions: &mut Vec<(String, SwitchAction)>) {
-        actions.push((self.name.clone(), self.breaker.open_at_zero()));
+    fn take_event(&mut self, k: usize, actions: &mut Vec<(String, SwitchAction)>) {
+        let action = if self.open_at_current_zero && k == 0 {
+            self.breaker.open_at_zero()
+        } else {
+            self.breaker.close_at_zero()
+        };
+        actions.push((self.name.clone(), action));
     }
 }
 
@@ -593,6 +734,18 @@ impl Element for TwoState {
             // it is within its turn-off time.
             (!self.latching || self.fired || self.recovering()) && v > tol.voltage
         }
+    }
+    fn update_dc(&mut self, x: &[f64], tol: &Tolerance) -> OperatingPoint {
+        // Validation lets only diodes into the dc part.
+        if self.inconsistent(x, tol) {
+            self.on = !self.on;
+            OperatingPoint::MatrixChanged
+        } else {
+            OperatingPoint::Consistent
+        }
+    }
+    fn init_from_dc(&mut self, x: &[f64]) {
+        self.i_last = self.conduction_current(x);
     }
     fn flip(&mut self) {
         if self.on {

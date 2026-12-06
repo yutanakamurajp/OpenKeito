@@ -36,6 +36,16 @@ use openkeito_model::Diagnostic;
 use crate::linalg::{Complex64, RealPart, Scalar, Stamp};
 use crate::sim::Stages;
 
+/// The conductance that first stands for a short circuit (an inductor) in
+/// the dc solution of the steady state, as a multiple of the conductance the
+/// other elements give its nodes.
+pub(crate) const SHORT_RATIO: f64 = 1e8;
+/// The voltage across a short circuit in the dc solution, as a fraction of
+/// the voltage of its nodes, to which its conductance is then set: the
+/// error of the short is about this fraction, and so is the rounding of its
+/// current (about the rounding of the node voltages over this fraction).
+pub(crate) const SHORT_VOLTAGE: f64 = 1e-8;
+
 /// Index of a node voltage among the unknowns; `None` is the reference node.
 pub type Node = Option<usize>;
 
@@ -430,6 +440,49 @@ pub trait Element: Send {
     fn steady_state_warning(&self) -> Option<Diagnostic> {
         None
     }
+
+    // The dc solution of the steady-state initialization (format 0.16 on,
+    // `sim/steady.rs`): only the elements of the dc part are asked. It is
+    // the solution at zero frequency of the dc sources, which the phasor
+    // solution adds its sines to.
+
+    /// Receives, before the dc solution, the diagonal entry that the
+    /// elements give every unknown of its part (with the short circuits at
+    /// 0): the scale of the conductance of a short circuit.
+    fn prepare_dc(&mut self, _diagonal: &[f64]) {}
+    /// Adds the element at zero frequency. The default passes the real
+    /// stamp on, which is right for elements without states (their stamp
+    /// does not use `alpha`).
+    fn stamp_dc(&self, m: &mut dyn Stamp) {
+        self.stamp(f64::NAN, m);
+    }
+    /// Adds the dc sources of the element (its value at t = 0).
+    fn rhs_dc(&self, _b: &mut [f64]) {}
+    /// Compares the operating point (the segment of a characteristic, the
+    /// state of a diode, the linearization of a constant power) with the dc
+    /// solution `x` and moves it when they disagree, as
+    /// `update_operating_point` does.
+    fn update_dc(&mut self, _x: &[f64], _tol: &Tolerance) -> OperatingPoint {
+        OperatingPoint::Consistent
+    }
+    /// Adds the dc solution `x` to the state at t = 0 that
+    /// `init_from_phasor` set.
+    fn init_from_dc(&mut self, _x: &[f64]) {}
+    /// For the dc side of a converter: takes the power its sources deliver
+    /// in the phasor solution `x` of its part, which it draws from its dc
+    /// nodes.
+    fn take_dc_power(&mut self, _x: &[Complex64]) {}
+    /// For the dc side of a converter whose power it cannot draw at any
+    /// voltage (the error of the dc solution): the power in watt.
+    fn dc_power(&self) -> Option<f64> {
+        None
+    }
+    /// A warning about the operating point of the dc solution `x` (the dc
+    /// side of a converter at a voltage that does not let its source reach
+    /// the voltage it needs).
+    fn dc_warning(&self, _x: &[f64]) -> Option<Diagnostic> {
+        None
+    }
     /// For an element with a delay between two ends (a travelling-wave
     /// line): the unknowns of the nodes of each end. Such an element has no
     /// matrix entry between the two sets, and what one end reads of the
@@ -454,6 +507,48 @@ pub trait Element: Send {
     fn decoupled_ends(&self) -> Option<[Vec<usize>; 2]> {
         None
     }
+    /// For an element with `decoupled_ends` whose two ends can be solved
+    /// apart (`LinkEnds`).
+    fn link_ends(&mut self) -> Option<&mut dyn LinkEnds> {
+        None
+    }
+    fn link_ends_ref(&self) -> Option<&dyn LinkEnds> {
+        None
+    }
+}
+
+/// A link (an element with `decoupled_ends` between two parts) whose ends
+/// the parts solve apart: each part takes its own switching instants within
+/// a step (`sim/each.rs`), so the two ends are solved at different places in
+/// the step. The ends are numbered 0 and 1 as in `decoupled_ends`; `x` and
+/// `b` are the buffers of the ports of the link, of which only the nodes of
+/// the end are read or written.
+///
+/// What the solver relies on, besides what `decoupled_ends` says: with
+/// `apart`, everything an end reads in a step (`rhs_end`, `advance_end`)
+/// follows from the solutions of both ends up to the start of the step,
+/// whatever the places at which either end is solved within it.
+pub trait LinkEnds {
+    /// True when the ends can be solved apart (every travel time longer
+    /// than one step). Asked after `prepare`.
+    fn apart(&self) -> bool;
+    /// From now on the ends may be solved apart: called after `prepare` and
+    /// before the solution at t = 0+. The operations of `Element` still act
+    /// on both ends at once, at the same places.
+    fn split(&mut self);
+    /// The currents of `stage` at `end`, added to the ports of `end` in `b`.
+    fn rhs_end(&self, end: usize, stage: &Stage, b: &mut [f64]);
+    /// Takes the solution `x` of `stage` at `end`.
+    fn advance_end(&mut self, end: usize, stage: &Stage, x: &[f64]);
+    /// Current `k` (as `Element::current`) at the grid point its end reached
+    /// last with `advance_end`.
+    fn current_at_grid(&self, k: usize) -> f64;
+    /// `Element::begin_part`, `after_action`, `save` and `restore` at one
+    /// end.
+    fn begin_part_end(&mut self, end: usize, t_start: f64, t_end: f64, ends_at_grid_point: bool);
+    fn after_action_end(&mut self, end: usize);
+    fn save_end(&mut self, end: usize);
+    fn restore_end(&mut self, end: usize);
 }
 
 /// Value at t = 0 of the waveform with rms phasor `x` (cosine reference).

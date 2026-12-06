@@ -219,6 +219,11 @@ impl Simulator {
                     self.damp_until = self.damp_until.max(t + self.h);
                     let i = self.diodes[k];
                     let v = e.sparkover_voltage();
+                    // The solution at t = 0+ is taken over the whole
+                    // circuit also when the parts take their own steps.
+                    if let Some(p) = self.layout.part_of(i) {
+                        self.damp_part(p, t + self.h);
+                    }
                     self.damp_watch.retain(|w| w.element != i);
                     self.damp_watch.push(DampWatch {
                         element: i,

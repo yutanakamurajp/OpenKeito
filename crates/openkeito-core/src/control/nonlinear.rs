@@ -340,6 +340,79 @@ impl Block for PiecewiseLinear {
     }
 }
 
+/// The segment of a strictly ascending grid that holds `u` and the fraction
+/// along it, as `PiecewiseLinear` takes them; `None` at or beyond an end
+/// (the index of that end).
+#[inline]
+fn segment(grid: &[f64], u: f64) -> Result<(usize, f64), usize> {
+    if grid.len() == 1 || u <= grid[0] {
+        Err(0)
+    } else if u >= grid[grid.len() - 1] {
+        Err(grid.len() - 1)
+    } else {
+        let k = grid.partition_point(|&g| g <= u) - 1;
+        Ok((k, (u - grid[k]) / (grid[k + 1] - grid[k])))
+    }
+}
+
+/// Two-dimensional lookup table: bilinear between the grid points, the edge
+/// of the grid outside it. Along x as `PiecewiseLinear` along its input, so
+/// that a table with one y gives the same numbers.
+pub(super) struct Table2d {
+    input_x: usize,
+    input_y: usize,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    z: Vec<Vec<f64>>,
+}
+
+impl Table2d {
+    pub fn new(t: &model::Table2d, b: &Build) -> Self {
+        Table2d {
+            input_x: b.signal(&t.input_x),
+            input_y: b.signal(&t.input_y),
+            x: t.x.clone(),
+            y: t.y.clone(),
+            z: t.z.clone(),
+        }
+    }
+
+    /// Row `j` at `u` along x.
+    #[inline]
+    fn row(&self, j: usize, at: Result<(usize, f64), usize>) -> f64 {
+        let r = &self.z[j];
+        match at {
+            Err(k) => r[k],
+            Ok((k, frac)) => r[k] + frac * (r[k + 1] - r[k]),
+        }
+    }
+
+    fn write(&self, signals: &[f64], out: &mut [f64]) {
+        let (u, v) = (signals[self.input_x], signals[self.input_y]);
+        out[0] = if !u.is_finite() || !v.is_finite() {
+            f64::NAN
+        } else {
+            let along_x = segment(&self.x, u);
+            match segment(&self.y, v) {
+                Err(j) => self.row(j, along_x),
+                Ok((j, frac)) => {
+                    let (a, b) = (self.row(j, along_x), self.row(j + 1, along_x));
+                    a + frac * (b - a)
+                }
+            }
+        };
+    }
+}
+
+impl Block for Table2d {
+    fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
+        self.write(signals, out);
+    }
+    fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
+        self.write(signals, out);
+    }
+}
+
 /// The value the input had at t = 0.
 pub(super) struct InitialValue {
     input: usize,

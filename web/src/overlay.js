@@ -44,6 +44,7 @@ export function classifyCurrentLevel(value, scale) {
 /// The component types that have a state, and the words for it.
 const STATES = {
   switch: ["open", "closed"],
+  three_phase_switch: ["open", "closed"],
   controlled_switch: ["open", "closed"],
   diode: ["off", "on"],
   thyristor: ["off", "on"],
@@ -194,7 +195,8 @@ export function slotsOf(binding, timeline) {
 ///
 /// A diode, a thyristor and a controlled switch start blocking, a fault starts off, a
 /// switch as `initially_closed` says; every change after that is an event.
-/// The phases of a fault have their own events ("F1.a").
+/// The phases of a fault and of a three-phase switch have their own events
+/// ("F1.a", "CB.a").
 export function stateTimeline(topology, model, events) {
   const units = new Map();
   const byName = new Map();
@@ -202,8 +204,13 @@ export function stateTimeline(topology, model, events) {
     if (!Object.hasOwn(STATES, c.type)) continue;
     const index = Number(/^components\[(\d+)\]$/.exec(c.path)?.[1] ?? -1);
     const written = model?.components?.[index];
-    const initial = c.type === "switch" && written?.initially_closed === true;
-    const phases = c.type === "fault" ? (c.terminals.find((t) => t.phases !== undefined)?.phases ?? []) : [null];
+    const initial = (c.type === "switch" || c.type === "three_phase_switch") && written?.initially_closed === true;
+    const phases =
+      c.type === "fault"
+        ? (c.terminals.find((t) => t.phases !== undefined)?.phases ?? [])
+        : c.type === "three_phase_switch"
+          ? PHASES
+          : [null];
     const list = phases.map((phase) => ({ phase, initial, times: [], on: [] }));
     units.set(`component:${c.name}`, { type: c.type, name: c.name, list });
     list.forEach((unit) => byName.set(unit.phase === null ? c.name : `${c.name}.${unit.phase}`, unit));
@@ -260,6 +267,12 @@ export function neighbouringEvent(timeline, time, row, direction) {
 
 function stateWord(type, list, on) {
   const words = STATES[type];
+  if (type === "three_phase_switch") {
+    // "closed", "open", or the phases that are closed ("closed ab").
+    if (on.every(Boolean)) return words[1];
+    const closed = list.filter((_, k) => on[k]).map((unit) => unit.phase).join("");
+    return closed === "" ? words[0] : `${words[1]} ${closed}`;
+  }
   if (type !== "fault") return words[Number(on[0])];
   const phases = list.filter((_, k) => on[k]).map((unit) => unit.phase).join("");
   return phases === "" ? words[0] : `${words[1]} ${phases}`;

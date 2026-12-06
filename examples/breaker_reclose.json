@@ -1,0 +1,37 @@
+{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "name": "Breaker tripped by an overcurrent relay and reclosed",
+  "description": "A 6.6 kV feeder: source, three_phase_switch CB, a load of 1 MW and 0.3 Mvar, and a three-phase fault at the load from 40 to 120 ms (removed at once at 120 ms, while CB is open). The relay is made of blocks: the current of phase a against 400 A, an off-delay timer of 10 ms that holds the pickup over the zeros of the current, an on-delay timer of 20 ms, a flip_flop that keeps the trip, and an on-delay timer of 100 ms that resets it (reclosing; the delay of one step breaks the loop of blocks). CB follows the signal cb_command (closed while >= 0.5): after the trip each phase opens at its own current zero, and the reclosing brings the load back after the fault has cleared. The run starts in the steady state.",
+  "simulation": {
+    "time_step_s": 2e-5,
+    "end_time_s": 0.3,
+    "switching": "interpolated",
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "three_phase_source", "name": "G", "bus": "src", "line_voltage_rms_v": 6600.0, "frequency_hz": 50.0,
+     "impedance": {"type": "sequence", "r1_ohm": 0.1, "l1_h": 0.004, "r0_ohm": 0.2, "l0_h": 0.008}},
+    {"type": "three_phase_switch", "name": "CB", "buses": ["src", "b1"], "initially_closed": true, "command": "cb_command"},
+    {"type": "three_phase_load", "name": "LD", "bus": "b1", "neutral": "gnd", "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0,
+     "active_power_mw": 1.0, "reactive_power_mvar": 0.3},
+    {"type": "fault", "name": "F", "bus": "b1", "phases": ["a", "b", "c"], "ground": true, "fault_resistance_ohm": 0.5,
+     "start_time_s": 0.04, "clear_time_s": 0.12, "clear_at_current_zero": false}
+  ],
+  "controls": [
+    {"type": "measurement", "name": "i_a", "quantity": {"type": "branch_current", "component": "CB", "phase": "a"}},
+    {"type": "expression", "name": "over", "inputs": ["i_a"], "expression": "abs(i_a) > 400"},
+    {"type": "timer", "name": "pickup", "input": "over", "delay_s": 0.01, "mode": "off_delay"},
+    {"type": "timer", "name": "trip", "input": "pickup", "delay_s": 0.02},
+    {"type": "flip_flop", "name": "tripped", "set": "trip", "reset": "reclose"},
+    {"type": "delay", "name": "tripped_before", "input": "tripped", "delay_s": 2e-5},
+    {"type": "timer", "name": "reclose", "input": "tripped_before", "delay_s": 0.1},
+    {"type": "expression", "name": "cb_command", "inputs": ["tripped"], "expression": "1 - tripped"}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "b1"},
+    {"type": "branch_current", "component": "CB"},
+    {"type": "signal", "signal": "tripped"},
+    {"type": "signal", "signal": "cb_command"}
+  ]
+}

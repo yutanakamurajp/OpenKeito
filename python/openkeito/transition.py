@@ -1173,7 +1173,9 @@ class _Assembly:
                     self._moves(block, pieces)
                     reference[key] = block
             a = {**a, "reference": reference}
-            limit = float(a.get("current_limit_pu", 1.1)) * a["rated_power_mva"]
+            # A limit from a control signal (format 0.16) is not known here.
+            limit_pu = a.get("current_limit_pu", 1.1)
+            limit = float(limit_pu) * a["rated_power_mva"] if isinstance(limit_pu, (int, float)) else math.inf
             worst = max(range(1, self.n), key=lambda k: abs(powers[k]))
             if abs(powers[worst]) > limit:
                 self.notes["the powers of the end are above the current limit of the converter, which will not "

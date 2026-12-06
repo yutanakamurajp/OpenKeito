@@ -216,7 +216,7 @@ fn version_0_1_does_not_have_the_additions_of_0_2() {
         assert!(e[0].message.contains(what), "{}", e[0].message);
     }
     assert!(e[0].hint.contains("\"version\": \"0.2\""));
-    let e = errors(&BUCK.replace("\"0.2\"", "\"0.16\""));
+    let e = errors(&BUCK.replace("\"0.2\"", "\"0.17\""));
     assert_eq!(e[0].code, "E101");
     assert!(e[0].hint.contains("0.4"));
 }
@@ -1494,6 +1494,165 @@ fn piecewise_linear_table_is_validated_and_version_gated() {
 }
 
 #[test]
+fn breakers_by_signal_are_validated_and_version_gated() {
+    let base = r#"{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "simulation": {"time_step_s": 1e-4, "end_time_s": 1e-3},
+  "components": [
+    {"type": "three_phase_source", "name": "G", "bus": "a1", "line_voltage_rms_v": 400.0, "frequency_hz": 50.0},
+    {"type": "switch", "name": "S", "nodes": ["a1.a", "n2"], "initially_closed": true, "command": "cmd", "close_at_voltage_zero": true},
+    {"type": "resistor", "name": "R", "nodes": ["n2", "gnd"], "resistance_ohm": 1.0},
+    {"type": "three_phase_switch", "name": "CB", "buses": ["a1", "b2"], "initially_closed": true, "command": "cmd", "close_at_voltage_zero": true},
+    {"type": "three_phase_load", "name": "LD", "bus": "b2", "neutral": "gnd", "rated_voltage_kv": 0.4, "rated_frequency_hz": 50.0, "active_power_mw": 0.01, "reactive_power_mvar": 0.002}
+  ],
+  "controls": [{"type": "constant", "name": "cmd", "value": 1.0}]
+}"#;
+    assert!(load_str(base).is_ok(), "{:#?}", load_str(base).err());
+    // Format 0.15 has neither the three-phase switch nor the new fields of
+    // switch.
+    let old = base.replace("\"0.16\"", "\"0.15\"");
+    assert_eq!(codes(&old), ["E102"]);
+    let d = load_str(&old).unwrap_err();
+    for what in [
+        "components[1].command",
+        "components[1].close_at_voltage_zero",
+        "components[3] (three_phase_switch)",
+    ] {
+        assert!(
+            d[0].message.contains(what) || d[0].hint.contains(what),
+            "{what}: {d:#?}"
+        );
+    }
+    // A command together with times (E270), on either kind of switch.
+    for (from, to, path) in [
+        (
+            "\"command\": \"cmd\", \"close_at_voltage_zero\": true},
+    {\"type\": \"resistor\"",
+            "\"command\": \"cmd\", \"open_time_s\": 0.1},
+    {\"type\": \"resistor\"",
+            "components[1].open_time_s",
+        ),
+        (
+            "\"buses\": [\"a1\", \"b2\"], \"initially_closed\": true,",
+            "\"buses\": [\"a1\", \"b2\"], \"initially_closed\": true, \"close_time_s\": 0.1,",
+            "components[3].close_time_s",
+        ),
+    ] {
+        let text = base.replace(from, to);
+        assert_ne!(text, base, "{to}");
+        let d = load_str(&text).unwrap_err();
+        assert_eq!(
+            d.iter()
+                .map(|d| (d.code, d.path.as_str()))
+                .collect::<Vec<_>>(),
+            [("E270", path)]
+        );
+    }
+    // A command that is not a signal (E170), a phase connected to itself
+    // (E123).
+    assert_eq!(
+        codes(&base.replace(
+            "{\"type\": \"constant\", \"name\": \"cmd\"",
+            "{\"type\": \"constant\", \"name\": \"other\""
+        )),
+        ["E170", "E170"]
+    );
+    assert!(codes(&base.replace(
+        "[\"a1\", \"b2\"]",
+        "[\"a1\", [\"b2.a\", \"a1.b\", \"b2.c\"]]"
+    ))
+    .contains(&"E123"));
+}
+
+#[test]
+fn timer_count_from_is_version_gated() {
+    let base = r#"{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "simulation": {"time_step_s": 1e-4, "end_time_s": 1e-3},
+  "components": [
+    {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+    {"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 1.0}
+  ],
+  "controls": [
+    {"type": "constant", "name": "a", "value": 1.0},
+    {"type": "timer", "name": "t", "input": "a", "delay_s": 2e-4, "count_from": "instant"}
+  ]
+}"#;
+    let m = load_str(base).unwrap().model;
+    if let openkeito_model::Control::Timer(t) = &m.controls[1] {
+        assert_eq!(t.count_from, openkeito_model::TimerStart::Instant);
+    }
+    assert_eq!(codes(&base.replace("\"0.16\"", "\"0.15\"")), ["E102"]);
+    // The default written in an older version is not an addition (docs/model.md).
+    let grid = base.replace(
+        ", \"count_from\": \"instant\"",
+        ", \"count_from\": \"grid\"",
+    );
+    assert!(load_str(&grid.replace("\"0.16\"", "\"0.15\"")).is_ok());
+    assert_eq!(codes(&base.replace("\"instant\"", "\"step\"")), ["E001"]);
+}
+
+#[test]
+fn table_2d_is_validated_and_version_gated() {
+    let base = r#"{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "simulation": {"time_step_s": 1e-4, "end_time_s": 1e-3},
+  "components": [
+    {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+    {"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 1.0}
+  ],
+  "controls": [
+    {"type": "constant", "name": "a", "value": 0.5},
+    {"type": "constant", "name": "b", "value": 1.0},
+    {"type": "table_2d", "name": "z_out", "input_x": "a", "input_y": "b", "x": [0.0, 1.0, 2.0], "y": [0.9, 1.1], "z": [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]}
+  ]
+}"#;
+    assert!(load_str(base).is_ok());
+    // One point along each input is valid.
+    assert!(load_str(
+        &base
+            .replace("[0.0, 1.0, 2.0]", "[0.0]")
+            .replace("[0.9, 1.1]", "[1.0]")
+            .replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[7.0]]")
+    )
+    .is_ok());
+    assert_eq!(codes(&base.replace("\"0.16\"", "\"0.15\"")), ["E102"]);
+    // Empty, unordered grids, rows and values that do not fit -> E242.
+    for (from, to) in [
+        ("[0.0, 1.0, 2.0]", "[0.0, 2.0, 1.0]"),
+        ("[0.9, 1.1]", "[1.1, 1.1]"),
+        ("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[1.0, 2.0, 3.0]]"),
+        ("[4.0, 5.0, 6.0]", "[4.0, 5.0]"),
+    ] {
+        assert_eq!(codes(&base.replace(from, to)), ["E242"], "{to}");
+    }
+    let d = codes(
+        &base
+            .replace("[0.9, 1.1]", "[]")
+            .replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[]"),
+    );
+    assert_eq!(d, ["E242"]);
+    // An input that does not exist.
+    assert_eq!(
+        codes(&base.replace("\"input_y\": \"b\"", "\"input_y\": \"c\"")),
+        ["E170"]
+    );
+    let mut m = load_str(base).unwrap().model;
+    if let openkeito_model::Control::Table2d(ref mut t) = m.controls[2] {
+        t.z[1][2] = f64::NAN;
+        t.y[0] = f64::INFINITY;
+    }
+    let d = openkeito_model::validate(&m);
+    assert_eq!(
+        d.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+        ["controls[2].y[0]", "controls[2].z[1][2]"]
+    );
+}
+
+#[test]
 fn signal_limits_on_lag_pi_and_limiter_are_validated_and_version_gated() {
     let wrap_controls = |controls: &str, version: &str| {
         format!(
@@ -2214,11 +2373,11 @@ fn expression_block_reports_e243_with_paths_and_hints() {
 #[test]
 fn catalog_and_schema_include_version_0_8_additions() {
     let catalog = openkeito_model::component_catalog();
-    assert_eq!(catalog.len(), 73);
+    assert_eq!(catalog.len(), 77);
     let circuit_count = catalog.iter().filter(|c| c.category == "circuit").count();
     let control_count = catalog.iter().filter(|c| c.category == "control").count();
-    assert_eq!(circuit_count, 34);
-    assert_eq!(control_count, 39);
+    assert_eq!(circuit_count, 37);
+    assert_eq!(control_count, 40);
 
     let fn_pos = catalog
         .iter()

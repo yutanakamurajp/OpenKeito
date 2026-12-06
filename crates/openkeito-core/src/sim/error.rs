@@ -14,6 +14,14 @@ pub enum SimError {
     },
     /// The phasor equations (steady state) have no unique solution.
     PhasorSingular { frequency_hz: f64, unknown: String },
+    /// The dc solution of the steady state (format 0.16 on) failed: its
+    /// equations are singular (`unknown`), or the operating points of
+    /// `components` did not settle.
+    DcOperatingPoint {
+        unknown: Option<String>,
+        components: Vec<String>,
+        detail: String,
+    },
     /// A solution contains NaN or infinity.
     NonFinite { time_s: f64, unknown: String },
     /// No combination of diode states held at the end of a step.
@@ -114,6 +122,31 @@ impl SimError {
                  (add a small resistance), or a part of the circuit connected only through \
                  capacitors. Set \"initialization\": \"none\" to start from rest instead.",
             ),
+            SimError::DcOperatingPoint {
+                unknown,
+                components,
+                detail,
+            } => {
+                let path = unknown
+                    .clone()
+                    .or_else(|| components.first().cloned())
+                    .unwrap_or_else(|| "simulation.initialization".to_string());
+                Diagnostic::error(
+                    "E206",
+                    path,
+                    format!("the dc solution of the steady state failed: {detail}"),
+                    "A node of the dc part that only capacitors reach has no dc voltage, and a \
+                     direct current into it has no steady state: add a resistance across it, or \
+                     exclude the components there. A converter cannot draw its power from a dc \
+                     side that cannot give it (P above E^2/(4R) from a source E behind R): lower \
+                     the power of its operating point or check the dc side. The dc voltage of a \
+                     converter is solved by Newton's method from its rated dc voltage \
+                     (dc_voltage_kv): far below the operating point, the iteration may not \
+                     reach it, so give dc_voltage_kv near it. Set \"initialization\": \"none\" \
+                     to start from the initial values instead.",
+                )
+                .about_components(components.clone())
+            }
             SimError::NonFinite { time_s, unknown } => Diagnostic::error(
                 "E201",
                 unknown.clone(),
@@ -267,6 +300,11 @@ mod tests {
             SimError::NonFinite {
                 time_s: 1e-4,
                 unknown: "V(n1)".to_string(),
+            },
+            SimError::DcOperatingPoint {
+                unknown: None,
+                components: vec!["PV1.dc".to_string()],
+                detail: "the operating points did not settle".to_string(),
             },
             SimError::SwitchingNotSettled {
                 time_s: 1e-4,

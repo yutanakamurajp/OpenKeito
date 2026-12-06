@@ -1,6 +1,6 @@
 //! The blocks without a state of their own that are not linear: limiter,
-//! rate limiter, dead band, product, quotient, function, selector and the
-//! block that keeps the value its input had at t = 0.
+//! rate limiter, dead band, product, quotient, function, selector, the
+//! lookup tables and the block that keeps the value its input had at t = 0.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -618,6 +618,137 @@ impl ControlSpec for PiecewiseLinear {
                 p("y", "", true, "Output values, same length as x."),
             ]),
             example: json!({"type": "piecewise_linear", "name": "gain_sched", "input": "v_meas", "x": [0.0, 0.5, 1.0], "y": [0.0, 0.5, 1.0]}),
+        }
+    }
+}
+
+/// Two-dimensional lookup table z(x, y) (format "0.16"): interpolates
+/// bilinearly between the grid points (x[i], y[j]) and holds the input at
+/// the edge of the grid outside it. `z[j][i]` is the value at (x[i], y[j]):
+/// one row per y. With one y the table is the `piecewise_linear` of the row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Table2d {
+    pub name: String,
+    /// Name of the input signal along x.
+    pub input_x: String,
+    /// Name of the input signal along y.
+    pub input_y: String,
+    /// Grid along x in strictly ascending order; at least one point.
+    pub x: Vec<f64>,
+    /// Grid along y in strictly ascending order; at least one point.
+    pub y: Vec<f64>,
+    /// Values: one row per y, each with one value per x.
+    pub z: Vec<Vec<f64>>,
+}
+
+impl ControlSpec for Table2d {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn type_name(&self) -> &'static str {
+        "table_2d"
+    }
+    fn since(&self) -> &'static str {
+        "0.16"
+    }
+    fn inputs(&self) -> Vec<(String, &str)> {
+        vec![
+            ("input_x".to_string(), self.input_x.as_str()),
+            ("input_y".to_string(), self.input_y.as_str()),
+        ]
+    }
+    fn is_direct(&self, _field: &str, _time_step_s: f64) -> bool {
+        true
+    }
+    fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
+        let name = self.name.as_str();
+        let error = |d: &mut Vec<Diagnostic>, field: String, message: String, hint: &str| {
+            d.push(Diagnostic::error(
+                "E242",
+                format!("{p}.{field}"),
+                message,
+                hint.to_string(),
+            ));
+        };
+        for (field, grid) in [("x", &self.x), ("y", &self.y)] {
+            if grid.is_empty() {
+                error(
+                    d,
+                    field.to_string(),
+                    format!("{field} of \"{name}\" has no points"),
+                    "Give at least one grid point along each input.",
+                );
+            }
+            if let Some(k) = grid.iter().position(|v| !v.is_finite()) {
+                error(
+                    d,
+                    format!("{field}[{k}]"),
+                    format!("{field}[{k}] of \"{name}\" is {}", grid[k]),
+                    "Use finite numbers.",
+                );
+            } else if let Some(k) = (1..grid.len()).find(|&k| grid[k] <= grid[k - 1]) {
+                error(
+                    d,
+                    format!("{field}[{k}]"),
+                    format!(
+                        "{field}[{k}] ({}) of \"{name}\" is not greater than {field}[{}] ({})",
+                        grid[k],
+                        k - 1,
+                        grid[k - 1]
+                    ),
+                    &format!("List the grid points {field} in strictly ascending order."),
+                );
+            }
+        }
+        if self.z.len() != self.y.len() {
+            error(
+                d,
+                "z".to_string(),
+                format!(
+                    "z of \"{name}\" has {} rows for {} points of y",
+                    self.z.len(),
+                    self.y.len()
+                ),
+                "Give one row of z per point of y (z[j][i] is the value at x[i], y[j]).",
+            );
+        }
+        for (j, row) in self.z.iter().enumerate() {
+            if row.len() != self.x.len() {
+                error(
+                    d,
+                    format!("z[{j}]"),
+                    format!(
+                        "z[{j}] of \"{name}\" has {} values for {} points of x",
+                        row.len(),
+                        self.x.len()
+                    ),
+                    "Give one value per point of x in every row of z.",
+                );
+            } else if let Some(i) = row.iter().position(|v| !v.is_finite()) {
+                error(
+                    d,
+                    format!("z[{j}][{i}]"),
+                    format!("z[{j}][{i}] of \"{name}\" is {}", row[i]),
+                    "Use finite numbers.",
+                );
+            }
+        }
+    }
+    fn info() -> ComponentInfo {
+        ComponentInfo {
+            type_name: "table_2d",
+            category: "control",
+            summary: "Two-dimensional lookup table z(x, y): interpolates bilinearly between the grid points and holds each input at the edge of the grid outside it. z has one row per point of y, each with one value per point of x (z[j][i] at x[i], y[j]).",
+            sign_convention: SIGNAL,
+            parameters: control(vec![
+                p("input_x", "", true, "Name of the input signal along x."),
+                p("input_y", "", true, "Name of the input signal along y."),
+                p("x", "", true, "Grid along x, strictly ascending, at least one point."),
+                p("y", "", true, "Grid along y, strictly ascending, at least one point."),
+                p("z", "", true, "Values: one row per point of y, each with one value per point of x."),
+            ]),
+            example: json!({"type": "table_2d", "name": "alpha_ff", "input_x": "i_ref", "input_y": "v_meas", "x": [0.0, 0.5, 1.0], "y": [0.9, 1.0, 1.1], "z": [[0.30, 0.38, 0.45], [0.25, 0.33, 0.40], [0.20, 0.28, 0.36]]}),
         }
     }
 }

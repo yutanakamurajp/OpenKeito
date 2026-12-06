@@ -1,0 +1,37 @@
+{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "name": "three-phase PWM inverter with a two-level bridge",
+  "description": "A two-level bridge fed from +-350 V (midpoint at gnd), sine PWM with modulation index 0.8 against a 5 kHz carrier, a dead time of 2 us, an LC filter (2 mH, 20 uF) and a load of 10 kW and 3 kvar at 0.4 kV. The bridge is the twelve elements VSC.<device>.<phase>: their currents are the columns I(VSC.upper_switch.a) ... I(VSC.lower_diode.c), and events.csv lists each action by element. The dead time counts from the instant within the step at which a gate changes: a switch turns on 2 us after the other switch of its leg turned off (with switching \"grid\" always 5 us, the dead time rounded up to whole steps). Over the last period (40 to 60 ms) the filtered phase voltage V(out.a) has a fundamental of 269.0 V peak; without the dead time it is 276.7 V (the reference asks for 0.8 * 350 V = 280 V at the bridge).",
+  "simulation": {
+    "time_step_s": 5e-06,
+    "end_time_s": 0.06,
+    "switching": "interpolated"
+  },
+  "components": [
+    {"type": "voltage_source", "name": "EP", "nodes": ["dcp", "gnd"], "waveform": {"type": "dc", "value": 350.0}},
+    {"type": "voltage_source", "name": "EN", "nodes": ["gnd", "dcn"], "waveform": {"type": "dc", "value": 350.0}},
+    {"type": "two_level_bridge", "name": "VSC", "bus": "inv", "dc_nodes": ["dcp", "dcn"], "gates": ["g_a", "g_b", "g_c"], "dead_time_s": 2e-06},
+    {"type": "coupled_rl", "name": "LF", "buses": ["inv", "out"], "impedance": {"type": "sequence", "r1_ohm": 0.05, "l1_h": 0.002, "r0_ohm": 0.05, "l0_h": 0.002}},
+    {"type": "capacitor", "name": "CFa", "nodes": ["out.a", "gnd"], "capacitance_f": 2e-05},
+    {"type": "capacitor", "name": "CFb", "nodes": ["out.b", "gnd"], "capacitance_f": 2e-05},
+    {"type": "capacitor", "name": "CFc", "nodes": ["out.c", "gnd"], "capacitance_f": 2e-05},
+    {"type": "three_phase_load", "name": "LD", "bus": "out", "rated_voltage_kv": 0.4, "rated_frequency_hz": 50.0, "active_power_mw": 0.01, "reactive_power_mvar": 0.003}
+  ],
+  "controls": [
+    {"type": "triangle_wave", "name": "carrier", "frequency_hz": 5000.0, "minimum": -1.0, "maximum": 1.0},
+    {"type": "sine_wave", "name": "ref_a", "amplitude": 0.8, "frequency_hz": 50.0, "phase_deg": 90.0},
+    {"type": "sine_wave", "name": "ref_b", "amplitude": 0.8, "frequency_hz": 50.0, "phase_deg": -30.0},
+    {"type": "sine_wave", "name": "ref_c", "amplitude": 0.8, "frequency_hz": 50.0, "phase_deg": -150.0},
+    {"type": "comparator", "name": "g_a", "inputs": ["ref_a", "carrier"]},
+    {"type": "comparator", "name": "g_b", "inputs": ["ref_b", "carrier"]},
+    {"type": "comparator", "name": "g_c", "inputs": ["ref_c", "carrier"]}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "inv"},
+    {"type": "bus_voltage", "bus": "out"},
+    {"type": "branch_current", "component": "LF"},
+    {"type": "branch_current", "component": "VSC"},
+    {"type": "signal", "signal": "g_a"}
+  ]
+}

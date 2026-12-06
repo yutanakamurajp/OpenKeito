@@ -52,11 +52,18 @@ pub struct DqLimiter {
     pub d: String,
     /// Signal of the q component.
     pub q: String,
-    /// Largest magnitude of the output. Must be > 0.
-    pub maximum: f64,
+    /// Largest magnitude of the output: a number > 0, or (format 0.16) the
+    /// name of a control signal giving it at each grid point (a value below
+    /// 0 acts as 0).
+    pub maximum: LimitValue,
     /// "d", "q" or "proportional" (default).
     #[serde(default)]
     pub priority: DqPriority,
+    /// Name of a control signal that chooses the priority at each grid point
+    /// (format 0.16): "q" while it is >= 0.5, "d" below. Overrides
+    /// `priority`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_signal: Option<String>,
 }
 
 impl ControlSpec for DqLimiter {
@@ -67,25 +74,39 @@ impl ControlSpec for DqLimiter {
         "dq_limiter"
     }
     fn since(&self) -> &'static str {
-        "0.5"
+        if self.maximum.signal().is_some() || self.priority_signal.is_some() {
+            "0.16"
+        } else {
+            "0.5"
+        }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
-        vec![
+        let mut v = vec![
             ("d".to_string(), self.d.as_str()),
             ("q".to_string(), self.q.as_str()),
-        ]
+        ];
+        if let Some(s) = self.maximum.signal() {
+            v.push(("maximum".to_string(), s));
+        }
+        if let Some(s) = &self.priority_signal {
+            v.push(("priority_signal".to_string(), s.as_str()));
+        }
+        v
     }
     fn outputs(&self) -> Vec<&str> {
         vec!["d", "q"]
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
-        if !positive(self.maximum) {
+        let Some(maximum) = self.maximum.value() else {
+            return;
+        };
+        if !positive(maximum) {
             range_error(
                 d,
                 p,
                 &self.name,
                 "maximum",
-                self.maximum,
+                maximum,
                 "The largest magnitude must be > 0, for example 1.1 for a current limit in per unit.",
             );
         }
@@ -99,8 +120,9 @@ impl ControlSpec for DqLimiter {
             parameters: control(vec![
                 p("d", "", true, "Name of the signal of the d component."),
                 p("q", "", true, "Name of the signal of the q component."),
-                p("maximum", "", true, "Largest magnitude of the output, > 0."),
+                p("maximum", "", true, "Largest magnitude of the output, > 0, or (version 0.16) the name of a signal giving it at each grid point (below 0 acts as 0)."),
                 p("priority", "", false, "d | q | proportional. The component that keeps its value when the magnitude is limited. Default proportional."),
+                p("priority_signal", "", false, "Name of a signal that chooses the priority at each grid point (version 0.16): q while it is >= 0.5, d below. Overrides priority."),
             ]),
             example: json!({"type": "dq_limiter", "name": "i_ref", "d": "i_d_cmd", "q": "i_q_cmd", "maximum": 1.1, "priority": "q"}),
         }
@@ -145,6 +167,10 @@ pub struct PiDq {
     /// value below 0 acts as 0). No limit when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_max: Option<LimitValue>,
+    /// Name of a control signal that holds both integrals while it is
+    /// >= 0.5 (format 0.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
 }
 
 impl ControlSpec for PiDq {
@@ -155,7 +181,9 @@ impl ControlSpec for PiDq {
         "pi_dq"
     }
     fn since(&self) -> &'static str {
-        if self
+        if self.hold.is_some() {
+            "0.16"
+        } else if self
             .output_max
             .as_ref()
             .and_then(LimitValue::signal)
@@ -179,6 +207,9 @@ impl ControlSpec for PiDq {
         }
         if let Some(s) = self.output_max.as_ref().and_then(LimitValue::signal) {
             v.push(("output_max".to_string(), s));
+        }
+        if let Some(s) = &self.hold {
+            v.push(("hold".to_string(), s.as_str()));
         }
         v
     }
@@ -218,6 +249,7 @@ impl ControlSpec for PiDq {
                 p("integral_gain_per_s", "1/s", true, "Integral gain of both axes."),
                 p("initial_integral", "", false, "Integrals [d, q] at t = 0: each a number or the name of a signal whose value at t = 0 is taken. Default [0, 0]."),
                 p("output_max", "", false, "Largest magnitude of the output vector: a number > 0, or the name of a control signal (version 0.11; a value below 0 acts as 0). None when omitted."),
+                p("hold", "", false, "Name of a signal that holds both integrals while it is >= 0.5 (version 0.16)."),
             ]),
             example: json!({"type": "pi_dq", "name": "e_ref", "inputs": ["i_error_d", "i_error_q"], "feedforward": ["ff_d", "ff_q"], "proportional_gain": 0.48, "integral_gain_per_s": 5.0, "initial_integral": ["r_i_d", 0.0], "output_max": 1.2}),
         }

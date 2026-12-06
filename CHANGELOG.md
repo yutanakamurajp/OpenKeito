@@ -3,6 +3,41 @@
 OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもとに書き、バージョンは SemVer 2.0.0 に従う。
 バージョンの正は `Cargo.toml` の `[workspace.package]` の `version`。手順は `AGENTS.md` の「Versions and releases」を参照。
 
+## 0.23.0 (2026-12-06)
+
+M13 の段 2〜5: 線路で分けた部分ごとにスイッチの動作のある刻みを解く #51 の逐次版、2 レベル三相ブリッジ（#50）、遮断器の信号での開閉・電圧零点の投入・三相の遮断器と 2 入力の表（#82・#88・#87・#129）、定常の初期化の直流の部分と電解槽スタック（#79・#80）、系統追従の変換器の FRT（#84）。モデル形式 `0.16` を足した。`0.1`〜`0.15` の既存モデルはそのまま読め、新しい欄を書かなければ動きは変えていない。ただし線路で部分に分かれ、スイッチの動作のある刻みを持つモデルは、その刻みを部分ごとに解くので打ち切りの誤差の桁で変わる。v0.22.0 の例（`examples/` の 33 件と `grid_test/` の機器モデル 3 件）の `validate` の出力は v0.22.0 と同じ（版の行を除く）で、`run` の CSV 83 ファイルのうち 81 は v0.22.0 とバイト単位で同じ。変わるのは `line_areas.json` の `result.csv`・`events.csv` の 2 つ（列の最大に対して最大 1.3e-6、イベントの時刻は同じ）で、環境変数 `OPENKEITO_WHOLE_SWITCHING` を立てて全体で解けば v0.22.0 とバイト単位で同じ。
+
+### Features
+
+* **core:** スイッチの動作のある刻み（格子点の開閉・故障・ゲート・解と矛盾するダイオード）と `interpolated` で刻みを分ける瞬時を、線路で分けた部分ごとに、それぞれ自分の動作と瞬時だけで解く（#51 の逐次版。スレッドはまだ使わない）。何も起きない部分は動作のない刻みと同じ形で解く。`bergeron_line` の履歴を端ごとの時刻列に分け、伝搬時間が刻みより長い線路は刻みの中で両端の刻みの始め以前だけを読むので、近似は足さず、部分の順とスレッド数によらず行・イベント・回数はビット一致。伝搬時間がちょうど 1 刻みの線路、`frequency_dependent_line`、2 つの部分にまたがる線路の端、刻みの中で状態を変えるブロック（`flip_flop`・`hysteresis`、`count_from` `"instant"` の `timer`）があるときは今までどおり全体で解く。`summary.json` に `solver.switching_by_parts`・`solver.switching_whole_reason`・`solver.steps_with_actions`・`timing.action_steps_s`。比べるための環境変数 `OPENKEITO_WHOLE_SWITCHING`。同じ瞬時のイベントは、格子点で自分で動く要素、制御を読む要素、ダイオードの順に、それぞれモデルの順に並べる（分けない実行と同じ）。1 スレッドの時間の比（全体 / 部分ごと）はインバータ 8 台の `interpolated` `every_line` で 1.96（10 µs）・2.09（20 µs）、`auto`・`grid`・1000 母線の輪・IEEE 39 母線で 0.69〜1.36（`docs/performance.md`）。比が 1 より小さいのは 0.22.0 より遅いことで、部分が多く小さい `every_line` では遅くなる（1000 母線の輪 0.69、IEEE 39 母線 0.77。`auto` の IEEE 39 母線は 0.96）。並列化と #52 は M14 に回した。
+* **model, core, web:** 形式 `0.16` に部品 `two_level_bridge` を足した（#50）: 2 レベル三相ブリッジを `controlled_switch` 6 個と逆並列の `diode` 6 個（`<名前>.<upper_switch|upper_diode|lower_switch|lower_diode>.<相>`）に展開し、任意の `lower_gates` と `dead_time_s`（下アームの補とデッドタイムのブロックを足す）、素子の抵抗。手で書いた 12 素子とブロックの回路と `result.csv`・`events.csv` がバイト一致する。デッドタイムは `timer` の `count_from` `"instant"` で、`interpolated` では刻みの中でゲートが変わった瞬時から数える（例で切りから入りまで 2 µs に 1e-12 s 以内。`grid` では ⌈T_d/h⌉·h に切り上がる）。web に記号。
+* **model, core:** 形式 `0.16` の制御ブロック `table_2d`（#87）: 格子 `x`・`y` の上の値 `z` の双線形の補間で、範囲の外は各入力を格子の端で止める。`y` が 1 点の表はその行の `piecewise_linear` とビット一致。格子・行・値の誤りは E242。
+* **model, core:** 形式 `0.16` で `switch` に `command`（制御の信号、0.5 以上で閉の指令。`interpolated` では刻みの中の瞬時で読む）と `close_at_voltage_zero`（閉の指令のあと接点の電圧の零点で閉じる）を足し、相ごとの `switch` に展開する部品 `three_phase_switch` を足した（#82・#88）。`command` と時刻の指令は一緒に書けない（新しい E270）。信号の指令と時刻の指令は `result.csv`・`events.csv` でバイト一致、R-L の電流零点で開く時刻は閉じた式と 1 µs の刻みで 3.6e-12 s、L-C の電圧零点の投入は零点と 1e-9 s 以内で、頂点近くの投入との突入の比は 4.19。
+* **model, core:** 形式 `0.16` で `timer` に `count_from`（`"grid"` 既定 / `"instant"`）を足した（#129）: `"instant"` は、`interpolated` で解がゲートの信号で素子を開閉した刻みの中の瞬時から遅れを数える。書かない `timer` は今までどおり格子点から数える。
+* **core:** 形式 `0.16` のモデルの定常の初期化を、位相の解と直流の解（ω = 0）の和にした（#79）: 直流の励振（dc の電源、`step` の before、変換器の `dc_nodes`、`electrolyzer_stack`）を持つ節点の集まりの動作点を、区分線形の非線形抵抗・ダイオード・変換器の定電力（Newton、根が 2 つなら高いほう）を 50 回まで反復して解く。収まらないとき、直流の電流が C だけの節点に流れ込むときは新しい E206、直流のモデルの無い部品は新しい E184、正弦と同じ集まりの非線形抵抗は新しい W186、解いた V_dc で変換器の源が届かなければ W293。W220 は直流の節点を直流の値と比べ、summary に `max_dc_voltage_deviation_v`・`relative_dc_voltage_deviation`。`0.15` 以前は今のまま（E180・E182・W294）。
+* **model, core, web:** 形式 `0.16` に部品 `electrolyzer_stack` を足した（#80）: 直列のセルのスタックで、セルの電圧は電流密度と温度の経験式（Ulleberg 2003 の形）、二重層の C、ファラデー効率。活性化の過電圧は枝電流を未知数にした素子で表を作らずに解き、信号 `<名前>.i`・`.v`・`.p`・`.h2_mol_per_s` を出す。
+* **py:** `openkeito.electrolyzer` を足した（#80）: `stack_voltage`・`stack_current`・`stack_power`・`hydrogen_mol_per_s` と、電力の指令を直流の電圧の指令にする `piecewise_linear` の点 `power_to_voltage_table`。
+* **model, core:** 形式 `0.16` で `grid_following_converter` に FRT の口を足した（#84）: `block`（0.5 以上でブロック）と `blocked_behavior`（`"diodes"`: `dc_nodes` へのダイオード 6 個、`"open"`: 各相を電流零点で開く）、`priority` と `current_limit_pu` に信号、PLL の凍結 `pll_freeze_voltage_pu`・`pll_release_voltage_pu`（解除は 1 周期続けて解除の値を上回ったとき）。凍結中は積分の分の周波数 ω0 + I を保ち、角はその周波数で進む。一般のブロックに `dq_limiter` の `priority_signal` と信号の `maximum`、`pi_dq` と `pll` の `hold`。`priority` を書いたときに `active`・`reactive` という名前のブロックと紛れるもの、書き方の違う固定の優先度は新しい E292。ダイオードのブロックは手で書いたダイオードと 8e-7、6 パルスの式と 0.8 %。
+* **examples:** `two_level_bridge.json`（正弦 PWM、デッドタイム 2 µs、LC フィルタ。V(out.a) の基本波 269.0 V）、`breaker_reclose.json`（過電流の継電器を `timer`・`flip_flop` で組み、`three_phase_switch` を信号で開き、故障が消えたあと再閉路）、`capacitor_bank_sync.json`（同じコンデンサバンクを電圧零点の投入と一斉投入で。最大 318 A 対 889・951 A）、`electrolyzer.json`（整流器の後ろの電解槽スタックが `exclude` なしで W185 なしに定常から始まり、0.5 s の段までは直流電圧が 6 mV 以内。そのあとの W220 1.32e-2 は意図した +10 V の段による）、`frt.json`（系統追従の変換器のブロックと PLL の凍結）。例は 38 件。web の例の一覧も 38 件、記号（`three_phase_switch` は接点に「3」、`table_2d` は z(x,y)）と三相スイッチの相ごとの状態。
+
+形式 `0.16` は公開していなかったので、開発の途中の変更（`two_level_bridge` のデッドタイムを格子点から数えていた形〔例の V(out.a) の基本波 257.2 V〕、`pll` の `hold` が凍結の直前の ω0 + Kp·e + I を保っていた形〔整流器の 2 相短絡（60 Hz、0.5/0.6 pu）で 47.209 Hz、直流電圧の最小 1552.8 V。直して 58.369 Hz・2673.6 V、`frt.json` の周波数の差は最大 0.44 mHz〕）は公開した版のモデルには関わらない。
+
+### Bug Fixes
+
+* **cli:** `topology` の端子と回路の比べで、`dc_nodes` のある変換器の相電圧を最初の 2 端子と比べ、相でない接尾辞の素子の電圧（`U(VSC.upper_switch.a)` など）を端子の数より先に飛ばすようにした。
+* **py:** `convert` と `transition` が信号の `current_limit_pu`（形式 `0.16`）で落ちていた。数でなければ判定を飛ばす。
+
+### Documentation
+
+* **docs:** model（`two_level_bridge`、Breakers の節、`table_2d`、`timer.count_from`、直流の部分の定常の初期化、`electrolyzer_stack`、FRT、部分ごとに解く刻みと summary の欄、E184・E206・E270・E292・W186、古い版で既定の値を書いても E102 にしないこと）、numerical-method（部分ごとに解く刻み、電圧零点の事象、`count_from`、直流の解）、performance（部分ごとに解く刻みの 1 スレッドの時間の比。静かな機械の P コア 1 つで 5 回の中央値と比の幅。全体で解く形は 0.22.0 と行がビット一致し、時間は 2 % 以内）、capabilities、README（形式 `0.16`、例 38 件）、web/README、AGENTS。
+* **scripts:** `scripts/switching_by_parts.py`（部分ごと・全体・`off`・古い版を交互に流して時間の比を出す）と `benchmark.rs` の `switching_by_parts_per_step`。
+
+### Tests
+
+* **cli, core, model:** `tests/bridge.rs`（手で書いた 12 素子とバイト一致、`grid`・`interpolated` × デッドタイム 4 通り × 下アームの指定の有無の 16 通りと、線路で 2 部分に分けた回路の 8 通り）、`tests/breaker.rs`、`tests/dc_initialization.rs`、`tests/electrolyzer.rs`（電圧のステップと整流器の後ろの深い事故で活性化の Newton が 1 段で最大 6 回）、`tests/frt.rs`、`tests/partition.rs` の部分ごとに解く刻み（1・2・3・8 スレッドでビット一致、同じ瞬時のイベントの順）、`table_2d`・`timer.count_from`・新しい診断の単体試験。`partition.rs` の発電機と避雷器の 2 部分の試験の、部分ごとに解いたときの許容を、全体で解いたときと同じ 1e-9 にした（同じ刻みを解き、Windows で 2.8e-13、Linux で 1.7e-12 だった）。
+* **py:** `python/tests/test_electrolyzer.py`、信号の `current_limit_pu` の変換。時間領域の不安定の判定を、極限周期の振れの比が 1 の上下に揺れても変わらないようにした（v0.22.0 の公開版の CI の Linux で落ちた試験。公開版には v0.22.0 で入れてある）。
+* **web:** 相ごとの開閉と同期投入の順の試験。
+
 ## 0.22.0 (2026-12-03)
 
 M13 の段 1（#56 の、変換器と制御を含むインピーダンスを時間領域の摂動で測る道具）。Python だけの変更で、モデル形式は `0.15` のまま、Rust のコードと既存の例は変えていない。v0.21.1 の例（`examples/` の 33 件と `grid_test/` の機器モデル 2 件）の `validate` の出力 35 と `run` の CSV 81 ファイルは v0.21.1 とバイト単位で同じ（summary の status・warnings・events も同じ）。

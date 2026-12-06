@@ -136,6 +136,12 @@ controlled switch on, the diode states are settled again and `t = 0+` is solved 
   changed sign (or is negligible: below 1e-9 of its peak since closing, or 1e-12 A). The
   current interrupted is reported in the run summary.
   A switch still waiting for its current zero at the end of the run gives warning W221.
+  A switch commanded by a control signal (`command`, format `"0.16"`) takes the command
+  from the signal read at the start of the step (and, with `"interpolated"`, at the instant
+  within the step at which its preview crosses 0.5, as a gate), and otherwise acts as
+  above. With `close_at_voltage_zero` a closing command waits, as an opening does, for a
+  zero of the voltage across the contact: a change of sign since the command, or a voltage
+  below 1e-9 of its peak since the contact opened (or 1e-12 V).
 - **Step source** (a `step` waveform): the value of the source is a state, changed like a
   switch at the first grid point at or after `time_s`, after the output of that grid point.
   Read as a function of time, the step would already be seen by the stage that ends at
@@ -660,12 +666,16 @@ h = 100 µs and 6.5e-3 at 50 µs: a factor of 4.0) and the derivative at t_k wit
 hold give the solver the output they would have at a time within the next step with their
 inputs previewed (`preview`): a gate driven by a timer switches at t_s + d, also when that
 instant lies within a step (`crates/openkeito-core/tests/logic_blocks.rs`); a run of the
-input that starts within the step is timed from the next grid point. The solver previews
+input that starts within the step is timed from the next grid point, or, with `count_from`
+`"instant"` (format `"0.16"`), from the instant within the step at which the solver
+switched an element on a previewed gate and the input changed with it (`accept`, below):
+the dead time between the two gates of a leg is then the delay itself, to 1e-12 s
+(`the_dead_time_counts_from_the_instant_of_the_gate` in `crates/openkeito-cli/tests/bridge.rs`). The solver previews
 the time t_s + d itself, as it does the vertices of a carrier, so that a delay that runs
 out just before its input falls at the end of the step still closes the switch for the
 rest of the step (with h = 100 µs, an input true over [1.0, 1.3) ms and d = 0.25 ms: closed
 at 1.25 ms, open at 1.3 ms). When the solver switches an element at an instant within a
-step, the flip-flop and the hysteresis take the inputs previewed there into their state
+step, the flip-flop, the hysteresis and a timer that counts from instants take the inputs previewed there into their state
 (`accept`): a set pulse that begins and ends within one step keeps the switch it closed,
 and the grid point after it shows the latch set (a triangle from −1 to 1 at 100 Hz above
 0.99 over [4.975, 5.025] ms, within the step [4.8, 5.1] ms: the switch closes at 4.975 ms
@@ -2104,6 +2114,44 @@ about k·(ωh)² of the amplitude (k = 1/12 for the trapezoidal rule, 0.01 to 0.
 in the tests). The run measures this departure over every node voltage and every recorded
 current until the first switching action and reports it in the summary.
 
+### The dc part
+
+From format 0.16 the steady state is the phasor solution plus a dc solution: the same
+equations at ω = 0, driven by the sources with a constant value at t = 0 (a dc waveform,
+the value before a step), the dc sides of the converters and the electrolyzer stacks, over
+the dc part (the sets of nodes that hold such a source, `model::dc_part`). On a linear
+network the two solutions add up exactly; the states at t = 0 are their sum. In the dc
+solution a capacitor is open and an inductor a conductance: first 1e8 times the diagonal
+entry that the other elements give its nodes, then, from the solution, the one at which
+its voltage is 1e-8 of that of its nodes. Its current comes from that small voltage, so it
+loses the rounding of the node voltages over 1e-8, and the short adds an error of the same
+size: both stay near 1e-8 (5e-8 in the tests), where a fixed ratio lost up to 5e-7 on a
+circuit whose node voltages are large against the drops.
+
+The elements whose operating point follows from the solution are iterated as within a
+stage ([Operating points within a stage](#operating-points-within-a-stage)), up to 50
+solutions: a piecewise-linear resistor moves to the segment of its dc voltage, a diode to
+the state of its voltage and current, the overvoltage of an electrolyzer stack to the line
+through its current (Newton's method, a step across zero current stopping at zero), and the
+dc side of a converter draws the constant power P_dc that the
+sources of the converter deliver in the phasor solution, Σ Re(E_k (−I_k)*) over the
+phases (the power at the bus plus R·|I|² of the reactor, which `<name>.p_dc` gives at
+t = 0), linearized by Newton's method, i = 2P/v₀ − (P/v₀²)·v, from the rated dc voltage.
+Where P_dc can be drawn at two voltages (V(E − V)/R = P_dc from a source E behind R) the
+iteration from the rated voltage ends at the higher one; a voltage at or below a tenth of
+the rated one, where the controls divide by that tenth, is not taken, and the solution
+then fails with E206, as does a direct current into a node that only capacitors reach
+(whose row no element of the dc solution writes). The dc current source starts at
+P_dc/V_dc, so the first step does not ramp it from 0, and when modulation_limit·V_dc/2 is
+below the peak of its source in the phasor solution, W293 says that the source starts at its
+limit.
+
+The run is compared with the sum: the node voltages of the dc part with their dc value
+plus the sine, relative to the largest dc value. A rectifier on C ∥ R starts at √(−P_dc R)
+within 1e-9 and its dc voltage then moves by about (ωh)²/8 (1.1e-6 at 10 µs), the error
+with which the averaged source follows its signal; the controls of the converter move the
+power the same way at the ac side.
+
 ### Currents that a source dictates
 
 The current of a capacitor connected directly across a voltage source is C dv/dt of a
@@ -2818,10 +2866,12 @@ Where the instants come from:
   there and its edges by bisection between the start of the part and the vertex. A pulse
   that begins and ends within one step while the end of the part shows a switch (three
   edges in one part), or that no vertex of a carrier holds, is not seen.
-- **Zero crossings** (a diode or thyristor; a contact that opens at a current zero): each
+- **Zero crossings** (a diode or thyristor; a contact that opens at a current zero or
+  closes at a voltage zero): each
   such element has a zero-crossing function, positive while its state holds (the current
   of a conducting diode or thyristor, the reverse voltage of a blocking diode or fired
-  thyristor, the current of a waiting contact in its direction at the command). The solver evaluates it at the start of a part, after
+  thyristor, the current of a waiting contact in its direction at the command, the voltage
+  across a contact that waits to close, in its direction at the command). The solver evaluates it at the start of a part, after
   the first stage and at the end. When the value at the end contradicts the state, the
   crossing is placed by linear interpolation between the two neighbouring values, the part
   is discarded and solved again up to the crossing. After an action the value at the start
@@ -3092,17 +3142,56 @@ started, and writes only its own memory; a link reads the solutions of the parts
 of them are done. There is no order among the parts, and none among the links, that the
 result could depend on.
 
-**A step with a switching action**, a part of a split step
-([Switching instants within a step](#switching-instants-within-a-step)), the solution at
-t = 0+ and the trial solution for the diode states are solved stage by stage over the
-whole circuit: links write their port currents, every part solves the stage, links and
-elements are advanced. After an action the line gives the grid point a second sample (the
-value just after the action), which the second stage of the same step may read when the
-travel time is one step, so the stages of such a step cannot be taken together. The
-arithmetic of a part is the same in both forms (a test solves every step the second way
-and compares the rows bit by bit). All parts use the same stages, and a step that is
-split is split at the same instants in every part: the samples of a line are those of
-both of its ends.
+**A step with a switching action** (issue #51). Every part takes the step on its own,
+with its own switching actions: the actions of its elements at the grid point (a switch, a
+fault, a gate signal read there, a diode that the solution at the grid point contradicts),
+the trial solution that settles the states of its diodes after them, and with
+`switching` `"interpolated"` its own instants within the step (the zero crossings of its
+diodes and contacts, the times of its switches, the instants at which the gate signals of
+its elements cross their thresholds), each with the trial solution after it. A part in
+which nothing happens takes a regular step, also when another part splits the same step
+at three instants. What makes this exact: a link reads one travel time back, and when every
+travel time of a link is longer than one step, that lies at or before the start of the
+step in the histories of both of its ends, whatever the places at which either part
+solves the step. So each end of a link keeps its own history (the samples at the places
+where its part was solved), the reading interpolates in each at the same time, and an
+action gives the second sample of its grid point or instant to the ends in its part only.
+Nothing a part reads during the step is written by another part, and the result does not
+depend on the order of the parts. A step in which no part acts and none has zero
+crossings to look for is solved as a step without an action (side by side on the
+threads); the result is the same either way.
+
+What the result differs in from the circuit solved stage by stage over the whole (as
+before; `OPENKEITO_WHOLE_SWITCHING` set in the environment, or `partitioning` `off`): a
+part without an action no longer takes the stages that follow an action elsewhere (the
+backward-Euler half steps of the trapezoidal rule, the half steps after a gap sparked
+over), is no longer split at the instants of other parts (two steps of the method over
+the parts of the step against one over the whole), no longer settles its diodes with a
+trial solution after an action elsewhere, and its line ends keep their own solution at
+the instant of an action elsewhere, where the run over the whole puts the straight line
+back through the two solutions after it. Each of these is an error of the method of the
+order of a step, not an approximation added. Against a solution at a tenth of the step,
+the diode bridge of `tests/partition.rs` is as far as the undivided run (each column within
+1 % in the largest difference and 5 % in the root mean square); eight PWM inverters on
+lines at 10 µs are up to 1.6 times as far (the undivided run splits every part at the
+instants of all eight, about 4.6 parts per step, and so takes finer steps), 1.05 to 1.2
+times at 2 µs, and the two agree to 9e-5 at 1 µs ([performance.md](performance.md)).
+The thresholds of the diode states of a part take
+the largest values of every part up to the start of the step, as over the whole
+circuit, and the condition estimate of the part's own factors.
+
+The steps are solved over the whole circuit, as before, when a link cannot be solved
+apart: a travel time of one step (the second stage of the step reads the start of the same
+step, where the other end keeps a second sample after an action of its own part), a
+frequency-dependent line between parts, or a line end with nodes in two parts; and when a
+control block changes its state within a step on previewed signals (`flip_flop`,
+`hysteresis`, and with `interpolated` a `timer` with `count_from` `"instant"`, which the
+dead time of a `two_level_bridge` uses: their instants would be met out of their order;
+`solver.switching_whole_reason` `"a latch"`), or when the variable
+`OPENKEITO_WHOLE_SWITCHING` is set in the environment (for comparisons; it applies to every
+run of the process). The summary says whether the parts take their own actions
+(`solver.switching_by_parts`) and, when not, why (`solver.switching_whole_reason`). The
+solution at t = 0+ is solved over the whole circuit.
 
 **Factorization.** A part keeps the factors for the stage coefficient of the regular
 stages, and those for one other coefficient (the backward-Euler half steps after a diode
@@ -3113,7 +3202,8 @@ again only when it has moved on. A fault therefore factorizes the matrix of the 
 lies in, at each of its actions, and no other (in a ring of 12 parts: 4 factorizations of
 one part for a fault and its clearing at three current zeros, where the undivided circuit
 factorizes its one matrix 4 times). A change of the stage coefficient, as in a split
-step, still factorizes every part once for that coefficient.
+step, factorizes the parts that are split, each for its own coefficient; the others keep
+the factors of their regular stages.
 
 **Threads.** `simulation.threads` (default 1) is the largest number of threads. The parts
 of a step without an action are dealt out in groups of neighbouring parts of about equal
@@ -3132,24 +3222,43 @@ diodes with switching at grid points and within steps; a synchronous machine wit
 arresters; a machine with a grid-following converter). WebAssembly has no threads; there,
 and with `threads` 1, the same code runs the groups one after the other.
 
-**Divided against undivided.** The equations are the same, the order of the eliminations
-and of the sums is not, so the results agree to rounding and not to the last bit. The
-bound is that of the [linear solver](#linear-solver): the condition estimate times 2.2e-16
-of the largest values per solution. Found: 3e-13 of the largest value for a ring of 12
-buses with a fault (bound 2e-8), 1e-10 and 1e-9 for a diode bridge between two lines with
-switching at grid points and within steps (bound 2e-4; the same events at instants within
-1e-12 s), 3e-13 over 3000 steps with a synchronous machine and arresters. Equality to the
-last bit would need the same pivots and the same order of the sums in the right-hand
-sides, which the numbering within the parts and the port buffers give up; it holds only
-where no line joins parts (then the circuit is one part and the run is the one of `off`,
-bit by bit). Outputs keep the order of the model, and events that happen at one instant
-are recorded in the order of the model's components, as in the undivided run.
+**Divided against undivided.** Solved over the whole circuit at every action, the
+equations are the same and the order of the eliminations and of the sums is not, so the
+results agree to rounding and not to the last bit. The bound is that of the
+[linear solver](#linear-solver): the condition estimate times 2.2e-16 of the largest
+values per solution. Found: 3e-13 of the largest value for a ring of 12 buses with a fault
+(bound 2e-8), 1e-10 and 1e-9 for a diode bridge between two lines with switching at grid
+points and within steps (bound 2e-4; the same events at instants within 1e-12 s), 3e-13
+over 3000 steps with a synchronous machine and arresters. With the parts taking their
+own actions (the default), the differences above are added (`tests/partition.rs`): the
+ring under 2S-DIRK stays at 2.7e-13 (the step after the fault is a regular one, and the
+lines, with travel times of 3.38 and 4.58 steps, read nothing between a grid point and the
+first stage after it), under the trapezoidal rule 9.4e-4 (only the faulted part takes the
+half steps of backward Euler); the machine with a grid-following converter 1.8e-5; the
+diode bridge 5.1e-2 with switching at grid points (a diode turns at another grid point)
+and 1.2e-2 within steps, while both runs are up to 0.5 from the solution at a tenth of the
+step (at the fronts of the waves on the lines) and the division does not take them
+further from it (each column within 1 % of the undivided run's error). The examples: only
+`line_areas.json` changes, by 1.3e-6 of the largest value, with the same events.
+Equality to the last bit would need the same pivots and the same order of the sums in the
+right-hand sides, which the numbering within the parts and the port buffers give up; it
+holds only where no line joins parts (then the circuit is one part and the run is the one
+of `off`, bit by bit). Outputs keep the order of the model. Events are recorded in the
+order of time; at one grid point, those of the elements that act on their own (switches,
+faults, sources) come first, then those of the elements that read control signals, then
+the changes of the diodes, thyristors and gaps, each in the order of the model's
+components (the phases of a fault, whose events are named after them, in the place of the
+fault), as in the undivided run. With the parts taking their own actions the events of
+a step are put in that order when the step is done (test
+`events_of_one_instant_keep_the_order_of_the_model`).
 
 **What an element with decoupled ends promises** (`Element::decoupled_ends`): no matrix
 entry between its ends; no unknowns, operating point or switching state of its own; a
 stamp that depends on the stage coefficient only; and, in a step that no action precedes
 and that is not split, right-hand sides of all stages that follow from the solutions up to
-the start of the step.
+the start of the step. A link whose ends are solved apart (`LinkEnds`) also promises that
+what each end reads in any step follows from the solutions of both ends up to the start of
+the step, whatever the places at which they are solved in it.
 
 ## Verification
 

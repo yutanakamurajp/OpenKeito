@@ -511,6 +511,102 @@ number of threads.
   part has about 1/8 of the events. Measured here is only the present state; the speed-up
   of #51 has not been measured.
 
+## Switching steps solved part by part (M13 stage 2, issue #51)
+
+Every part now takes its own switching actions and instants
+([numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)),
+one part after the other on one thread. `scripts/switching_by_parts.py` runs a model with
+`openkeito run --threads 1` three ways in turn: part by part (the default), with the steps
+with actions solved over the whole circuit (the variable `OPENKEITO_WHOLE_SWITCHING`), and
+with an older `openkeito` as it is (`--baseline`, here 0.22.0); it keeps the best time per
+step of each and the share of the steps that have actions, with their share of the time
+by parts (`timing.action_steps_s`: what solving those parts side by side could shorten). Test
+`switching_by_parts_per_step` of `benchmark.rs` does the first two in the process, and
+`write_switching_models` writes the models below for the script.
+
+**Numbers.** Measured on 2026-12-06 with the release build of the development version after 0.22.0
+(both report 0.22.0) against that of 0.22.0, pinned to one P core of an idle machine (3 to 4 % CPU load before, 7 % during the
+runs including the measured core itself), `openkeito run --threads 1`, time per step =
+(run time − output time) / steps. Each case was run 5 times; in every round the four
+configurations (by parts, over the whole circuit, `partitioning: off`, 0.22.0) ran in
+turn, in a different order each round. The table gives the median of the 5 runs, and the
+range of the ratio from the worst (smallest over the whole / largest by parts) to the best
+pair. Between the smallest and the largest of the 5 runs, by parts and over the whole moved
+by 0.1 to 2.7 % (one case 6.7 %), `off` and 0.22.0 by up to 4.5 and 6.3 %.
+
+- 8 PWM inverters on lines (above), 60 ms (6000 steps at 10 µs, 3000 at 20 µs).
+- Ring of 1000 buses with 10 km Bergeron lines, `interpolated`, 10 µs, a fault whose phases
+  open at current zeros (so that every step looks for crossings), 0.2 s (20 000 steps).
+- IEEE 39-bus system converted from the pandapower case39 with the generators as
+  synchronous machines (`generators="machine"`), its 34 pi lines replaced by Bergeron
+  lines of the same constants, a three-phase fault at one bus from 0.05 to 0.15 s opening
+  at current zeros, `interpolated`, 10 µs, 0.2 s.
+
+| Model | Partitioning (parts) | Steps with actions | By parts (µs/step) | Over the whole | Whole / by parts [range] | 0.22.0 / by parts | `off` / by parts |
+|---|---|---|---|---|---|---|---|
+| 8 inverters, `interpolated`, 10 µs | `every_line` (8) | 100 % | 32.40 | 63.54 | **1.96** [1.95–1.97] | 1.97 | 2.66 |
+| | `auto` (2) | 100 % | 67.41 | 88.42 | 1.31 [1.31–1.33] | 1.30 | 1.27 |
+| 8 inverters, `interpolated`, 20 µs | `every_line` (8) | 100 % | 55.83 | 116.96 | **2.09** [2.07–2.11] | 2.08 | 2.88 |
+| | `auto` (2) | 100 % | 120.51 | 163.93 | 1.36 [1.34–1.38] | 1.36 | 1.34 |
+| 8 inverters, `grid`, 10 µs | `every_line` (8) | 73.5 % | 10.27 | 10.83 | 1.06 [1.05–1.07] | 1.09 | 2.56 |
+| | `auto` (2) | 73.2 % | 23.85 | 23.47 | 0.98 [0.97–1.01] | 0.98 | 1.11 |
+| 8 inverters, `grid`, 20 µs | `every_line` (8) | 93.5 % | 13.98 | 14.35 | 1.03 [1.01–1.09] | 1.09 | 2.44 |
+| | `auto` (2) | 93.0 % | 33.24 | 33.22 | 1.00 [1.00–1.03] | 1.01 | 1.03 |
+| ring of 1000 buses | `auto` (70) | 100 % | 261.45 | 320.56 | 1.23 [1.22–1.24] | 1.24 | 1.12 |
+| | `every_line` (1000) | 100 % | 509.55 | 350.75 | 0.69 [0.68–0.70] | 0.69 | 0.58 |
+| IEEE 39-bus system | `auto` (4) | 100 % | 15.96 | 15.33 | 0.96 [0.95–0.97] | 0.96 | 0.92 |
+| | `every_line` (27) | 100 % | 20.16 | 15.43 | 0.77 [0.75–0.78] | 0.75 | 0.74 |
+
+Over the whole circuit, the program gives the rows of 0.22.0 to the last bit in all cases.
+Its time was within 2 % of that of 0.22.0, except `grid` with `every_line`, where 0.22.0
+took 4 to 7 % longer in these runs (11.23 against 10.83 µs at 10 µs, 15.29 against 14.35 µs
+at 20 µs; hence 1.09 against 1.06 and 1.03 in the table). Fresh builds of the two, run alone
+in turn on the same idle machine (9 rounds each, same day), took the same time: 11.16 and
+11.16 µs at 10 µs, 15.03 and 15.03 µs at 20 µs, and 317.9 against 314.6 µs for the ring with
+`auto`. That difference is therefore one between two builds, not between the programs. Test `switching_by_parts_per_step` of
+`benchmark.rs` (in the process, best of 5, same day) gives ratios within 1.5 % of these for
+`every_line` and the ring (for example 1.93 and 2.10 for the inverters at 10 and 20 µs), and
+2 to 4 % apart for the inverters with `auto` (1.35 against 1.31 for `interpolated` at
+10 µs).
+
+- With `interpolated` the gain comes from the parts that no longer split their steps at the
+  instants of the others: every part factorizes and solves only its own instants (here
+  about 1/8 of them), and every step of these models has actions somewhere. With `grid` an
+  action at a grid point already factorized only its part, and the parts now skip only the
+  trial solutions and the stage-by-stage solution over the circuit: 1.0 to 1.06. Dividing
+  the inverters into two parts (`auto`) leaves four inverters in each, and the gain drops to
+  1.3.
+- The IEEE 39-bus system switches only at the fault and at its clearing. None of its steps
+  is solved as a step without actions (the 100 %), but the parts have almost no instants of
+  their own to split at, so they gain nothing and pay the fixed cost below.
+- A line between parts that are solved apart keeps a history per end, and its ends are
+  advanced each on its own, and every part handles its own grid point in every step. In a
+  step in which nothing switches, that costs a fixed amount per part and per line between
+  parts, so it depends on how many parts there are and how small: 3 to 7 % for three parts
+  of about 50 unknowns (the ring of 30 buses of `bergeron_ring_per_step`, `grid`: 5.9 to
+  6.3 µs against 5.7 to 5.8 µs over the whole circuit), about 40 % for parts of one bus (a
+  ring of 200 buses with `every_line`, `grid`, a fault only: 63.4 against 44.8 µs; 0.22.0
+  46.6 µs), and with parts as small as that in every step it costs more than the parts
+  save (the ring of 1000 buses with `every_line` above). `auto` keeps parts of up to 48
+  named nodes together and meets this less (the ring of 1000 buses: 1.23). A line within a
+  part, and every line of a circuit that is one part, take the time they took before
+  (10 buses: 1.83 against 1.85 µs).
+- Rows by parts against over the whole circuit: the same to the last bit for the ring; up
+  to 7.1e-6 (relative, largest) for the IEEE 39-bus system; for the inverters up to 2.4e-3 to
+  8.5e-3 in the inverter currents (in the voltage of the bus they feed, which carries the PWM
+  ripple, 0.24 to 0.44), which is the error of the time step: against the undivided run at
+  1 µs (`interpolated`, 20 ms), the inverter currents differ by 1.1e-3 to 1.3e-3 of their
+  largest value by parts, against 0.8e-3 to 1.2e-3 over the whole (8.5e-3 against 5.3e-3
+  for the farthest inverter). The run over the whole circuit splits every part at the
+  instants of all eight inverters, about 4.6 parts per step, which makes it the more
+  accurate of the two at 10 µs; at 2 µs the two are within 5 to 20 % of each other
+  (6.5e-4 against 5.8e-4), and at 1 µs 2e-5 to 9e-5 apart. With `grid` both are within 1 %
+  (currents) of each other against the reference.
+- Only the 8 inverters with `interpolated` and `every_line` reach a factor of 2, and only at
+  20 µs. Solving the parts of a step side by side on threads, and dividing a circuit at
+  chosen branches with an approximation (an artificial line), are therefore not done for
+  now.
+
 ## Control-load breakdown and thread scaling on a divided network (M10)
 
 Test `control_breakdown_and_threads` in `crates/openkeito-core/tests/benchmark.rs` adds

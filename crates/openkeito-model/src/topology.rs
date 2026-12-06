@@ -267,12 +267,12 @@ pub fn topology(model: &Model, diagnostics: &[Diagnostic]) -> Topology {
         }
     }
 
-    // The blocks of the model, then those of its converters.
+    // The blocks of the model, then those of its converters and bridges.
     let with_owned = expanded(model);
     let own = model.controls.len();
     let owner_of = |name: &str| {
         model.components.iter().enumerate().find(|(_, c)| {
-            crate::components::is_converter(c)
+            crate::components::owns_blocks(c)
                 && name
                     .strip_prefix(c.name())
                     .is_some_and(|rest| rest.starts_with('.'))

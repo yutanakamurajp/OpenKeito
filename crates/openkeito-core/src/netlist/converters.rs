@@ -4,12 +4,13 @@
 
 use openkeito_model::{self as model, PHASES};
 
+use super::switches::two_state;
 use super::{
     phase_differences, phase_quantities, Builder, Expansion, Quantity, Term, PHASE_SHIFT_DEG,
 };
 use crate::element::{
-    Capacitor, ControlledCurrentSource, ControlledVoltageSource, ConverterSource, CoupledRl,
-    Followed, Resistor,
+    Breaker, Capacitor, ControlledCurrentSource, ControlledVoltageSource, ConverterDcSource,
+    ConverterSource, CoupledRl, Followed, Node, Resistor, Switch,
 };
 use crate::linalg::Complex64;
 
@@ -27,11 +28,20 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
     let (rms, angle_deg) = c.steady_current.unwrap_or((0.0, 0.0));
     let signals = &c.source_signals;
     let mut currents = Vec::with_capacity(3);
+    let mut phases = [(None, None, 0); 3];
+    // A converter that can be blocked: each source behind a switch that the
+    // block opens, and with diodes, a switch that it closes onto the
+    // antiparallel diodes of the bridge.
+    let source_nodes = match c.block {
+        Some(behavior) => blocked_circuit(b, c, inner, behavior),
+        None => inner,
+    };
     for (p, ph) in PHASES.iter().enumerate() {
+        phases[p] = (source_nodes[p], neutral, b.next_aux());
         let e = b.push(Box::new(ConverterSource {
             source: ControlledVoltageSource {
                 name: format!("{}.{ph}", c.name),
-                a: inner[p],
+                a: source_nodes[p],
                 b: neutral,
                 value: match c.sine_omega {
                     Some(omega) => Followed::harmonic(b.signal(&signals[p]), omega),
@@ -121,9 +131,9 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
             })
             .collect::<Vec<_>>();
         voltages.extend(filter);
-        dc_and_rest(b, c, currents, voltages, source)
+        dc_and_rest(b, c, phases, currents, voltages, source)
     } else {
-        b.push(Box::new(CoupledRl::new(
+        let e = b.push(Box::new(CoupledRl::new(
             format!("{}:z", c.name),
             3,
             bus,
@@ -131,8 +141,103 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
             r,
             l,
         )));
-        dc_and_rest(b, c, currents, voltages, Vec::new())
+        if c.block.is_some() {
+            // The source can be cut from the reactor: the current into the
+            // bus is that of the reactor (from the bus to the inner nodes),
+            // the current of the sources I(<name>.source.a) etc.
+            let source: Vec<Quantity> = currents
+                .drain(..)
+                .map(|q| Quantity {
+                    suffix: format!(".source{}", q.suffix),
+                    terms: q.terms,
+                })
+                .collect();
+            currents.extend(phase_quantities(e, "", -1.0));
+            return dc_and_rest(b, c, phases, currents, voltages, source);
+        }
+        dc_and_rest(b, c, phases, currents, voltages, Vec::new())
     }
+}
+
+/// The circuit of a converter that can be blocked (`block`, format 0.16):
+/// per phase, from the inner node, a switch `<name>.source.<ph>` to the node
+/// of the source, closed while <name>.unblocked is 1 (with "open" it opens
+/// at its current zero, with "diodes" at once). With "diodes", also a switch
+/// `<name>.bridge.<ph>` closed while <name>.blocked is 1 (opening at its
+/// current zero) to a node from which the diodes `<name>.upper_diode.<ph>`
+/// (to dc_nodes[0]) and `<name>.lower_diode.<ph>` (from dc_nodes[1]) lead:
+/// the antiparallel diodes of a bridge whose switches are off. Returns the
+/// nodes of the sources.
+fn blocked_circuit(
+    b: &mut Builder,
+    c: &model::ConverterCircuit,
+    inner: [Node; 3],
+    behavior: model::BlockedBehavior,
+) -> [Node; 3] {
+    let blocked = b.signal(&format!("{}.blocked", c.name));
+    let unblocked = b.signal(&format!("{}.unblocked", c.name));
+    let switch = |name: String, a: Node, bb: Node, closed: bool, command: usize, at_zero: bool| {
+        Box::new(Switch {
+            name,
+            a,
+            b: bb,
+            k: 0,
+            initially_closed: closed,
+            close_time: None,
+            open_time: None,
+            open_at_current_zero: at_zero,
+            command: Some(command),
+            close_at_voltage_zero: false,
+            signal_closed: closed,
+            g_on: None,
+            g_off: None,
+            breaker: Breaker::new(closed),
+        })
+    };
+    let diodes = behavior == model::BlockedBehavior::Diodes;
+    let mut sources = [None; 3];
+    for (p, ph) in PHASES.iter().enumerate() {
+        sources[p] = b.inner(format!("V({}:source:{ph})", c.name));
+        b.push(switch(
+            format!("{}.source.{ph}", c.name),
+            sources[p],
+            inner[p],
+            true,
+            unblocked,
+            !diodes,
+        ));
+    }
+    if diodes {
+        let dc = c.dc_nodes.expect("validation: diodes need dc nodes");
+        let (plus, minus) = b.two_nodes(dc);
+        for (p, ph) in PHASES.iter().enumerate() {
+            let node = b.inner(format!("V({}:bridge:{ph})", c.name));
+            b.push(switch(
+                format!("{}.bridge.{ph}", c.name),
+                inner[p],
+                node,
+                false,
+                blocked,
+                true,
+            ));
+            for (name, a, bb) in [("upper_diode", node, plus), ("lower_diode", minus, node)] {
+                let e = two_state(
+                    format!("{}.{name}.{ph}", c.name),
+                    a,
+                    bb,
+                    model::default_on_resistance(),
+                    model::default_off_resistance(),
+                    None,
+                );
+                // On the dc part of the steady state the diodes hold the
+                // nodes of the bridge there (they block).
+                b.current_dc = b.component_dc;
+                b.push_diode(e);
+                b.current_dc = false;
+            }
+        }
+    }
+    sources
 }
 
 /// The dc side, and the expansion: the currents into the bus, that of the
@@ -140,6 +245,7 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
 fn dc_and_rest(
     b: &mut Builder,
     c: &model::ConverterCircuit,
+    phases: [(Node, Node, usize); 3],
     mut currents: Vec<Quantity>,
     voltages: Vec<Quantity>,
     source: Vec<Quantity>,
@@ -151,13 +257,31 @@ fn dc_and_rest(
         // solution (and of the comparison with it) and starts with the
         // signal at t = 0.
         let excluded = std::mem::replace(&mut b.current_excluded, true);
-        let e = b.push(Box::new(ControlledCurrentSource {
+        let source = ControlledCurrentSource {
             name: format!("{}.dc", c.name),
             a: plus,
             b: minus,
             value: Followed::new(b.signal(signal)),
             phasor: Complex64::ZERO,
-        }));
+        };
+        // On the dc part of the steady state (format 0.16 on), it draws the
+        // power of the operating point in the dc solution.
+        let e = if b.component_dc {
+            b.current_dc = true;
+            let e = b.push(Box::new(ConverterDcSource {
+                source,
+                phases,
+                floor_v: 0.1 * c.rated_dc_voltage_v,
+                power_w: 0.0,
+                v_guess: c.rated_dc_voltage_v,
+                modulation_limit: c.modulation_limit,
+                source_peak_v: 0.0,
+            }));
+            b.current_dc = false;
+            e
+        } else {
+            b.push(Box::new(source))
+        };
         b.current_excluded = excluded;
         currents.push(Quantity {
             suffix: ".dc".to_string(),

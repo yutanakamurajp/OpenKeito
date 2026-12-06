@@ -53,6 +53,20 @@
       "columns": ["V(b2.a)", "V(b2.b)", "V(b2.c)", "I(LINE1.0.4)", "I(RT2)"]
     },
     {
+      "file": "breaker_reclose.json",
+      "group": "network",
+      "title": "Breaker tripped by a relay and reclosed",
+      "description": "A three-phase fault at the load of a 6.6 kV feeder: an overcurrent relay made of timers and a flip-flop trips the three_phase_switch through its command signal, each phase opens at its own current zero, and a timer recloses it after the fault has gone (see the Events tab).",
+      "columns": ["V(b1.a)", "I(CB.a)", "I(CB.b)", "I(CB.c)", "S(tripped)"]
+    },
+    {
+      "file": "capacitor_bank_sync.json",
+      "group": "network",
+      "title": "Capacitor bank closed at the voltage zeros",
+      "description": "The same capacitor bank switched on twice: with close_at_voltage_zero each phase closes at the zero of its own voltage and draws 318 A at most, closed at once two phases draw 889 and 951 A.",
+      "columns": ["I(CB_SYNC.a)", "I(CB_SYNC.b)", "I(CB_PLAIN.a)", "I(CB_PLAIN.c)"]
+    },
+    {
       "file": "frequency_dependent_line.json",
       "group": "network",
       "title": "Frequency-dependent line under a steep front",
@@ -130,6 +144,20 @@
       "columns": ["V(b_ibr.a)", "I(IBR1.a)", "S(vt_pu)", "S(p_pu)", "S(q_pu)", "S(ip_gen)", "S(iq_gen)"]
     },
     {
+      "file": "electrolyzer.json",
+      "group": "machines",
+      "title": "Electrolyzer behind a rectifier",
+      "description": "An electrolyzer stack of 600 cells on the dc side of a 2 MVA grid-following rectifier. Nothing is excluded from the steady state: the dc operating point (1098.2 V, 1361 A) is solved with the phasor solution, so the run starts at rest. A step of +10 V in the dc voltage set point at 0.5 s raises the current and the hydrogen by 3.9 %.",
+      "columns": ["V(dc)", "S(EL1.i)", "S(EL1.h2_mol_per_s)", "S(REC.p)"]
+    },
+    {
+      "file": "frt.json",
+      "group": "machines",
+      "title": "Fault ride-through of a grid-following converter",
+      "description": "Two faults at the terminal of a 1 MVA converter: at 0.47 pu it gives reactive current with the priority from a signal and holds its phase-locked loop; at 0.05 pu it is blocked, each phase cut at its current zero, and runs again after the clearing.",
+      "columns": ["V(pcc.a)", "I(PV.a)", "S(PV.v_magnitude)", "S(PV.p)", "S(PV.q)", "S(PV.pll.frequency_hz)", "S(PV.blocked)"]
+    },
+    {
       "file": "buck.json",
       "group": "power-electronics",
       "title": "Buck converter, open loop",
@@ -170,6 +198,13 @@
       "title": "Six-pulse thyristor rectifier",
       "description": "Six thyristors fired at 30 deg after the natural commutation, with 1 mH per phase: the DC current rises to 50 A and the average DC voltage is the textbook 452.8 V. The firing and the end of each commutation lie between grid points (see the Events tab).",
       "columns": ["V(p)", "V(n)", "I(LD)", "I(T1)"]
+    },
+    {
+      "file": "two_level_bridge.json",
+      "group": "power-electronics",
+      "title": "Three-phase PWM inverter with a two-level bridge",
+      "description": "One two_level_bridge component for the six switches and six diodes, sine PWM at 5 kHz with a dead time of 2 us (counted from the instant within the step at which a gate changes), and an LC filter: the filtered phase voltages are sinusoidal, the currents of the elements are the columns I(VSC.upper_switch.a) and so on.",
+      "columns": ["V(inv.a)", "V(out.a)", "I(LF.a)", "I(VSC.upper_switch.a)", "I(VSC.lower_diode.a)"]
     },
     {
       "file": "transformer_inrush.json",

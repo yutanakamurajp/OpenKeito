@@ -7,9 +7,11 @@
 //! line to `component_types!` below. Validation, the catalog and the JSON
 //! Schema follow from that line.
 
+mod bridges;
 mod conductors;
 mod converters;
 mod dependent;
+mod electrolyzer;
 mod frequency_dependent;
 mod grid_forming;
 mod lines;
@@ -25,9 +27,11 @@ mod transformers;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use bridges::*;
 pub use conductors::*;
 pub use converters::*;
 pub use dependent::*;
+pub use electrolyzer::*;
 pub use frequency_dependent::*;
 pub use grid_forming::*;
 pub use lines::*;
@@ -73,6 +77,10 @@ pub(crate) enum SteadyState {
     Linear,
     /// A sine source of this frequency in Hz.
     Sine(f64),
+    /// A source with a constant value at t = 0 (`dc`, or the value before a
+    /// `step`): part of the dc solution from format 0.16 on (E180 before),
+    /// with the field that holds its waveform.
+    Dc(&'static str),
     /// A source that is not a sine without offset (E180); the field that
     /// holds its waveform.
     NotSine(&'static str),
@@ -364,6 +372,9 @@ component_types! {
     GridFormingConverter,
     ControlledResistor,
     FrequencyDependentLine,
+    TwoLevelBridge,
+    ThreePhaseSwitch,
+    ElectrolyzerStack,
 }
 
 impl Component {

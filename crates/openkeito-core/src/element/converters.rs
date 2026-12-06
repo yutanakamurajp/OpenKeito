@@ -1,9 +1,10 @@
 //! The source of an averaged converter.
 
-use super::{phasor, Element, SignalResponse, Stage};
-use crate::element::sources::ControlledVoltageSource;
+use super::{phasor, Element, Node, OperatingPoint, SignalResponse, Stage, Tolerance};
+use crate::element::sources::{ControlledCurrentSource, ControlledVoltageSource};
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
+use openkeito_model::Diagnostic;
 
 /// One phase of the source behind the reactor of an averaged converter.
 ///
@@ -74,5 +75,142 @@ impl Element for ConverterSource {
     fn init_from_phasor(&mut self, _omega: f64, x: &[Complex64]) {
         let v = phasor(x, self.source.a) - phasor(x, self.source.b);
         self.source.value.set(super::instant(v));
+    }
+}
+
+/// The dc side of an averaged converter: a current source from dc_nodes[0]
+/// to dc_nodes[1] that follows the signal of the current the converter
+/// draws, i_dc = P / max(V_dc, V_floor).
+///
+/// In the dc solution of the steady state it draws the power P that the
+/// sources of the converter deliver in the phasor solution, which is the
+/// value of the signal at t = 0: a constant power, linearized by Newton's
+/// method at the voltage of the previous solution, i = 2 P / v0 - (P / v0^2)
+/// v, from the rated dc voltage on. Below V_floor the signal divides by
+/// V_floor, and so does the dc solution on its way, but an operating point
+/// there is not taken (E206). Where the power can be drawn at two
+/// voltages (from a source behind a resistance), the iteration from the
+/// rated voltage ends at the higher one.
+pub(crate) struct ConverterDcSource {
+    pub source: ControlledCurrentSource,
+    /// The sources of the phases in the part: (inner node, star point,
+    /// branch current).
+    pub phases: [(Node, Node, usize); 3],
+    /// The smallest voltage the power is divided by.
+    pub floor_v: f64,
+    /// The power drawn in the dc solution, in watt.
+    pub power_w: f64,
+    /// The voltage of the linearization.
+    pub v_guess: f64,
+    /// The largest peak phase voltage as a multiple of the dc voltage / 2.
+    pub modulation_limit: f64,
+    /// The largest peak voltage of the sources in the phasor solution.
+    pub source_peak_v: f64,
+}
+
+impl ConverterDcSource {
+    /// Conductance and current (from `a` to `b`) of the linearized source.
+    fn linearized(&self) -> (f64, f64) {
+        let (p, v0) = (self.power_w, self.v_guess);
+        if v0 > self.floor_v {
+            (-p / (v0 * v0), 2.0 * p / v0)
+        } else {
+            (0.0, p / self.floor_v)
+        }
+    }
+}
+
+impl Element for ConverterDcSource {
+    fn name(&self) -> &str {
+        self.source.name()
+    }
+    fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
+        self.source.stamp(alpha, m);
+    }
+    fn prepare(&mut self, stages: &Stages) -> Result<(), String> {
+        self.source.prepare(stages)
+    }
+    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
+        self.source.rhs(t, stage, b);
+    }
+    fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
+        self.source.current(k, t, stage, x)
+    }
+    fn reads_signals(&self) -> bool {
+        true
+    }
+    fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
+        self.source.read_signals(signals)
+    }
+    fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
+        self.source.rhs_phasor(omega, b);
+    }
+    fn current_phasor(&self, k: usize, omega: f64, x: &[Complex64]) -> Complex64 {
+        self.source.current_phasor(k, omega, x)
+    }
+    fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
+        self.source.init_from_phasor(omega, x);
+    }
+    fn take_dc_power(&mut self, x: &[Complex64]) {
+        // The branch current of a source flows from its inner node to the
+        // star point: the source delivers -I into the circuit at the inner
+        // node.
+        self.power_w = self
+            .phases
+            .iter()
+            .map(|&(a, b, k)| ((phasor(x, a) - phasor(x, b)) * (-x[k]).conj()).re)
+            .sum();
+        self.source_peak_v = self
+            .phases
+            .iter()
+            .map(|&(a, b, _)| std::f64::consts::SQRT_2 * (phasor(x, a) - phasor(x, b)).norm())
+            .fold(0.0, f64::max);
+    }
+    fn stamp_dc(&self, m: &mut dyn Stamp) {
+        let (g, _) = self.linearized();
+        super::stamp_conductance(m, self.source.a, self.source.b, g);
+    }
+    fn rhs_dc(&self, b: &mut [f64]) {
+        let (_, i) = self.linearized();
+        super::inject(b, self.source.a, self.source.b, i);
+    }
+    fn update_dc(&mut self, x: &[f64], _tol: &Tolerance) -> OperatingPoint {
+        // A voltage at or below the floor is no operating point: the dc
+        // side cannot give the power at a voltage the converter works at,
+        // and the iteration does not settle there (E206).
+        let v = super::volt(x, self.source.a) - super::volt(x, self.source.b);
+        if v > self.floor_v && (v - self.v_guess).abs() <= 1e-13 * v {
+            return OperatingPoint::Consistent;
+        }
+        self.v_guess = v;
+        OperatingPoint::MatrixChanged
+    }
+    fn init_from_dc(&mut self, x: &[f64]) {
+        let v = super::volt(x, self.source.a) - super::volt(x, self.source.b);
+        self.source.value.set(self.power_w / v.max(self.floor_v));
+    }
+    fn dc_power(&self) -> Option<f64> {
+        Some(self.power_w)
+    }
+    fn dc_warning(&self, x: &[f64]) -> Option<Diagnostic> {
+        let v = super::volt(x, self.source.a) - super::volt(x, self.source.b);
+        let limit = self.modulation_limit * v / 2.0;
+        if limit >= self.source_peak_v {
+            return None;
+        }
+        let converter = self.source.name().trim_end_matches(".dc");
+        Some(Diagnostic::warning(
+            "W293",
+            "simulation.initialization",
+            format!(
+                "\"{converter}\" starts at the dc voltage {v:e} V of the dc solution, which \
+                 limits the peak phase voltage of its source to {limit:e} V, below the \
+                 {:e} V that its operating point needs",
+                self.source_peak_v
+            ),
+            "The source is at its limit from t = 0 and the run leaves the steady state. Lower \
+             the power of the operating point (the dc side gives it at a lower voltage the \
+             more it gives), raise the voltage of the dc side, or raise modulation_limit.",
+        ))
     }
 }

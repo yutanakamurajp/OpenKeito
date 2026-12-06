@@ -96,6 +96,17 @@ pub(crate) trait Block {
     /// switch that it closed. The previews themselves change nothing.
     fn accept(&mut self, _t: f64, _signals: &[f64]) {}
 
+    /// True for a block whose `accept` changes its state.
+    fn accepts(&self) -> bool {
+        false
+    }
+
+    /// True for a block whose `accept` matters only with switching instants
+    /// within steps (a timer that counts from them), not at grid points.
+    fn accepts_only_at_instants(&self) -> bool {
+        false
+    }
+
     /// True for a block whose output is a function of time that turns
     /// within a step (a carrier), or that changes at a time it knows in
     /// advance (a timer whose delay runs out); only these are asked for
@@ -227,6 +238,7 @@ fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
         model::Control::Expression(c) => Box::new(nonlinear::Expression::new(c, b)),
         model::Control::Selector(c) => Box::new(nonlinear::Selector::new(c, b)),
         model::Control::PiecewiseLinear(c) => Box::new(nonlinear::PiecewiseLinear::new(c, b)),
+        model::Control::Table2d(c) => Box::new(nonlinear::Table2d::new(c, b)),
         model::Control::InitialValue(c) => Box::new(nonlinear::InitialValue::new(c, b)),
         model::Control::Step(c) => Box::new(time::Step::new(c)),
         model::Control::Ramp(c) => Box::new(time::Ramp::new(c)),
@@ -561,6 +573,16 @@ impl Controls {
         }
     }
 
+    /// True when a block changes its state within a step on previewed
+    /// signals (`Block::accept`): a latch, or with `interpolated` a timer
+    /// that counts from an instant.
+    pub fn accepts_within_step(&self, interpolated: bool) -> bool {
+        self.stateful.iter().any(|&i| {
+            let b = &self.blocks[i];
+            b.accepts() && (interpolated || !b.accepts_only_at_instants())
+        })
+    }
+
     /// True when a block has vertices within steps (see `Block::vertices`).
     pub fn has_vertices(&self) -> bool {
         !self.turning.is_empty()
@@ -773,6 +795,78 @@ mod tests {
     }
 
     #[test]
+    fn table_2d_returns_a_bilinear_function_and_holds_the_edges() {
+        // z = a + b x + c y + d x y on an uneven grid is exact within it.
+        let f = |x: f64, y: f64| 0.3 - 1.7 * x + 2.9 * y + 0.45 * x * y;
+        let (gx, gy) = ([-1.0, 0.2, 0.5, 3.0], [0.8, 0.95, 1.0, 1.2, 2.0]);
+        let z: Vec<Vec<f64>> = gy
+            .iter()
+            .map(|&y| gx.iter().map(|&x| f(x, y)).collect())
+            .collect();
+        // The measurements u and v in slots 0 and 1.
+        let mut k = Controls::new(
+            &blocks(serde_json::json!([
+                {"type": "measurement", "name": "u", "quantity": {"type": "node_voltage", "node": "n1"}},
+                {"type": "measurement", "name": "v", "quantity": {"type": "node_voltage", "node": "n2"}},
+                {"type": "table_2d", "name": "t", "input_x": "u", "input_y": "v", "x": gx, "y": gy, "z": z},
+            ])),
+            1e-3,
+            model::VERSION,
+            |i| i,
+        );
+        let mut ahead = vec![0.0; 3];
+        for i in 0..=40 {
+            for j in 0..=30 {
+                let x = -1.0 + 4.0 * f64::from(i) / 40.0;
+                let y = 0.8 + 1.2 * f64::from(j) / 30.0;
+                k.evaluate(1e-3, &[x, y]).unwrap();
+                let exact = f(x, y);
+                assert!(
+                    (k.values[2] - exact).abs() <= 1e-14 * exact.abs().max(1.0),
+                    "{x} {y}"
+                );
+                k.preview(1e-3, &mut ahead);
+                assert_eq!(ahead[2].to_bits(), k.values[2].to_bits());
+            }
+        }
+        // Outside the grid each input is held at its edge; the corners.
+        for (x, y, at) in [
+            (-5.0, 0.0, (-1.0, 0.8)),
+            (9.0, 7.0, (3.0, 2.0)),
+            (0.35, -3.0, (0.35, 0.8)),
+            (-2.0, 1.1, (-1.0, 1.1)),
+            (3.0, 1.2, (3.0, 1.2)),
+        ] {
+            k.evaluate(1e-3, &[x, y]).unwrap();
+            let exact = f(at.0, at.1);
+            assert!(
+                (k.values[2] - exact).abs() <= 1e-14 * exact.abs().max(1.0),
+                "{x} {y}"
+            );
+        }
+        k.evaluate(1e-3, &[0.0, f64::NAN]).unwrap_err();
+    }
+
+    #[test]
+    fn table_2d_with_one_y_is_the_piecewise_linear_of_its_row() {
+        let (x, row) = ([0.0, 0.3, 1.0, 2.5], [0.17, -0.4, 1.3, 2.2]);
+        let mut k = controls(
+            1e-3,
+            serde_json::json!([
+                {"type": "measurement", "name": "u", "quantity": {"type": "node_voltage", "node": "n1"}},
+                {"type": "constant", "name": "v", "value": 7.0},
+                {"type": "table_2d", "name": "t", "input_x": "u", "input_y": "v", "x": x, "y": [1.0], "z": [row]},
+                {"type": "piecewise_linear", "name": "p", "input": "u", "x": x, "y": row},
+            ]),
+        );
+        for i in 0..=300 {
+            let u = -0.5 + 3.5 * f64::from(i) / 300.0 + 1e-3 * (f64::from(i) * 0.7).sin();
+            k.evaluate(1e-3, &[u]).unwrap();
+            assert_eq!(k.values[2].to_bits(), k.values[3].to_bits(), "{u}");
+        }
+    }
+
+    #[test]
     fn pi_integrates_with_the_trapezoidal_rule_and_holds_at_its_limits() {
         let h = 1e-3;
         let mut k = controls(
@@ -868,6 +962,47 @@ mod tests {
                 block_type: "quotient"
             })
         );
+    }
+
+    #[test]
+    fn a_held_pll_keeps_the_frequency_of_its_integral_without_the_proportional_term() {
+        // Inputs at 50 Hz on a loop of 45 Hz: the error is still growing
+        // when the hold starts (fifth grid point), so the proportional term
+        // Kp e is large. Held, the frequency is omega0 + integral, i.e. that
+        // of the grid point before less Kp e / (2 pi), and the angle
+        // advances at it.
+        let (h, kp) = (1e-4, 180.0);
+        let mut k = controls(
+            h,
+            serde_json::json!([
+                {"type": "sine_wave", "name": "va", "amplitude": 1.0, "frequency_hz": 50.0, "phase_deg": 90.0},
+                {"type": "sine_wave", "name": "vb", "amplitude": 1.0, "frequency_hz": 50.0, "phase_deg": -30.0},
+                {"type": "sine_wave", "name": "vc", "amplitude": 1.0, "frequency_hz": 50.0, "phase_deg": 210.0},
+                {"type": "pll", "name": "pll", "inputs": ["va", "vb", "vc"], "nominal_frequency_hz": 45.0,
+                 "rated_amplitude": 1.0, "proportional_gain": kp, "integral_gain_per_s": 15800.0,
+                 "hold": "hold"},
+                {"type": "step", "name": "hold", "time_s": 4.5 * h, "after": 1.0},
+            ]),
+        );
+        let two_pi = 2.0 * std::f64::consts::PI;
+        for n in 0..5 {
+            k.evaluate(n as f64 * h, &[]).unwrap();
+        }
+        let (f_before, q_before) = (k.values[4], k.values[6]);
+        let proportional_hz = kp * q_before / two_pi;
+        let expected = f_before - proportional_hz;
+        eprintln!("before the hold {f_before} Hz, Kp e = {proportional_hz} Hz");
+        assert!(proportional_hz.abs() > 0.1, "{proportional_hz}");
+        let mut theta = k.values[3];
+        for n in 5..12 {
+            k.evaluate(n as f64 * h, &[]).unwrap();
+            assert_eq!(k.values[7], 1.0);
+            let f = k.values[4];
+            assert!((f - expected).abs() < 1e-12, "{n}: {f} vs {expected}");
+            let step = (k.values[3] - theta).rem_euclid(two_pi);
+            assert!((step - two_pi * f * h).abs() < 1e-14, "{n}: {step}");
+            theta = k.values[3];
+        }
     }
 
     #[test]

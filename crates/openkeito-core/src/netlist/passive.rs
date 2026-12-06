@@ -49,6 +49,7 @@ pub(super) fn inductor(b: &mut Builder, l: &model::Inductor) -> Expansion {
         saved: (0.0, 0.0),
         changes: Vec::new(),
         next_change: 0,
+        dc_short: 0.0,
     }));
     Expansion::two_terminal(e, a, bb)
 }

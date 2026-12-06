@@ -5,15 +5,24 @@
 //!
 //! - Sequential and parallel runs of a divided circuit agree to the last
 //!   bit: rows, events and counts. The parts of a step share nothing that
-//!   one of them writes, so there is nothing for the order to change.
-//! - Divided and undivided runs agree to rounding. The equations are the
-//!   same; the matrix of the undivided run is block diagonal with the
-//!   matrices of the parts as blocks, and only the order of the eliminations
-//!   and of the sums differs. The bound is the one of `RunStats`: the
-//!   condition estimate times the machine epsilon, relative to the largest
-//!   values, per solution. The tests allow that bound for the whole run
-//!   (the differences found are 1e-14 to 1e-12 of the largest value, far
-//!   below it), and more only where diodes decide on the solution.
+//!   one of them writes, so there is nothing for the order to change. This
+//!   holds with the parts taking their own switching actions (the default,
+//!   issue #51) and with the steps with actions solved over the whole
+//!   circuit (`Simulator::with_whole_switching`).
+//! - Solved over the whole circuit at actions, divided and undivided runs
+//!   agree to rounding. The equations are the same; the matrix of the
+//!   undivided run is block diagonal with the matrices of the parts as
+//!   blocks, and only the order of the eliminations and of the sums
+//!   differs. The bound is the one of `RunStats`: the condition estimate
+//!   times the machine epsilon, relative to the largest values, per
+//!   solution. The tests allow that bound for the whole run (the
+//!   differences found are 1e-14 to 1e-12 of the largest value, far below
+//!   it), and more only where diodes decide on the solution.
+//! - With the parts taking their own actions, a part without an action
+//!   takes a regular step where the undivided run takes the stages after an
+//!   action, or splits it at the instant of another part: the runs then
+//!   differ by an error of the method of the order of a step, recorded per
+//!   test, and not by more than that against a solution at smaller steps.
 //! - A switching action factorizes the matrix of its part only.
 
 mod common;
@@ -218,6 +227,15 @@ fn run(model: &Value, partitioning: &str, threads: usize) -> Run {
     run_sim(sim, h)
 }
 
+/// `run` with the steps with switching actions solved over the whole
+/// circuit (`Simulator::with_whole_switching`).
+fn run_joint(model: &Value, partitioning: &str, threads: usize) -> Run {
+    let mut sim = simulator(model, Some(partitioning)).with_whole_switching(true);
+    sim.use_threads(threads);
+    let h = model["simulation"]["time_step_s"].as_f64().unwrap();
+    run_sim(sim, h)
+}
+
 /// Everything of a run that must not depend on the number of threads.
 fn fingerprint(r: &Run) -> (Vec<Vec<u64>>, String) {
     let bits =
@@ -293,49 +311,74 @@ fn same_events(a: &Run, b: &Run) {
     assert_eq!(list(a), list(b));
 }
 
-/// Checks a model as the header says: divided runs on 1, 2, 3 and 8 threads
-/// to the last bit, and the divided run against the undivided one to
-/// `allowed` (relative), or the rounding bound when `None`. Returns the
-/// undivided and the divided run.
-fn check(model: &Value, parts: usize, allowed: Option<f64>) -> (Run, Run) {
+/// Checks a model as the header says. Divided runs on 1, 2, 3 and 8
+/// threads agree to the last bit, with the parts taking their own switching
+/// actions and with the steps with actions solved over the whole circuit.
+/// Solved over the whole circuit, the divided run agrees with the undivided
+/// one to `allowed` (relative), or to the rounding bound when `None`; with
+/// the parts on their own, to `by_parts`. Returns the undivided run, the
+/// divided one with the parts on their own and the divided one solved over
+/// the whole circuit at actions.
+fn check(model: &Value, parts: usize, allowed: Option<f64>, by_parts: f64) -> (Run, Run, Run) {
     let whole = run(model, "off", 1);
     let divided = run(model, "every_line", 1);
+    let joint = run_joint(model, "every_line", 1);
     assert_eq!(whole.stats.parts, 1);
     assert_eq!(whole.stats.threads, 1);
     assert_eq!(divided.stats.parts, parts);
     assert_eq!(divided.stats.threads, 1);
     assert_eq!(divided.stats.unknowns, whole.stats.unknowns);
-    let reference = fingerprint(&divided);
-    for threads in [2, 3, 8] {
-        let parallel = run(model, "every_line", threads);
-        assert_eq!(parallel.stats.threads, threads.min(parts));
-        let found = fingerprint(&parallel);
-        assert!(
-            found.1 == reference.1,
-            "{threads} threads: {} / {}",
-            found.1,
-            reference.1
-        );
-        assert!(found.0 == reference.0, "{threads} threads: rows differ");
+    assert!(divided.stats.switching_by_parts);
+    assert!(!joint.stats.switching_by_parts);
+    for (reference, joined) in [(&divided, false), (&joint, true)] {
+        let reference = fingerprint(reference);
+        for threads in [2, 3, 8] {
+            let parallel = if joined {
+                run_joint(model, "every_line", threads)
+            } else {
+                run(model, "every_line", threads)
+            };
+            assert_eq!(parallel.stats.threads, threads.min(parts));
+            let found = fingerprint(&parallel);
+            assert!(
+                found.1 == reference.1,
+                "{threads} threads: {} / {}",
+                found.1,
+                reference.1
+            );
+            assert!(found.0 == reference.0, "{threads} threads: rows differ");
+        }
     }
     let bound = whole.stats.max_condition_estimate * f64::EPSILON;
-    let apart = difference(&whole, &divided);
+    let apart = difference(&whole, &joint);
+    let own = difference(&whole, &divided);
     println!(
-        "{parts} parts: divided against undivided {apart:.1e} of the largest values; \
-         condition estimate {:.1e} (bound {bound:.1e})",
+        "{parts} parts: divided against undivided {apart:.1e} of the largest values; condition estimate {:.1e} (bound {bound:.1e}); parts on their own {own:.1e}",
         whole.stats.max_condition_estimate
     );
     assert!(
         apart <= allowed.unwrap_or(bound),
         "{apart:e} against {bound:e}"
     );
-    (whole, divided)
+    assert!(
+        own <= by_parts,
+        "parts on their own: {own:e} against {by_parts:e}"
+    );
+    (whole, divided, joint)
 }
 
 #[test]
 fn a_ring_divides_into_its_buses_and_gives_the_same_result() {
     for method in ["2s-dirk", "trapezoidal"] {
-        let (whole, divided) = check(&ring(12, method, true), 12, None);
+        // The parts take their own actions: under 2S-DIRK the step after the
+        // fault is a regular one, and the lines read nothing between the
+        // grid point of an action and the first stage after it (travel
+        // times of 3.38 and 4.58 steps), so the result is that of the
+        // whole circuit to rounding. Under the trapezoidal rule only the
+        // faulted part takes the half steps of backward Euler after an
+        // action, which the undivided run takes in every part: 9.4e-4.
+        let by_parts = if method == "2s-dirk" { 1e-12 } else { 1.5e-3 };
+        let (whole, divided, _) = check(&ring(12, method, true), 12, None, by_parts);
         same_events(&whole, &divided);
         assert_eq!(divided.stats.links, 12);
         // A bus with a transformer: 3 bus nodes, 3 nodes of the source,
@@ -375,18 +418,19 @@ fn a_fault_factorizes_the_matrix_of_its_part_only() {
 
 #[test]
 fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
-    for switching in ["grid", "interpolated"] {
-        // The diode states are decided on the solution, with thresholds far
-        // above rounding (1e-6 of the largest values): both runs take the
-        // same decisions at the same instants, and the waveforms between
-        // them agree to rounding. The blocking resistances make the
-        // condition estimate 1e12, so the bound is 2e-4; the runs are 1e-10
-        // (grid) and 1e-9 (interpolated) apart. Instants within a step are
-        // placed by interpolation on the solution, so they agree to
-        // rounding too, not to the last bit: the events are compared by
-        // name and their times to 1e-12 s.
+    for (switching, by_parts) in [("grid", 6e-2), ("interpolated", 1.5e-2)] {
+        // Solved over the whole circuit at every action, the divided run
+        // takes the diode states on the solution as the undivided one, with
+        // thresholds far above rounding (1e-6 of the largest values): both
+        // runs take the same decisions at the same instants, and the
+        // waveforms between them agree to rounding. The blocking resistances
+        // make the condition estimate 1e12, so the bound is 2e-4; the runs
+        // are 1e-10 (grid) and 1e-9 (interpolated) apart. Instants within a
+        // step are placed by interpolation on the solution, so they agree to
+        // rounding too, not to the last bit: the events are compared by name
+        // and their times to 1e-12 s.
         let model = rectifier(switching);
-        let (whole, divided) = check(&model, 3, None);
+        let (whole, divided, joint) = check(&model, 3, None, by_parts);
         let names = |r: &Run| -> Vec<(String, &'static str)> {
             r.stats
                 .events
@@ -394,18 +438,112 @@ fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
                 .map(|e| (e.component.clone(), e.action))
                 .collect()
         };
-        assert_eq!(names(&whole), names(&divided));
+        assert_eq!(names(&whole), names(&joint));
         assert!(
-            divided.stats.events.len() > 10,
+            joint.stats.events.len() > 10,
             "{}",
-            divided.stats.events.len()
+            joint.stats.events.len()
         );
-        for (a, b) in whole.stats.events.iter().zip(&divided.stats.events) {
+        for (a, b) in whole.stats.events.iter().zip(&joint.stats.events) {
             assert!((a.time_s - b.time_s).abs() < 1e-12, "{a:?} {b:?}");
         }
         if switching == "interpolated" {
+            assert!(joint.stats.split_steps > 10);
             assert!(divided.stats.split_steps > 10);
         }
+        // With the parts on their own, the switch that closes in the third
+        // part no longer settles the diodes of the bridge, nor splits its
+        // step: the bridge commutes at its own instants. The runs are then
+        // 5.1e-2 (grid; a diode turns at another grid point) and 1.2e-2
+        // apart, far less than either is from the solution at a tenth of the
+        // step (up to 0.5, at the fronts of the waves on the lines), and the
+        // division does not take it further from there.
+        let mut fine = rectifier("interpolated");
+        fine["simulation"]["time_step_s"] = json!(2e-6);
+        let fine = run(&fine, "off", 1);
+        // The largest error lies at the fronts of the waves; the root mean
+        // square over the run sees the rest of it (both: within 1 % and 5 %
+        // of the undivided run's).
+        for c in 0..whole.columns.len() {
+            let errors = |r: &Run| -> (f64, f64) {
+                let reference = |k: usize| fine.rows[10 * k][c];
+                let rows = r.rows.len();
+                let largest = (0..rows).fold(0.0_f64, |m, k| m.max(reference(k).abs()));
+                let apart = |k: usize| r.rows[k][c] - reference(k);
+                let max = (0..rows).fold(0.0_f64, |m, k| m.max(apart(k).abs()));
+                let square = (0..rows).map(|k| apart(k) * apart(k)).sum::<f64>();
+                (max / largest, (square / rows as f64).sqrt() / largest)
+            };
+            let ((undivided, undivided_rms), (own, own_rms)) = (errors(&whole), errors(&divided));
+            assert!(
+                own <= 1.01 * undivided,
+                "{switching} {}: {own:e} against {undivided:e}",
+                whole.columns[c]
+            );
+            assert!(
+                own_rms <= 1.05 * undivided_rms,
+                "{switching} {} (rms): {own_rms:e} against {undivided_rms:e}",
+                whole.columns[c]
+            );
+        }
+    }
+}
+
+#[test]
+fn events_of_one_instant_keep_the_order_of_the_model() {
+    // A fault of two phases and three switches that close at the same
+    // instant, the fault and the first and third switch in one part, the
+    // second switch in the other: the events keep the order of the model
+    // (the phases of the fault, which are named after them, in the place of
+    // the fault), whether the parts take the instant each on its own or the
+    // circuit takes it as a whole, at grid points and within steps.
+    for (switching, at) in [("grid", 1e-3), ("interpolated", 1.0005e-3)] {
+        let line = |name: &str, a: &str, b: &str| {
+            json!({"type": "bergeron_line", "name": name, "buses": [a, b], "length_km": 20.0,
+                   "per_km": per_km()})
+        };
+        let mut c = vec![
+            json!({"type": "three_phase_source", "name": "G", "bus": "a", "line_voltage_rms_v": 6600.0,
+                   "frequency_hz": 50.0}),
+            line("L1", "a", "b"),
+            json!({"type": "fault", "name": "FB", "bus": "b", "phases": ["a", "b"], "ground": true,
+                   "start_time_s": at, "clear_time_s": 1.0}),
+        ];
+        for (name, bus) in [("SB1", "b"), ("SA1", "a"), ("SB2", "b")] {
+            c.push(json!({"type": "switch", "name": name, "nodes": [format!("{bus}.a"), format!("{name}x")],
+                          "close_time_s": at}));
+            c.push(json!({"type": "resistor", "name": format!("R{name}"), "nodes": [format!("{name}x"), "gnd"],
+                          "resistance_ohm": 100.0}));
+        }
+        c.push(json!({"type": "coupled_rl", "name": "LD", "buses": ["b", "gnd"],
+                      "impedance": {"type": "sequence", "r1_ohm": 100.0, "l1_h": 0.05, "r0_ohm": 100.0, "l0_h": 0.05}}));
+        let model = json!({
+            "format": "openkeito-model", "version": "0.5",
+            "simulation": {"time_step_s": 10e-6, "end_time_s": 2e-3, "switching": switching},
+            "components": c,
+            "outputs": [{"type": "bus_voltage", "bus": "b"}],
+        });
+        let names = |r: &Run| -> Vec<String> {
+            r.stats.events.iter().map(|e| e.component.clone()).collect()
+        };
+        let divided = run(&model, "every_line", 1);
+        assert_eq!(divided.stats.parts, 2);
+        assert!(divided.stats.switching_by_parts);
+        assert_eq!(
+            names(&divided),
+            ["FB.a", "FB.b", "SB1", "SA1", "SB2"],
+            "{switching}"
+        );
+        assert_eq!(
+            names(&run(&model, "off", 1)),
+            names(&divided),
+            "{switching}"
+        );
+        assert_eq!(
+            names(&run_joint(&model, "every_line", 1)),
+            names(&divided),
+            "{switching}"
+        );
     }
 }
 
@@ -415,9 +553,10 @@ fn stage_iterations_stay_within_their_part() {
     // solution is 9e-14. The run has 3000 steps, each iterated to the
     // tolerance of the machine (1e-10 relative), and the swing of the
     // machine after the fault carries a difference on: 1e-9 for the run
-    // (found: 3e-13).
+    // (found: 2.8e-13 on Windows, 1.7e-12 on Linux). The parts on their own
+    // take the same steps here and differ by as much: also 1e-9.
     let model = machine_and_arrester();
-    let (whole, divided) = check(&model, 2, Some(1e-9));
+    let (whole, divided, _) = check(&model, 2, Some(1e-9), 1e-9);
     same_events(&whole, &divided);
     // Both parts iterate: the machine (right-hand sides) and the arresters
     // (matrix).
@@ -440,7 +579,9 @@ fn a_machine_and_a_converter_in_two_parts_do_not_depend_on_the_threads() {
     // fault, the swing of the machine and the control loops, 1e-8 is
     // allowed for the run (found: 3e-13).
     let model = machine_and_converter();
-    let (whole, divided) = check(&model, 2, Some(1e-8));
+    // With the parts on their own, the part of the machine does not take
+    // the step after the fault as one after an action: 1.8e-5.
+    let (whole, divided, _) = check(&model, 2, Some(1e-8), 3e-5);
     same_events(&whole, &divided);
     assert!(divided.stats.operating_point_iterations > 0);
     // The fault closes in three phases; two of them have opened at a
@@ -458,7 +599,7 @@ fn a_circuit_that_other_elements_hold_together_stays_one_part() {
         json!({"type": "pi_line", "name": "P0", "buses": ["b0", "b1"], "length_km": 10.0,
         "per_km": per_km()}),
     );
-    let (_, divided) = check(&model, 3, None);
+    let (_, divided, _) = check(&model, 3, None, 1e-12);
     // L0 lies within the part, the other three lines join the parts.
     assert_eq!(divided.stats.links, 3);
     // A circuit without such lines is one part, and the result is the one

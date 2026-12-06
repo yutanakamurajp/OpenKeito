@@ -264,6 +264,13 @@ impl Element for NonlinearResistor {
         self.steady_peak = Some(std::f64::consts::SQRT_2 * v.norm());
         self.search = Search::new(&self.curve, self.curve.segment_of(instant(v)));
     }
+    fn rhs_dc(&self, b: &mut [f64]) {
+        inject(b, self.a, self.b, self.curve.intercept[self.search.segment]);
+    }
+    fn update_dc(&mut self, x: &[f64], _tol: &Tolerance) -> OperatingPoint {
+        let v = self.voltage(x);
+        self.search.update(&self.curve, v)
+    }
     fn steady_state_warning(&self) -> Option<Diagnostic> {
         let peak = self.steady_peak?;
         let (k, lower, upper) = self.curve.origin();
@@ -669,6 +676,140 @@ impl Element for NonlinearInductor {
                 1.0 / self.curve.slope[k]
             ),
         ))
+    }
+}
+
+/// The overvoltage of activation of an electrolyzer stack: a branch whose
+/// voltage is a function of its current, v = f(i) = a log10(b |i| + 1) with
+/// the sign of i (a smooth, concave curve, so the current is the unknown of
+/// the branch, not the voltage).
+///
+/// Within a stage it is the straight line v = f(i0) + r (i - i0) through
+/// the operating point i0 with the slope r: a voltage source with a series
+/// resistance. When the solution i leaves the curve, the line moves to it:
+/// Newton's method on the current, with the slope f'(i) (the matrix
+/// changes), or with the slope it has while that is within 10 % of f'(i)
+/// (only the right-hand side changes; the iteration then contracts by 0.11
+/// or more whatever the rest of the circuit, and the matrix of a run changes
+/// only when the current moves far), but not twice in a row. On each side of 0 the curve is concave
+/// (convex below), so Newton's method from 0 or from a current of the same
+/// sign as the solution approaches it from one side; a step that would
+/// change the sign of the current stops at 0 first, where the slope is the
+/// largest. The line agrees with the curve when they differ by at most
+/// 1e-10 a, or when the solution has not moved from i0 beyond the rounding of
+/// the current (a circuit of a large condition number leaves the difference
+/// at its rounding).
+pub(crate) struct Activation {
+    pub name: String,
+    pub a: Node,
+    pub b: Node,
+    pub k: usize,
+    /// a in volt and b in 1/A.
+    pub coefficients: (f64, f64),
+    /// The operating point: current i0 and the slope r of the line.
+    pub i0: f64,
+    pub slope: f64,
+    /// The last update kept the slope.
+    pub kept_slope: bool,
+}
+
+impl Activation {
+    pub fn new(name: String, a: Node, b: Node, coefficients: (f64, f64)) -> Activation {
+        let mut e = Activation {
+            name,
+            a,
+            b,
+            k: 0,
+            coefficients,
+            i0: 0.0,
+            slope: 0.0,
+            kept_slope: false,
+        };
+        e.slope = e.derivative(0.0);
+        e
+    }
+
+    pub fn voltage(&self, i: f64) -> f64 {
+        let (a, b) = self.coefficients;
+        i.signum() * a * (b * i.abs() + 1.0).log10()
+    }
+
+    fn derivative(&self, i: f64) -> f64 {
+        let (a, b) = self.coefficients;
+        a * b / (std::f64::consts::LN_10 * (b * i.abs() + 1.0))
+    }
+
+    /// Compares the line with the curve at the current `i` of a solution.
+    fn update(&mut self, i: f64) -> OperatingPoint {
+        let (a, b) = self.coefficients;
+        if a == 0.0 || b == 0.0 {
+            // No overvoltage: the line is the curve.
+            return OperatingPoint::Consistent;
+        }
+        let line = self.voltage(self.i0) + self.slope * (i - self.i0);
+        let unmoved = (i - self.i0).abs() <= 1e-12 * (i.abs() + 1.0 / b);
+        if unmoved || (self.voltage(i) - line).abs() <= 1e-10 * a {
+            self.kept_slope = false;
+            return OperatingPoint::Consistent;
+        }
+        let next = if self.i0 != 0.0 && i != 0.0 && i.signum() != self.i0.signum() {
+            0.0
+        } else {
+            i
+        };
+        self.i0 = next;
+        let slope = self.derivative(next);
+        // The slope is kept for one solution at most: near the solution the
+        // line with the slope of the curve leaves a difference of the second
+        // order in the rounding of the current, a kept one of the first.
+        if next == i && !self.kept_slope && (self.slope - slope).abs() <= 0.1 * slope {
+            self.kept_slope = true;
+            OperatingPoint::RhsChanged
+        } else {
+            self.kept_slope = false;
+            self.slope = slope;
+            OperatingPoint::MatrixChanged
+        }
+    }
+}
+
+impl Element for Activation {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn aux_count(&self) -> usize {
+        1
+    }
+    fn set_aux(&mut self, index: usize) {
+        self.k = index;
+    }
+    fn aux_label(&self, _k: usize) -> String {
+        format!("I({})", self.name)
+    }
+    fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
+        super::stamp_branch_current(m, self.a, self.b, self.k, true);
+        m.add(self.k, self.k, -self.slope);
+    }
+    fn rhs(&self, _t: f64, _stage: &Stage, b: &mut [f64]) {
+        b[self.k] += self.voltage(self.i0) - self.slope * self.i0;
+    }
+    fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
+        x[self.k]
+    }
+    fn has_operating_point(&self) -> bool {
+        true
+    }
+    fn update_operating_point(&mut self, _t: f64, _stage: &Stage, x: &[f64]) -> OperatingPoint {
+        self.update(x[self.k])
+    }
+    fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
+        x[self.k]
+    }
+    fn rhs_dc(&self, b: &mut [f64]) {
+        b[self.k] += self.voltage(self.i0) - self.slope * self.i0;
+    }
+    fn update_dc(&mut self, x: &[f64], _tol: &Tolerance) -> OperatingPoint {
+        self.update(x[self.k])
     }
 }
 

@@ -18,7 +18,9 @@ flow, and runs schedules as time slices and transitions. This page describes:
 - [line constants](#line-constants) from the arrangement of the conductors of an overhead line;
 - the fit of a [frequency-dependent line](#frequency-dependent-line);
 - [RL ladders](#rl-ladders) of impedances that depend on the frequency, such as the skin
-  effect of a conductor.
+  effect of a conductor;
+- the steady state of an [electrolyzer stack](#electrolyzer-stacks) and the table that turns
+  its power into a dc voltage.
 
 The MCP server that comes with the package has [a page of its own](mcp.md). The model
 format is described in [model.md](model.md), the rules of the conversion and their checks
@@ -1215,3 +1217,31 @@ Wilcox 1978 as above, and
   Realization and Approximation Problems*, New York: Wiley, 1957 (impedances of resistors
   and inductors, their poles and zeros on the negative real axis, and their Foster and
   Cauer forms).
+
+## Electrolyzer stacks
+
+`openkeito.electrolyzer` gives the steady state of an `electrolyzer_stack`
+([model.md](model.md#electrolyzer-stack)) from the component as a model writes it (a
+mapping with its fields):
+
+```python
+from openkeito import electrolyzer
+
+stack = model["components"][4]                       # the electrolyzer_stack
+v = electrolyzer.stack_voltage(stack, 1360.0)        # V at 1360 A
+i = electrolyzer.stack_current(stack, 1100.0)        # A at 1100 V
+x, y = electrolyzer.power_to_voltage_table(stack, [0.2, 0.5, 1.0, 1.5])
+model["controls"].append({"type": "piecewise_linear", "name": "vdc_ref",
+                          "input": "p_ref_mw", "x": x, "y": y})
+```
+
+- `stack_voltage(stack, current_a)`: N u(I/A) of the cell voltage of Ulleberg's form, the
+  value the solver computes in the steady state (`test_electrolyzer.py`: the cell voltage
+  times the cells within 1e-14, and the current of the simulator at 330 V within 1e-10 of
+  `stack_current`).
+- `stack_current(stack, voltage_v)`: its inverse, by bisection.
+- `stack_power` and `hydrogen_mol_per_s` (`faraday_efficiency`·N·I/(2F)).
+- `power_to_voltage_table(stack, powers_mw)`: the voltages at which the stack takes the
+  powers (each ≥ 0), in ascending order, as `x` (MW) and `y` (V) of a `piecewise_linear`
+  block that turns a power reference into the reference of a dc-voltage controller; the
+  powers are found again from the voltages within 1e-9.

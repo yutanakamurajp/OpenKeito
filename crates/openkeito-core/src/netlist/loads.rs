@@ -41,6 +41,7 @@ pub(super) fn three_phase_load(b: &mut Builder, l: &model::ThreePhaseLoad) -> Ex
                 saved: (0.0, 0.0),
                 changes: Vec::new(),
                 next_change: 0,
+                dc_short: 0.0,
             }));
             terms.push(Term::Current(e, 0, 1.0));
         } else if q < 0.0 {

@@ -38,6 +38,8 @@ pub(super) struct Timer {
     /// The input at the grid point before was true.
     on: bool,
     next_on: bool,
+    /// The delay starts at an instant within a step (`accept`).
+    from_instant: bool,
 }
 
 impl Timer {
@@ -50,6 +52,7 @@ impl Timer {
             next_since: None,
             on: false,
             next_on: false,
+            from_instant: t.count_from == model::TimerStart::Instant,
         }
     }
 
@@ -114,6 +117,34 @@ impl Block for Timer {
             None
         };
         out[0] = self.output(on, since, t, 0.0);
+    }
+    fn accept(&mut self, t: f64, signals: &[f64]) {
+        // The input at an instant within a step at which the solver switched
+        // elements: a run that begins here starts its delay here, and the
+        // state goes on from it (as if this were a grid point). A timer that
+        // counts from grid points (the default) takes nothing in here.
+        if !self.from_instant {
+            return;
+        }
+        let on = truth(signals[self.input]);
+        self.since = if self.off_delay {
+            match (on, self.on) {
+                (true, _) => None,
+                (false, true) => Some(t),
+                (false, false) => self.since,
+            }
+        } else if on {
+            self.since.or(Some(t))
+        } else {
+            None
+        };
+        self.on = on;
+    }
+    fn accepts(&self) -> bool {
+        self.from_instant && self.delay > 0.0
+    }
+    fn accepts_only_at_instants(&self) -> bool {
+        true
     }
     fn has_vertices(&self) -> bool {
         self.delay > 0.0
@@ -194,6 +225,9 @@ impl Block for FlipFlop {
     fn accept(&mut self, _t: f64, signals: &[f64]) {
         self.q = self.output(signals, self.q);
     }
+    fn accepts(&self) -> bool {
+        true
+    }
 }
 
 /// Two-threshold switch.
@@ -242,6 +276,9 @@ impl Block for Hysteresis {
     }
     fn accept(&mut self, _t: f64, signals: &[f64]) {
         self.q = self.output(signals, self.q);
+    }
+    fn accepts(&self) -> bool {
+        true
     }
 }
 

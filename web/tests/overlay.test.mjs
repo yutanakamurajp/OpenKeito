@@ -250,6 +250,29 @@ test("a fault is on in its phases between its events", async () => {
   assert.ok([...words].some((w) => /^fault [abc]{1,2}$/.test(w)), [...words].join(", "));
 });
 
+test("a three-phase switch opens and closes in its phases at their own events", async () => {
+  const run = await ran("breaker_reclose.json");
+  const time = run.table.columns[0];
+  const word = (row) => frameOf(run, row).states.get("component:CB").word.split(" ▸ ")[0];
+  const at = (t) => word(rowAtOrBefore(time, t) + 1);
+  assert.equal(word(0), "closed");
+  // The relay trips; the phases open at their own current zeros (c, b, a).
+  assert.equal(at(0.064), "closed ab");
+  assert.equal(at(0.067), "closed a");
+  assert.equal(at(0.1), "open");
+  // Reclosed after the fault has gone.
+  assert.equal(at(0.2), "closed");
+  assert.equal(word(run.table.rows - 1), "closed");
+  // Closed at the voltage zeros: one phase after the other.
+  const bank = await ran("capacitor_bank_sync.json");
+  const btime = bank.table.columns[0];
+  const bword = (t) => frameOf(bank, rowAtOrBefore(btime, t) + 1).states.get("component:CB_SYNC").word.split(" ▸ ")[0];
+  assert.equal(bword(0.01), "open");
+  assert.equal(bword(0.016), "closed a");
+  assert.equal(bword(0.02), "closed ac");
+  assert.equal(bword(0.03), "closed");
+});
+
 test("a switch that starts closed is closed until its event, one without events keeps its state", () => {
   const terminal = (name, node) => ({ name, path: `x.${name}`, nodes: [node] });
   const part = (name, k) => ({ name, type: "switch", path: `components[${k}]`, terminals: [terminal("nodes[0]", "a"), terminal("nodes[1]", "b")] });

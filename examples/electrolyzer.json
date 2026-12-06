@@ -1,0 +1,42 @@
+{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "name": "Electrolyzer behind a rectifier, started in its steady state",
+  "description": "A 22 kV grid feeds a 0.69 kV grid-following rectifier of 2 MVA through a 2.5 MVA transformer; its dc side is a 20 mF link and an electrolyzer_stack of 600 cells (0.68 m2, 70 degC). A PI on the dc voltage sets the active current; its set point is the dc voltage at t = 0 (initial_value) plus a step of +10 V at 0.5 s. No component is excluded from the steady state: the dc operating point of the stack at the 1.5 MW of the operating point of the rectifier (1098.2 V, 1361 A) is solved with the phasor solution, and up to the step the dc voltage stays within 6 mV of it. The step then leaves the steady state on purpose (W220 reports that departure): at 1108.2 V the stack takes 1414 A, 3.9 % more, and EL1.h2_mol_per_s rises with the current by Faraday's law.",
+  "simulation": {
+    "time_step_s": 5e-5,
+    "end_time_s": 1.0,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "three_phase_source", "name": "G1", "bus": "grid", "line_voltage_rms_v": 22000.0, "frequency_hz": 50.0,
+      "impedance": {"type": "sequence", "r1_ohm": 0.5, "l1_h": 0.015, "r0_ohm": 1.0, "l0_h": 0.03}},
+    {"type": "three_phase_transformer", "name": "T1", "buses": ["grid", "ac"], "vector_group": "YNyn0", "lv_neutral": "gnd",
+      "rated_voltage_kv": [22.0, 0.69], "rated_power_mva": 2.5, "rated_frequency_hz": 50.0,
+      "impedance_percent": 6.0, "resistance_percent": 0.6},
+    {"type": "grid_following_converter", "name": "REC", "bus": "ac", "rated_power_mva": 2.0, "rated_voltage_kv": 0.69,
+      "rated_frequency_hz": 50.0, "dc_voltage_kv": 1.2, "modulation_limit": 1.155, "dc_nodes": ["dc", "gnd"],
+      "reference": {"type": "current", "d_pu": "i_d_ref", "q_pu": 0.0},
+      "operating_point": {"active_power_mw": -1.5, "voltage_kv": 0.6855, "angle_deg": -2.93}},
+    {"type": "capacitor", "name": "CDC", "nodes": ["dc", "gnd"], "capacitance_f": 0.02},
+    {"type": "electrolyzer_stack", "name": "EL1", "nodes": ["dc", "gnd"], "cells_in_series": 600, "electrode_area_m2": 0.68,
+      "reversible_voltage_v": 1.18, "ohmic_coefficients": [2.18e-4, -4.25e-7], "overvoltage_coefficients": [0.11793, 0.0, 0.0],
+      "current_density_coefficients": [-0.14529, 11.794, 395.68], "temperature_c": 70.0,
+      "double_layer_capacitance_f_per_m2": 2.0}
+  ],
+  "controls": [
+    {"type": "initial_value", "name": "vdc_start", "input": "REC.v_dc"},
+    {"type": "step", "name": "vdc_step", "time_s": 0.5, "before": 0.0, "after": 10.0},
+    {"type": "sum", "name": "vdc_ref", "inputs": ["vdc_start", "vdc_step"], "signs": [1.0, 1.0]},
+    {"type": "sum", "name": "vdc_err", "inputs": ["REC.v_dc", "vdc_ref"], "signs": [1.0, -1.0]},
+    {"type": "pi", "name": "i_d_ref", "input": "vdc_err", "proportional_gain": 0.01, "integral_gain_per_s": 0.5,
+      "initial_integral": "REC.i_d"}
+  ],
+  "outputs": [
+    {"type": "node_voltage", "node": "dc"},
+    {"type": "signal", "signal": "EL1.i"},
+    {"type": "signal", "signal": "EL1.h2_mol_per_s"},
+    {"type": "signal", "signal": "REC.p"},
+    {"type": "signal", "signal": "REC.i_d"}
+  ]
+}

@@ -273,7 +273,10 @@ fn schema_and_components_are_machine_readable() {
             "ccvs",
             "grid_forming_converter",
             "controlled_resistor",
-            "frequency_dependent_line"
+            "frequency_dependent_line",
+            "two_level_bridge",
+            "three_phase_switch",
+            "electrolyzer_stack"
         ]
     );
     assert_eq!(
@@ -317,7 +320,8 @@ fn schema_and_components_are_machine_readable() {
             "hysteresis",
             "sample_hold",
             "sampler",
-            "derivative"
+            "derivative",
+            "table_2d"
         ]
     );
 }

@@ -1,0 +1,161 @@
+{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "name": "Fault ride-through of a grid-following converter",
+  "description": "A 1 MVA grid-following converter of 0.8 MW behind a short-circuit power of about 7.5 MVA rides through two faults at its terminal with the hooks of format 0.16. It starts in its steady state: its operating_point gives the voltage and the angle of its bus and the power of its 0.8 pu of current. A fault through 0.03 ohm from 0.1 s to 0.2 s leaves 0.47 pu: the signal frt (voltage below 0.85 pu) makes the reactive current the priority (priority: \"frt\") and asks for 2 (0.9 - v) of it, so the converter gives 0.16 pu of reactive power and 0.37 pu of active power; below 0.5 pu the phase-locked loop holds its frequency (pll_freeze_voltage_pu 0.5, released above 0.6). A fault through 2 mohm from 0.35 s to 0.43 s leaves 0.04 to 0.06 pu: below 0.2 pu the hysteresis blk blocks the converter, whose sources, without dc_nodes, are cut at their current zeros (events PV.source.a etc.), and above 0.5 pu it runs again. The loop is released a period after the voltage has come back above 0.6 pu, and locks again within 0.012 Hz.",
+  "simulation": {
+    "time_step_s": 2e-05,
+    "end_time_s": 0.6,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {
+      "type": "three_phase_source",
+      "name": "G1",
+      "bus": "grid",
+      "line_voltage_rms_v": 690.0,
+      "frequency_hz": 50.0
+    },
+    {
+      "type": "coupled_rl",
+      "name": "ZG",
+      "buses": [
+        "grid",
+        "pcc"
+      ],
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.005,
+        "l1_h": 0.0002,
+        "r0_ohm": 0.01,
+        "l0_h": 0.0004
+      }
+    },
+    {
+      "type": "grid_following_converter",
+      "name": "PV",
+      "bus": "pcc",
+      "rated_power_mva": 1.0,
+      "rated_voltage_kv": 0.69,
+      "rated_frequency_hz": 50.0,
+      "reference": {
+        "type": "current",
+        "d_pu": "i_d_ref",
+        "q_pu": "i_q_ref"
+      },
+      "operating_point": {
+        "active_power_mw": 0.80225,
+        "voltage_kv": 0.691941,
+        "angle_deg": 6.06044
+      },
+      "priority": "frt",
+      "block": "blk",
+      "pll_freeze_voltage_pu": 0.5,
+      "pll_release_voltage_pu": 0.6
+    },
+    {
+      "type": "fault",
+      "name": "F1",
+      "bus": "pcc",
+      "phases": [
+        "a",
+        "b",
+        "c"
+      ],
+      "ground": true,
+      "fault_resistance_ohm": 0.03,
+      "ground_resistance_ohm": 0.0,
+      "start_time_s": 0.1,
+      "clear_time_s": 0.2
+    },
+    {
+      "type": "fault",
+      "name": "F2",
+      "bus": "pcc",
+      "phases": [
+        "a",
+        "b",
+        "c"
+      ],
+      "ground": true,
+      "fault_resistance_ohm": 0.002,
+      "ground_resistance_ohm": 0.0,
+      "start_time_s": 0.35,
+      "clear_time_s": 0.43
+    }
+  ],
+  "controls": [
+    {
+      "type": "expression",
+      "name": "frt",
+      "variables": {
+        "v": "PV.v_magnitude"
+      },
+      "expression": "v < 0.85"
+    },
+    {
+      "type": "gain",
+      "name": "v_negative",
+      "input": "PV.v_magnitude",
+      "gain": -1.0
+    },
+    {
+      "type": "hysteresis",
+      "name": "blk",
+      "input": "v_negative",
+      "lower": -0.5,
+      "upper": -0.2
+    },
+    {
+      "type": "expression",
+      "name": "i_d_ref",
+      "variables": {
+        "f": "frt"
+      },
+      "expression": "0.8 * (1 - f)"
+    },
+    {
+      "type": "expression",
+      "name": "i_q_ref",
+      "variables": {
+        "f": "frt",
+        "v": "PV.v_magnitude"
+      },
+      "expression": "-2 * (0.9 - v) * f"
+    }
+  ],
+  "outputs": [
+    {
+      "type": "bus_voltage",
+      "bus": "pcc"
+    },
+    {
+      "type": "branch_current",
+      "component": "PV"
+    },
+    {
+      "type": "signal",
+      "signal": "PV.v_magnitude"
+    },
+    {
+      "type": "signal",
+      "signal": "PV.p"
+    },
+    {
+      "type": "signal",
+      "signal": "PV.q"
+    },
+    {
+      "type": "signal",
+      "signal": "PV.pll.frequency_hz"
+    },
+    {
+      "type": "signal",
+      "signal": "PV.blocked"
+    },
+    {
+      "type": "signal",
+      "signal": "frt"
+    }
+  ]
+}

@@ -175,8 +175,13 @@ mod tests {
                         && k == "dc_nodes")
                     // A switch is ideal by default; on/off resistances need
                     // format 0.13 and are in the schema and parameters.
-                    || (info.type_name == "switch"
+                    || (matches!(info.type_name, "switch" | "three_phase_switch")
                         && matches!(k, "on_resistance_ohm" | "off_resistance_ohm"))
+                    // A command signal replaces the times of the examples
+                    // (format 0.16); closing at a voltage zero is off by
+                    // default.
+                    || (matches!(info.type_name, "switch" | "three_phase_switch") && k == "command")
+                    || (info.type_name == "switch" && k == "close_at_voltage_zero")
                     // The LC filter and the limit by a virtual impedance
                     // of a grid-forming converter need format 0.13, as the
                     // example does not.
@@ -197,8 +202,21 @@ mod tests {
                     || (info.type_name == "frequency_dependent_line" && k == "buses")
                     // The defaults of the timer and the flip-flop are
                     // not written back.
-                    || (info.type_name == "timer" && k == "mode")
+                    || (info.type_name == "timer" && matches!(k, "mode" | "count_from"))
                     || (info.type_name == "flip_flop" && k == "dominant")
+                    // The fault ride-through hooks of a grid-following
+                    // converter and the signal inputs of its blocks need
+                    // format 0.16, as the examples do not.
+                    || (info.type_name == "grid_following_converter"
+                        && matches!(
+                            k,
+                            "block"
+                                | "blocked_behavior"
+                                | "pll_freeze_voltage_pu"
+                                | "pll_release_voltage_pu"
+                        ))
+                    || (info.type_name == "dq_limiter" && k == "priority_signal")
+                    || (matches!(info.type_name, "pi_dq" | "pll") && k == "hold")
             };
             if info.category == "circuit" {
                 assert!(

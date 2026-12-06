@@ -105,6 +105,10 @@ pub(crate) struct Netlist {
     pub elements: Vec<Box<dyn Element>>,
     /// True for elements whose component has `"initialization": "exclude"`.
     pub excluded_from_steady_state: Vec<bool>,
+    /// True for the elements of the dc part of the steady state
+    /// (`model::dc_part`): the dc side of a converter, and the components on
+    /// the sets of nodes that hold a dc source.
+    pub dc_part: Vec<bool>,
     /// The parts the circuit is divided into: one, unless the model asks
     /// for the division and has lines that allow it.
     pub parts: Vec<PartOf>,
@@ -225,6 +229,12 @@ struct Builder<'a> {
     /// Whether each pushed element is excluded from steady-state initialization.
     element_excluded: Vec<bool>,
     current_excluded: bool,
+    /// Whether each pushed element is on the dc part of the steady state.
+    element_dc: Vec<bool>,
+    current_dc: bool,
+    /// The component being expanded is on the dc part (for a converter: its
+    /// dc side).
+    component_dc: bool,
     parts: Vec<PartUnknowns>,
     /// The part of the component being expanded.
     current: usize,
@@ -339,7 +349,14 @@ impl Builder<'_> {
         }
         self.elements.push(e);
         self.element_excluded.push(self.current_excluded);
+        self.element_dc.push(self.current_dc);
         index
+    }
+
+    /// The extra unknown that the next element pushed gets first (within
+    /// the part, for a component that does not join parts).
+    fn next_aux(&self) -> usize {
+        self.parts[self.current].labels.len()
     }
 
     /// Adds an element with two states that is driven by a gate signal.
@@ -687,6 +704,9 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         element_part: Vec::with_capacity(m.components.len()),
         element_excluded: Vec::with_capacity(m.components.len()),
         current_excluded: false,
+        element_dc: Vec::with_capacity(m.components.len()),
+        current_dc: false,
+        component_dc: false,
         parts: (0..division.parts)
             .map(|_| PartUnknowns::default())
             .collect(),
@@ -699,6 +719,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         two_state: Vec::new(),
         asked: record.then(|| RefCell::new(Vec::new())),
     };
+    let dc = model::dc_part(m);
     let mut asked = Vec::new();
     let mut named_nodes = Vec::new();
     for (n, part) in &division.nodes {
@@ -715,6 +736,8 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
     for (index, c) in m.components.iter().enumerate() {
         b.current = division.component_part[index];
         b.current_excluded = c.initialization() == model::ComponentInitialization::Exclude;
+        b.component_dc = dc.component[index];
+        b.current_dc = b.component_dc && !model::is_converter(c);
         *b.ports.borrow_mut() = division.joins[index].then(Vec::new);
         // One line per component type.
         let x = match c {
@@ -727,6 +750,8 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::Switch(c) => switches::switch(&mut b, c),
             Component::Diode(c) => switches::diode(&mut b, c),
             Component::ControlledSwitch(c) => switches::controlled_switch(&mut b, c),
+            Component::TwoLevelBridge(c) => switches::two_level_bridge(&mut b, c),
+            Component::ThreePhaseSwitch(c) => switches::three_phase_switch(&mut b, c),
             Component::Thyristor(c) => switches::thyristor(&mut b, c),
             Component::ThreePhaseSource(c) => sources::three_phase_source(&mut b, c),
             Component::CoupledRl(c) => passive::coupled_rl(&mut b, c),
@@ -741,6 +766,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             }
             Component::NonlinearResistor(c) => nonlinear::nonlinear_resistor(&mut b, c),
             Component::NonlinearInductor(c) => nonlinear::nonlinear_inductor(&mut b, c),
+            Component::ElectrolyzerStack(c) => nonlinear::electrolyzer_stack(&mut b, c),
             Component::BergeronLine(c) => lines::bergeron_line(&mut b, c),
             Component::FrequencyDependentLine(c) => lines::frequency_dependent_line(&mut b, c),
             Component::ControlledVoltageSource(c) => sources::controlled_voltage_source(&mut b, c),
@@ -822,6 +848,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         .collect();
     let excluded_from_steady_state: Vec<bool> =
         made.iter().map(|&old| b.element_excluded[old]).collect();
+    let dc_part: Vec<bool> = made.iter().map(|&old| b.element_dc[old]).collect();
     let mut parts = Vec::with_capacity(part_count);
     let mut from = 0;
     for p in 0..part_count {
@@ -869,6 +896,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         roles: Roles::of(&elements),
         elements,
         excluded_from_steady_state,
+        dc_part,
         parts,
         links,
         labels,

@@ -3,8 +3,8 @@
 
 use super::{
     branch_voltages, inject, instant, matrix_currents, phasor, stamp_conductance,
-    stamp_conductance_matrix, volt, Element, LimitedSignal, Node, SignalResponse, Stage,
-    SwitchAction,
+    stamp_conductance_matrix, volt, Element, LimitedSignal, Node, OperatingPoint, SignalResponse,
+    Stage, SwitchAction, Tolerance, SHORT_RATIO, SHORT_VOLTAGE,
 };
 use crate::linalg::{Complex64, Scalar, Stamp};
 use crate::sim::Stages;
@@ -123,6 +123,9 @@ pub(crate) struct Inductor {
     /// Scheduled (time_s, new_l, current_scale).
     pub changes: Vec<(f64, f64, f64)>,
     pub next_change: usize,
+    /// The conductance that stands for the inductor in the dc solution of
+    /// the steady state (0 until that solution sets it).
+    pub dc_short: f64,
 }
 
 impl Inductor {
@@ -186,6 +189,39 @@ impl Element for Inductor {
     fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
         self.i_start = instant(self.current_phasor(0, omega, x));
     }
+    // In the dc solution the inductor is a short circuit: a conductance,
+    // first `SHORT_RATIO` times the larger diagonal entry that the other
+    // elements give its nodes (1 S when they give none), then, from the
+    // solution, the one whose voltage is `SHORT_VOLTAGE` of the voltage of
+    // its nodes. The error of the short and the rounding of its current,
+    // which comes from that small voltage, are then both near
+    // `SHORT_VOLTAGE`.
+    fn prepare_dc(&mut self, diagonal: &[f64]) {
+        let at = |n: Node| n.map_or(0.0, |i| diagonal[i]);
+        let g = at(self.a).max(at(self.b));
+        self.dc_short = SHORT_RATIO * if g > 0.0 { g } else { 1.0 };
+    }
+    fn stamp_dc(&self, m: &mut dyn Stamp) {
+        stamp_conductance(m, self.a, self.b, self.dc_short);
+    }
+    fn update_dc(&mut self, x: &[f64], _tol: &Tolerance) -> OperatingPoint {
+        let g = self.dc_short;
+        let (va, vb) = (volt(x, self.a), volt(x, self.b));
+        let i = g * (va - vb);
+        let v = va.abs().max(vb.abs());
+        if i == 0.0 || v == 0.0 {
+            return OperatingPoint::Consistent;
+        }
+        let target = i.abs() / (SHORT_VOLTAGE * v);
+        if target > 0.5 * g && target < 2.0 * g {
+            return OperatingPoint::Consistent;
+        }
+        self.dc_short = target;
+        OperatingPoint::MatrixChanged
+    }
+    fn init_from_dc(&mut self, x: &[f64]) {
+        self.i_start += self.dc_short * (volt(x, self.a) - volt(x, self.b));
+    }
 }
 
 /// i = C dv/dt. State: voltage. Derivative: dv/dt = i / C.
@@ -243,6 +279,12 @@ impl Element for Capacitor {
     }
     fn init_from_phasor(&mut self, _omega: f64, x: &[Complex64]) {
         self.v_start = instant(phasor(x, self.a) - phasor(x, self.b));
+    }
+    fn stamp_dc(&self, _m: &mut dyn Stamp) {
+        // Open: no direct current.
+    }
+    fn init_from_dc(&mut self, x: &[f64]) {
+        self.v_start += volt(x, self.a) - volt(x, self.b);
     }
 }
 

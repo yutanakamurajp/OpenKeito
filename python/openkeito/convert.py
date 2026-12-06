@@ -352,8 +352,9 @@ def grid_following_converter(
     component.update(parameters or {})
     # Above its current limit the converter cannot hold the power flow.
     current_pu = s / rated_mva / (abs(v_ll_kv) / rated_kv)
-    limit = float(component.get("current_limit_pu", 1.1))
-    if current_pu > limit:
+    # A limit from a control signal (format 0.16) is not known here.
+    limit = component.get("current_limit_pu", 1.1)
+    if isinstance(limit, (int, float)) and current_pu > limit:
         assumed[f"the current of the power flow is above the current limit of the converter ({limit:g} pu of its "
                 "rating): it starts at the limit and does not hold the power flow"].append(
             f"{element} ({current_pu:.3g} pu)")

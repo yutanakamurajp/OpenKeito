@@ -276,3 +276,16 @@ def test_generators_as_machines_beside_generators_as_converters():
     init = result.summary["initialization"]
     w_h = 2 * math.pi * conv.mapping["frequency_hz"] * conv.model["simulation"]["time_step_s"]
     assert init["relative_current_deviation"] < w_h ** 2
+
+
+def test_a_current_limit_from_a_signal_is_left_to_the_run():
+    # A current limit that a control signal gives (format 0.16) is not a
+    # number: the check of the power flow against it is skipped.
+    from openkeito import convert
+
+    assumed = {}
+    c = convert.grid_following_converter(
+        "PV", "b1", complex(5.0, 1.0), complex(0.69, 0.0), 50.0, 1.0, 0.69,
+        {"current_limit_pu": "lim"}, assumed, "sgen 0")
+    assert c["current_limit_pu"] == "lim"
+    assert not any("current limit" in k for k in assumed)

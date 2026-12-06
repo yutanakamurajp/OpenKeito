@@ -296,6 +296,43 @@ impl Layout {
         entries
     }
 
+    /// The part of unknown `u` of the circuit.
+    #[inline]
+    pub fn part_of_unknown(&self, u: usize) -> usize {
+        self.part_of_unknown[u] as usize
+    }
+
+    /// The entries the links write into the matrix of part `p` for the
+    /// stage coefficient `alpha`.
+    pub fn boundary_of_part(
+        &self,
+        elements: &[Box<dyn Element>],
+        p: usize,
+        alpha: f64,
+    ) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut collect = Collect(Vec::new());
+        let first = self.first[p];
+        for link in &self.links {
+            if !link
+                .ports
+                .iter()
+                .any(|&u| self.part_of_unknown[u] as usize == p)
+            {
+                continue;
+            }
+            collect.0.clear();
+            elements[link.element].stamp(alpha, &mut collect);
+            for &(row, col, value) in &collect.0 {
+                let (row, col) = (link.ports[row], link.ports[col]);
+                if self.part_of_unknown[row] as usize == p {
+                    entries.push((row - first, col - first, value));
+                }
+            }
+        }
+        entries
+    }
+
     /// The entries the links write into the matrix of every part for the
     /// stage coefficient `alpha`.
     pub fn boundary(&self, elements: &[Box<dyn Element>], alpha: f64) -> Vec<Vec<Entry>> {

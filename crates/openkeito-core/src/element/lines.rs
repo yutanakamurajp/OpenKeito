@@ -6,7 +6,9 @@ use std::collections::VecDeque;
 
 use openkeito_model::{LineModes, TRAVEL_TIME_TOLERANCE};
 
-use super::{add, inject, phasor, stamp_conductance_matrix, volt, Element, Mat, Node, Stage};
+use super::{
+    add, inject, phasor, stamp_conductance_matrix, volt, Element, LinkEnds, Mat, Node, Stage,
+};
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
 
@@ -106,6 +108,12 @@ struct Cached<const M: usize> {
 /// whole number of steps reads the sample of the same stage of an earlier
 /// step, which exists when that step had the same stages: no interpolation.
 /// Before t = 0 the history is zero, or the sine of the steady state.
+///
+/// Ends solved apart (`LinkEnds`): E_e(t) reads both ends one travel time
+/// back, which lies at or before the start of the step when the travel
+/// time is longer than one step. The parts at the two ends can then solve
+/// a step each on its own, with its own switching instants: each end keeps
+/// its own history, and the reading interpolates in each at the same time.
 pub(crate) struct BergeronLine<const M: usize = 3> {
     name: String,
     /// The number of conductors and of modes; the arrays hold M, of which
@@ -120,17 +128,9 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
     /// The time step, from `prepare`.
     step_s: f64,
     delay: [Delay; M],
-    /// The samples from t = 0 on, in the order of time. Sample number 0 (of
-    /// all, `dropped` counts those removed at the front) is t = 0.
-    samples: VecDeque<Sample<M>>,
-    dropped: u64,
-    /// Number of the first sample of every time step from `first_step` to
-    /// the present one; the sample before it is the grid point at the start
-    /// of the step.
-    first: VecDeque<u64>,
-    first_step: u64,
-    /// The time step being solved (grid point `step` is its start).
-    step: u64,
+    /// The history of both ends; when the ends are solved apart, that of
+    /// end 0 (`Apart::hist` is that of end 1).
+    hist: History<M>,
     /// Time steps to keep behind the present one.
     keep: u64,
     /// The steady state before t = 0: its angular frequency and the phasors
@@ -151,6 +151,50 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
     /// there is none before it): they read at the same place.
     same: [usize; M],
     cache: Cell<Option<Cached<M>>>,
+    /// What a line whose ends are solved apart keeps besides
+    /// (`LinkEnds::split`); `None` otherwise. The functions that a line
+    /// solved whole runs in every step are those it had before the ends
+    /// could be solved apart: the per-end ones are kept apart from them, as
+    /// sharing them slowed every Bergeron line by 40 % (`bergeron_ring_per_step`).
+    apart: Option<Box<Apart<M>>>,
+}
+
+/// What a line whose ends are solved apart keeps besides the history of end
+/// 0.
+struct Apart<const M: usize> {
+    /// The history of end 1.
+    hist: History<M>,
+    /// The history term of the stage solved last at each end, with the step
+    /// of that end.
+    end_cache: [Cell<Option<(u64, Cached<M>)>>; 2],
+    /// In place of `BergeronLine::ahead`: the history terms of the regular
+    /// stages of a step, and that step. They read at or before its start, so
+    /// they hold for either end while it is in that step, whatever the
+    /// other end has solved since.
+    ahead: Cell<(u64, [Option<Cached<M>>; 2])>,
+    /// The currents into the line at each end at the grid point it reached
+    /// last, `[end][conductor]`.
+    grid_current: Waves<M>,
+}
+
+/// The samples of a line in the order of time, and the place the solution
+/// has come to. A line keeps one; a line whose ends are solved apart keeps
+/// one per end, each with the solutions of the part of its end at the
+/// places where that part was solved, of which only the values of its own
+/// end are read.
+#[derive(Clone)]
+struct History<const M: usize> {
+    /// The samples from t = 0 on, in the order of time. Sample number 0 (of
+    /// all, `dropped` counts those removed at the front) is t = 0.
+    samples: VecDeque<Sample<M>>,
+    dropped: u64,
+    /// Number of the first sample of every time step from `first_step` to
+    /// the present one; the sample before it is the grid point at the start
+    /// of the step.
+    first: VecDeque<u64>,
+    first_step: u64,
+    /// The time step being solved (grid point `step` is its start).
+    step: u64,
     action: Action,
     /// (number of samples, step, `action`) stored by `save`.
     saved: (u64, u64, Action),
@@ -158,6 +202,187 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
     /// split at a switching instant (`begin_part`): its start and its length
     /// as fractions of the time step, and whether it ends at the grid point.
     part: Option<(f64, f64, bool)>,
+}
+
+impl<const M: usize> History<M> {
+    /// Starts the history at t = 0 with `a`.
+    fn begin(&mut self, a: Waves<M>) {
+        self.action = Action::None;
+        self.samples.clear();
+        self.samples.push_back(Sample { fraction: 1.0, a });
+        self.dropped = 0;
+        self.first.clear();
+        self.first.push_back(1);
+        self.first_step = 0;
+        self.step = 0;
+    }
+
+    /// Keeps `a` as the value of the solution of `stage`, which is not a
+    /// stage of t = 0+. True when it ends the time step.
+    #[inline]
+    fn push(&mut self, stage: &Stage, a: Waves<M>, keep: u64, n: usize) -> bool {
+        let place = self.place(stage);
+        let position = self.step as f64 + place;
+        match self.action {
+            Action::None => {}
+            Action::Taken => {
+                // The first solution after an action. The circuit changed at
+                // the start of this part, where the last sample (of the
+                // solution before the action) lies: a second sample there
+                // holds the value just after it. Readings up to that place
+                // see the old circuit and later ones the new one, so the
+                // front of the action is not spread over the stage, and a
+                // travel time of whole steps reads it without a step of
+                // delay. Until the next solution is known the value is that
+                // of this one.
+                let total = self.dropped + self.samples.len() as u64;
+                let in_step = total > self.first[(self.step - self.first_step) as usize];
+                let fraction = if in_step {
+                    self.samples.back().map_or(0.0, |s| s.fraction)
+                } else {
+                    0.0
+                };
+                self.samples.push_back(Sample { fraction, a });
+                self.action = Action::Sampled(total, self.step as f64 + fraction, position);
+            }
+            Action::Sampled(number, at, first) => {
+                // The second solution after the action: the value just
+                // after it is on the straight line through the two. A wave
+                // that jumps with the action and is then level stays as it
+                // is; one that starts to rise from the old value (a source
+                // behind an inductance) is taken back to it, to second
+                // order.
+                self.action = Action::None;
+                if number >= self.dropped && position > first {
+                    let back = (first - at) / (position - first);
+                    let after = &mut self.samples[(number - self.dropped) as usize].a;
+                    for end in 0..2 {
+                        for k in 0..n {
+                            after[end][k] += (after[end][k] - a[end][k]) * back;
+                        }
+                    }
+                }
+            }
+        }
+        self.samples.push_back(Sample { fraction: place, a });
+        if place >= 1.0 {
+            // The step is complete; the next one is whole unless
+            // `begin_part` says otherwise.
+            self.part = None;
+            self.step += 1;
+            self.forget(keep);
+            self.first
+                .push_back(self.dropped + self.samples.len() as u64);
+            return true;
+        }
+        false
+    }
+
+    fn begin_part(&mut self, h: f64, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
+        self.part = Some((
+            t_start / h - self.step as f64,
+            (t_end - t_start) / h,
+            ends_at_grid_point,
+        ));
+    }
+
+    #[inline(always)]
+    fn save(&mut self) {
+        self.saved = (
+            self.dropped + self.samples.len() as u64,
+            self.step,
+            self.action,
+        );
+    }
+
+    fn restore(&mut self) {
+        let (samples, step, action) = self.saved;
+        self.action = action;
+        self.samples
+            .truncate(samples.saturating_sub(self.dropped) as usize);
+        self.step = step;
+        self.first
+            .truncate((step.saturating_sub(self.first_step) + 1) as usize);
+    }
+
+    /// Removes the time steps that no travel time reaches back to.
+    #[inline(always)]
+    fn forget(&mut self, keep: u64) {
+        if self.step <= self.first_step + keep {
+            return;
+        }
+        let first_step = self.step - keep;
+        // The grid point at the start of the first step kept stays.
+        let first_sample = self.first[(first_step - self.first_step) as usize] - 1;
+        while self.dropped < first_sample {
+            self.samples.pop_front();
+            self.dropped += 1;
+        }
+        while self.first_step < first_step {
+            self.first.pop_front();
+            self.first_step += 1;
+        }
+    }
+
+    /// The place of `stage` in the present time step, in (0, 1]: its
+    /// `time_fraction`, which is a fraction of the part being solved when
+    /// the step is split.
+    #[inline(always)]
+    fn place(&self, stage: &Stage) -> f64 {
+        match self.part {
+            None => stage.time_fraction,
+            Some((_, _, true)) if stage.time_fraction >= 1.0 => 1.0,
+            // Below 1: only the grid point ends the step.
+            Some((start, length, _)) => {
+                (start + length * stage.time_fraction).min(1.0 - f64::EPSILON)
+            }
+        }
+    }
+
+    /// Where the history holds the place `fraction` in [0, 1) of the time
+    /// step `step` >= 0, which lies at or before the start of the present
+    /// step.
+    #[inline(always)]
+    fn find(&self, step: u64, fraction: f64) -> Reading {
+        debug_assert!(step < self.step || (step == self.step && fraction == 0.0));
+        if self.samples.is_empty() {
+            return Reading::Before(0.0);
+        }
+        if step > self.step || step < self.first_step {
+            // Not reached: the travel time is at least one step, and the
+            // steps it reaches back are kept.
+            return Reading::At(self.dropped + self.samples.len() as u64 - 1);
+        }
+        let start = self.first[(step - self.first_step) as usize];
+        let mut before = start - 1;
+        if fraction == 0.0 || step == self.step {
+            // The grid point at the start of the step. After an action
+            // there, the value after it (the first sample of the step, at
+            // 0): what the grid point sent on is what the circuit was from
+            // then on.
+            let after = start < self.dropped + self.samples.len() as u64
+                && self.sample(start).fraction == 0.0;
+            return Reading::At(if after { start } else { before });
+        }
+        let end = self.first[(step + 1 - self.first_step) as usize];
+        let mut from = 0.0;
+        for number in start..end {
+            let at = self.sample(number).fraction;
+            if fraction <= at {
+                // Weights 0 and 1 at a sample: its value to the last bit.
+                return Reading::Between(before, number, (fraction - from) / (at - from));
+            }
+            from = at;
+            before = number;
+        }
+        // Not reached: the last sample of a step is its grid point.
+        Reading::At(before)
+    }
+
+    #[inline(always)]
+    fn sample(&self, number: u64) -> &Sample<M> {
+        &self.samples[(number - self.dropped) as usize]
+    }
 }
 
 /// W^T diag(d) W of the first n modes.
@@ -211,11 +436,17 @@ impl<const M: usize> BergeronLine<M> {
             g: in_phases(&w, m.map(|m| 1.0 / m.z), n),
             step_s: 0.0,
             delay: [Delay::Whole(1); M],
-            samples: VecDeque::new(),
-            dropped: 0,
-            first: VecDeque::from([1]),
-            first_step: 0,
-            step: 0,
+            hist: History {
+                samples: VecDeque::new(),
+                dropped: 0,
+                first: VecDeque::from([1]),
+                first_step: 0,
+                step: 0,
+                action: Action::None,
+                saved: (0, 0, Action::None),
+                part: None,
+            },
+            apart: None,
             keep: 3,
             steady: None,
             regular: [None; 2],
@@ -223,29 +454,41 @@ impl<const M: usize> BergeronLine<M> {
             ahead: [None; 2],
             same: std::array::from_fn(|k| k),
             cache: Cell::new(None),
-            action: Action::None,
-            saved: (0, 0, Action::None),
-            part: None,
         }
     }
 
-    /// The place of `stage` in the present time step, in (0, 1]: its
-    /// `time_fraction`, which is a fraction of the part being solved when
-    /// the step is split.
+    /// The history of `end` when the ends are solved apart.
     #[inline]
-    fn place(&self, stage: &Stage) -> f64 {
-        match self.part {
-            None => stage.time_fraction,
-            Some((_, _, true)) if stage.time_fraction >= 1.0 => 1.0,
-            // Below 1: only the grid point ends the step.
-            Some((start, length, _)) => {
-                (start + length * stage.time_fraction).min(1.0 - f64::EPSILON)
+    fn hist_of(&self, end: usize) -> &History<M> {
+        match (&self.apart, end) {
+            (Some(apart), 1) => &apart.hist,
+            _ => &self.hist,
+        }
+    }
+
+    #[inline]
+    fn hist_of_mut(&mut self, end: usize) -> &mut History<M> {
+        match (&mut self.apart, end) {
+            (Some(apart), 1) => &mut apart.hist,
+            _ => &mut self.hist,
+        }
+    }
+
+    /// Forgets the history terms of the ends solved apart, at the present
+    /// place (`clear`), or all of them (`all`): the history starts again.
+    #[inline(never)]
+    fn clear_apart(&self, all: bool) {
+        if let Some(apart) = &self.apart {
+            apart.end_cache[0].set(None);
+            apart.end_cache[1].set(None);
+            if all {
+                apart.ahead.set((u64::MAX, [None; 2]));
             }
         }
     }
 
     /// The voltages of the modes at both ends in the solution `x`.
-    #[inline]
+    #[inline(always)]
     fn mode_voltages(&self, x: &[f64]) -> Waves<M> {
         let n = self.n;
         let mut v = [[0.0; M]; 2];
@@ -275,52 +518,13 @@ impl<const M: usize> BergeronLine<M> {
 
     #[inline]
     fn sample(&self, number: u64) -> &Sample<M> {
-        &self.samples[(number - self.dropped) as usize]
-    }
-
-    /// Where the history holds the place `fraction` in [0, 1) of the time
-    /// step `step` >= 0, which lies at or before the start of the present
-    /// step.
-    fn find(&self, step: u64, fraction: f64) -> Reading {
-        debug_assert!(step < self.step || (step == self.step && fraction == 0.0));
-        if self.samples.is_empty() {
-            return Reading::Before(0.0);
-        }
-        if step > self.step || step < self.first_step {
-            // Not reached: the travel time is at least one step, and the
-            // steps it reaches back are kept.
-            return Reading::At(self.dropped + self.samples.len() as u64 - 1);
-        }
-        let start = self.first[(step - self.first_step) as usize];
-        let mut before = start - 1;
-        if fraction == 0.0 || step == self.step {
-            // The grid point at the start of the step. After an action
-            // there, the value after it (the first sample of the step, at
-            // 0): what the grid point sent on is what the circuit was from
-            // then on.
-            let after = start < self.dropped + self.samples.len() as u64
-                && self.sample(start).fraction == 0.0;
-            return Reading::At(if after { start } else { before });
-        }
-        let end = self.first[(step + 1 - self.first_step) as usize];
-        let mut from = 0.0;
-        for number in start..end {
-            let at = self.sample(number).fraction;
-            if fraction <= at {
-                // Weights 0 and 1 at a sample: its value to the last bit.
-                return Reading::Between(before, number, (fraction - from) / (at - from));
-            }
-            from = at;
-            before = number;
-        }
-        // Not reached: the last sample of a step is its grid point.
-        Reading::At(before)
+        &self.hist.samples[(number - self.hist.dropped) as usize]
     }
 
     /// The place one travel time `delay` before the place `fraction` of a
     /// step: whole steps from the start of that step and a fraction in
     /// [0, 1).
-    #[inline]
+    #[inline(always)]
     fn back(delay: Delay, fraction: f64) -> (i64, f64) {
         let (mut step, mut fraction) = match delay {
             Delay::Whole(n) => (-n, fraction),
@@ -347,13 +551,13 @@ impl<const M: usize> BergeronLine<M> {
         }
         let (back, fraction) = match regular {
             Some(j) => self.places[j][k],
-            None => Self::back(self.delay[k], self.place(stage)),
+            None => Self::back(self.delay[k], self.hist.place(stage)),
         };
-        let step = self.step as i64 + back;
+        let step = self.hist.step as i64 + back;
         if step < 0 {
             Reading::Before((step as f64 + fraction) * self.step_s)
         } else {
-            self.find(step as u64, fraction)
+            self.hist.find(step as u64, fraction)
         }
     }
 
@@ -388,6 +592,10 @@ impl<const M: usize> BergeronLine<M> {
                 return *c;
             }
         }
+        if self.apart.is_some() {
+            // Both ends are at the same place; `ahead` stays empty.
+            return self.history_of_end(0, stage);
+        }
         self.history_of_stage(stage)
     }
 
@@ -395,7 +603,7 @@ impl<const M: usize> BergeronLine<M> {
     /// own, and kept until the next solution is taken.
     #[inline(never)]
     fn history_of_stage(&self, stage: &Stage) -> Cached<M> {
-        let key = (stage.alpha.to_bits(), self.place(stage).to_bits());
+        let key = (stage.alpha.to_bits(), self.hist.place(stage).to_bits());
         if let Some(c) = self.cache.get() {
             if (c.alpha, c.fraction) == key {
                 return c;
@@ -403,7 +611,7 @@ impl<const M: usize> BergeronLine<M> {
         }
         // The stages of a part of a split step lie elsewhere in the step
         // than those of a regular one.
-        let regular = match self.part {
+        let regular = match self.hist.part {
             Some(_) => None,
             None => self.regular.iter().position(|s| {
                 s.is_some_and(|s| (s.alpha.to_bits(), s.time_fraction.to_bits()) == key)
@@ -432,7 +640,136 @@ impl<const M: usize> BergeronLine<M> {
         }
         Cached {
             alpha: stage.alpha.to_bits(),
-            fraction: self.place(stage).to_bits(),
+            fraction: self.hist.place(stage).to_bits(),
+            e,
+            j: [self.sources(&e[0]), self.sources(&e[1])],
+        }
+    }
+
+    /// Where mode `k` reads for `stage` of the present step of `h`, one
+    /// travel time earlier: a step and a place in it, or a time before
+    /// t = 0. `regular` is the number of the stage in a regular step.
+    #[inline]
+    fn place_back(
+        &self,
+        h: &History<M>,
+        k: usize,
+        stage: &Stage,
+        regular: Option<usize>,
+    ) -> Result<(u64, f64), f64> {
+        if stage.is_initial() {
+            let tau = self.modes[k].tau;
+            return Err(stage.time_fraction / stage.alpha - tau);
+        }
+        let (back, fraction) = match regular {
+            Some(j) => self.places[j][k],
+            None => Self::back(self.delay[k], h.place(stage)),
+        };
+        let step = h.step as i64 + back;
+        if step < 0 {
+            Err((step as f64 + fraction) * self.step_s)
+        } else {
+            Ok((step as u64, fraction))
+        }
+    }
+
+    /// `a` of mode `k` at both ends at `reading` of `h` (ends solved apart).
+    fn value_in(&self, h: &History<M>, k: usize, reading: Reading) -> [f64; 2] {
+        match reading {
+            Reading::Before(t) => self.before_start(k, t),
+            Reading::At(number) => {
+                let s = h.sample(number);
+                [s.a[0][k], s.a[1][k]]
+            }
+            Reading::Between(before, after, weight) => {
+                let (p, q) = (h.sample(before), h.sample(after));
+                [
+                    (1.0 - weight) * p.a[0][k] + weight * q.a[0][k],
+                    (1.0 - weight) * p.a[1][k] + weight * q.a[1][k],
+                ]
+            }
+        }
+    }
+
+    /// The number of `stage` among the stages of a regular step, when the
+    /// present step of `h` is not split.
+    #[inline]
+    fn regular_number(&self, h: &History<M>, stage: &Stage) -> Option<usize> {
+        let key = (stage.alpha.to_bits(), stage.time_fraction.to_bits());
+        match h.part {
+            Some(_) => None,
+            None => self.regular.iter().position(|s| {
+                s.is_some_and(|s| (s.alpha.to_bits(), s.time_fraction.to_bits()) == key)
+            }),
+        }
+    }
+
+    /// With the ends solved apart: the history term of `stage` of the
+    /// present step of `end`.
+    #[inline(never)]
+    fn history_of_end(&self, end: usize, stage: &Stage) -> Cached<M> {
+        let apart = self.apart.as_ref().expect("ends solved apart");
+        let h = self.hist_of(end);
+        if let Some(j) = self.regular_number(h, stage) {
+            let (step, mut terms) = apart.ahead.get();
+            if step == h.step {
+                if let Some(c) = terms[j] {
+                    return c;
+                }
+            } else {
+                terms = [None; 2];
+            }
+            let c = self.read_apart(stage, Some(j), end);
+            terms[j] = Some(c);
+            apart.ahead.set((h.step, terms));
+            return c;
+        }
+        let key = (stage.alpha.to_bits(), h.place(stage).to_bits());
+        if let Some((step, c)) = apart.end_cache[end].get() {
+            if step == h.step && (c.alpha, c.fraction) == key {
+                return c;
+            }
+        }
+        let cached = self.read_apart(stage, None, end);
+        apart.end_cache[end].set(Some((h.step, cached)));
+        cached
+    }
+
+    /// `read` with the ends solved apart, at the place of `end`: each end's
+    /// own wave from its own history, at the same time.
+    #[inline(never)]
+    fn read_apart(&self, stage: &Stage, regular: Option<usize>, end: usize) -> Cached<M> {
+        let hists = [self.hist_of(0), self.hist_of(1)];
+        let at = hists[end];
+        let mut readings = [[Reading::Before(0.0); M]; 2];
+        let mut e = [[0.0; M]; 2];
+        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
+            if self.same[k] < k {
+                readings[0][k] = readings[0][self.same[k]];
+                readings[1][k] = readings[1][self.same[k]];
+            } else {
+                match self.place_back(at, k, stage, regular) {
+                    Err(t) => {
+                        readings[0][k] = Reading::Before(t);
+                        readings[1][k] = Reading::Before(t);
+                    }
+                    Ok((step, fraction)) => {
+                        readings[0][k] = hists[0].find(step, fraction);
+                        readings[1][k] = hists[1].find(step, fraction);
+                    }
+                }
+            }
+            let a = [
+                self.value_in(hists[0], k, readings[0][k])[0],
+                self.value_in(hists[1], k, readings[1][k])[1],
+            ];
+            let (across, back) = (0.5 * (1.0 + mode.rho), 0.5 * (1.0 - mode.rho));
+            e[0][k] = across * a[1] + back * a[0];
+            e[1][k] = across * a[0] + back * a[1];
+        }
+        Cached {
+            alpha: stage.alpha.to_bits(),
+            fraction: at.place(stage).to_bits(),
             e,
             j: [self.sources(&e[0]), self.sources(&e[1])],
         }
@@ -440,7 +777,7 @@ impl<const M: usize> BergeronLine<M> {
 
     /// The known currents out of the line at an end, per conductor:
     /// W^T (E / z).
-    #[inline]
+    #[inline(always)]
     fn sources(&self, e: &[f64; M]) -> [f64; M] {
         let n = self.n;
         let mut m = [0.0; M];
@@ -456,34 +793,20 @@ impl<const M: usize> BergeronLine<M> {
 
     /// Starts the history at t = 0 with `a`.
     fn begin(&mut self, a: Waves<M>) {
-        self.action = Action::None;
+        self.hist.action = Action::None;
         self.cache.set(None);
         self.ahead = [None; 2];
-        self.samples.clear();
-        self.samples.push_back(Sample { fraction: 1.0, a });
-        self.dropped = 0;
-        self.first.clear();
-        self.first.push_back(1);
-        self.first_step = 0;
-        self.step = 0;
-    }
-
-    /// Removes the time steps that no travel time reaches back to.
-    fn forget(&mut self) {
-        if self.step <= self.first_step + self.keep {
-            return;
+        self.hist.samples.clear();
+        self.hist.samples.push_back(Sample { fraction: 1.0, a });
+        self.hist.dropped = 0;
+        self.hist.first.clear();
+        self.hist.first.push_back(1);
+        self.hist.first_step = 0;
+        self.hist.step = 0;
+        if let Some(apart) = &mut self.apart {
+            apart.hist.begin(a);
         }
-        let first_step = self.step - self.keep;
-        // The grid point at the start of the first step kept stays.
-        let first_sample = self.first[(first_step - self.first_step) as usize] - 1;
-        while self.dropped < first_sample {
-            self.samples.pop_front();
-            self.dropped += 1;
-        }
-        while self.first_step < first_step {
-            self.first.pop_front();
-            self.first_step += 1;
-        }
+        self.clear_apart(true);
     }
 
     /// A line that only delays, between no nodes: mode k passes what one
@@ -520,13 +843,13 @@ impl<const M: usize> BergeronLine<M> {
     /// The time of `stage` of the present step in time steps from t = 0.
     #[inline]
     pub(crate) fn position(&self, stage: &Stage) -> f64 {
-        self.step as f64 + self.place(stage)
+        self.hist.step as f64 + self.hist.place(stage)
     }
 
     /// True for the first solution after a switching action.
     #[inline]
     pub(crate) fn action_taken(&self) -> bool {
-        self.action == Action::Taken
+        self.hist.action == Action::Taken
     }
 
     /// The place (in time steps from t = 0) of the action and of the first
@@ -534,7 +857,7 @@ impl<const M: usize> BergeronLine<M> {
     /// the second solution (see `record`).
     #[inline]
     pub(crate) fn action_sampled(&self) -> Option<(f64, f64)> {
-        match self.action {
+        match self.hist.action {
             Action::Sampled(_, at, first) => Some((at, first)),
             _ => None,
         }
@@ -546,15 +869,17 @@ impl<const M: usize> BergeronLine<M> {
     /// both are known, so `record` does not take the value just after the
     /// action back along the straight line through the two solutions.
     pub(crate) fn amend_after_action(&mut self, just_after: Waves<M>, first: Waves<M>) {
-        if let Action::Sampled(number, _, _) = self.action {
+        if let Action::Sampled(number, _, _) = self.hist.action {
             for (k, a) in [(number, just_after), (number + 1, first)] {
-                if k >= self.dropped {
-                    if let Some(sample) = self.samples.get_mut((k - self.dropped) as usize) {
+                if k >= self.hist.dropped {
+                    if let Some(sample) =
+                        self.hist.samples.get_mut((k - self.hist.dropped) as usize)
+                    {
                         sample.a = a;
                     }
                 }
             }
-            self.action = Action::None;
+            self.hist.action = Action::None;
             self.cache.set(None);
             self.ahead = [None; 2];
         }
@@ -566,6 +891,7 @@ impl<const M: usize> BergeronLine<M> {
         self.steady = Some((omega, a));
         self.cache.set(None);
         self.ahead = [None; 2];
+        self.clear_apart(true);
     }
 
     /// Keeps `a` of both ends as the value of the solution of `stage`:
@@ -590,7 +916,7 @@ impl<const M: usize> BergeronLine<M> {
             self.begin(a);
             return;
         }
-        if self.samples.is_empty() {
+        if self.hist.samples.is_empty() {
             let n = self.n;
             let at_zero: [[f64; 2]; M] = std::array::from_fn(|k| {
                 if k < n {
@@ -601,9 +927,13 @@ impl<const M: usize> BergeronLine<M> {
             });
             self.begin([0, 1].map(|end| at_zero.map(|a| a[end])));
         }
-        let place = self.place(stage);
-        let position = self.step as f64 + place;
-        match self.action {
+        if self.apart.is_some() {
+            self.record_both_apart(stage, a);
+            return;
+        }
+        let place = self.hist.place(stage);
+        let position = self.hist.step as f64 + place;
+        match self.hist.action {
             Action::None => {}
             Action::Taken => {
                 // The first solution after an action. The circuit changed at
@@ -615,15 +945,17 @@ impl<const M: usize> BergeronLine<M> {
                 // travel time of whole steps reads it without a step of
                 // delay. Until the next solution is known the value is that
                 // of this one.
-                let total = self.dropped + self.samples.len() as u64;
-                let in_step = total > self.first[(self.step - self.first_step) as usize];
+                let total = self.hist.dropped + self.hist.samples.len() as u64;
+                let in_step =
+                    total > self.hist.first[(self.hist.step - self.hist.first_step) as usize];
                 let fraction = if in_step {
-                    self.samples.back().map_or(0.0, |s| s.fraction)
+                    self.hist.samples.back().map_or(0.0, |s| s.fraction)
                 } else {
                     0.0
                 };
-                self.samples.push_back(Sample { fraction, a });
-                self.action = Action::Sampled(total, self.step as f64 + fraction, position);
+                self.hist.samples.push_back(Sample { fraction, a });
+                self.hist.action =
+                    Action::Sampled(total, self.hist.step as f64 + fraction, position);
             }
             Action::Sampled(number, at, first) => {
                 // The second solution after the action: the value just
@@ -632,10 +964,10 @@ impl<const M: usize> BergeronLine<M> {
                 // is; one that starts to rise from the old value (a source
                 // behind an inductance) is taken back to it, to second
                 // order.
-                self.action = Action::None;
-                if number >= self.dropped && position > first {
+                self.hist.action = Action::None;
+                if number >= self.hist.dropped && position > first {
                     let back = (first - at) / (position - first);
-                    let after = &mut self.samples[(number - self.dropped) as usize].a;
+                    let after = &mut self.hist.samples[(number - self.hist.dropped) as usize].a;
                     for end in 0..2 {
                         for k in 0..self.n {
                             after[end][k] += (after[end][k] - a[end][k]) * back;
@@ -644,19 +976,44 @@ impl<const M: usize> BergeronLine<M> {
                 }
             }
         }
-        self.samples.push_back(Sample { fraction: place, a });
+        self.hist.samples.push_back(Sample { fraction: place, a });
         if place >= 1.0 {
             // The step is complete; the next one is whole unless
             // `begin_part` says otherwise.
-            self.part = None;
-            self.step += 1;
-            self.forget();
-            self.first
-                .push_back(self.dropped + self.samples.len() as u64);
+            self.hist.part = None;
+            self.hist.step += 1;
+            self.hist.forget(self.keep);
+            self.hist
+                .first
+                .push_back(self.hist.dropped + self.hist.samples.len() as u64);
             let regular = self.regular;
             for (j, stage) in regular.iter().enumerate() {
                 self.ahead[j] = stage.map(|stage| self.read(&stage, Some(j)));
             }
+        }
+    }
+
+    /// `record` of both ends at once, when they are solved apart.
+    #[inline(never)]
+    fn record_both_apart(&mut self, stage: &Stage, a: Waves<M>) {
+        let (keep, n) = (self.keep, self.n);
+        self.hist.push(stage, a, keep, n);
+        let apart = self.apart.as_mut().expect("ends solved apart");
+        let complete = apart.hist.push(stage, a, keep, n);
+        apart.end_cache[0].set(None);
+        apart.end_cache[1].set(None);
+        if complete {
+            let regular = self.regular;
+            let mut terms = [None; 2];
+            for (j, stage) in regular.iter().enumerate() {
+                terms[j] = stage.map(|stage| self.read_apart(&stage, Some(j), 0));
+            }
+            let step = self.hist.step;
+            let apart = self.apart.as_ref().expect("ends solved apart");
+            apart.ahead.set((step, terms));
+            // Both ends are at this step: `history` takes them from `ahead`
+            // until an end is advanced on its own.
+            self.ahead = terms;
         }
     }
 
@@ -740,6 +1097,7 @@ impl<const M: usize> Element for BergeronLine<M> {
             }
         }
         self.step_s = h;
+        self.apart = None;
         // One more than the reach, for a step that is solved again after
         // `restore`.
         self.keep = longest as u64 + 1;
@@ -747,13 +1105,13 @@ impl<const M: usize> Element for BergeronLine<M> {
         // before them, and no more: the samples go round in it, so all of
         // it is in use.
         let room = 2 * self.keep as usize + 3;
-        self.samples = VecDeque::with_capacity(room);
-        self.first = VecDeque::with_capacity(self.keep as usize + 2);
+        self.hist.samples = VecDeque::with_capacity(room);
+        self.hist.first = VecDeque::with_capacity(self.keep as usize + 2);
         // No sample yet: the solution at t = 0+ brings the first.
         self.begin([[0.0; M]; 2]);
-        self.samples.clear();
+        self.hist.samples.clear();
         self.steady = None;
-        self.saved = (0, 0, Action::None);
+        self.hist.saved = (0, 0, Action::None);
         self.regular = [None; 2];
         for (j, stage) in stages.regular.iter().enumerate().take(2) {
             self.regular[j] = Some(*stage);
@@ -816,39 +1174,44 @@ impl<const M: usize> Element for BergeronLine<M> {
     }
     fn begin_part(&mut self, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
         let h = self.step_s;
-        self.part = Some((
-            t_start / h - self.step as f64,
+        self.hist.part = Some((
+            t_start / h - self.hist.step as f64,
             (t_end - t_start) / h,
             ends_at_grid_point,
         ));
+        if let Some(apart) = &mut self.apart {
+            apart.hist.begin_part(h, t_start, t_end, ends_at_grid_point);
+        }
         self.cache.set(None);
         // What was computed ahead is for a step that is solved whole.
         self.ahead = [None; 2];
+        self.clear_apart(false);
     }
     fn after_action(&mut self) {
-        self.action = Action::Taken;
+        self.hist.action = Action::Taken;
+        if let Some(apart) = &mut self.apart {
+            apart.hist.action = Action::Taken;
+        }
         // What was computed ahead for this step may read the grid point at
         // its start, which gets a second value.
         self.ahead = [None; 2];
         self.cache.set(None);
+        self.clear_apart(false);
     }
     fn save(&mut self) {
-        self.saved = (
-            self.dropped + self.samples.len() as u64,
-            self.step,
-            self.action,
-        );
+        self.hist.save();
+        if let Some(apart) = &mut self.apart {
+            apart.hist.save();
+        }
     }
     fn restore(&mut self) {
-        let (samples, step, action) = self.saved;
-        self.action = action;
-        self.samples
-            .truncate(samples.saturating_sub(self.dropped) as usize);
-        self.step = step;
-        self.first
-            .truncate((step.saturating_sub(self.first_step) + 1) as usize);
+        self.hist.restore();
+        if let Some(apart) = &mut self.apart {
+            apart.hist.restore();
+        }
         self.cache.set(None);
         self.ahead = [None; 2];
+        self.clear_apart(false);
     }
     fn phasor_singular(&self, omega: f64) -> Option<usize> {
         if (0..self.n).all(|k| self.mode_response(k, omega).is_some()) {
@@ -894,6 +1257,7 @@ impl<const M: usize> Element for BergeronLine<M> {
         self.steady = Some((omega, a));
         self.cache.set(None);
         self.ahead = [None; 2];
+        self.clear_apart(true);
     }
     fn decoupled_ends(&self) -> Option<[Vec<usize>; 2]> {
         Some(self.ends.map(|nodes| {
@@ -902,6 +1266,93 @@ impl<const M: usize> Element for BergeronLine<M> {
             unknowns.dedup();
             unknowns
         }))
+    }
+    fn link_ends(&mut self) -> Option<&mut dyn LinkEnds> {
+        Some(self)
+    }
+    fn link_ends_ref(&self) -> Option<&dyn LinkEnds> {
+        Some(self)
+    }
+}
+
+impl<const M: usize> LinkEnds for BergeronLine<M> {
+    fn apart(&self) -> bool {
+        // A travel time of one step reads, at the end of a step, the start
+        // of the same step, where the other end keeps a second value after
+        // an action of its own part (`History::push`).
+        self.delay[..self.n]
+            .iter()
+            .all(|d| !matches!(d, Delay::Whole(1)))
+    }
+    fn split(&mut self) {
+        debug_assert!(self.hist.samples.is_empty());
+        self.apart = Some(Box::new(Apart {
+            hist: self.hist.clone(),
+            end_cache: [Cell::new(None), Cell::new(None)],
+            ahead: Cell::new((u64::MAX, [None; 2])),
+            grid_current: [[0.0; M]; 2],
+        }));
+        self.cache.set(None);
+        self.ahead = [None; 2];
+    }
+    fn rhs_end(&self, end: usize, stage: &Stage, b: &mut [f64]) {
+        let j = self.history_of_end(end, stage).j[end];
+        for (node, j) in self.ends[end].iter().zip(&j).take(self.n) {
+            inject(b, *node, None, -j);
+        }
+    }
+    fn advance_end(&mut self, end: usize, stage: &Stage, x: &[f64]) {
+        let c = self.history_of_end(end, stage);
+        let v = self.mode_voltages(x);
+        let mut a = [[0.0; M]; 2];
+        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
+            a[end][k] = (1.0 + mode.rho) * v[end][k] - mode.rho * c.e[end][k];
+        }
+        let n = self.n;
+        if self.hist_of(end).place(stage) >= 1.0 {
+            let nodes = &self.ends[end];
+            let mut i = [0.0; M];
+            for (p, i) in i.iter_mut().enumerate().take(n) {
+                *i = (1..n).fold(self.g[p][0] * volt(x, nodes[0]), |s, q| {
+                    s + self.g[p][q] * volt(x, nodes[q])
+                }) - c.j[end][p];
+            }
+            self.apart.as_mut().expect("ends solved apart").grid_current[end] = i;
+        }
+        let keep = self.keep;
+        self.hist_of_mut(end).push(stage, a, keep, n);
+        // The history of the other end is read at times this end has
+        // passed: what was read there stays. The ends are no longer at the
+        // same place.
+        self.cache.set(None);
+        self.ahead = [None; 2];
+        self.apart.as_ref().expect("ends solved apart").end_cache[end].set(None);
+    }
+    fn current_at_grid(&self, k: usize) -> f64 {
+        self.apart.as_ref().expect("ends solved apart").grid_current[k / self.n][k % self.n]
+    }
+    fn begin_part_end(&mut self, end: usize, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
+        let h = self.step_s;
+        self.hist_of_mut(end)
+            .begin_part(h, t_start, t_end, ends_at_grid_point);
+        self.cache.set(None);
+        self.ahead = [None; 2];
+        self.clear_apart(false);
+    }
+    fn after_action_end(&mut self, end: usize) {
+        self.hist_of_mut(end).action = Action::Taken;
+        self.cache.set(None);
+        self.ahead = [None; 2];
+        self.clear_apart(false);
+    }
+    fn save_end(&mut self, end: usize) {
+        self.hist_of_mut(end).save();
+    }
+    fn restore_end(&mut self, end: usize) {
+        self.hist_of_mut(end).restore();
+        self.cache.set(None);
+        self.ahead = [None; 2];
+        self.clear_apart(false);
     }
 }
 
@@ -952,7 +1403,7 @@ mod tests {
     /// Advances `l` over one step of `stages` with the voltage `v(place)`
     /// (place in steps from t = 0).
     fn step(l: &mut BergeronLine, stages: &[Stage], v: impl Fn(f64) -> f64) {
-        let start = l.step as f64;
+        let start = l.hist.step as f64;
         for stage in stages {
             let x = solution(l, stage, v(start + stage.time_fraction));
             l.advance(stage, &x);
@@ -1002,7 +1453,7 @@ mod tests {
         }
         // 3 steps of travel time and 1 more are kept: 2 samples a step and
         // the grid point before them.
-        assert_eq!(l.samples.len(), 2 * 4 + 1);
+        assert_eq!(l.hist.samples.len(), 2 * 4 + 1);
     }
 
     #[test]
@@ -1058,7 +1509,7 @@ mod tests {
             // The last sample is the grid point 3, the start of the present
             // step. The stage at its end reads exactly that one; the stages
             // before it read earlier (a ramp: interpolation is exact).
-            let latest = l.samples.back().unwrap().a[0][0];
+            let latest = l.hist.samples.back().unwrap().a[0][0];
             assert_eq!(latest, 2.0 * v(3.0));
             let kinds = [&stages.regular, &stages.after_event, &stages.half_steps];
             for stage in kinds.into_iter().flatten().chain([&stages.probe]) {
@@ -1073,8 +1524,8 @@ mod tests {
             }
             // Reading does not move the history (the trial solution of the
             // diode states is read, never advanced).
-            assert_eq!(l.samples.back().unwrap().a[0][0], latest);
-            assert_eq!(l.step, 3);
+            assert_eq!(l.hist.samples.back().unwrap().a[0][0], latest);
+            assert_eq!(l.hist.step, 3);
         }
         // A shorter travel time is refused.
         let mut short = line(0.99e-5, 0.0);
@@ -1085,17 +1536,101 @@ mod tests {
     }
 
     #[test]
+    fn ends_solved_apart_read_what_both_ends_sent_one_travel_time_before() {
+        // Only a travel time longer than one step lets the ends be solved
+        // apart.
+        let stages = Stages::new(Method::TwoStageDirk, 1e-5);
+        let mut one = line(1e-5, 0.0);
+        one.prepare(&stages).unwrap();
+        assert!(!one.apart());
+        // 2.4 steps: the ends are solved apart, end 0 split at 0.3 of every
+        // other step and end 1 whole. What end 1 receives is what end 0
+        // sent, interpolated in the history of end 0 at its own places,
+        // and the same as when both ends are taken at once (a ramp, which
+        // the interpolation takes exactly).
+        let v = |place: f64| 1.0 + place;
+        let mut apart = line(2.4e-5, 0.0);
+        apart.prepare(&stages).unwrap();
+        assert!(apart.apart());
+        apart.split();
+        let mut joint = line(2.4e-5, 0.0);
+        joint.prepare(&stages).unwrap();
+        for l in [&mut apart, &mut joint] {
+            for stage in &stages.initial {
+                let x = solution(l, stage, 1.0);
+                l.advance(stage, &x);
+            }
+        }
+        let h = 1e-5;
+        for s in 0..8 {
+            let t0 = s as f64 * h;
+            // End 0 of `apart`: its own places.
+            let parts: Vec<(f64, f64)> = if s % 2 == 0 {
+                vec![(t0, t0 + 0.3 * h), (t0 + 0.3 * h, t0 + h)]
+            } else {
+                vec![(t0, t0 + h)]
+            };
+            for (ta, te) in &parts {
+                let split = parts.len() > 1;
+                if split {
+                    apart.begin_part_end(0, *ta, *te, *te == t0 + h);
+                }
+                let part = Stages::new(Method::TwoStageDirk, te - ta);
+                let these = if split {
+                    &part.regular
+                } else {
+                    &stages.regular
+                };
+                for stage in these {
+                    let place = (ta + stage.time_fraction * (te - ta)) / h;
+                    let mut x = [0.0; 6];
+                    x[0] = v(place);
+                    apart.advance_end(0, stage, &x);
+                }
+            }
+            // End 1 of `apart` and both ends of `joint`, whole steps.
+            for stage in &stages.regular {
+                let mut b = [0.0; 6];
+                apart.rhs_end(1, stage, &mut b);
+                let received = apart.history_of_end(1, stage).e[1][0];
+                let expected = joint.history(stage).e[1][0];
+                // The current at end 1 only, as the line taken whole gives.
+                let mut whole = [0.0; 6];
+                joint.rhs(0.0, stage, &mut whole);
+                assert!((b[3] - whole[3]).abs() < 1e-12, "{b:?} {whole:?}");
+                assert_eq!(b[..3], [0.0; 3]);
+                assert!(
+                    (received - expected).abs() < 1e-12,
+                    "step {s} at {}: {received} {expected}",
+                    stage.time_fraction
+                );
+                let mut x = [0.0; 6];
+                x[3] = 0.5 * received;
+                apart.advance_end(1, stage, &x);
+                let mut y = [0.0; 6];
+                y[0] = v(s as f64 + stage.time_fraction);
+                y[3] = 0.5 * expected;
+                joint.advance(stage, &y);
+            }
+            assert_eq!(
+                (apart.hist.step, apart.apart.as_ref().unwrap().hist.step),
+                (s + 1, s + 1)
+            );
+        }
+    }
+
+    #[test]
     fn restore_returns_to_the_saved_history() {
         let (mut l, stages) = started(2e-5, Method::TwoStageDirk, 1.0);
         // Solving t = 0+ again replaces the value at t = 0.
         l.restore();
-        assert!(l.samples.is_empty());
+        assert!(l.hist.samples.is_empty());
         for stage in &stages.initial {
             let x = solution(&l, stage, 2.0);
             l.advance(stage, &x);
         }
-        assert_eq!(l.samples.len(), 1);
-        assert_eq!(l.samples[0].a[0][0], 4.0);
+        assert_eq!(l.hist.samples.len(), 1);
+        assert_eq!(l.hist.samples[0].a[0][0], 4.0);
         // A step solved again from its start.
         let v = |place: f64| place;
         for _ in 0..6 {
@@ -1110,18 +1645,18 @@ mod tests {
                 .collect()
         };
         let reads = read(&l);
-        let latest = l.samples.back().unwrap().a;
+        let latest = l.hist.samples.back().unwrap().a;
         for _ in 0..2 {
             step(&mut l, &stages.half_steps, |_| 100.0);
-            assert_eq!(l.step, 7);
+            assert_eq!(l.hist.step, 7);
             l.restore();
-            assert_eq!(l.step, 6);
-            assert_eq!(l.samples.back().unwrap().a, latest);
+            assert_eq!(l.hist.step, 6);
+            assert_eq!(l.hist.samples.back().unwrap().a, latest);
             let again = read(&l);
             assert_eq!(again, reads);
         }
         step(&mut l, &stages.regular, v);
-        assert_eq!(l.step, 7);
+        assert_eq!(l.hist.step, 7);
         // What the step read two travel times later is the ramp, not the
         // values of the steps that were given up.
         step(&mut l, &stages.regular, v);
@@ -1233,8 +1768,8 @@ mod tests {
         let t0 = step_num as f64 * h;
         let t1 = (step_num + 1) as f64 * h;
         l.begin_part(t0, t1, true);
-        let p0 = l.place(&stages.regular[0]);
-        let p1 = l.place(&stages.regular[1]);
+        let p0 = l.hist.place(&stages.regular[0]);
+        let p1 = l.hist.place(&stages.regular[1]);
         assert!((p0 - GAMMA).abs() < 1e-14, "p0 = {p0}");
         assert_eq!(p1, 1.0);
     }

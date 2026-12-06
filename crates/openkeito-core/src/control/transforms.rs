@@ -149,6 +149,8 @@ pub(super) struct Pll {
     t_prev: f64,
     /// The same at the grid point being evaluated.
     next: [f64; 4],
+    /// A signal that holds the frequency while it is >= 0.5.
+    hold: Option<usize>,
 }
 
 /// Passes of Newton's method; it converges in two or three while
@@ -170,6 +172,7 @@ impl Pll {
             omega_prev: 0.0,
             t_prev: 0.0,
             next: [0.0; 4],
+            hold: p.hold.as_deref().map(|s| b.signal(s)),
         }
     }
 }
@@ -185,6 +188,20 @@ impl Block for Pll {
                 beta.atan2(alpha)
             });
             (theta, 0.0, to_dq0(x, theta))
+        } else if self.hold.is_some_and(|k| signals[k] >= 0.5) {
+            // Held: the frequency of the integral alone, omega0 + integral
+            // (the proportional term Kp e of the grid point before is left
+            // out: taken in a transient it would hold a frequency off by
+            // it), the integral and the angle advancing at it; no error is
+            // taken in, and the error of the trapezoidal rule starts afresh
+            // when the hold ends.
+            let omega = self.omega0 + self.integral;
+            let theta = self.theta + ctx.h * omega;
+            let dq0 = to_dq0(x, theta);
+            let theta = wrapped(theta, 2.0 * PI);
+            self.next = [theta, self.integral, 0.0, omega];
+            out.copy_from_slice(&[theta, omega / (2.0 * PI), dq0[0], dq0[1]]);
+            return;
         } else {
             let half = ctx.h / 2.0;
             let gain = self.kp + self.ki * half;

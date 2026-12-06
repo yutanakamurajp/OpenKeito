@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{diagnostics, run_model, Run};
+use common::{diagnostics, run_model, run_whole_switching, Run};
 use openkeito_core::{Complex64, FrequencyScanner};
 use openkeito_model::Severity;
 use serde_json::{json, Value};
@@ -316,15 +316,29 @@ fn a_divided_circuit_gives_the_bits_of_the_undivided_one() {
         })
     };
     let (on, off) = (run_model(&model("every_line")), run_model(&model("off")));
+    let whole = run_whole_switching(&model("every_line"));
     assert!(on.stats.parts > 1 && off.stats.parts == 1);
+    assert!(on.stats.switching_by_parts && !whole.stats.switching_by_parts);
     for name in ["V(r.a)", "V(s.a)"] {
-        let (a, b) = (column(&on, name), column(&off, name));
+        let b = column(&off, name);
         let scale = b.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let diff = a
-            .iter()
-            .zip(&b)
-            .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()));
-        assert!(diff <= 1e-9 * scale, "{name}: {diff:e}");
+        let diff = |a: Vec<f64>| {
+            a.iter()
+                .zip(&b)
+                .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()))
+                / scale
+        };
+        // Solved over the whole circuit at the change, the divided circuit
+        // gives the bits of the undivided one to rounding.
+        let (by_parts, over_whole) = (diff(column(&on, name)), diff(column(&whole, name)));
+        assert!(over_whole <= 1e-9, "{name}: {over_whole:e}");
+        // When the part of the resistor takes the change on its own, the
+        // line keeps the value just after the change at that end only: the
+        // other end keeps its solution there, which the undivided run
+        // replaces by the straight line through the two solutions after it
+        // (an error of second order in the step). 4.9e-7 of the largest
+        // value.
+        assert!(by_parts <= 1e-6, "{name}: {by_parts:e}");
     }
     // The change at 2 ms shows at the receiving end.
     let v = column(&on, "V(r.a)");

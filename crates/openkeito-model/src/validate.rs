@@ -182,6 +182,7 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
         register_name(c.name(), &format!("controls[{i}]"), &mut names, &mut d);
         check_converter_prefix(model, i, &mut d);
     }
+    check_priority_words(model, &mut d);
     check_signal_names(model, &mut d);
     // The signals of the model's blocks and of the blocks of its converters.
     let with_converters = expanded(model);
@@ -376,6 +377,12 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
             }
         }
         if let Component::Switch(s) = c {
+            if s.command.is_some() {
+                v.push(("0.16", format!("components[{i}].command")));
+            }
+            if s.close_at_voltage_zero {
+                v.push(("0.16", format!("components[{i}].close_at_voltage_zero")));
+            }
             if s.on_resistance_ohm.is_some() {
                 v.push(("0.13", format!("components[{i}].on_resistance_ohm")));
             }
@@ -446,7 +453,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 14] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 15] = [
     (
         "0.2",
         &[
@@ -588,6 +595,17 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 14] = [
         &[
             "frequency_dependent_line",
             "sparkover_voltage_v on nonlinear_resistor",
+        ],
+    ),
+    (
+        "0.16",
+        &[
+            "two_level_bridge",
+            "three_phase_switch",
+            "electrolyzer_stack",
+            "command and close_at_voltage_zero on switch",
+            "table_2d",
+            "count_from on timer",
         ],
     ),
 ];
@@ -829,6 +847,67 @@ fn check_signal_names(model: &Model, d: &mut Vec<Diagnostic>) {
                     "The outputs of \"{}\" are named after it. Use another name, for example \
                      with '_' in place of the '.'.",
                     o.name()
+                ),
+            ));
+        }
+    }
+}
+
+/// "active" and "reactive" as the `priority` of a grid-following converter
+/// are the fixed priorities: a control block of either name could not be
+/// meant there (E292).
+fn check_priority_words(model: &Model, d: &mut Vec<Diagnostic>) {
+    let signals_allowed = version_at_least(&model.version, "0.16");
+    for (i, c) in model.components.iter().enumerate() {
+        let Component::GridFollowingConverter(g) = c else {
+            continue;
+        };
+        // Only a priority that the model writes can be mistaken.
+        let Some(priority) = &g.priority else {
+            continue;
+        };
+        // A fixed priority in other letter cases, which is not the name of
+        // a block (before 0.16 a signal cannot be written there at all).
+        if let (Some(word), PrioritySetting::Signal(written)) = (priority.misspelled(), priority) {
+            let is_block = model.controls.iter().any(|b| b.name() == written.as_str());
+            if !signals_allowed || !is_block {
+                d.push(Diagnostic::error(
+                    "E292",
+                    format!("components[{i}].priority"),
+                    format!(
+                        "\"priority\": \"{written}\" of \"{}\" is neither a fixed priority nor a \
+                         control signal",
+                        g.name
+                    ),
+                    format!("Write \"{word}\" in place of \"{written}\"."),
+                ));
+            }
+            continue;
+        }
+        // Before 0.16 the priority is a word only: nothing to mistake.
+        if !signals_allowed {
+            continue;
+        }
+        let PrioritySetting::Fixed(p) = *priority else {
+            continue;
+        };
+        let word = match p {
+            CurrentPriority::Active => "active",
+            CurrentPriority::Reactive => "reactive",
+        };
+        if model.controls.iter().any(|b| b.name() == word) {
+            d.push(Diagnostic::error(
+                "E292",
+                format!("components[{i}].priority"),
+                format!(
+                    "\"priority\": \"{word}\" of \"{}\" is the fixed priority, and the model also \
+                     has a control block named \"{word}\"",
+                    g.name
+                ),
+                format!(
+                    "The words \"active\" and \"reactive\" are the fixed priorities. To choose the \
+                     priority by a signal, give the block another name (for example \
+                     \"{word}_priority\") and write that name."
                 ),
             ));
         }
@@ -1410,6 +1489,7 @@ fn is_series_component(c: &Component) -> bool {
         | Component::CurrentSource(_)
         | Component::Switch(_)
         | Component::Diode(_)
+        | Component::ElectrolyzerStack(_)
         | Component::ControlledSwitch(_)
         | Component::Thyristor(_)
         | Component::NonlinearResistor(_)
@@ -1427,8 +1507,13 @@ fn is_series_component(c: &Component) -> bool {
         | Component::GridFollowingConverter(_)
         | Component::GridFormingConverter(_)
         | Component::Fault(_) => false,
-        // A port between two nodes other than gnd.
-        Component::Vcvs(_) | Component::Vccs(_) | Component::Cccs(_) | Component::Ccvs(_) => c
+        // A port, or an arm of a bridge, between two nodes other than gnd.
+        Component::Vcvs(_)
+        | Component::Vccs(_)
+        | Component::Cccs(_)
+        | Component::Ccvs(_)
+        | Component::TwoLevelBridge(_)
+        | Component::ThreePhaseSwitch(_) => c
             .spec()
             .connections()
             .iter()
@@ -1444,6 +1529,8 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
     }
     let mut frequencies: Vec<(String, f64)> = Vec::new();
     let mut has_excluded = false;
+    let solves_dc = crate::dc::solves_dc_part(model);
+    let dc = crate::dc::dc_part(model);
     for (i, c) in model.components.iter().enumerate() {
         if c.initialization() == ComponentInitialization::Exclude {
             has_excluded = true;
@@ -1470,10 +1557,56 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
             continue;
         }
         let p = format!("components[{i}]");
+        if dc.component[i] && !crate::dc::has_dc_model(c) {
+            d.push(
+                Diagnostic::error(
+                    "E184",
+                    p.clone(),
+                    format!(
+                        "\"{}\" ({}) is on the dc part of the steady state (a set of nodes that \
+                         holds a dc source or the dc side of a converter), which it has no dc \
+                         model for",
+                        c.name(),
+                        c.type_name()
+                    ),
+                    "The dc solution of the steady-state initialization knows resistors, \
+                     inductors, capacitors, sources, switches, diodes, nonlinear resistors, \
+                     dependent sources, electrolyzer stacks and the dc sides of converters. Give \
+                     this component \"initialization\": \"exclude\" (with the components of the \
+                     dc part that it needs) or set \"initialization\": \"none\" in simulation.",
+                )
+                .about_components([c.name()]),
+            );
+        }
+        if dc.with_sine[i] && matches!(c, Component::NonlinearResistor(_)) {
+            d.push(
+                Diagnostic::warning(
+                    "W186",
+                    p.clone(),
+                    format!(
+                        "\"{}\" is on the dc part of the steady state together with a sine \
+                         source: its steady state is the sum of a dc value and a sine, which \
+                         the solution takes through the segment of its characteristic at the dc \
+                         value only",
+                        c.name()
+                    ),
+                    "The steady state is exact while the sine stays within that segment; \
+                     otherwise the run starts with a transient. Keep the sine sources apart from \
+                     the dc part, or set \"initialization\": \"none\".",
+                )
+                .about_components([c.name()]),
+            );
+        }
         match c.spec().steady_state() {
             SteadyState::Linear => {}
             SteadyState::Sine(f) => frequencies.push((p, f)),
-            SteadyState::NotSine(field) => d.push(Diagnostic::error(
+            SteadyState::Dc(_) if solves_dc => {}
+            SteadyState::NoPhasor
+                if solves_dc
+                    && matches!(c, Component::Diode(_))
+                    && dc.component[i]
+                    && !dc.with_sine[i] => {}
+            SteadyState::Dc(field) | SteadyState::NotSine(field) => d.push(Diagnostic::error(
                 "E180",
                 format!("{p}.{field}"),
                 format!(
@@ -1481,9 +1614,17 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
                      steady state",
                     c.name()
                 ),
-                "Steady-state initialization needs sine sources of one frequency (offset 0; a dc \
-                 source of 0 is allowed). Set \"initialization\": \"none\" to start from the \
-                 initial values, or change the waveform.",
+                if solves_dc {
+                    "Steady-state initialization needs sine sources of one frequency (offset 0) \
+                     and dc sources (a dc waveform, or a step from its value before the step). \
+                     Write a sine with an offset as a sine source and a dc source in series, set \
+                     \"initialization\": \"none\" to start from the initial values, or change \
+                     the waveform."
+                } else {
+                    "Steady-state initialization needs sine sources of one frequency (offset 0; a \
+                     dc source of 0 is allowed). Set \"initialization\": \"none\" to start from \
+                     the initial values, or change the waveform."
+                },
             )),
             SteadyState::NoPhasor => d.push(Diagnostic::error(
                 "E182",
@@ -1517,7 +1658,7 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
                  \"initialization\": \"none\".",
             ));
         }
-    } else {
+    } else if !dc.any() {
         d.push(Diagnostic::warning(
             "W184",
             "simulation.initialization",
@@ -1547,7 +1688,9 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
     if has_excluded {
         check_included_subcircuit(model, d);
     }
-    check_converter_dc_sides(model, d);
+    if !solves_dc {
+        check_converter_dc_sides(model, d);
+    }
     if !model.controls.is_empty() {
         d.push(Diagnostic::warning(
             "W183",
@@ -2065,13 +2208,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.16"));
+        let d = validate(&model("0.17"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.15\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.16\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16"
             ),
             "{}",
             d[0].hint

@@ -927,6 +927,7 @@ impl GridFormingConverter {
                 proportional_gain: 2.0 * zeta * omega_n,
                 integral_gain_per_s: omega_n * omega_n,
                 initial_angle_rad: None,
+                hold: None,
             }));
             c.push(gain(
                 "omega_pll",
@@ -1141,11 +1142,12 @@ impl GridFormingConverter {
             name: n("i_ref"),
             d: n("i_d_cmd"),
             q: n("i_q_cmd"),
-            maximum: limit,
+            maximum: LimitValue::Value(limit),
             priority: match self.priority {
                 CurrentPriority::Active => DqPriority::D,
                 CurrentPriority::Reactive => DqPriority::Q,
             },
+            priority_signal: None,
         }));
 
         // The dc side: its voltage and the limit of the source it gives.
@@ -1212,6 +1214,7 @@ impl GridFormingConverter {
                 Some(_) => LimitValue::Signal(n("e_max")),
                 None => LimitValue::Value(self.voltage_limit_pu()),
             }),
+            hold: None,
         }));
 
         // The power the dc side gives.

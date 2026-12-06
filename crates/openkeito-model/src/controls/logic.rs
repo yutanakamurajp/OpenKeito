@@ -42,13 +42,34 @@ impl TimerMode {
     }
 }
 
+/// Where a timer counts its delay from (format "0.16").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerStart {
+    /// From the first grid point at which the input has changed (default).
+    #[default]
+    Grid,
+    /// With switching "interpolated", from the instant within a step at which
+    /// the solver switches an element on a control signal (a gate) and the
+    /// input has changed with it; otherwise from the grid point.
+    Instant,
+}
+
+impl TimerStart {
+    pub fn is_grid(&self) -> bool {
+        *self == TimerStart::Grid
+    }
+}
+
 /// Timer on a logical input (IEC 61131-3 TON and TOF). "on_delay": the
 /// output is 1 at a grid point when the input has been true (>= 0.5) at every
 /// grid point since a grid point at least delay_s earlier, otherwise 0; a
 /// false input resets it at once. "off_delay": the output is 1 while the
 /// input is true and until delay_s after the first grid point at which it is
 /// false again. With switching "interpolated" the instant at which the time
-/// runs out within a step drives a gate there.
+/// runs out within a step drives a gate there; with `count_from` "instant"
+/// the delay also starts at the instant within a step at which a gate that
+/// the input follows has switched (a dead time between two gates).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Timer {
@@ -59,6 +80,10 @@ pub struct Timer {
     /// "on_delay" (default) or "off_delay".
     #[serde(default, skip_serializing_if = "TimerMode::is_on_delay")]
     pub mode: TimerMode,
+    /// "grid" (default) or "instant" (format "0.16"): where the delay starts
+    /// when the input changes within a step.
+    #[serde(default, skip_serializing_if = "TimerStart::is_grid")]
+    pub count_from: TimerStart,
 }
 
 impl ControlSpec for Timer {
@@ -69,7 +94,11 @@ impl ControlSpec for Timer {
         "timer"
     }
     fn since(&self) -> &'static str {
-        SINCE
+        if self.count_from.is_grid() {
+            SINCE
+        } else {
+            "0.16"
+        }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)
@@ -96,6 +125,7 @@ impl ControlSpec for Timer {
                 p("input", "", true, LOGICAL),
                 p("delay_s", "s", true, "Delay, >= 0."),
                 p("mode", "", false, "\"on_delay\" (default) or \"off_delay\"."),
+                p("count_from", "", false, "\"grid\" (default): a change of the input within a step starts the delay at the next grid point. \"instant\" (format 0.16): with switching \"interpolated\", at the instant within the step at which the solver switches an element on a gate signal that the input has changed with (a dead time between gates); a model with such a timer switches over the whole circuit (as with a latch)."),
             ]),
             example: json!({"type": "timer", "name": "trip_uv", "input": "undervoltage", "delay_s": 0.3}),
         }

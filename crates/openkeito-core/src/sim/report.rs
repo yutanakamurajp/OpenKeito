@@ -47,6 +47,9 @@ pub struct Timing {
     /// Handing rows to the output sink (formatting and writing the CSV).
     pub output_s: f64,
     pub total_s: f64,
+    /// In a divided circuit: the steps that were not solved as steps
+    /// without an action (`RunStats::steps_with_actions`), without the output.
+    pub action_steps_s: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -101,6 +104,15 @@ pub struct RunStats {
     /// zero crossings to look for. Every other step is solved stage by stage
     /// over the whole circuit. Not in the summary.
     pub steps_solved_by_parts: u64,
+    /// The parts of a divided circuit take their own switching actions and
+    /// instants (`sim/each.rs`); otherwise why the steps with actions are
+    /// solved over the whole circuit.
+    pub switching_by_parts: bool,
+    pub switching_whole_reason: Option<&'static str>,
+    /// In a divided circuit: the steps not solved as steps without an
+    /// action (`steps_solved_by_parts`), whose time is
+    /// `Timing::action_steps_s`.
+    pub steps_with_actions: u64,
     /// Time steps in which the limit of instants within one step was
     /// reached; the later instants moved to the next grid point (W270).
     pub instant_limit_steps: u64,
@@ -143,6 +155,14 @@ pub struct SteadyStateReport {
     /// The same over the recorded currents (none recorded: `None`).
     pub max_current_deviation_a: Option<f64>,
     pub relative_current_deviation: Option<f64>,
+    /// Largest departure of a node voltage of the dc part (format 0.16 on)
+    /// from its steady state, the dc value plus the sine (`None` without a
+    /// dc part).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_dc_voltage_deviation_v: Option<f64>,
+    /// The same, divided by the largest dc value of a node of the dc part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_dc_voltage_deviation: Option<f64>,
     /// Phasors of every named node voltage and every recorded quantity.
     #[serde(skip)]
     pub phasors: Vec<PhasorValue>,

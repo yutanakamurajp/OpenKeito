@@ -235,6 +235,7 @@ database line by line.
 | `voltage_source` | circle with the line of the connection through it; `+` at `nodes[0]` | IEC (ideal voltage source), `+` added |
 | `current_source` | circle with a line across; an arrow from `nodes[0]` to `nodes[1]` | IEC (ideal current source), arrow added |
 | `switch` | make contact | IEC |
+| `three_phase_switch` | make contact marked `3` (single-line, between two buses) | composed |
 | `diode` | triangle and bar, anode at `nodes[0]` | IEC |
 | `controlled_switch` | make contact with a dashed link to an operating device | composed |
 | `controlled_resistor` | rectangle with a dashed link to an operating device | composed |
@@ -248,6 +249,7 @@ database line by line.
 | `synchronous_machine` | circle with `GS` and `3~` | IEC (machine) |
 | `grid_following_converter` | rectangle with a diagonal, `~` towards the bus and `=` behind | IEC (converter) |
 | `grid_forming_converter` | the converter with a small `V` (a voltage source to the grid) above the `=` | IEC (converter) + own mark |
+| `two_level_bridge` | the converter (rectangle with a diagonal, `=` and `~`) on two tracks: `dc_nodes` on the left (`+` above), the bus on the right | IEC (converter) |
 | `vcvs`, `vccs`, `cccs`, `ccvs` | on two tracks: the control port (two open ends, `+` above) or the sense port (a bar joining its ends with the arrow of its current) on the left, a diamond on the right with `+` and `−` (a voltage) or the arrow of the output current, and a dashed link from the port to the diamond | textbook (the diamond of circuit textbooks; no IEC 60617 entry was found in public descriptions) |
 | `coupled_rl` | rectangle with `Z` | IEC (impedance) |
 | `pi_line` | rectangle with a capacitor to earth at each end | composed |
@@ -255,12 +257,13 @@ database line by line.
 | `frequency_dependent_line` | rectangle with a bar at each end and `τ(ω)` | composed |
 | `three_phase_load` | filled arrow away from the bus | composed |
 | `fault` | flash with an arrowhead | IEC (flashover) |
+| `electrolyzer_stack` | rectangle with three cells (bars) inside | composed |
 | `nonlinear_resistor`, `nonlinear_inductor` | resistor, or inductor with a core, crossed by the line of a non-linear characteristic | IEC |
 | earth | a lead to three bars | IEC |
-| control blocks (39) | rectangle with a mark: `Σ`, `∫`, `K`, `PI`, `1/(1+sT)`, `G(s)`, `×`, `÷`, `f(u)`, `PLL`, `abc/dq0`, `DLL`, `timer`, `S R`, `S/H`, `ZOH`, `d/dt`, a small curve for a limiter, a dead band, a hysteresis loop, a step, a ramp, a sine, a triangle wave, a time series, a piecewise linear curve | |
+| control blocks (40) | rectangle with a mark: `Σ`, `∫`, `K`, `PI`, `1/(1+sT)`, `G(s)`, `×`, `÷`, `f(u)`, `z(x,y)`, `PLL`, `abc/dq0`, `DLL`, `timer`, `S R`, `S/H`, `ZOH`, `d/dt`, a small curve for a limiter, a dead band, a hysteresis loop, a step, a ramp, a sine, a triangle wave, a time series, a piecewise linear curve | |
 
 Every type of `openkeito components` has an entry in `CIRCUIT` or `CONTROL` of
-`src/symbols.js` (34 and 39). A type without one is drawn as a dashed box with its name;
+`src/symbols.js` (37 and 40). A type without one is drawn as a dashed box with its name;
 the tests and `build.mjs` fail while there is one, so a new component gets its symbol with
 it.
 
@@ -409,7 +412,7 @@ configuration, build image, headers, serving, limits; Wrangler: `pages`; compres
 of this has been run: deploying is done by the maintainer.
 
 What the page needs from a host is little: static files, `text/javascript` for `.js`, ideally
-`application/wasm` for `.wasm`. `web/dist` is 60 files and 5.67 MB (33 examples; limits of
+`application/wasm` for `.wasm`. `web/dist` is 65 files and 6.28 MB (38 examples; limits of
 Pages: 20 000 files, 25 MiB per file).
 
 ### Direct upload (recommended)

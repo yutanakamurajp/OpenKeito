@@ -211,7 +211,7 @@ pub(crate) fn check_limit_values(
 /// Declares the block types: the variants of `Control` (the structure of
 /// each has the name of its variant), in the order of the catalog.
 macro_rules! control_types {
-    ($($variant:ident),* $(,)?) => {
+    ($($(#[$attr:meta])* $variant:ident),* $(,)?) => {
 /// A control block. Its `name` is the name of its output signal; a block
 /// with several outputs gives the signals `<name>.<output>`.
 ///
@@ -221,7 +221,7 @@ macro_rules! control_types {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
-            $($variant($variant)),*
+            $($(#[$attr])* $variant($variant)),*
         }
 
         impl Control {
@@ -280,6 +280,8 @@ control_types! {
     SampleHold,
     Sampler,
     Derivative,
+    #[serde(rename = "table_2d")]
+    Table2d,
 }
 
 impl Control {
