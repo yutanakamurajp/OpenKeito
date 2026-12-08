@@ -394,8 +394,8 @@ function buildMockExpressionCatalogAndSchema({ nullableOptional = false } = {}) 
   return { catalog, schema };
 }
 
-test("CONTROL.expression has an explicit symbol and matches 77-type catalog parity", () => {
-  assert.equal(Object.keys(CIRCUIT).length, 37);
+test("CONTROL.expression has an explicit symbol and matches 78-type catalog parity", () => {
+  assert.equal(Object.keys(CIRCUIT).length, 38);
   assert.equal(Object.keys(CONTROL).length, 40);
   assert.ok(Object.hasOwn(CONTROL, "expression"));
 
@@ -412,7 +412,7 @@ test("CONTROL.expression has an explicit symbol and matches 77-type catalog pari
     ...Object.keys(CIRCUIT).map((type) => ({ type, category: "circuit" })),
     ...Object.keys(CONTROL).map((type) => ({ type, category: "control" })),
   ];
-  assert.equal(mockCatalog.length, 77);
+  assert.equal(mockCatalog.length, 78);
   assert.deepEqual(typesWithoutSymbol(mockCatalog), []);
   assert.deepEqual(symbolsWithoutType(mockCatalog), []);
 });

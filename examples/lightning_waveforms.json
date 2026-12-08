@@ -1,0 +1,39 @@
+{
+  "format": "openkeito-model",
+  "version": "0.17",
+  "name": "Lightning stroke to a tower with four waveforms",
+  "description": "A stroke of 30 kA, 5 us after the start, into the top of a tower (surge impedance 165 ohm, 60 m, 0.2 us of travel, on a footing resistance of 10 ohm), with the channel as 400 ohm beside the source. Four copies of the circuit differ in the waveform of the current_source only: the function of Heidler, a double exponential, a ramp with a straight front and tail, and a table of points. The peaks agree within 1 percent; the voltage of the tower top is that of the steepest part of the front: 1.64 MV (Heidler), 1.99 MV (double exponential), 0.77 MV (ramp), 1.36 MV (table). The values are for the example, not those of a standard.",
+  "simulation": {
+    "time_step_s": 2e-08,
+    "end_time_s": 0.0001,
+    "output_interval_steps": 5
+  },
+  "components": [
+    {"type": "current_source", "name": "J_heidler", "nodes": ["gnd", "top_heidler"], "waveform": {"type": "heidler", "peak": 30000.0, "front_time_constant_s": 1.8e-06, "decay_time_constant_s": 9.5e-05, "exponent": 10.0, "start_time_s": 5e-06}},
+    {"type": "resistor", "name": "RC_heidler", "nodes": ["top_heidler", "gnd"], "resistance_ohm": 400.0},
+    {"type": "bergeron_line", "name": "TOWER_heidler", "nodes": [["top_heidler"], ["foot_heidler"]], "length_km": 0.06, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]], "inductance_h_per_km": [[0.00055]], "capacitance_f_per_km": [[2.02e-08]]}},
+    {"type": "resistor", "name": "RF_heidler", "nodes": ["foot_heidler", "gnd"], "resistance_ohm": 10.0},
+    {"type": "current_source", "name": "J_double", "nodes": ["gnd", "top_double"], "waveform": {"type": "double_exponential", "amplitude": 31200.0, "alpha_per_s": 10000.0, "beta_per_s": 2000000.0, "start_time_s": 5e-06}},
+    {"type": "resistor", "name": "RC_double", "nodes": ["top_double", "gnd"], "resistance_ohm": 400.0},
+    {"type": "bergeron_line", "name": "TOWER_double", "nodes": [["top_double"], ["foot_double"]], "length_km": 0.06, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]], "inductance_h_per_km": [[0.00055]], "capacitance_f_per_km": [[2.02e-08]]}},
+    {"type": "resistor", "name": "RF_double", "nodes": ["foot_double", "gnd"], "resistance_ohm": 10.0},
+    {"type": "current_source", "name": "J_ramp", "nodes": ["gnd", "top_ramp"], "waveform": {"type": "ramp", "peak": 30000.0, "front_time_s": 2e-06, "half_value_time_s": 7.5e-05, "start_time_s": 5e-06}},
+    {"type": "resistor", "name": "RC_ramp", "nodes": ["top_ramp", "gnd"], "resistance_ohm": 400.0},
+    {"type": "bergeron_line", "name": "TOWER_ramp", "nodes": [["top_ramp"], ["foot_ramp"]], "length_km": 0.06, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]], "inductance_h_per_km": [[0.00055]], "capacitance_f_per_km": [[2.02e-08]]}},
+    {"type": "resistor", "name": "RF_ramp", "nodes": ["foot_ramp", "gnd"], "resistance_ohm": 10.0},
+    {"type": "current_source", "name": "J_table", "nodes": ["gnd", "top_table"], "waveform": {"type": "table", "times_s": [5e-06, 6e-06, 6.5e-06, 7e-06, 8e-06, 3e-05, 8e-05, 0.0002], "values": [0.0, 3000.0, 12000.0, 28000.0, 30000.0, 24500.0, 14500.0, 4000.0]}},
+    {"type": "resistor", "name": "RC_table", "nodes": ["top_table", "gnd"], "resistance_ohm": 400.0},
+    {"type": "bergeron_line", "name": "TOWER_table", "nodes": [["top_table"], ["foot_table"]], "length_km": 0.06, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]], "inductance_h_per_km": [[0.00055]], "capacitance_f_per_km": [[2.02e-08]]}},
+    {"type": "resistor", "name": "RF_table", "nodes": ["foot_table", "gnd"], "resistance_ohm": 10.0}
+  ],
+  "outputs": [
+    {"type": "branch_current", "component": "J_heidler"},
+    {"type": "branch_current", "component": "J_double"},
+    {"type": "branch_current", "component": "J_ramp"},
+    {"type": "branch_current", "component": "J_table"},
+    {"type": "node_voltage", "node": "top_heidler"},
+    {"type": "node_voltage", "node": "top_double"},
+    {"type": "node_voltage", "node": "top_ramp"},
+    {"type": "node_voltage", "node": "top_table"}
+  ]
+}

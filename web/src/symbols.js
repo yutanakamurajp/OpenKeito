@@ -219,6 +219,12 @@ export const CIRCUIT = {
   },
   // An arrow away from the bus, towards the star point.
   three_phase_load: { left: 14, right: 28, body: [["f", [14, -7, 14, 7, 28, 0]]] },
+  // The load with the line of a characteristic across it.
+  voltage_dependent_load: {
+    left: 14,
+    right: 28,
+    body: [["f", [14, -7, 14, 7, 28, 0]], ["p", [9, 11, 27, -9, 33, -9]]],
+  },
   three_phase_current_source: {
     left: 11,
     right: 33,

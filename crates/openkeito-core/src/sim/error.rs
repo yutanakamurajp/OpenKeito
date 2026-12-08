@@ -22,6 +22,12 @@ pub enum SimError {
         components: Vec<String>,
         detail: String,
     },
+    /// The currents of some elements did not agree with the phasor solution
+    /// of the steady state after the allowed number of solutions.
+    PhasorOperatingPoint {
+        components: Vec<String>,
+        iterations: u64,
+    },
     /// A solution contains NaN or infinity.
     NonFinite { time_s: f64, unknown: String },
     /// No combination of diode states held at the end of a step.
@@ -137,16 +143,38 @@ impl SimError {
                     format!("the dc solution of the steady state failed: {detail}"),
                     "A node of the dc part that only capacitors reach has no dc voltage, and a \
                      direct current into it has no steady state: add a resistance across it, or \
-                     exclude the components there. A converter cannot draw its power from a dc \
+                     exclude the components there. The current of an inductor across a dc \
+                     voltage source, or between two sources of different voltages, grows \
+                     without end: add the resistance of its winding in series. A converter cannot draw its power from a dc \
                      side that cannot give it (P above E^2/(4R) from a source E behind R): lower \
                      the power of its operating point or check the dc side. The dc voltage of a \
                      converter is solved by Newton's method from its rated dc voltage \
                      (dc_voltage_kv): far below the operating point, the iteration may not \
-                     reach it, so give dc_voltage_kv near it. Set \"initialization\": \"none\" \
-                     to start from the initial values instead.",
+                     reach it, so give dc_voltage_kv near it. A diode that a sine reaches through a \
+                     dependent source must block through the whole period. Set \
+                     \"initialization\": \"none\" to start from the initial values instead.",
                 )
                 .about_components(components.clone())
             }
+            SimError::PhasorOperatingPoint {
+                components,
+                iterations,
+            } => Diagnostic::error(
+                "E207",
+                components.join(", "),
+                format!(
+                    "the iteration for the operating point of the steady state did not settle: \
+                     the currents of {} still changed after {iterations} phasor solutions",
+                    components.join(", ")
+                ),
+                "Either there is no such operating point, or the iteration did not reach it: it \
+                 is close to the largest power that the network can bring to the load, or below \
+                 its minimum_voltage_pu. Lower its powers, raise the voltages of the sources, \
+                 lower the impedance between them and the load or support its voltage (a \
+                 capacitive three_phase_load). Set \"initialization\": \"none\" to start from \
+                 rest and see where the voltage settles.",
+            )
+            .about_components(components.clone()),
             SimError::NonFinite { time_s, unknown } => Diagnostic::error(
                 "E201",
                 unknown.clone(),

@@ -1,5 +1,6 @@
 //! The time loop: builds the circuit of a model and runs it.
 
+mod dc;
 mod each;
 mod error;
 mod operating_point;
@@ -215,6 +216,8 @@ pub struct Simulator {
     steady_state_excluded: Vec<bool>,
     /// True for the elements of the dc part of the steady state.
     dc_part: Vec<bool>,
+    /// The nodes that the dc part reads and that are at 0 V dc.
+    dc_at_rest: Vec<usize>,
     /// Name of every unknown, for error messages.
     labels: Vec<String>,
     /// Unknowns that are node voltages (named or inner nodes).
@@ -594,9 +597,7 @@ impl Simulator {
             })
             .collect();
         let crossings = split::Crossings::of(&net.elements);
-        let mut action_times: Vec<f64> =
-            net.elements.iter().flat_map(|e| e.action_times()).collect();
-        action_times.sort_by(f64::total_cmp);
+        let action_times = split::scheduled_times(&net.elements, h);
         Ok(Simulator {
             versions: vec![0; layout.parts.len()],
             layout,
@@ -631,6 +632,7 @@ impl Simulator {
             elements: net.elements,
             steady_state_excluded: net.excluded_from_steady_state,
             dc_part: net.dc_part,
+            dc_at_rest: net.dc_at_rest,
             labels: net.labels,
             voltage_unknowns,
             current_unknowns,
@@ -1944,12 +1946,14 @@ impl Simulator {
         let mut widened_initial_eps = None;
         for pass in 0..2 {
             if pass == 1 {
-                if self.controls.is_empty() && !C::ENABLED {
+                // An element that reads the signals can be there without
+                // any: a load, for the voltage it measures.
+                if self.controls.is_empty() && self.signal_readers.is_empty() && !C::ENABLED {
                     break;
                 }
                 if C::ENABLED {
                     self.evaluate_controls_with_controller(0.0, true, w, stats, controller)?;
-                } else {
+                } else if !self.controls.is_empty() {
                     self.evaluate_controls(0.0, &w.measured, stats)?;
                 }
                 let (switched, value_changed, _) = self.read_signals(0.0, stats);
@@ -2570,6 +2574,34 @@ impl Simulator {
                  minimum_resistance_ohm or maximum_resistance_ohm if the resistance should go \
                  further, or limit the signal in the controls (a limiter) to make the bound \
                  part of the model.",
+            ));
+        }
+        let negative: Vec<(&str, u64)> = self
+            .signal_readers
+            .iter()
+            .map(|&i| {
+                let e = &self.elements[i];
+                (e.name(), e.negative_power_points())
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        if !negative.is_empty() {
+            let list: Vec<String> = negative
+                .iter()
+                .map(|(name, n)| format!("{name} (at {n} grid points)"))
+                .collect();
+            let names: Vec<&str> = negative.iter().map(|(name, _)| *name).collect();
+            stats.warnings.push(Diagnostic::warning(
+                "W310",
+                names.join(", "),
+                format!(
+                    "the active power signal of a load was below 0, and the load took no active \
+                     power: {}",
+                    list.join("; ")
+                ),
+                "A voltage_dependent_load does not deliver active power. Limit the signal to \
+                 >= 0 in the controls (a limiter) to make the bound part of the model, or use a \
+                 grid_following_converter for a device that feeds power back.",
             ));
         }
         if stats.instant_limit_steps > 0 {

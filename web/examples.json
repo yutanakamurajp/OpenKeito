@@ -151,6 +151,20 @@
       "columns": ["V(dc)", "S(EL1.i)", "S(EL1.h2_mol_per_s)", "S(REC.p)"]
     },
     {
+      "file": "load_step.json",
+      "group": "machines",
+      "title": "Load step: constant power and constant impedance",
+      "description": "Two islands with the governor TGOV1 and the excitation system SEXS that differ only in the exponents of their load. +55.5 MW and +40 Mvar at 1 s by control signals: the frequency falls by 0.802 Hz with the constant power and by 0.550 Hz with the constant impedance, which takes less as the voltage falls.",
+      "columns": ["S(G1_speed)", "S(G2_speed)", "S(LD1_p)", "S(LD2_p)", "S(LD1_v)", "S(LD2_v)"]
+    },
+    {
+      "file": "data_center.json",
+      "group": "machines",
+      "title": "Data center that leaves the grid at a voltage dip",
+      "description": "A load of constant power on a 66 kV bus whose command alternates between 100 and 50 MW. A fault takes the voltage below 0.7 pu; 3 ms later the load goes over to its own supply and stays off. The powers, the threshold and the delay are values for the example.",
+      "columns": ["V(dc.a)", "I(IT.a)", "S(voltage_pu)", "S(p_command)", "S(p_mw)", "S(tripped)"]
+    },
+    {
       "file": "frt.json",
       "group": "machines",
       "title": "Fault ride-through of a grid-following converter",
@@ -226,6 +240,13 @@
       "title": "Surge arrester limiting a current surge",
       "description": "A 20 kA surge into a 400 Ω line protected by a metal-oxide arrester: 171 kV instead of 8 MV.",
       "columns": ["V(n1)", "I(MOV1)", "I(R1)"]
+    },
+    {
+      "file": "lightning_waveforms.json",
+      "group": "nonlinear",
+      "title": "Lightning stroke with four waveforms",
+      "description": "A stroke of 30 kA into a tower top, with the function of Heidler, a double exponential, a ramp and a table of points as the waveform of the current source. The peaks agree within 1 percent; the voltage of the tower top follows the steepest part of the front (0.77 to 1.99 MV).",
+      "columns": ["I(J_heidler)", "I(J_double)", "I(J_ramp)", "I(J_table)", "V(top_heidler)", "V(top_double)", "V(top_ramp)", "V(top_table)"]
     },
     {
       "file": "gapped_arrester.json",

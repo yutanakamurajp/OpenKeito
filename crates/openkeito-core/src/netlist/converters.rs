@@ -273,6 +273,7 @@ fn dc_and_rest(
                 phases,
                 floor_v: 0.1 * c.rated_dc_voltage_v,
                 power_w: 0.0,
+                rated_v: c.rated_dc_voltage_v,
                 v_guess: c.rated_dc_voltage_v,
                 modulation_limit: c.modulation_limit,
                 source_peak_v: 0.0,

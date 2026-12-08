@@ -41,7 +41,7 @@ impl ComponentSpec for VoltageSource {
         "voltage_source"
     }
     fn since(&self) -> &'static str {
-        "0.1"
+        self.waveform.since()
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -94,7 +94,7 @@ impl ComponentSpec for CurrentSource {
         "current_source"
     }
     fn since(&self) -> &'static str {
-        "0.1"
+        self.waveform.since()
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -150,9 +150,266 @@ pub enum Waveform {
         #[serde(default)]
         offset: f64,
     },
+    /// Values at given times, joined by straight lines (format "0.17"). The
+    /// first value holds before the first time, the last one after the last
+    /// time.
+    Table {
+        /// Times in seconds, strictly ascending, at least one.
+        times_s: Vec<f64>,
+        /// One value per time.
+        values: Vec<f64>,
+    },
+    /// A front and a tail of straight lines (format "0.17"): 0 until
+    /// start_time_s, `peak` after front_time_s more, then down the line that
+    /// has half the peak half_value_time_s after the start, to 0. Without
+    /// half_value_time_s the peak holds.
+    Ramp {
+        peak: f64,
+        /// From the start to the peak. Must be > 0.
+        front_time_s: f64,
+        /// From the start to half the peak on the tail. Must be >
+        /// front_time_s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        half_value_time_s: Option<f64>,
+        #[serde(default)]
+        start_time_s: f64,
+    },
+    /// amplitude * (exp(-alpha_per_s * x) - exp(-beta_per_s * x)) with
+    /// x = t - start_time_s, 0 before the start (format "0.17"). The peak is
+    /// below `amplitude`.
+    DoubleExponential {
+        amplitude: f64,
+        /// Rate of the tail. Must be > 0.
+        alpha_per_s: f64,
+        /// Rate of the front. Must be > alpha_per_s.
+        beta_per_s: f64,
+        #[serde(default)]
+        start_time_s: f64,
+    },
+    /// The lightning current function of Heidler (format "0.17"):
+    /// (peak / eta) * k / (1 + k) * exp(-x / decay_time_constant_s) with
+    /// k = (x / front_time_constant_s)^exponent, x = t - start_time_s and
+    /// eta = exp(-(T1 / T2) (exponent T2 / T1)^(1 / exponent)); 0 before the
+    /// start.
+    Heidler {
+        peak: f64,
+        /// T1. Must be > 0.
+        front_time_constant_s: f64,
+        /// T2. Must be > T1.
+        decay_time_constant_s: f64,
+        /// Must be > 1. Default 10.
+        #[serde(default = "default_heidler_exponent")]
+        exponent: f64,
+        #[serde(default)]
+        start_time_s: f64,
+    },
+}
+
+fn default_heidler_exponent() -> f64 {
+    10.0
+}
+
+/// A time at which the slope of a waveform jumps, with the slope before and
+/// after it, per second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Corner {
+    pub time_s: f64,
+    pub before: f64,
+    pub after: f64,
 }
 
 impl Waveform {
+    /// The format version that the waveform needs.
+    fn since(&self) -> &'static str {
+        match self {
+            Waveform::Dc { .. } | Waveform::Step { .. } | Waveform::Sine { .. } => "0.1",
+            _ => "0.17",
+        }
+    }
+
+    /// The value at the time `t`. For a step, the value before it up to
+    /// time_s and the one after it from then on (the solver changes the
+    /// source at a switching action instead).
+    pub fn value_at(&self, t: f64) -> f64 {
+        match self {
+            Waveform::Dc { value } => *value,
+            Waveform::Step {
+                time_s,
+                before,
+                after,
+            } => {
+                if t > *time_s {
+                    *after
+                } else {
+                    *before
+                }
+            }
+            Waveform::Sine {
+                amplitude,
+                frequency_hz,
+                phase_deg,
+                offset,
+            } => {
+                offset
+                    + amplitude
+                        * (2.0 * std::f64::consts::PI * frequency_hz * t + phase_deg.to_radians())
+                            .sin()
+            }
+            Waveform::Table { times_s, values } => {
+                // The number of points at or before t.
+                let k = times_s.partition_point(|x| *x <= t);
+                if k == 0 {
+                    values[0]
+                } else if k == times_s.len() {
+                    values[k - 1]
+                } else {
+                    let f = (t - times_s[k - 1]) / (times_s[k] - times_s[k - 1]);
+                    values[k - 1] + f * (values[k] - values[k - 1])
+                }
+            }
+            Waveform::Ramp {
+                peak,
+                front_time_s,
+                half_value_time_s,
+                start_time_s,
+            } => {
+                let x = t - start_time_s;
+                if x <= 0.0 {
+                    0.0
+                } else if x < *front_time_s {
+                    peak * (x / front_time_s)
+                } else if let Some(half) = half_value_time_s {
+                    peak * (1.0 - 0.5 * (x - front_time_s) / (half - front_time_s)).max(0.0)
+                } else {
+                    *peak
+                }
+            }
+            Waveform::DoubleExponential {
+                amplitude,
+                alpha_per_s,
+                beta_per_s,
+                start_time_s,
+            } => {
+                let x = t - start_time_s;
+                if x <= 0.0 {
+                    0.0
+                } else {
+                    amplitude * ((-alpha_per_s * x).exp() - (-beta_per_s * x).exp())
+                }
+            }
+            Waveform::Heidler {
+                peak,
+                front_time_constant_s: t1,
+                decay_time_constant_s: t2,
+                exponent: n,
+                start_time_s,
+            } => {
+                let x = t - start_time_s;
+                if x <= 0.0 {
+                    return 0.0;
+                }
+                let eta = (-(t1 / t2) * (n * t2 / t1).powf(1.0 / n)).exp();
+                // k / (1 + k) without the overflow of k.
+                let rise = 1.0 / (1.0 + (x / t1).powf(-n));
+                peak / eta * rise * (-x / t2).exp()
+            }
+        }
+    }
+
+    /// The time up to which the waveform keeps its value at t = 0: from then
+    /// on a run has left the steady state it started from. Infinity for a
+    /// waveform that never changes, for a sine (whose steady state is a
+    /// sine) and for a step (whose source acts).
+    pub fn constant_until(&self) -> f64 {
+        let from = |start: f64, size: f64| {
+            if size == 0.0 {
+                f64::INFINITY
+            } else {
+                start.max(0.0)
+            }
+        };
+        match self {
+            Waveform::Dc { .. } | Waveform::Step { .. } | Waveform::Sine { .. } => f64::INFINITY,
+            Waveform::Table { times_s, values } => {
+                let now = self.value_at(0.0);
+                (0..times_s.len())
+                    .find(|&k| times_s[k] > 0.0 && values[k] != now)
+                    .map_or(f64::INFINITY, |k| match k {
+                        0 => f64::INFINITY,
+                        _ => times_s[k - 1].max(0.0),
+                    })
+            }
+            Waveform::Ramp {
+                peak, start_time_s, ..
+            }
+            | Waveform::Heidler {
+                peak, start_time_s, ..
+            } => from(*start_time_s, *peak),
+            Waveform::DoubleExponential {
+                amplitude,
+                start_time_s,
+                ..
+            } => from(*start_time_s, *amplitude),
+        }
+    }
+
+    /// The times at which the slope of a continuous waveform jumps, in
+    /// ascending order: the points of a table, the corners of a ramp, the
+    /// start of a double exponential. (The function of Heidler starts with a
+    /// slope of 0.)
+    pub fn corners(&self) -> Vec<Corner> {
+        // Straight lines between points, constant outside them.
+        let lines = |points: &[(f64, f64)]| {
+            let slopes: Vec<f64> = points
+                .windows(2)
+                .map(|p| (p[1].1 - p[0].1) / (p[1].0 - p[0].0))
+                .collect();
+            let slope = |k: Option<usize>| k.and_then(|k| slopes.get(k)).map_or(0.0, |s| *s);
+            points
+                .iter()
+                .enumerate()
+                .map(|(k, &(time_s, _))| Corner {
+                    time_s,
+                    before: slope(k.checked_sub(1)),
+                    after: slope(Some(k)),
+                })
+                .collect()
+        };
+        match self {
+            Waveform::Table { times_s, values } => {
+                let points: Vec<(f64, f64)> = times_s
+                    .iter()
+                    .copied()
+                    .zip(values.iter().copied())
+                    .collect();
+                lines(&points)
+            }
+            Waveform::Ramp {
+                peak,
+                front_time_s,
+                half_value_time_s,
+                start_time_s,
+            } => {
+                let mut points = vec![(*start_time_s, 0.0), (start_time_s + front_time_s, *peak)];
+                if let Some(half) = half_value_time_s {
+                    points.push((start_time_s + 2.0 * half - front_time_s, 0.0));
+                }
+                lines(&points)
+            }
+            Waveform::DoubleExponential {
+                amplitude,
+                alpha_per_s,
+                beta_per_s,
+                start_time_s,
+            } => vec![Corner {
+                time_s: *start_time_s,
+                before: 0.0,
+                after: amplitude * (beta_per_s - alpha_per_s),
+            }],
+            _ => Vec::new(),
+        }
+    }
+
     /// Checks the waveform of the source `name` at `{p}.waveform`.
     fn check(&self, name: &str, p: &str, d: &mut Vec<Diagnostic>) {
         match self {
@@ -181,6 +438,122 @@ impl Waveform {
                     );
                 }
             }
+            Waveform::Table { times_s, values } => check_table(name, p, times_s, values, d),
+            Waveform::Ramp {
+                peak,
+                front_time_s,
+                half_value_time_s,
+                start_time_s,
+            } => {
+                let mut range = |field: &str, v: f64, hint: &str| {
+                    range_error(d, p, name, &format!("waveform.{field}"), v, hint);
+                };
+                if !peak.is_finite() {
+                    range("peak", *peak, "Use a finite number.");
+                }
+                if !start_time_s.is_finite() {
+                    range(
+                        "start_time_s",
+                        *start_time_s,
+                        "Use a finite time in seconds.",
+                    );
+                }
+                if !positive(*front_time_s) {
+                    range(
+                        "front_time_s",
+                        *front_time_s,
+                        "The time from the start to the peak must be > 0 s. For a jump, use a step.",
+                    );
+                } else if let Some(half) = half_value_time_s {
+                    if !half.is_finite() || half <= front_time_s {
+                        range(
+                            "half_value_time_s",
+                            *half,
+                            "The time from the start to half the peak on the tail is longer than \
+                             front_time_s. Omit it to hold the peak.",
+                        );
+                    }
+                }
+            }
+            Waveform::DoubleExponential {
+                amplitude,
+                alpha_per_s,
+                beta_per_s,
+                start_time_s,
+            } => {
+                let mut range = |field: &str, v: f64, hint: &str| {
+                    range_error(d, p, name, &format!("waveform.{field}"), v, hint);
+                };
+                if !amplitude.is_finite() {
+                    range("amplitude", *amplitude, "Use a finite number.");
+                }
+                if !start_time_s.is_finite() {
+                    range(
+                        "start_time_s",
+                        *start_time_s,
+                        "Use a finite time in seconds.",
+                    );
+                }
+                if !positive(*alpha_per_s) {
+                    range(
+                        "alpha_per_s",
+                        *alpha_per_s,
+                        "The rate of the tail must be > 0 per second.",
+                    );
+                } else if !beta_per_s.is_finite() || beta_per_s <= alpha_per_s {
+                    range(
+                        "beta_per_s",
+                        *beta_per_s,
+                        "The rate of the front is larger than alpha_per_s, that of the tail.",
+                    );
+                }
+            }
+            Waveform::Heidler {
+                peak,
+                front_time_constant_s,
+                decay_time_constant_s,
+                exponent,
+                start_time_s,
+            } => {
+                let mut range = |field: &str, v: f64, hint: &str| {
+                    range_error(d, p, name, &format!("waveform.{field}"), v, hint);
+                };
+                if !peak.is_finite() {
+                    range("peak", *peak, "Use a finite number.");
+                }
+                if !start_time_s.is_finite() {
+                    range(
+                        "start_time_s",
+                        *start_time_s,
+                        "Use a finite time in seconds.",
+                    );
+                }
+                if !positive(*front_time_constant_s) {
+                    range(
+                        "front_time_constant_s",
+                        *front_time_constant_s,
+                        "A time constant must be > 0 s.",
+                    );
+                } else if !decay_time_constant_s.is_finite()
+                    || decay_time_constant_s <= front_time_constant_s
+                {
+                    range(
+                        "decay_time_constant_s",
+                        *decay_time_constant_s,
+                        "The time constant of the decay, T2, is longer than that of the front, \
+                         T1: eta brings the peak close to `peak` only while T1 is short against \
+                         T2. Check that the two are not exchanged.",
+                    );
+                }
+                if !exponent.is_finite() || *exponent <= 1.0 {
+                    range(
+                        "exponent",
+                        *exponent,
+                        "The exponent must be > 1 (then the current starts with a slope of 0), \
+                         for example 10.",
+                    );
+                }
+            }
         }
     }
 
@@ -193,8 +566,9 @@ impl Waveform {
                 ..
             } if *offset == 0.0 && *frequency_hz > 0.0 => SteadyState::Sine(*frequency_hz),
             Waveform::Dc { value } if *value == 0.0 => SteadyState::Linear,
-            Waveform::Dc { .. } | Waveform::Step { .. } => SteadyState::Dc("waveform"),
-            _ => SteadyState::NotSine("waveform"),
+            Waveform::Sine { .. } => SteadyState::NotSine("waveform"),
+            // Their value at t = 0.
+            _ => SteadyState::Dc("waveform"),
         }
     }
 
@@ -203,6 +577,54 @@ impl Waveform {
             Waveform::Sine { frequency_hz, .. } => Some(*frequency_hz),
             _ => None,
         }
+    }
+}
+
+/// E242 for the points of a table waveform.
+fn check_table(name: &str, p: &str, times_s: &[f64], values: &[f64], d: &mut Vec<Diagnostic>) {
+    let mut error = |field: String, message: String, hint: &str| {
+        d.push(
+            Diagnostic::error(
+                "E242",
+                format!("{p}.waveform.{field}"),
+                message,
+                hint.to_string(),
+            )
+            .about_components([name]),
+        );
+    };
+    if times_s.is_empty() || times_s.len() != values.len() {
+        error(
+            "values".to_string(),
+            format!(
+                "the waveform of \"{name}\" has {} times and {} values",
+                times_s.len(),
+                values.len()
+            ),
+            "Give at least one time and exactly one value per time.",
+        );
+    }
+    for (field, v) in [("times_s", times_s), ("values", values)] {
+        if let Some(k) = v.iter().position(|x| !x.is_finite()) {
+            error(
+                format!("{field}[{k}]"),
+                format!("waveform.{field}[{k}] of \"{name}\" is {}", v[k]),
+                "Use finite numbers.",
+            );
+        }
+    }
+    if let Some(k) = (1..times_s.len()).find(|&k| times_s[k] <= times_s[k - 1]) {
+        error(
+            format!("times_s[{k}]"),
+            format!(
+                "waveform.times_s[{k}] ({}) of \"{name}\" is not after times_s[{}] ({})",
+                times_s[k],
+                k - 1,
+                times_s[k - 1]
+            ),
+            "List the times in strictly ascending order. For a jump, use two times one time step \
+             apart, or a step waveform.",
+        );
     }
 }
 

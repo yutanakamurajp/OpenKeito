@@ -1868,6 +1868,55 @@ impedance otherwise. `three_phase_current_source` expands into three current sou
 √2·I·sin(ωt + φ + 90° − k·120°), k = 0, 1, 2, from the neutral into the phases, whose
 phasors are I·e^{j(φ − k·120°)}.
 
+### Voltage-dependent loads
+
+`voltage_dependent_load` is one element for the three phases. With v the voltage of a phase
+against the neutral and ω0 the rated angular frequency, its current is
+
+i = g·v + ω0·max(b, 0)·ψ + (max(−b, 0)/ω0)·dv/dt,  dψ/dt = v,
+
+g = P0·p(u)/(u²·V0²),  b = Q0·q(u)/(u²·V0²),
+
+with u² V0² the mean of va² + vb² + vc² over the last period and u held at the minimum voltage
+in g and b below it. The mean is that of the values at the grid points joined by straight
+lines; a period need not be a whole number of steps. Over a period in which g is constant the
+energy is g times the integral of va² + vb² + vc², which is P0·p(u)·T for that mean, whatever
+the balance of the phases.
+
+**Why not the voltage of the instant.** A current P/v solved with the voltage v of the same
+stage is a negative conductance −P/v² for small changes. Behind an inductance L alone, from a
+source e, L·di/dt = e − P/i has the rate +e²/(P·L) at its equilibrium i = P/e: the current runs
+away within microseconds, with any method. g and b that follow the mean over a period leave a
+passive R-L or R-C circuit at every instant. A slow change of the voltage by dV changes the
+current as the characteristic does, and the feedback through the network has a gain below 1 up
+to the largest power that the network can bring to the load; the mean over a period does not
+amplify any frequency. In the tests a step to 95 % of that power over a reactance alone settles
+at the higher voltage of the closed form within 1e-4, and a step to 105 % ends below the
+minimum voltage, under both methods.
+
+**Within a step.** g and b are computed at every grid point from u and the signals there and
+followed one step later along straight lines, as [controlled sources](#controlled-sources) are:
+they are continuous, so a change of them needs no backward-Euler steps. ψ and v are integrated
+with the stage formula like the states of an inductor and a capacitor (with constant g and b
+the equations are those of a `three_phase_load`). The matrix holds g and b at earlier values.
+While the present ones are within 1e-3 of them, the difference times a guess of the voltage is
+a current that the [iteration of the operating point](#operating-points-within-a-stage)
+corrects (every solution leaves at most 1e-3 of its error, until it is 1e-10 of the current of
+the load); beyond that the matrix takes the present values. A steady state takes one more
+solution per stage, and new factors are only computed while the voltage or a signal moves.
+While b ≤ 0 the flux is no state and is kept at that of balanced voltages, ψa = (vb −
+vc)/(√3·ω0), so that a reactive power that sets in later brings no direct current (below 1e-3
+of its amplitude in the test).
+
+**The steady state.** I = Y(|V|)·V is not linear in V. With n the exponent of a power at the
+present voltage, dI = Y·[(n/2)·dV + (n/2 − 1)·(V/V*)·dV*]. The phasor matrix takes (n/2)·Y, the
+rest is a current at the voltage of the solution before, and the solution is repeated until the
+currents agree to 1e-11. The error shrinks by |1 − n/2|·|Y·Z| per solution, Z the impedance of
+the network at the load: at once for a constant impedance, and for a constant power by a factor
+below 1 for every voltage above that of the largest power. At 98 % of the largest power over a
+reactance the voltage agrees with the closed form within 1e-9. The matrix is factorized again
+when (n/2)·Y has moved by more than a tenth of Y.
+
 ### Ideal transformers and phase shifters
 
 `three_phase_ideal_transformer` is one element with three current unknowns j (the currents
@@ -2099,7 +2148,7 @@ frequency ω: an inductor has the admittance 1/(jωL), a capacitor jωC, a coupl
 (R + jωL)⁻¹, a capacitance matrix jωC; resistors, ideal transformers, voltage-source rows,
 switches (in their state before t = 0) and faults (not started) keep their real stamps. A
 sine source A·sin(ωt + φ) is the phasor (A/√2)·e^{j(φ − 90°)}. The complex system is solved
-once with the LU of the run (dense or sparse, with complex numbers) and every state is set to
+once (repeatedly with [voltage-dependent loads](#voltage-dependent-loads)) with the LU of the run (dense or sparse, with complex numbers) and every state is set to
 its value at t = 0: an inductor current i(0) = √2·Re(I), a capacitor voltage
 v(0) = √2·Re(V), and the current and its peak in a closed switch (for an opening at a current
 zero).
@@ -2121,22 +2170,81 @@ equations at ω = 0, driven by the sources with a constant value at t = 0 (a dc 
 the value before a step), the dc sides of the converters and the electrolyzer stacks, over
 the dc part (the sets of nodes that hold such a source, `model::dc_part`). On a linear
 network the two solutions add up exactly; the states at t = 0 are their sum. In the dc
-solution a capacitor is open and an inductor a conductance: first 1e8 times the diagonal
-entry that the other elements give its nodes, then, from the solution, the one at which
-its voltage is 1e-8 of that of its nodes. Its current comes from that small voltage, so it
-loses the rounding of the node voltages over 1e-8, and the short adds an error of the same
-size: both stay near 1e-8 (5e-8 in the tests), where a fixed ratio lost up to 5e-7 on a
-circuit whose node voltages are large against the drops.
+solution a capacitor is open.
+
+**Inductors.** An inductor from a to b is an exact short circuit: its current i is an unknown
+that the system of the dc solution has in addition to those of the run. It enters the node
+equations of a and b, and its own equation is v_a − v_b = 0. (Up to v0.23.0 it was a conductance
+adjusted to the solution. That leaves an error of about 1e-8, and no rule for the conductance
+was right for every circuit: where both nodes are at 0 V dc, or a diode beside it changes its
+state, the solution gives no scale for it.)
+
+With these equations a resistive network has one solution, except for loops of branches
+without resistance. They are found before the solution, in the graph of the inductors and the
+branches of a given voltage (voltage sources, with 0 V for a sine, closed ideal switches and
+the sense ports of dependent sources). A spanning forest of this graph takes the voltage
+branches first. Every inductor that is not in the forest closes one loop with it, in which the
+sum of the voltages gives v_a − v_b:
+
+- When the sources in the loop do not cancel (the sum is above 2nε·Σ|E| for n sources, ε =
+  2.2e-16: the rounding of the values and of the sum), L di/dt stays at a constant voltage and
+  there is no steady state: E206 with the names of the loop.
+- When they cancel, the equation v_a − v_b = 0 repeats what the others say, and one current
+  round the loop is free. It is replaced by the flux linkage of the loop, Σ ±L_k·i_k = 0. Round
+  a loop without resistance Kirchhoff's voltage law is d/dt Σ ±L_k·i_k = Σ ±E_j, so a circuit
+  that starts from rest with sources that cancel at every instant keeps the flux linkage 0,
+  whatever the rest of the circuit does: this is the steady state it arrives at.
+
+The loops of any spanning forest generate all loops of the graph, so the equations, and the
+currents, do not depend on the forest, on the order or on the directions of the components. In
+a network without dependent sources they are the currents of the least energy Σ L_k·i_k²/2 among
+those that Kirchhoff's current law allows. The tests compare them with runs from rest (two in
+parallel, one parallel to two in series, a triangle, two equal sources that feed one load). What
+the graph does not see, the output of a dependent source across an inductor, makes the matrix
+singular (E206). Rarely, the rounding of the elimination hides this in some orders of the
+components: the equations do not contradict each other, so the refinement below settles too, and
+the run starts with an arbitrary current round that loop, without a warning (one of 27 447 random
+circuits).
+
+**Dependent sources.** The equation of the output needs the voltage or the current that controls
+it. Where a dc source reaches the set of those nodes, directly or through other dependent
+sources, both sets are solved. Where none does, the set is at rest: its unknowns that the source
+reads, with the current of a sense port, are 0 and leave the system. The phasor solution has the
+diodes of the dc part blocking. Where a dependent source brings a sine to one, the two solutions
+only add up if it blocks throughout, v_dc + √2·|V| ≤ 0 with the phasor V of its voltage;
+otherwise the solution fails (E206), also for a diode that conducts throughout.
+
+The solution is improved by iterative refinement (Moler, "Iterative refinement in floating
+point", J. ACM 14(2), 1967; Demmel et al., "Error bounds from extra-precise iterative
+refinement", ACM Trans. Math. Softw. 32(2), 2006): the residual b − A·x is summed in twice the
+working precision from the entries as the elements write them, so that a conductance of 1 µS
+beside one of 1 MS keeps its digits, and the correction is solved with the factors at hand. The
+corrections shrink by the condition number times ε each time, down to the rounding of the
+voltages and currents. When they stop shrinking above that and above 1e-9 of the largest voltage
+or current of the connected set, the equations contradict each other or the matrix is singular
+to working precision, and the solution fails (E206) instead of giving a current that is only
+rounding. The currents agree with the closed forms within 1e-11 in the tests, in every order of
+the components and with the dense and the sparse LU: inductors to gnd, in a return path, beside
+diodes and nonlinear resistors, parallel to 1 µΩ, beside a circuit at 200 kV. In a grid of 196
+nodes, 70 of them start within 3.2e-10 A of the currents of up to 200 A that the grid was made
+from; on both sides of an electrolyzer stack they agree with its equation within 1e-9. A dc part
+without inductors is solved once, as the stages of the run are.
 
 The elements whose operating point follows from the solution are iterated as within a
 stage ([Operating points within a stage](#operating-points-within-a-stage)), up to 50
-solutions: a piecewise-linear resistor moves to the segment of its dc voltage, a diode to
-the state of its voltage and current, the overvoltage of an electrolyzer stack to the line
+solutions from blocking diodes and, where they do not settle, up to 50 from conducting ones (a
+converter behind a diode cannot draw its power through the resistance of the blocking diode): a
+piecewise-linear resistor moves to the segment of its dc voltage, a diode to
+the state of its voltage and current (below 1e-13 of the largest of its connected set they
+count as 0, without inductors below 1e-9), the overvoltage of an electrolyzer stack to the line
 through its current (Newton's method, a step across zero current stopping at zero), and the
 dc side of a converter draws the constant power P_dc that the
 sources of the converter deliver in the phasor solution, Σ Re(E_k (−I_k)*) over the
 phases (the power at the bus plus R·|I|² of the reactor, which `<name>.p_dc` gives at
-t = 0), linearized by Newton's method, i = 2P/v₀ − (P/v₀²)·v, from the rated dc voltage.
+t = 0), linearized by Newton's method, i = 2P/v₀ − (P/v₀²)·v, from the rated dc voltage until
+v changes by at most 1e-13. At 99.9999 % of the largest power that the dc side can give, the
+voltage is right within 1e-12, with and without an inductor there; at 100.01 % the solution
+fails (E206).
 Where P_dc can be drawn at two voltages (V(E − V)/R = P_dc from a source E behind R) the
 iteration from the rated voltage ends at the higher one; a voltage at or below a tenth of
 the rated one, where the controls divide by that tenth, is not taken, and the solution
@@ -2147,7 +2255,21 @@ below the peak of its source in the phasor solution, W293 says that the source s
 limit.
 
 The run is compared with the sum: the node voltages of the dc part with their dc value
-plus the sine, relative to the largest dc value. A rectifier on C ∥ R starts at √(−P_dc R)
+plus the sine. Every connected set is compared for itself, relative to its largest dc value or
+amplitude of the sine, and the largest ratio counts: the voltage of a circuit is no scale for
+another one. Where inductors hold a whole set at 0 V dc there is no such value, and the
+departure is relative to 1e-3 of the voltage that the largest current of an inductor gives across
+the smallest resistance at a node (5 A into 10 Ω ∥ 1 mH: W220 from 50 µV on; in a set without
+resistances, 1e-3 of the largest L·i/h), and to at least 1e-12 of the largest dc voltage of all
+sets. A set that only capacitors join to another one (the node between the capacitor and the
+resistor of a snubber, a trap, a damping branch) is at 0 V dc too, and the rounding of the voltage
+on the other side of the capacitor moves it: by up to 8.5e-6 of that voltage in 6000 such
+circuits with up to 5 mF and steps of 1 to 50 µs. The departure of a set is therefore relative to
+at least 1e-2 of the largest dc value or amplitude of the sine of the sets that capacitors join to
+it (W220 from 1e-5 of that voltage on, which can be some percent of the voltage of a low-voltage
+circuit beside a high one; [model.md](model.md#steady-state-initialization) has the limits). Where
+those have no voltage either, the least value of the
+one that inductors hold at 0 V dc counts for it too. A rectifier on C ∥ R starts at √(−P_dc R)
 within 1e-9 and its dc voltage then moves by about (ωh)²/8 (1.1e-6 at 10 µs), the error
 with which the averaged source follows its signal; the controls of the converter move the
 power the same way at the ac side.
@@ -2905,6 +3027,13 @@ Limits:
 - At most 20 + 2·(two-state elements + zero-crossing functions) instants are placed within
   one step. Beyond that the states stay until the grid point and the run continues there
   as with `"switching": "grid"`; warning W270 counts such steps.
+- The corners of source waveforms (the points of a `table`) divide a step that holds at most 10
+  of them. A step with more is divided at its sharp corners only, at which the slope jumps by at
+  least half of the steepest slope of the waveform in the step (and not at all when more than 10
+  are sharp), and is solved with the waveform at the times of its stages between them: every
+  corner would cost a factorization and say nothing about the elements that W270 is for. At the
+  points of a fine table of a smooth function the slope hardly jumps; where a surge sets in from
+  a constant value it jumps by the whole slope.
 - A current that a source dictates through a capacitor is of first order under 2S-DIRK
   ([Currents that a source dictates](#currents-that-a-source-dictates)), and so is its
   zero: a diode that feeds a capacitor directly from an ideal source turns off
@@ -3741,6 +3870,11 @@ Harnefors and Francis et al.
   (thyristor exciter with a high gain and its ceilings): the controls of a transition.
 - IEEE Std 421.5, *IEEE Recommended Practice for Excitation System Models for Power System
   Stability Studies* (type ST1A; non-windup limits).
+- IEEE Task Force on Load Representation for Dynamic Performance, "Load representation for
+  dynamic performance analysis," IEEE Trans. Power Systems, vol. 8, no. 2, pp. 472–482, 1993,
+  doi:10.1109/59.260837; "Standard load models for power flow and dynamic performance
+  simulation," vol. 10, no. 3, pp. 1302–1313, 1995, doi:10.1109/59.466523 (loads that depend
+  on the voltage).
 
 - J. Sun, "Small-signal methods for AC distributed power systems — a review," IEEE Trans.
   Power Electronics, vol. 24, no. 11, pp. 2545–2554, 2009, doi:10.1109/TPEL.2009.2029859

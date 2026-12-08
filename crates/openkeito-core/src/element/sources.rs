@@ -4,7 +4,8 @@
 use openkeito_model as model;
 
 use super::{
-    inject, instant, stamp_branch_current, Element, Node, SignalResponse, Stage, SwitchAction,
+    inject, instant, stamp_branch_current, DcBranch, Element, Node, SignalResponse, Stage,
+    SwitchAction,
 };
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
@@ -31,13 +32,13 @@ pub(crate) fn waveform_phasor(w: &model::Waveform, omega: f64) -> Complex64 {
 }
 
 /// Value of a source in the dc solution of the steady state: its value at
-/// t = 0 (that of a dc waveform, or the value before a step). A sine has
+/// t = 0 (for a step the value before it). A sine has
 /// none: validation lets only one without offset into the steady state.
 pub(crate) fn waveform_dc(w: &model::Waveform) -> f64 {
-    match *w {
-        model::Waveform::Dc { value } => value,
-        model::Waveform::Step { before, .. } => before,
+    match w {
+        model::Waveform::Step { before, .. } => *before,
         model::Waveform::Sine { .. } => 0.0,
+        _ => w.value_at(0.0),
     }
 }
 
@@ -66,6 +67,8 @@ pub(crate) fn waveform(w: &model::Waveform, t: f64, stepped: bool) -> f64 {
                 + amplitude
                     * (2.0 * std::f64::consts::PI * frequency_hz * t + phase_deg.to_radians()).sin()
         }
+        // Continuous functions of the time.
+        _ => w.value_at(t),
     }
 }
 
@@ -118,6 +121,12 @@ impl Element for VoltageSource {
     fn action_times(&self) -> Vec<f64> {
         step_times(&self.waveform)
     }
+    fn corners(&self) -> Vec<model::Corner> {
+        self.waveform.corners()
+    }
+    fn steady_until(&self) -> f64 {
+        self.waveform.constant_until()
+    }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
         x[self.k]
     }
@@ -126,6 +135,10 @@ impl Element for VoltageSource {
     }
     fn rhs_dc(&self, b: &mut [f64]) {
         b[self.k] += waveform_dc(&self.waveform);
+    }
+    fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
+        let v = DcBranch::Voltage(waveform_dc(&self.waveform));
+        Some((self.a, self.b, v))
     }
     fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
         x[self.k]
@@ -160,6 +173,12 @@ impl Element for CurrentSource {
     }
     fn action_times(&self) -> Vec<f64> {
         step_times(&self.waveform)
+    }
+    fn corners(&self) -> Vec<model::Corner> {
+        self.waveform.corners()
+    }
+    fn steady_until(&self) -> f64 {
+        self.waveform.constant_until()
     }
     fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
         inject(b, self.a, self.b, waveform_phasor(&self.waveform, omega));
@@ -229,6 +248,16 @@ impl Followed {
         }
     }
 
+    /// A value that the element computes itself at every grid point and
+    /// gives to `take`, with its value until the first time.
+    pub fn value(initial: f64) -> Followed {
+        Followed {
+            start: initial,
+            end: initial,
+            ..Followed::new(usize::MAX)
+        }
+    }
+
     /// A signal that is a sine of about `omega` rad/s, followed within a
     /// step by the sine of that frequency through the values at the ends of
     /// the step: x(t_n + f h) = [sin((1 - f) omega h) x_n + sin(f omega h)
@@ -283,7 +312,11 @@ impl Followed {
     /// true when the values of the step differ from those of the step
     /// before.
     pub(crate) fn follow(&mut self, signals: &[f64]) -> bool {
-        let v = signals[self.signal];
+        self.take(signals[self.signal])
+    }
+
+    /// `follow` with the value `v`.
+    pub(crate) fn take(&mut self, v: f64) -> bool {
         let before = (self.start, self.end);
         self.start = if self.reads > 0 || self.preset {
             self.end

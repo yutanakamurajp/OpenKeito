@@ -305,6 +305,167 @@ impl Solver {
     }
 }
 
+/// How the refinement of a solution ended.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Refinement {
+    /// Solutions with the factors.
+    pub solves: u64,
+    /// `None` when the corrections shrank to the rounding of the solution.
+    /// Otherwise they stopped shrinking before: the unknown with the largest
+    /// correction relative to its scale, and that ratio (NaN when it is not a
+    /// number).
+    pub stopped: Option<(usize, f64)>,
+}
+
+/// A sum that keeps the rounding of its additions: the value is s + e.
+#[derive(Debug, Clone, Copy)]
+struct Compensated {
+    s: f64,
+    e: f64,
+}
+
+impl Compensated {
+    /// Adds `v` (the error of the addition: Knuth's two-sum).
+    fn add(&mut self, v: f64) {
+        let s = self.s + v;
+        let z = s - self.s;
+        self.e += (self.s - (s - z)) + (v - z);
+        self.s = s;
+    }
+}
+
+/// The connected sets of a circuit, for the scales of its unknowns.
+pub(crate) struct Scales {
+    /// The set of every unknown (and of its equation), from 0.
+    pub set: Vec<usize>,
+    /// True for a node voltage, whose equation is a sum of currents; false
+    /// for the current of a branch, whose equation is a sum of voltages.
+    pub is_voltage: Vec<bool>,
+}
+
+impl Scales {
+    /// The largest voltage and current of every set among the unknowns `x`:
+    /// the entry 2 set + 1 for voltages, 2 set for currents.
+    pub fn largest(&self, x: &[f64]) -> Vec<f64> {
+        let mut largest = vec![0.0_f64; 2 * self.set.len()];
+        for (k, v) in x.iter().enumerate() {
+            let of = self.of(k);
+            largest[of] = largest[of].max(v.abs());
+        }
+        largest
+    }
+
+    /// The entry of unknown `k` in `largest`.
+    pub fn of(&self, k: usize) -> usize {
+        2 * self.set[k] + usize::from(self.is_voltage[k])
+    }
+
+    /// `largest` with what the equations sum: the currents also count the
+    /// terms of the node equations and the current that the largest voltage
+    /// gives through the largest resistance, and the voltages the one that
+    /// the largest current gives across the smallest resistance. Where every
+    /// voltage (or current) of a set is 0, these are what its rounding is
+    /// relative to. A set without a source, which is all 0, gets the rounding
+    /// of the other sets through the pivots of a dependent source that reads
+    /// it: no entry is below 1e-14 of the largest.
+    fn terms(&self, entries: &[(usize, usize, f64)], b: &[f64], x: &[f64]) -> Vec<f64> {
+        let mut largest = self.largest(x);
+        // The smallest and the largest conductance at a node of every set.
+        let mut range = vec![(f64::INFINITY, 0.0_f64); self.set.len()];
+        for &(row, col, a) in entries {
+            if self.is_voltage[row] {
+                let s = self.set[row];
+                largest[2 * s] = largest[2 * s].max((a * x[col]).abs());
+                if row == col && a != 0.0 {
+                    range[s] = (range[s].0.min(a.abs()), range[s].1.max(a.abs()));
+                }
+            }
+        }
+        for (row, b) in b.iter().enumerate() {
+            let of = 2 * self.set[row] + usize::from(!self.is_voltage[row]);
+            largest[of] = largest[of].max(b.abs());
+        }
+        for (s, &(least, most)) in range.iter().enumerate() {
+            if most > 0.0 {
+                largest[2 * s] = largest[2 * s].max(largest[2 * s + 1] * least);
+                largest[2 * s + 1] = largest[2 * s + 1].max(largest[2 * s] / most);
+            }
+        }
+        let rounding = 1e-14 * largest.iter().fold(0.0_f64, |m, v| m.max(*v));
+        for v in &mut largest {
+            *v = v.max(rounding);
+        }
+        largest
+    }
+
+    /// The largest |d| relative to its entry in `largest`, with its unknown.
+    fn worst(&self, d: &[f64], largest: &[f64]) -> (usize, f64) {
+        let mut worst = (0, 0.0);
+        for (k, d) in d.iter().enumerate() {
+            if *d != 0.0 {
+                let c = d.abs() / largest[self.of(k)];
+                if c.is_nan() {
+                    return (k, c);
+                }
+                if c > worst.1 {
+                    worst = (k, c);
+                }
+            }
+        }
+        worst
+    }
+}
+
+/// Improves the solution `x` of A x = b from the factors of A by iterative
+/// refinement with a residual of twice the precision: r = b - A x, A d = r,
+/// x + d (Moler, "Iterative refinement in floating point", J. ACM 14(2),
+/// 1967; Demmel et al., "Error bounds from extra-precise iterative
+/// refinement", ACM Trans. Math. Softw. 32(2), 2006). `entries` are those of
+/// A as the elements wrote them, not summed: a small conductance beside a
+/// large one is not rounded away.
+///
+/// The corrections shrink by the rounding error of the factors times the
+/// condition number of the matrix. They go on until they no longer shrink by
+/// half (or are 0). They have then either reached the rounding of the terms
+/// of the equations (`Scales::terms`), or they are the error that is left,
+/// relative to the largest voltage or current of the set
+/// (`Scales::largest`).
+pub(crate) fn refine(
+    lu: &Factors<f64>,
+    entries: &[(usize, usize, f64)],
+    b: &[f64],
+    x: &mut [f64],
+    scales: &Scales,
+) -> Refinement {
+    let mut d = vec![0.0; x.len()];
+    let mut before = f64::INFINITY;
+    let mut solves = 0;
+    loop {
+        let mut r: Vec<Compensated> = b.iter().map(|&s| Compensated { s, e: 0.0 }).collect();
+        for &(row, col, a) in entries {
+            let p = -a * x[col];
+            r[row].add(p);
+            // The rounding of the product.
+            r[row].e += (-a).mul_add(x[col], -p);
+        }
+        let r: Vec<f64> = r.iter().map(|r| r.s + r.e).collect();
+        lu.solve(&r, &mut d);
+        solves += 1;
+        for (x, d) in x.iter_mut().zip(&d) {
+            *x += d;
+        }
+        let (_, correction) = scales.worst(&d, &scales.terms(entries, b, x));
+        if correction > 0.0 && correction <= 0.5 * before && correction.is_finite() {
+            before = correction;
+            continue;
+        }
+        // Also an error when it is infinite or NaN.
+        let settled = correction <= f64::EPSILON;
+        let stopped = (!settled).then(|| scales.worst(&d, &scales.largest(x)));
+        return Refinement { solves, stopped };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +511,102 @@ mod tests {
         let mut x = [0.0; 2];
         lu.solve(&[0.0, 2e-9], &mut x);
         assert!((x[0] - 1.0).abs() < 1e-9 && (x[1] - 1.0).abs() < 1e-9);
+    }
+
+    /// `n` node voltages in one set, followed by currents.
+    fn one_set(size: usize, n: usize) -> Scales {
+        Scales {
+            set: vec![0; size],
+            is_voltage: (0..size).map(|k| k < n).collect(),
+        }
+    }
+
+    fn refined(entries: &[(usize, usize, f64)], b: &[f64], n: usize) -> (Vec<f64>, Refinement) {
+        let solver = Solver::new(false, b.len(), |_| {});
+        let lu = solver
+            .factor(|m| entries.iter().for_each(|&(r, c, v)| m.add(r, c, v)))
+            .unwrap();
+        let mut x = vec![0.0; b.len()];
+        lu.solve(b, &mut x);
+        let r = refine(&lu, entries, b, &mut x, &one_set(b.len(), n));
+        (x, r)
+    }
+
+    #[test]
+    fn refinement_keeps_a_small_conductance_beside_a_large_one() {
+        // 1 A into node 0, 1e6 S from there to node 1, 1e-6 S to gnd at both:
+        // the diagonal 1e6 + 1e-6 loses 1e-4 of the small one.
+        let (g, small) = (1e6, 1.1e-6);
+        let entries = [
+            (0, 0, g),
+            (1, 1, g),
+            (0, 1, -g),
+            (1, 0, -g),
+            (0, 0, small),
+            (1, 1, small),
+        ];
+        let (x, r) = refined(&entries, &[1.0, 0.0], 2);
+        assert!(r.stopped.is_none(), "{r:?}");
+        let exact = 0.5 / small;
+        for v in x {
+            assert!((v - exact).abs() < 1e-11 * exact, "{v} {exact}");
+        }
+    }
+
+    #[test]
+    fn refinement_finds_a_small_current_beside_large_products() {
+        // 1.1 MV behind 1.3 uohm and 2.9 uohm, each with a short circuit to
+        // one node with 1.7 Mohm: g v is 8e11 A, the currents are below 1 A.
+        // Unknowns: the nodes s, a, b and m, the currents of the source and of
+        // the short circuits.
+        let (e, g1, g2, gl) = (1.1e6, 1.0 / 1.3e-6, 1.0 / 2.9e-6, 1.0 / 1.7e6);
+        let mut entries = vec![(3, 3, gl)];
+        for (g, a, b) in [(g1, 0, 1), (g2, 0, 2)] {
+            entries.extend([(a, a, g), (b, b, g), (a, b, -g), (b, a, -g)]);
+        }
+        for (k, a, b) in [(5, 1, 3), (6, 2, 3)] {
+            entries.extend([(a, k, 1.0), (b, k, -1.0), (k, a, 1.0), (k, b, -1.0)]);
+        }
+        entries.extend([(0, 4, 1.0), (4, 0, 1.0)]);
+        let (x, r) = refined(&entries, &[0.0, 0.0, 0.0, 0.0, e, 0.0, 0.0], 4);
+        assert!(r.stopped.is_none(), "{r:?}");
+        let i = e / (1.7e6 + 1.0 / (g1 + g2));
+        for (x, exact) in [(x[5], i * g1 / (g1 + g2)), (x[6], i * g2 / (g1 + g2))] {
+            assert!((x - exact).abs() < 1e-14, "{x} {exact}");
+        }
+    }
+
+    #[test]
+    fn refinement_finds_equations_that_contradict_each_other() {
+        // The second row is the first but for a rounding that lets the
+        // factorization pass; the right-hand side is not.
+        let entries = [
+            (0, 0, 1.0),
+            (0, 1, -1.0),
+            (1, 0, 1.0),
+            (1, 1, -1.0),
+            (1, 1, 5e-13),
+            (1, 1, -5e-13),
+        ];
+        let perturbed = [(0, 0, 1.0), (0, 1, -1.0), (1, 0, 1.0), (1, 1, -1.0 + 5e-13)];
+        let solver = Solver::new(false, 2, |_| {});
+        let lu = solver
+            .factor(|m| perturbed.iter().for_each(|&(r, c, v)| m.add(r, c, v)))
+            .unwrap();
+        let b = [1.0, 2.0];
+        let mut x = [0.0; 2];
+        lu.solve(&b, &mut x);
+        let r = refine(&lu, &entries, &b, &mut x, &one_set(2, 2));
+        assert!(r.stopped.is_some_and(|(_, c)| c > 1e-3), "{r:?}");
+    }
+
+    #[test]
+    fn refinement_ends_where_every_voltage_is_zero() {
+        // 5 A through a short circuit to gnd beside 0.1 S: the voltage is 0.
+        let entries = [(0, 0, 0.1), (0, 1, 1.0), (1, 0, 1.0)];
+        let (x, r) = refined(&entries, &[5.0, 0.0], 1);
+        assert!(r.stopped.is_none() && r.solves < 5, "{r:?}");
+        assert_eq!(x, [0.0, 5.0]);
     }
 
     #[test]

@@ -1,0 +1,635 @@
+//! The load whose powers depend on its voltage.
+//!
+//! Each phase k is a conductance g in parallel with an inductance (b > 0) or
+//! a capacitance (b < 0), with v_k = V(bus.k) - V(neutral):
+//!
+//! ```text
+//! i_k = g v_k + w0 max(b, 0) flux_k + (max(-b, 0) / w0) d(v_k)/dt
+//! d(flux_k)/dt = v_k
+//! g = P0 p(u) / (u^2 V0^2),  b = Q0 q(u) / (u^2 V0^2)
+//! ```
+//!
+//! p and q are the dependence of the powers on the voltage u (per unit of
+//! V0), with u held at `minimum_voltage_pu` in g and b below that voltage.
+//! u^2 V0^2 is the mean of v_a^2 + v_b^2 + v_c^2 over the last period, so
+//! the active power over a period is P0 p(u) whatever the balance of the
+//! phases. With the exponents 2, g and b are the constants of a
+//! three_phase_load.
+//!
+//! g and b follow the measured voltage and the signals one time step late,
+//! along straight lines between grid points (`Followed`). Within a stage
+//! they are known, and the load is a positive conductance to the circuit:
+//! a constant power solved with the voltage of the instant would be a
+//! negative one, which no node held only by inductances can carry.
+//!
+//! The matrix holds g, b at the values `stamped`. While the present values
+//! are within `RESTAMP` of them, the difference is a current at a guess of
+//! the voltages that `update_operating_point` iterates (it shrinks by at
+//! least that factor per solution); beyond it the matrix takes the present
+//! values.
+
+use std::f64::consts::{PI, SQRT_2};
+
+use openkeito_model::{self as model, Diagnostic, VoltageDependence};
+
+use super::{
+    inject, instant, phasor, stamp_conductance, volt, Element, Followed, Node, OperatingPoint,
+    SignalResponse, Stage,
+};
+use crate::linalg::{Complex64, Stamp};
+use crate::sim::Stages;
+
+/// Relative change of a value against the one in the matrix above which the
+/// matrix takes it.
+const RESTAMP: f64 = 1e-3;
+/// Change of a phase current by a better guess of the voltage, relative to
+/// the current of the load, below which a stage counts as solved.
+const TOLERANCE: f64 = 1e-10;
+/// The same in the phasor solution of the steady state.
+const PHASOR_TOLERANCE: f64 = 1e-11;
+/// Change of the admittance in the phasor matrix, relative to that of the
+/// load, above which the matrix takes it.
+const PHASOR_RESTAMP: f64 = 0.1;
+
+/// The mean of a quantity over the last `length` time steps (not a whole
+/// number), from its values at the grid points joined by straight lines.
+struct Window {
+    /// Whole steps in the window and the rest.
+    whole: usize,
+    rest: f64,
+    /// The last `whole + 1` values given to `push`, as a ring; `next` is
+    /// the place of the next one (the oldest value).
+    values: Vec<f64>,
+    next: usize,
+    /// Sum of the last `whole - 1` values.
+    inner: f64,
+}
+
+impl Window {
+    fn new(length: f64) -> Window {
+        let whole = (length + 1e-9).floor().max(2.0);
+        let rest = (length - whole).max(0.0);
+        Window {
+            whole: whole as usize,
+            rest: if rest < 1e-9 { 0.0 } else { rest },
+            values: Vec::new(),
+            next: 0,
+            inner: 0.0,
+        }
+    }
+
+    /// Number of values that are kept.
+    fn len(&self) -> usize {
+        self.whole + 1
+    }
+
+    /// Fills the window; `values` gives the value `k` steps before the next
+    /// one, k >= 1.
+    fn fill(&mut self, value: impl Fn(usize) -> f64) {
+        let n = self.len();
+        self.values = (0..n).map(|i| value(n - i)).collect();
+        self.next = 0;
+        self.sum();
+    }
+
+    /// The value `k` places before the next one, 1 <= k <= len.
+    #[inline]
+    fn before(&self, k: usize) -> f64 {
+        let n = self.len();
+        self.values[(self.next + n - k) % n]
+    }
+
+    fn sum(&mut self) {
+        self.inner = (1..self.whole).map(|k| self.before(k)).sum();
+    }
+
+    /// The mean over the window that ends at the value `new`, which follows
+    /// the last one pushed. Before the first value, the quantity is taken to
+    /// have had the value `new`.
+    fn mean(&self, new: f64) -> f64 {
+        if self.values.is_empty() {
+            return new;
+        }
+        let (oldest, f) = (self.before(self.whole), self.rest);
+        let mut total = 0.5 * new + self.inner + 0.5 * oldest;
+        if f > 0.0 {
+            let beyond = self.before(self.whole + 1);
+            total += f * (oldest + 0.5 * f * (beyond - oldest));
+        }
+        total / (self.whole as f64 + f)
+    }
+
+    fn push(&mut self, new: f64) {
+        if self.values.is_empty() {
+            self.fill(|_| new);
+        }
+        self.inner += new - self.before(self.whole - 1);
+        self.values[self.next] = new;
+        self.next += 1;
+        if self.next == self.len() {
+            self.next = 0;
+            // The rounding of the running sum does not grow.
+            self.sum();
+        }
+    }
+}
+
+/// P0 or Q0.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LoadPower {
+    /// In watt or var.
+    Constant(f64),
+    /// Index of the signal, in MW or Mvar.
+    Signal(usize),
+}
+
+impl LoadPower {
+    fn read(&self, signals: &[f64]) -> f64 {
+        match *self {
+            LoadPower::Constant(v) => v,
+            LoadPower::Signal(k) => 1e6 * signals[k],
+        }
+    }
+}
+
+/// g, 1/L and C of a phase.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Branches {
+    g: f64,
+    gamma: f64,
+    c: f64,
+}
+
+impl Branches {
+    #[inline]
+    fn of(g: f64, b: f64, omega0: f64) -> Branches {
+        Branches {
+            g,
+            gamma: omega0 * b.max(0.0),
+            c: (-b).max(0.0) / omega0,
+        }
+    }
+
+    /// The conductance in a stage with the coefficient `alpha`.
+    #[inline]
+    fn conductance(&self, alpha: f64) -> f64 {
+        self.g + self.gamma / alpha + self.c * alpha
+    }
+
+    fn admittance(&self, omega: f64) -> Complex64 {
+        Complex64::new(self.g, omega * self.c - self.gamma / omega)
+    }
+
+    fn far_from(&self, stamped: &Branches) -> bool {
+        let far = |now: f64, then: f64| (now - then).abs() > RESTAMP * then;
+        far(self.g, stamped.g) || far(self.gamma, stamped.gamma) || far(self.c, stamped.c)
+    }
+}
+
+/// The states of the three phases.
+#[derive(Debug, Clone, Copy, Default)]
+struct States {
+    /// Flux and voltage at the start of the step.
+    flux: [f64; 3],
+    v: [f64; 3],
+    /// Their derivatives in the previous stage.
+    flux_rate: [f64; 3],
+    v_rate: [f64; 3],
+}
+
+pub(crate) struct VoltageDependentLoad {
+    name: String,
+    bus: [Node; 3],
+    neutral: Node,
+    /// Square of the rated line-to-line voltage (rms).
+    v2: f64,
+    omega0: f64,
+    dependence: VoltageDependence,
+    u_min: f64,
+    powers: [LoadPower; 2],
+    /// P0 and Q0 in the steady state, in watt and var.
+    initial: (f64, f64),
+    window: Window,
+    h: f64,
+    /// The phase voltages of the last solution and its time.
+    seen: [f64; 3],
+    t: f64,
+    g: Followed,
+    b: Followed,
+    stamped: Branches,
+    /// The voltages at which the difference to `stamped` is a current.
+    guess: [f64; 3],
+    y: States,
+    saved: States,
+    /// Grid points at which the signal of P0 was below 0.
+    negative: u64,
+    /// The phasor solution: what the matrix holds, and the rest as currents
+    /// from the bus to the neutral.
+    phasor_stamped: Branches,
+    phasor_rest: [Complex64; 3],
+    /// Voltage of the steady state, per unit.
+    steady_voltage: Option<f64>,
+}
+
+impl VoltageDependentLoad {
+    pub fn new(
+        l: &model::VoltageDependentLoad,
+        bus: [Node; 3],
+        neutral: Node,
+        powers: [LoadPower; 2],
+    ) -> Self {
+        let (p, q) = l.initial_powers();
+        let omega0 = 2.0 * PI * l.rated_frequency_hz;
+        let mut load = VoltageDependentLoad {
+            name: l.name.clone(),
+            bus,
+            neutral,
+            v2: (l.rated_voltage_kv * 1e3).powi(2),
+            omega0,
+            dependence: l.voltage_dependence,
+            u_min: l.minimum_voltage_pu,
+            powers,
+            initial: (1e6 * p, 1e6 * q),
+            window: Window::new(2.0),
+            h: 1.0,
+            seen: [0.0; 3],
+            t: 0.0,
+            g: Followed::value(0.0),
+            b: Followed::value(0.0),
+            stamped: Branches::default(),
+            guess: [0.0; 3],
+            y: States::default(),
+            saved: States::default(),
+            negative: 0,
+            phasor_stamped: Branches::default(),
+            phasor_rest: [Complex64::ZERO; 3],
+            steady_voltage: None,
+        };
+        // Until a voltage is known, the load is the impedance that takes its
+        // powers at the rated voltage.
+        let (g, b) = load.values(load.initial.0, load.initial.1, 1.0);
+        load.g = Followed::value(g);
+        load.b = Followed::value(b);
+        load.stamped = Branches::of(g, b, omega0);
+        load.phasor_stamped = load.stamped;
+        load
+    }
+
+    /// p(u) / u^2 and q(u) / u^2, with u held at the minimum voltage.
+    fn admittance_factors(&self, u: f64) -> (f64, f64) {
+        let u = u.max(self.u_min);
+        match self.dependence {
+            VoltageDependence::Exponential {
+                active_exponent,
+                reactive_exponent,
+            } => (
+                u.powf(active_exponent - 2.0),
+                u.powf(reactive_exponent - 2.0),
+            ),
+            VoltageDependence::Zip { active, reactive } => {
+                let of = |s: model::ZipShares| s.impedance + (s.current + s.power / u) / u;
+                (of(active), of(reactive))
+            }
+        }
+    }
+
+    /// The exponents of p and q at the voltage u: d ln p / d ln u.
+    fn local_exponents(&self, u: f64) -> (f64, f64) {
+        if u <= self.u_min {
+            return (2.0, 2.0);
+        }
+        match self.dependence {
+            VoltageDependence::Exponential {
+                active_exponent,
+                reactive_exponent,
+            } => (active_exponent, reactive_exponent),
+            VoltageDependence::Zip { active, reactive } => {
+                let of = |s: model::ZipShares| {
+                    let power = (s.impedance * u + s.current) * u + s.power;
+                    let slope = (2.0 * s.impedance * u + s.current) * u;
+                    // Near a zero of the power its exponent has no meaning.
+                    (slope / power).clamp(-2.0, 10.0)
+                };
+                (of(active), of(reactive))
+            }
+        }
+    }
+
+    /// g and b for the powers `p0`, `q0` at the voltage u.
+    fn values(&self, p0: f64, q0: f64, u: f64) -> (f64, f64) {
+        let (fp, fq) = self.admittance_factors(u);
+        (p0 / self.v2 * fp, q0 / self.v2 * fq)
+    }
+
+    #[inline]
+    fn branches_at(&self, t: f64) -> Branches {
+        Branches::of(self.g.at(t), self.b.at(t), self.omega0)
+    }
+
+    #[inline]
+    fn voltages(&self, x: &[f64]) -> [f64; 3] {
+        let n = volt(x, self.neutral);
+        self.bus.map(|p| volt(x, p) - n)
+    }
+
+    fn phasor_voltages(&self, x: &[Complex64]) -> [Complex64; 3] {
+        let n = phasor(x, self.neutral);
+        self.bus.map(|p| phasor(x, p) - n)
+    }
+
+    /// The voltage over the period that ends at the last solution, per unit.
+    fn voltage_pu(&self) -> f64 {
+        (self.window.mean(square_sum(self.seen)) / self.v2).sqrt()
+    }
+
+    /// The current of phase `k` that does not depend on its voltage in the
+    /// stage: what the flux and the charge bring from the start of the step,
+    /// and the difference to the stamped values at the guess.
+    #[inline]
+    fn known_current(&self, k: usize, now: &Branches, stage: &Stage) -> f64 {
+        let (alpha, c) = (stage.alpha, stage.c);
+        let difference = now.conductance(alpha) - self.stamped.conductance(alpha);
+        difference * self.guess[k] + now.gamma * (self.y.flux[k] + c / alpha * self.y.flux_rate[k])
+            - now.c * (alpha * self.y.v[k] + c * self.y.v_rate[k])
+    }
+}
+
+#[inline]
+fn square_sum(v: [f64; 3]) -> f64 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+impl Element for VoltageDependentLoad {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn prepare(&mut self, stages: &Stages) -> Result<(), String> {
+        self.h = stages.time_step_s;
+        self.g.prepare(stages);
+        self.b.prepare(stages);
+        self.window = Window::new(2.0 * PI / (self.omega0 * self.h));
+        Ok(())
+    }
+    fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
+        let y = self.stamped.conductance(alpha);
+        for p in self.bus {
+            stamp_conductance(m, p, self.neutral, y);
+        }
+    }
+    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
+        let now = self.branches_at(t);
+        for k in 0..3 {
+            inject(
+                b,
+                self.bus[k],
+                self.neutral,
+                self.known_current(k, &now, stage),
+            );
+        }
+    }
+    fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
+        let v = volt(x, self.bus[k]) - volt(x, self.neutral);
+        self.stamped.conductance(stage.alpha) * v
+            + self.known_current(k, &self.branches_at(t), stage)
+    }
+    fn has_operating_point(&self) -> bool {
+        true
+    }
+    fn update_operating_point(&mut self, t: f64, stage: &Stage, x: &[f64]) -> OperatingPoint {
+        let v = self.voltages(x);
+        self.seen = v;
+        self.t = t;
+        let now = self.branches_at(t);
+        if now.far_from(&self.stamped) {
+            self.stamped = now;
+            self.guess = v;
+            return OperatingPoint::MatrixChanged;
+        }
+        let stamped = self.stamped.conductance(stage.alpha);
+        let difference = (now.conductance(stage.alpha) - stamped).abs();
+        let largest = |v: [f64; 3]| v.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
+        let moved = largest([0, 1, 2].map(|k| v[k] - self.guess[k]));
+        let scale = largest(v).max(1e-3 * self.v2.sqrt());
+        if difference * moved <= TOLERANCE * stamped * scale {
+            return OperatingPoint::Consistent;
+        }
+        self.guess = v;
+        OperatingPoint::RhsChanged
+    }
+    fn advance(&mut self, stage: &Stage, x: &[f64]) {
+        let v = self.voltages(x);
+        let now = self.branches_at(self.t);
+        let (alpha, c) = (stage.alpha, stage.c);
+        let y = &mut self.y;
+        for k in 0..3 {
+            let flux = y.flux[k] + (v[k] + c * y.flux_rate[k]) / alpha;
+            // Without a capacitance the voltage is no state: its rate is the
+            // mean over the interval, which a jump does not leave ringing
+            // under the trapezoidal rule.
+            let rate = alpha * (v[k] - y.v[k]);
+            y.v_rate[k] = if now.c == 0.0 {
+                rate / (1.0 + c)
+            } else {
+                rate - c * y.v_rate[k]
+            };
+            y.flux_rate[k] = v[k];
+            if stage.commit {
+                y.flux[k] = flux;
+                y.v[k] = v[k];
+            }
+        }
+        if stage.commit && now.gamma == 0.0 {
+            // Without an inductance the flux is no state either: it is kept
+            // at that of balanced voltages of the rated frequency, so that a
+            // reactive power that sets in later brings no direct current.
+            let w = 3.0_f64.sqrt() * self.omega0;
+            y.flux = [(v[1] - v[2]) / w, (v[2] - v[0]) / w, (v[0] - v[1]) / w];
+        }
+        self.guess = v;
+    }
+    fn save(&mut self) {
+        self.saved = self.y;
+    }
+    fn restore(&mut self) {
+        self.y = self.saved;
+    }
+    fn reads_signals(&self) -> bool {
+        true
+    }
+    fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
+        let u = self.voltage_pu();
+        self.window.push(square_sum(self.seen));
+        let mut p0 = self.powers[0].read(signals);
+        if p0 < 0.0 {
+            self.negative += 1;
+            p0 = 0.0;
+        }
+        let (g, b) = self.values(p0, self.powers[1].read(signals), u);
+        let changed = [self.g.take(g), self.b.take(b)];
+        if changed.contains(&true) {
+            SignalResponse::ValueChanged
+        } else {
+            SignalResponse::Unchanged
+        }
+    }
+    fn negative_power_points(&self) -> u64 {
+        self.negative
+    }
+    fn signal_names(&self) -> Vec<String> {
+        model::VoltageDependentLoad::SIGNALS
+            .map(String::from)
+            .to_vec()
+    }
+    fn signal(&self, k: usize) -> f64 {
+        let u = self.voltage_pu();
+        let power = |y: &Followed| 1e-6 * y.at(self.t) * u * u * self.v2;
+        match k {
+            0 => u,
+            1 => power(&self.g),
+            _ => power(&self.b),
+        }
+    }
+    fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
+        let y = self.phasor_stamped.admittance(omega);
+        for p in self.bus {
+            stamp_conductance(m, p, self.neutral, y);
+        }
+    }
+    fn rhs_phasor(&self, _omega: f64, b: &mut [Complex64]) {
+        for k in 0..3 {
+            inject(b, self.bus[k], self.neutral, self.phasor_rest[k]);
+        }
+    }
+    fn current_phasor(&self, k: usize, omega: f64, x: &[Complex64]) -> Complex64 {
+        let v = phasor(x, self.bus[k]) - phasor(x, self.neutral);
+        self.phasor_stamped.admittance(omega) * v + self.phasor_rest[k]
+    }
+    fn has_phasor_operating_point(&self) -> bool {
+        true
+    }
+    /// The current of the load is I = Y(|V|) V. With the local exponent n of
+    /// a power, dI = Y [(n/2) dV + (n/2 - 1) (V / V*) dV*]: the matrix takes
+    /// the first term, (n/2) Y, and the rest is a current at the voltages of
+    /// the solution before. The error then shrinks by |1 - n/2| |Y Z| per
+    /// solution, Z the impedance of the network at the load: 0 for a
+    /// constant impedance, and for a constant power less than 1 up to the
+    /// largest power that the network can bring.
+    fn update_phasor(&mut self, omega: f64, x: &[Complex64]) -> OperatingPoint {
+        let v = self.phasor_voltages(x);
+        let u = (v.iter().map(|v| v.norm_sqr()).sum::<f64>() / self.v2).sqrt();
+        let (g, b) = self.values(self.initial.0, self.initial.1, u);
+        let y = Branches::of(g, b, self.omega0).admittance(omega);
+        let largest = v.iter().fold(0.0_f64, |a, v| a.max(v.norm()));
+        let error = (0..3).fold(0.0_f64, |a, k| {
+            a.max((y * v[k] - self.current_phasor(k, omega, x)).norm())
+        });
+        if error <= PHASOR_TOLERANCE * y.norm() * largest {
+            return OperatingPoint::Consistent;
+        }
+        let (np, nq) = self.local_exponents(u);
+        let (gs, bs) = (0.5 * np * g, 0.5 * nq * b);
+        let wanted = Branches::of(gs, bs, self.omega0);
+        let change = (wanted.admittance(omega) - self.phasor_stamped.admittance(omega)).norm();
+        let restamp = change > PHASOR_RESTAMP * y.norm();
+        if restamp {
+            self.phasor_stamped = wanted;
+        }
+        let rest = y - self.phasor_stamped.admittance(omega);
+        self.phasor_rest = v.map(|v| rest * v);
+        if restamp {
+            OperatingPoint::MatrixChanged
+        } else {
+            OperatingPoint::RhsChanged
+        }
+    }
+    fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
+        let v = self.phasor_voltages(x);
+        let u = (v.iter().map(|v| v.norm_sqr()).sum::<f64>() / self.v2).sqrt();
+        self.steady_voltage = Some(u);
+        let (g, b) = self.values(self.initial.0, self.initial.1, u);
+        self.g.set(g);
+        self.b.set(b);
+        self.stamped = Branches::of(g, b, self.omega0);
+        self.y = States {
+            flux: v.map(|v| instant(v / Complex64::new(0.0, omega))),
+            v: v.map(instant),
+            ..States::default()
+        };
+        self.guess = self.y.v;
+        self.seen = self.y.v;
+        let h = self.h;
+        self.window.fill(|k| {
+            let turn = Complex64::from_polar(SQRT_2, -omega * k as f64 * h);
+            square_sum(v.map(|v| (v * turn).re))
+        });
+    }
+    fn steady_state_warning(&self) -> Option<Diagnostic> {
+        let u = self.steady_voltage?;
+        if u >= self.u_min || self.initial == (0.0, 0.0) {
+            return None;
+        }
+        Some(
+            Diagnostic::warning(
+                "W311",
+                "simulation.initialization",
+                format!(
+                    "\"{}\" has {u:.4} per unit of its rated voltage in the steady state, below \
+                     its minimum_voltage_pu {}: it starts as a constant impedance and takes less \
+                     than its characteristic asks for",
+                    self.name, self.u_min
+                ),
+                "Check rated_voltage_kv against the voltage of the bus, and the voltages and \
+                 impedances between the sources and the load. If the load is meant to start \
+                 there, the warning can be ignored.",
+            )
+            .about_components([self.name.as_str()]),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Window;
+
+    /// The mean of the values joined by straight lines, over a window of
+    /// `length` steps that ends at value n.
+    fn mean(values: &dyn Fn(f64) -> f64, n: usize, length: f64) -> f64 {
+        // Every straight piece by its ends, from the newest back.
+        let (mut total, mut from) = (0.0, n as f64);
+        let end = n as f64 - length;
+        while from > end + 1e-12 {
+            let to = (from - 1.0).max(end);
+            total += 0.5 * (from - to) * (values(from) + values(to));
+            from = to;
+        }
+        total / length
+    }
+
+    #[test]
+    fn the_window_is_the_mean_of_the_joined_values() {
+        let at_grid = |k: i64| (0.37 * k as f64).sin() + 2.0;
+        let joined = |x: f64| {
+            let k = x.floor();
+            let f = x - k;
+            (1.0 - f) * at_grid(k as i64) + f * at_grid(k as i64 + 1)
+        };
+        for length in [20.0, 20.25, 33.333, 400.0] {
+            let mut w = Window::new(length);
+            w.fill(|k| at_grid(-(k as i64)));
+            for n in 0..3000usize {
+                let new = at_grid(n as i64);
+                let exact = mean(&joined, n, length);
+                assert!((w.mean(new) - exact).abs() < 1e-12, "{length} {n}");
+                w.push(new);
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_without_values_takes_the_first_one_for_the_past() {
+        let mut w = Window::new(20.5);
+        assert_eq!(w.mean(3.0), 3.0);
+        w.push(3.0);
+        assert!((w.mean(3.0) - 3.0).abs() < 1e-14);
+    }
+}

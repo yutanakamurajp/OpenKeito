@@ -3,15 +3,21 @@
 //! The steady state a run starts from is the sum of two solutions: the
 //! phasor solution at the frequency of the sine sources, and a dc solution
 //! of the sources that have a constant value at t = 0 (`dc`, the value
-//! before a `step`), of the dc sides of the converters (which draw the power
+//! before a `step`, and the value at t = 0 of `table`, `ramp`,
+//! `double_exponential` and `heidler`), of the dc sides of the converters (which draw the power
 //! of their operating point) and of the electrolyzer stacks. On a linear
 //! network the sum is exact. The dc solution is only solved where it can be
 //! other than zero: on the sets of nodes that the conducting paths of the
 //! included components join (gnd does not join them) and that hold a dc
-//! source and a component besides the dc sides of converters. These sets
-//! are the dc part; the components on them must have a
-//! dc model (E184), and diodes on them take their state from the dc
-//! solution unless a sine source shares the set (E182).
+//! source and a component besides the dc sides of converters. A dependent
+//! source passes the dc value of the nodes that control it on to the set of
+//! its output, which is then solved with them. The other way round nothing
+//! passes: a set that no dc source reaches is at 0 V and 0 A dc, also where a
+//! dependent source of the dc part reads it. The solved sets are the dc part;
+//! the components on them must have a dc model (E184), and diodes on them
+//! take their state from the dc solution unless a sine source is on the set
+//! (E182). Where a sine reaches a diode through a dependent source, the dc
+//! solution checks that the diode keeps that state.
 
 use std::collections::HashMap;
 
@@ -28,9 +34,15 @@ pub struct DcPart {
     /// True for the components on the dc part (for a converter: its dc
     /// side).
     pub component: Vec<bool>,
-    /// True for the components on a set of nodes that also holds a sine
-    /// source (its steady state is then the sum of a dc value and a sine).
+    /// True for the components on a set of nodes on which a sine source also
+    /// acts (its steady state is then the sum of a dc value and a sine).
     pub with_sine: Vec<bool>,
+    /// True for those of them that share their set with the sine source: it
+    /// does not only act through a dependent source.
+    pub beside_sine: Vec<bool>,
+    /// The nodes that a dependent source reads and that no dc source reaches:
+    /// 0 V dc, and no direct current through a sense port there.
+    pub at_rest: Vec<String>,
 }
 
 impl DcPart {
@@ -43,11 +55,12 @@ impl DcPart {
 /// The dc value at t = 0 of a waveform: `Some` for a source that has one
 /// (other than 0).
 pub(crate) fn dc_value(w: &Waveform) -> Option<f64> {
-    match w {
-        Waveform::Dc { value } if *value != 0.0 => Some(*value),
-        Waveform::Step { before, .. } if *before != 0.0 => Some(*before),
-        _ => None,
-    }
+    let value = match w {
+        Waveform::Step { before, .. } => *before,
+        Waveform::Sine { .. } => return None,
+        _ => w.value_at(0.0),
+    };
+    (value != 0.0).then_some(value)
 }
 
 /// True when the component drives the dc part.
@@ -57,6 +70,17 @@ fn is_dc_source(c: &Component) -> bool {
         Component::CurrentSource(s) => dc_value(&s.waveform).is_some(),
         Component::ElectrolyzerStack(_) => true,
         _ => converter_dc_nodes(c).is_some(),
+    }
+}
+
+/// The two nodes that control a dependent source, and those of its output.
+fn dependent_ports(c: &Component) -> Option<[&[String; 2]; 2]> {
+    match c {
+        Component::Vcvs(s) => Some([&s.control, &s.output]),
+        Component::Vccs(s) => Some([&s.control, &s.output]),
+        Component::Cccs(s) => Some([&s.sense, &s.output]),
+        Component::Ccvs(s) => Some([&s.sense, &s.output]),
+        _ => None,
     }
 }
 
@@ -95,6 +119,8 @@ pub fn dc_part(model: &Model) -> DcPart {
     let mut part = DcPart {
         component: vec![false; n],
         with_sine: vec![false; n],
+        beside_sine: vec![false; n],
+        at_rest: Vec::new(),
     };
     if !solves_dc_part(model) {
         return part;
@@ -183,9 +209,46 @@ pub fn dc_part(model: &Model) -> DcPart {
         }
         component_sets.push(sets);
     }
+    let beside_sine = sine.clone();
+    // Through the dependent sources, one after the other until nothing
+    // changes: what drives the nodes that control one drives its output.
+    let ports: Vec<[&[String; 2]; 2]> = model
+        .components
+        .iter()
+        .filter(|c| c.initialization() != ComponentInitialization::Exclude)
+        .filter_map(dependent_ports)
+        .collect();
+    let links: Vec<[Vec<usize>; 2]> = ports
+        .iter()
+        .map(|ports| ports.map(|[a, b]| set_of(&mut parent, &[(a.clone(), b.clone())])))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut pass = |flags: &mut [bool], from: &[usize], to: &[usize]| {
+            if from.iter().any(|&s| flags[s]) {
+                for &s in to {
+                    changed |= !flags[s];
+                    flags[s] = true;
+                }
+            }
+        };
+        for [control, output] in &links {
+            pass(&mut driven, control, output);
+            pass(&mut sine, control, output);
+        }
+    }
     for (k, sets) in component_sets.iter().enumerate() {
         part.component[k] = sets.iter().any(|&s| driven[s] && other[s]);
         part.with_sine[k] = part.component[k] && sets.iter().any(|&s| sine[s]);
+        part.beside_sine[k] = part.component[k] && sets.iter().any(|&s| beside_sine[s]);
+    }
+    for node in ports.iter().flat_map(|[control, _]| control.iter()) {
+        if let Some(&id) = index.get(node.as_str()) {
+            if !driven[find(&mut parent, id)] && !part.at_rest.contains(node) {
+                part.at_rest.push(node.clone());
+            }
+        }
     }
     part
 }

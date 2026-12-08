@@ -375,6 +375,7 @@ component_types! {
     TwoLevelBridge,
     ThreePhaseSwitch,
     ElectrolyzerStack,
+    VoltageDependentLoad,
 }
 
 impl Component {

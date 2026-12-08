@@ -109,6 +109,9 @@ pub(crate) struct Netlist {
     /// (`model::dc_part`): the dc side of a converter, and the components on
     /// the sets of nodes that hold a dc source.
     pub dc_part: Vec<bool>,
+    /// The unknowns of the nodes that the dc part reads and that are at 0 V
+    /// dc (`model::DcPart::at_rest`).
+    pub dc_at_rest: Vec<usize>,
     /// The parts the circuit is divided into: one, unless the model asks
     /// for the division and has lines that allow it.
     pub parts: Vec<PartOf>,
@@ -760,6 +763,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::ThreePhaseTransformer(c) => transformers::three_phase_transformer(&mut b, c),
             Component::Fault(c) => switches::fault(&mut b, c),
             Component::ThreePhaseLoad(c) => loads::three_phase_load(&mut b, c),
+            Component::VoltageDependentLoad(c) => loads::voltage_dependent_load(&mut b, c),
             Component::ThreePhaseCurrentSource(c) => loads::three_phase_current_source(&mut b, c),
             Component::ThreePhaseIdealTransformer(c) => {
                 transformers::three_phase_ideal_transformer(&mut b, c)
@@ -849,6 +853,9 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
     let excluded_from_steady_state: Vec<bool> =
         made.iter().map(|&old| b.element_excluded[old]).collect();
     let dc_part: Vec<bool> = made.iter().map(|&old| b.element_dc[old]).collect();
+    let dc_at_rest = (dc.at_rest.iter())
+        .map(|n| unknown(b.node_index[n]))
+        .collect();
     let mut parts = Vec::with_capacity(part_count);
     let mut from = 0;
     for p in 0..part_count {
@@ -897,6 +904,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         elements,
         excluded_from_steady_state,
         dc_part,
+        dc_at_rest,
         parts,
         links,
         labels,

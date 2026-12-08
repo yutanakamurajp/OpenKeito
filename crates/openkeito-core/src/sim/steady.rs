@@ -8,17 +8,16 @@
 //! in the phasor solution. On a linear network the sum is exact; the
 //! elements whose operating point follows from the solution (segments of a
 //! characteristic, diodes, the constant power of a converter) are iterated
-//! in the dc solution.
+//! in the dc solution (`sim/dc.rs`).
+
+use std::collections::HashMap;
 
 use crate::clock::Stopwatch;
 
 use openkeito_model::Diagnostic;
 
-use super::{
-    PhasorValue, Probe, RunStats, SimError, Simulator, SteadyStateReport,
-    MAX_OPERATING_POINT_ITERATIONS,
-};
-use crate::element::{OperatingPoint, Tolerance};
+use super::dc::{DcSet, LEAST_BESIDE_CAPACITORS};
+use super::{PhasorValue, Probe, RunStats, SimError, Simulator, SteadyStateReport};
 use crate::linalg::{Complex64, Solver, Stamp};
 use crate::netlist::Term;
 
@@ -38,20 +37,15 @@ impl Stamp<f64> for TrackStamp<'_> {
     }
 }
 
-/// The sum of the diagonal entries of every row that a stamp adds.
-struct Diagonal(Vec<f64>);
-
-impl Stamp<f64> for Diagonal {
-    fn add(&mut self, row: usize, col: usize, value: f64) {
-        if row == col {
-            self.0[row] += value;
-        }
-    }
-}
-
 /// A relative departure from the steady state above this means the time
 /// step is too large for the frequency (or the steady state is wrong).
 const DEVIATION_WARNING: f64 = 1e-3;
+
+/// Largest number of phasor solutions for the elements whose current is no
+/// linear function of their voltages. The error shrinks by a factor below 1
+/// per solution, which tends to 1 at the largest power the network can
+/// bring to a load; 500 solutions cost less than some hundred time steps.
+const MAX_PHASOR_SOLUTIONS: u64 = 500;
 
 /// Steady state of the run and the comparison with it.
 pub(super) struct Steady {
@@ -61,10 +55,10 @@ pub(super) struct Steady {
     /// The dc solution of every unknown (format 0.16 on), when the model
     /// has a dc part.
     dc: Option<Vec<f64>>,
-    /// The node voltages of the dc part: compared with their dc values.
-    dc_voltage_unknowns: Vec<usize>,
-    dc_voltage_amplitude: f64,
-    max_ddc: f64,
+    /// The node voltages of the dc part, compared with their dc values:
+    /// every connected set for itself, as the voltage of a circuit says
+    /// nothing about another one.
+    dc_sets: Vec<DcVoltages>,
     /// Phasor of every output column; `None` for signals.
     probes: Vec<Option<Complex64>>,
     /// Output columns that are currents the phasor solution determines.
@@ -79,15 +73,28 @@ pub(super) struct Steady {
     /// False from the first switching action on: the circuit has left the
     /// steady state.
     pub active: bool,
+    /// The time at which a source leaves the steady state without an action
+    /// (`Element::steady_until`).
+    until: f64,
     checked_until: f64,
     max_dv: f64,
     max_di: f64,
 }
 
+/// The node voltages of a connected set of the dc part.
+struct DcVoltages {
+    unknowns: Vec<usize>,
+    /// What their departure is relative to: the largest dc value or amplitude
+    /// of the sine among them (at least `DcSet::least_amplitude`, and
+    /// `LEAST_BESIDE_CAPACITORS` of what capacitors join to them).
+    amplitude: f64,
+    max_dv: f64,
+}
+
 impl Steady {
     /// Compares the solution at time t with the steady state.
     pub(super) fn check(&mut self, t: f64, x: &[f64], row: &[f64]) {
-        if !self.active {
+        if !self.active || t > self.until {
             return;
         }
         let (c, s) = ((self.omega * t).cos(), (self.omega * t).sin());
@@ -96,8 +103,10 @@ impl Steady {
             self.max_dv = self.max_dv.max((x[i] - at(self.x[i])).abs());
         }
         if let Some(dc) = &self.dc {
-            for &i in &self.dc_voltage_unknowns {
-                self.max_ddc = self.max_ddc.max((x[i] - at(self.x[i]) - dc[i]).abs());
+            for set in &mut self.dc_sets {
+                for &i in &set.unknowns {
+                    set.max_dv = set.max_dv.max((x[i] - at(self.x[i]) - dc[i]).abs());
+                }
             }
         }
         for &k in &self.current_columns {
@@ -176,45 +185,93 @@ impl Simulator {
             });
             Solver::new(false, n, |_| {})
         };
-        let lu = solver
-            .factor(|m| {
-                layout.assemble_indexed(elements, m, |idx, e, m| {
-                    if !excluded[idx] {
-                        e.stamp_phasor(omega, m);
-                    }
-                });
-                for (u, &seen) in touched.iter().enumerate() {
-                    if !seen {
-                        m.add(u, u, Complex64::new(1.0, 0.0));
-                    }
-                }
-            })
-            .map_err(singular)?;
-        stats.max_condition_estimate = stats.max_condition_estimate.max(lu.condition_estimate());
-        let mut b = vec![Complex64::ZERO; n];
-        for part in &layout.parts {
-            let b = &mut b[part.unknowns.clone()];
-            for idx in part.elements.clone() {
-                if !excluded[idx] {
-                    elements[idx].rhs_phasor(omega, b);
-                }
-            }
-        }
-        for link in &layout.links {
-            if !excluded[link.element] {
-                let mut at_ports = vec![Complex64::ZERO; link.ports.len()];
-                elements[link.element].rhs_phasor(omega, &mut at_ports);
-                for (v, &unknown) in at_ports.iter().zip(&link.ports) {
-                    b[unknown] += *v;
-                }
-            }
-        }
-        let mut x = vec![Complex64::ZERO; n];
-        lu.solve(&b, &mut x);
-        if let Some(k) = x.iter().position(|v| !v.is_finite()) {
-            return Err(singular(k));
-        }
+        // Solved once, or with elements whose current is no linear function
+        // of their voltages (a load of constant power) until they agree with
+        // the solution.
         let excluded = excluded.clone();
+        let iterated: Vec<usize> = (0..elements.len())
+            .filter(|&i| !excluded[i] && elements[i].has_phasor_operating_point())
+            .collect();
+        let mut x = vec![Complex64::ZERO; n];
+        let mut lu = None;
+        let mut solutions = 0;
+        loop {
+            let elements = &self.elements;
+            let factors = match lu.take() {
+                Some(factors) => factors,
+                None => {
+                    let factors = solver
+                        .factor(|m| {
+                            layout.assemble_indexed(elements, m, |idx, e, m| {
+                                if !excluded[idx] {
+                                    e.stamp_phasor(omega, m);
+                                }
+                            });
+                            for (u, &seen) in touched.iter().enumerate() {
+                                if !seen {
+                                    m.add(u, u, Complex64::new(1.0, 0.0));
+                                }
+                            }
+                        })
+                        .map_err(singular)?;
+                    stats.max_condition_estimate = stats
+                        .max_condition_estimate
+                        .max(factors.condition_estimate());
+                    stats.factorizations += 1;
+                    factors
+                }
+            };
+            let mut b = vec![Complex64::ZERO; n];
+            for part in &layout.parts {
+                let b = &mut b[part.unknowns.clone()];
+                for idx in part.elements.clone() {
+                    if !excluded[idx] {
+                        elements[idx].rhs_phasor(omega, b);
+                    }
+                }
+            }
+            for link in &layout.links {
+                if !excluded[link.element] {
+                    let mut at_ports = vec![Complex64::ZERO; link.ports.len()];
+                    elements[link.element].rhs_phasor(omega, &mut at_ports);
+                    for (v, &unknown) in at_ports.iter().zip(&link.ports) {
+                        b[unknown] += *v;
+                    }
+                }
+            }
+            factors.solve(&b, &mut x);
+            stats.solves += 1;
+            solutions += 1;
+            if let Some(k) = x.iter().position(|v| !v.is_finite()) {
+                return Err(singular(k));
+            }
+            let mut moved = Vec::new();
+            let mut matrix_changed = false;
+            for &i in &iterated {
+                let e = &mut self.elements[i];
+                match layout.with(i, &x, |x| e.update_phasor(omega, x)) {
+                    crate::element::OperatingPoint::Consistent => {}
+                    crate::element::OperatingPoint::RhsChanged => moved.push(i),
+                    crate::element::OperatingPoint::MatrixChanged => {
+                        matrix_changed = true;
+                        moved.push(i);
+                    }
+                }
+            }
+            if moved.is_empty() {
+                break;
+            }
+            if solutions >= MAX_PHASOR_SOLUTIONS {
+                let names = moved.iter().map(|&i| self.elements[i].name().to_string());
+                return Err(SimError::PhasorOperatingPoint {
+                    components: names.collect(),
+                    iterations: solutions,
+                });
+            }
+            if !matrix_changed {
+                lu = Some(factors);
+            }
+        }
         for i in 0..self.elements.len() {
             if !excluded[i] {
                 let e = &mut self.elements[i];
@@ -228,11 +285,11 @@ impl Simulator {
                 .filter(|(i, _)| !excluded[*i])
                 .filter_map(|(_, e)| e.steady_state_warning()),
         );
-        let (dc, dc_touched) = if self.dc_part.iter().any(|&d| d) {
-            let (dc, dc_touched) = self.dc_solution(&x, stats)?;
-            (Some(dc), dc_touched)
+        let (dc, dc_touched, dc_sets) = if self.dc_part.iter().any(|&d| d) {
+            let dc = self.dc_solution(&x, stats)?;
+            (Some(dc.x), dc.touched, dc.sets)
         } else {
-            (None, vec![false; n])
+            (None, vec![false; n], Vec::new())
         };
         let excluded = &excluded;
         let probe_phasor = |p: &Probe| match p {
@@ -273,210 +330,61 @@ impl Simulator {
             .copied()
             .filter(|&i| touched[i] && !dc_touched[i])
             .collect();
-        let dc_voltage_unknowns: Vec<usize> = self
-            .voltage_unknowns
-            .iter()
-            .copied()
-            .filter(|&i| dc_touched[i])
-            .collect();
-        let dc_voltage_amplitude = dc.as_ref().map_or(0.0, |dc| {
-            dc_voltage_unknowns
-                .iter()
-                .fold(0.0_f64, |a, &i| a.max(dc[i].abs()))
-        });
         let largest = |v: &mut dyn Iterator<Item = Complex64>| {
             std::f64::consts::SQRT_2 * v.fold(0.0_f64, |a, p| a.max(p.norm()))
         };
+        // The voltage of every set, and the largest one and the largest least
+        // amplitude of those that capacitors join.
+        let voltage = |set: &DcSet| {
+            let dc = dc.as_deref().unwrap_or_default();
+            let values = (set.unknowns.iter()).fold(0.0_f64, |a, &i| a.max(dc[i].abs()));
+            values.max(largest(&mut set.unknowns.iter().map(|&i| x[i])))
+        };
+        let mut groups: HashMap<usize, (f64, f64)> = HashMap::new();
+        for set in &dc_sets {
+            let (v, least) = groups.entry(set.group).or_default();
+            *v = v.max(voltage(set));
+            *least = least.max(set.least_amplitude);
+        }
+        let dc_sets = dc_sets
+            .into_iter()
+            .map(|set| {
+                let (own, (joined, least)) = (voltage(&set), groups[&set.group]);
+                let own = if own > set.least_amplitude {
+                    own
+                } else {
+                    least
+                };
+                DcVoltages {
+                    amplitude: own.max(LEAST_BESIDE_CAPACITORS * joined),
+                    unknowns: set.unknowns,
+                    max_dv: 0.0,
+                }
+            })
+            .collect();
         let voltage_amplitude = largest(&mut held_voltages.iter().map(|&i| x[i]));
         let current_amplitude = largest(&mut current_columns.iter().filter_map(|&k| probes[k]));
-        stats.factorizations += 1;
-        stats.solves += 1;
         stats.timing.factorize_s += started.elapsed_s();
         Ok(Steady {
             omega,
             x,
             dc,
-            dc_voltage_unknowns,
-            dc_voltage_amplitude,
-            max_ddc: 0.0,
+            dc_sets,
             probes,
             current_columns,
             voltage_unknowns: held_voltages,
             voltage_amplitude,
             current_amplitude,
             active: true,
+            until: self
+                .elements
+                .iter()
+                .map(|e| e.steady_until())
+                .fold(f64::INFINITY, f64::min)
+                * (1.0 + 1e-12),
             checked_until: 0.0,
             max_dv: 0.0,
             max_di: 0.0,
-        })
-    }
-
-    /// The dc solution of the dc part, from the phasor solution `x_ac` (the
-    /// power the converters deliver): every element of the dc part adds it
-    /// to its state at t = 0. Returns the solution and the unknowns that the
-    /// dc part holds.
-    fn dc_solution(
-        &mut self,
-        x_ac: &[Complex64],
-        stats: &mut RunStats,
-    ) -> Result<(Vec<f64>, Vec<bool>), SimError> {
-        let n = self.labels.len();
-        let dc_part = self.dc_part.clone();
-        for i in 0..self.elements.len() {
-            if dc_part[i] {
-                let e = &mut self.elements[i];
-                self.layout.with(i, x_ac, |x| e.take_dc_power(x));
-            }
-        }
-        let elements = &self.elements;
-        let layout = &self.layout;
-        // The diagonal that the elements but the short circuits give every
-        // unknown: the scale of the conductance of a short circuit.
-        let mut diagonal = Diagonal(vec![0.0; n]);
-        layout.assemble_indexed(elements, &mut diagonal, |idx, e, m| {
-            if dc_part[idx] {
-                e.stamp_dc(m);
-            }
-        });
-        let diagonal: Vec<f64> = diagonal.0.iter().map(|d| d.abs()).collect();
-        for i in 0..self.elements.len() {
-            if dc_part[i] {
-                let e = &mut self.elements[i];
-                self.layout.with(i, &diagonal, |d| e.prepare_dc(d));
-            }
-        }
-        let elements = &self.elements;
-        let mut touched = vec![false; n];
-        let is_sparse = self.linear_solver.is_sparse(n);
-        let solver = {
-            let mut track = TrackStamp {
-                inner: None,
-                touched: &mut touched,
-            };
-            layout.assemble_indexed(elements, &mut track, |idx, e, m| {
-                if dc_part[idx] {
-                    e.stamp_dc(m);
-                }
-            });
-            let touched = &touched;
-            Solver::new(is_sparse, n, |s| {
-                layout.assemble_indexed(elements, s, |idx, e, m| {
-                    if dc_part[idx] {
-                        e.stamp_dc(m);
-                    }
-                });
-                for (u, &seen) in touched.iter().enumerate() {
-                    if !seen {
-                        s.add(u, u, 1.0);
-                    }
-                }
-            })
-        };
-        let mut is_voltage = vec![false; n];
-        for &i in &self.voltage_unknowns {
-            is_voltage[i] = true;
-        }
-        let mut x = vec![0.0; n];
-        let mut moved: Vec<usize> = Vec::new();
-        for _ in 0..MAX_OPERATING_POINT_ITERATIONS {
-            let elements = &self.elements;
-            let lu = solver
-                .factor(|m| {
-                    layout.assemble_indexed(elements, m, |idx, e, m| {
-                        if dc_part[idx] {
-                            e.stamp_dc(m);
-                        }
-                    });
-                    for (u, &seen) in touched.iter().enumerate() {
-                        if !seen {
-                            m.add(u, u, 1.0);
-                        }
-                    }
-                })
-                .map_err(|k| SimError::DcOperatingPoint {
-                    unknown: Some(self.labels[k].clone()),
-                    components: Vec::new(),
-                    detail: format!(
-                        "its equations are singular: {} cannot be determined",
-                        self.labels[k]
-                    ),
-                })?;
-            stats.factorizations += 1;
-            let mut b = vec![0.0; n];
-            for part in &layout.parts {
-                let b = &mut b[part.unknowns.clone()];
-                for idx in part.elements.clone() {
-                    if dc_part[idx] {
-                        elements[idx].rhs_dc(b);
-                    }
-                }
-            }
-            // A node that only capacitors reach has no dc voltage; a direct
-            // current into it has no steady state.
-            if let Some(k) = (0..n).find(|&k| !touched[k] && b[k] != 0.0) {
-                return Err(SimError::DcOperatingPoint {
-                    unknown: Some(self.labels[k].clone()),
-                    components: Vec::new(),
-                    detail: format!(
-                        "a direct current flows into {}, which only capacitors reach",
-                        self.labels[k]
-                    ),
-                });
-            }
-            lu.solve(&b, &mut x);
-            stats.solves += 1;
-            if let Some(k) = x.iter().position(|v| !v.is_finite()) {
-                return Err(SimError::DcOperatingPoint {
-                    unknown: Some(self.labels[k].clone()),
-                    components: Vec::new(),
-                    detail: format!("{} is not a finite number", self.labels[k]),
-                });
-            }
-            let largest = |voltage: bool| {
-                x.iter()
-                    .enumerate()
-                    .filter(|&(i, _)| is_voltage[i] == voltage)
-                    .fold(0.0_f64, |a, (_, v)| a.max(v.abs()))
-            };
-            let tol = Tolerance {
-                voltage: 1e-9 * largest(true).max(1e-6),
-                current: 1e-9 * largest(false).max(1e-9),
-            };
-            moved.clear();
-            for i in 0..self.elements.len() {
-                if dc_part[i] {
-                    let e = &mut self.elements[i];
-                    let op = self.layout.with(i, &x, |x| e.update_dc(x, &tol));
-                    if op != OperatingPoint::Consistent {
-                        moved.push(i);
-                    }
-                }
-            }
-            if moved.is_empty() {
-                for i in 0..self.elements.len() {
-                    if dc_part[i] {
-                        let e = &mut self.elements[i];
-                        self.layout.with(i, &x, |x| e.init_from_dc(x));
-                        if let Some(w) = self.layout.with(i, &x, |x| e.dc_warning(x)) {
-                            stats.warnings.push(w);
-                        }
-                    }
-                }
-                return Ok((x, touched));
-            }
-        }
-        let names: Vec<String> = moved
-            .iter()
-            .map(|&i| self.elements[i].name().to_string())
-            .collect();
-        Err(SimError::DcOperatingPoint {
-            unknown: None,
-            detail: format!(
-                "the operating points of {} did not settle after {} solutions",
-                names.join(", "),
-                MAX_OPERATING_POINT_ITERATIONS
-            ),
-            components: names,
         })
     }
 
@@ -504,12 +412,14 @@ impl Simulator {
         }
         let relative = |d: f64, amplitude: f64| if amplitude > 0.0 { d / amplitude } else { 0.0 };
         let has_currents = !steady.current_columns.is_empty();
-        let has_dc = steady.dc.is_some() && !steady.dc_voltage_unknowns.is_empty();
+        let dc = |of: &dyn Fn(&DcVoltages) -> f64| {
+            let largest = steady.dc_sets.iter().map(of).fold(0.0, f64::max);
+            (!steady.dc_sets.is_empty()).then_some(largest)
+        };
         SteadyStateReport {
             frequency_hz,
-            max_dc_voltage_deviation_v: has_dc.then_some(steady.max_ddc),
-            relative_dc_voltage_deviation: has_dc
-                .then(|| relative(steady.max_ddc, steady.dc_voltage_amplitude)),
+            max_dc_voltage_deviation_v: dc(&|set| set.max_dv),
+            relative_dc_voltage_deviation: dc(&|set| relative(set.max_dv, set.amplitude)),
             checked_until_s: steady.checked_until,
             max_voltage_deviation_v: steady.max_dv,
             relative_voltage_deviation: relative(steady.max_dv, steady.voltage_amplitude),

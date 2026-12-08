@@ -20,7 +20,9 @@ flow, and runs schedules as time slices and transitions. This page describes:
 - [RL ladders](#rl-ladders) of impedances that depend on the frequency, such as the skin
   effect of a conductor;
 - the steady state of an [electrolyzer stack](#electrolyzer-stacks) and the table that turns
-  its power into a dc voltage.
+  its power into a dc voltage;
+- the [controls of synchronous machines](#machine-controls): standard governors, excitation
+  systems and a stabilizer as control blocks.
 
 The MCP server that comes with the package has [a page of its own](mcp.md). The model
 format is described in [model.md](model.md), the rules of the conversion and their checks
@@ -1245,3 +1247,131 @@ model["controls"].append({"type": "piecewise_linear", "name": "vdc_ref",
   powers (each ≥ 0), in ascending order, as `x` (MW) and `y` (V) of a `piecewise_linear`
   block that turns a power reference into the reference of a dc-voltage controller; the
   powers are found again from the voltages within 1e-9.
+
+## Machine controls
+
+`openkeito.dynamics` writes the governor, the excitation system and the stabilizer of a
+`synchronous_machine` as control blocks. Every function takes the name of the machine and the
+constants under the symbols of the source, in lower case, and returns a list of blocks;
+`add_controls` puts them into a model and connects the machine:
+
+```python
+from openkeito import dynamics
+
+dynamics.add_controls(
+    model, "G1",
+    dynamics.tgov1("G1", r=0.05, t1=0.5, t2=2.1, t3=7.0, vmax=1.1, vmin=0.0),
+    dynamics.st1a("G1", ka=210.0, ta=0.02, tc=1.0, tb=5.0, vrmax=6.43, vrmin=-6.0, kc=0.038,
+                  stabilizer=True),
+    dynamics.pss1a("G1", ks=9.5, t5=1.4, t1=0.154, t2=0.033, vstmax=0.05, vstmin=-0.05))
+```
+
+| Function | Model | Output |
+|---|---|---|
+| `tgov1` | steam turbine and governor TGOV1 | `G1_tm` |
+| `ieeeg1` | steam turbine and governor IEEEG1, one shaft | `G1_tm` |
+| `steam_nonreheat` | steam turbine without reheat | `G1_tm` |
+| `hydro` | hydro turbine with a mechanical hydraulic governor | `G1_tm` |
+| `sexs` | simplified excitation system SEXS | `G1_efd` |
+| `st1a` | potential-source static exciter ST1A | `G1_efd` |
+| `ac1c` | alternator with rectifiers AC1C | `G1_efd` |
+| `pss1a` | stabilizer PSS1A with one input | `G1_vs` |
+
+Δω = speed − 1. Powers are in per unit of `rated_power_mva`, Efd and IFD of the field that
+gives the rated voltage at no load, s is the Laplace variable. The torque is the power over the
+speed.
+
+**Governors** (the gate or valve starts at the value that gives the torque at t = 0):
+
+- `tgov1(r, t1, t2, t3, vmax, vmin, dt=0)`: valve = (Pref − Δω/R)/(1 + s·T1) within VMIN and
+  VMAX; P = valve·(1 + s·T2)/(1 + s·T3) − DT·Δω. Droop: Δω = −R·ΔP (with DT, −R·ΔP/(1 + R·DT)).
+- `steam_nonreheat(r, tg, tch, pmax, pmin=0)`: P = (Pref − Δω/R)/((1 + s·TG)(1 + s·TCH)), the
+  first lag within PMIN and PMAX.
+- `ieeeg1(k, t1, t2, t3, uo, uc, pmax, pmin, t4, k1, t5, k3, t6, k5, t7, k7)`: s·valve = (Pref
+  − K·(1 + s·T2)/(1 + s·T1)·Δω − valve)/T3 within the rates UC < 0 and UO, the valve within
+  PMIN and PMAX; the steam passes the lags T4 to T7 in turn, with the shares K1, K3, K5 and K7
+  of the power behind them. Droop: Δω = −ΔP/(K·(K1 + K3 + K5 + K7)). The second shaft (K2, K4,
+  K6, K8) and the dead band are left out.
+- `hydro(rp, rt, tr, tg, tp, velop, velcl, pmax, pmin, tw, at=1, qnl=0, dturb=0)`: s·gate =
+  (Pref − Δω − (RP + RT·s·TR/(1 + s·TR))·gate)/(TG·(1 + s·TP)) within VELCL < 0 and VELOP, the
+  gate within PMIN > 0 and PMAX; the head h = (q/gate)², the flow s·TW·q = 1 − h, P = AT·h·(q −
+  QNL) − DTURB·gate·Δω. RP is a droop of the gate: Δω = −(RP/AT)·ΔP. The report below calls
+  HYGOV the combination of this governor and this turbine. Other descriptions of HYGOV write
+  the governor with a filter and a servo behind the gate, so their constants do not carry over
+  one by one.
+- `agc_gain_per_s` (all four) adds `G1_agc`, the integral of −Δω with this gain, to the
+  reference, which brings the frequency of an island back to the rated one. It has the unit of
+  `G1_pref_change` (below): per unit of the rated power, for `hydro` of the gate. A hydro turbine
+  bears less of it than a steam turbine: with the constants of the test an island settles with
+  a gain of 2 per second and loses its frequency with 10.
+
+**Excitation systems** (`tr`: a lag of the measured voltage, VC = VT/(1 + s·TR);
+`stabilizer=True` adds `G1_vs` to the voltage error, a name adds that signal):
+
+- `sexs(k, ta, tb, te, emin, emax)`: Efd = K/(1 + s·TE)·(1 + s·TA)/(1 + s·TB)·(Vref − VC + VS)
+  within EMIN and EMAX. `ta` is the time constant TA in seconds. Data in the form of `ExcSEXS`
+  of the CIM (IEC 61970-302) give the ratio `tatb` = TA/TB instead: `ta` = `tatb`·`tb`. The
+  proportional-integral stage of `ExcSEXS` is not part of `sexs`.
+- `st1a(ka, ta, vrmax, vrmin, kc, tc, tb, tc1, tb1, vamax, vamin, vimax, vimin, kf, tf, klr,
+  ilr)`: VI = Vref − VC + VS − VF within VIMIN and VIMAX; VA = KA/(1 + s·TA)·(1 + s·TC)(1 +
+  s·TC1)/((1 + s·TB)(1 + s·TB1))·VI within VAMIN and VAMAX; Efd = VA − KLR·max(IFD − ILR, 0)
+  within VT·VRMIN and VT·VRMAX − KC·IFD; VF = s·KF/(1 + s·TF)·Efd.
+- `ac1c(ka, ta, vamax, vamin, vrmax, vrmin, te, ke, kd, kc, kf, tf, e1, se1, e2, se2, vfemax,
+  vemin, tc, tb)`: VA = KA/(1 + s·TA)·(1 + s·TC)/(1 + s·TB)·(Vref − VC + VS − VF) within VAMIN
+  and VAMAX, VR the same within VRMIN and VRMAX (the limits that published block diagrams of
+  AC1C call EFEMIN and EFEMAX, at the same place); s·TE·VE = VR − VFE with VFE = KD·IFD + (KE +
+  SE(VE))·VE, VE above VEMIN and, with VFEMAX, below the voltage at which VFE is VFEMAX (a
+  table of 401 points); VF = s·KF/(1 + s·TF)·VFE; Efd = FEX(IN)·VE with IN = KC·IFD/VE and FEX
+  = 1 − IN/√3 up to IN = √3/4, √(3/4 − IN²) up to 3/4, √3·(1 − IN) up to 1 (0.577, 0.433 and
+  1.732 in the usual rounded form). SE(VE) = A·e^(B·VE) through SE1 at E1 and SE2 at E2.
+- The limits by under- and overexcitation limiters are not part of `st1a` and `ac1c`.
+
+**Stabilizer**: `pss1a(ks, t5, t1, t2, t3, t4, t6, a1, a2, vstmax, vstmin, signal="speed")`: VS
+= KS·s·T5/((1 + s·T6)(1 + s·T5)(1 + A1·s + A2·s²))·(1 + s·T1)(1 + s·T3)/((1 + s·T2)(1 +
+s·T4))·input within VSTMIN and VSTMAX; the input is Δω or, with `signal="power"`, the active
+power.
+
+- **References.** `G1_vref` and `G1_pref` are the values that hold the operating point at t = 0
+  (`initial_value` blocks) plus `G1_vref_change` and `G1_pref_change`, constants 0: replace one
+  of them by a block of the same name (a `step`, a `time_series`) for a set point that moves.
+  `G1_pref_change` is in per unit of the rated power, for `hydro` of the gate: at the rated
+  speed +0.01 moves the power (the gate) by 0.01, whatever the droop. Where Pref itself has
+  another unit the change is converted: Pref of `hydro` is RP times the gate, that of `ieeeg1`
+  the power over K1 + K3 + K5 + K7.
+- **Limits** of a lag or an integrator hold its state (no wind-up). A limit that the operating
+  point is beyond moves it at once: give limits that hold the start.
+- A time constant of 0 leaves its lag or lead-lag out where the model allows it; constants out
+  of range are a `ValueError`. The blocks need format version `"0.8"`, to which `add_controls`
+  raises an older model.
+- `openkeito.transition` adds its own typical controls; a machine that already has the signals
+  of this module keeps them there.
+
+Checked in `test_dynamics.py`: every model keeps the steady state for 3 s at 100 µs without
+W220, on a source that holds the angle (the speed within 5.3e-7, the terminal voltage within
+2.8e-6) and, under the trapezoidal rule, in an island (2.2e-7 and 4.8e-6). In an island nothing
+holds the angle, and W220 under the default method 2S-DIRK is the error of that method for the
+step, not a movement of the controls: the speed is off by 9e-6 at 100 µs, a quarter per halving
+of the step, and the sum of it in the angle passes the 1e-3 of W220 within a second. With
+`"method": "trapezoidal"` W220 does not appear at 100 µs either; with 2S-DIRK a run of 3 s
+stays below it at 25 µs. The AGC brings the frequency back after a load step of 2 % with all
+four governors. After a load step of 5 %
+the frequency is that of the droop, Δf = R·ΔP·f0, within 6e-4 (0.149917 Hz against 0.15 Hz for
+TGOV1; the rest is the change of the stator losses). The step responses of the blocks agree
+with their transfer functions within 1e-6 of the largest change at 100 µs (2.4e-6 for the
+linearized hydro turbine), AC1C through its ceiling with a separate integration of its
+equations within 3e-6, and the voltage of a machine at no load after a step of the reference
+with the linear equations of its d axis and SEXS within 1.2e-4 of the step.
+
+Sources: IEEE Power & Energy Society, *Dynamic Models for Turbine-Governors in Power System
+Studies*, technical report PES-TR1, January 2013 (TGOV1: figure 2-1; IEEEG1: figure 2-3 and
+appendix A; the hydro governor and turbine: figures 4-3 and 4-15; the functions were written
+from these figures). IEEE Committee Report, "Dynamic models for steam and hydro turbines in
+power system studies," *IEEE Trans. Power Apparatus and Systems* PAS-92(6), 1904–1915, 1973,
+doi:10.1109/TPAS.1973.293570 (the origin of IEEEG1). P. Kundur, *Power System Stability and
+Control*, McGraw-Hill, 1994, section 9.2 (the turbine without reheat; not checked against the
+book). IEEE Std 421.5-2005, doi:10.1109/IEEESTD.2006.99499 (ST1A, PSS1A) and IEEE Std
+421.5-2016, doi:10.1109/IEEESTD.2016.7553421 (AC1C): the order of the blocks and the places of
+the limits agree with published block diagrams of the three models; they were not checked
+against the text of the standards, and the formula of FEX was not checked against either. SEXS
+is not in IEEE Std 421.5; its equations are those in common use, without an original source
+that was checked.

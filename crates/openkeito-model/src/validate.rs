@@ -266,6 +266,7 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
         }
     }
     check_initialization(model, &mut d);
+    check_load_operating_points(model, &mut d);
     if let Some(scan) = &model.frequency_scan {
         check_scan(scan, &nodes, &mut d);
         warn_of_states_in_a_scan(model, &mut d);
@@ -453,7 +454,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 15] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 16] = [
     (
         "0.2",
         &[
@@ -606,6 +607,13 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 15] = [
             "command and close_at_voltage_zero on switch",
             "table_2d",
             "count_from on timer",
+        ],
+    ),
+    (
+        "0.17",
+        &[
+            "voltage_dependent_load",
+            "the waveforms table, ramp, double_exponential and heidler",
         ],
     ),
 ];
@@ -1500,6 +1508,7 @@ fn is_series_component(c: &Component) -> bool {
             .is_some_and(|nodes| !nodes.iter().any(|n| n == GROUND)),
         Component::ThreePhaseSource(_)
         | Component::ThreePhaseLoad(_)
+        | Component::VoltageDependentLoad(_)
         | Component::ThreePhaseCurrentSource(_)
         | Component::ThreePhaseControlledSource(_)
         | Component::ThreePhaseControlledCurrentSource(_)
@@ -1564,8 +1573,8 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
                     p.clone(),
                     format!(
                         "\"{}\" ({}) is on the dc part of the steady state (a set of nodes that \
-                         holds a dc source or the dc side of a converter), which it has no dc \
-                         model for",
+                         holds a dc source or the dc side of a converter, or that a dependent \
+                         source drives from one), which it has no dc model for",
                         c.name(),
                         c.type_name()
                     ),
@@ -1605,7 +1614,7 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
                 if solves_dc
                     && matches!(c, Component::Diode(_))
                     && dc.component[i]
-                    && !dc.with_sine[i] => {}
+                    && !dc.beside_sine[i] => {}
             SteadyState::Dc(field) | SteadyState::NotSine(field) => d.push(Diagnostic::error(
                 "E180",
                 format!("{p}.{field}"),
@@ -1616,7 +1625,8 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
                 ),
                 if solves_dc {
                     "Steady-state initialization needs sine sources of one frequency (offset 0) \
-                     and dc sources (a dc waveform, or a step from its value before the step). \
+                     and dc sources (a dc waveform, a step from its value before the step, or \
+                     another waveform from its value at t = 0). \
                      Write a sine with an offset as a sine source and a dc source in series, set \
                      \"initialization\": \"none\" to start from the initial values, or change \
                      the waveform."
@@ -1704,6 +1714,44 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
              as the value at t = 0 with an initial_value block; a pll starts locked. A \
              controlled source needs its phasor in steady_state.",
         ));
+    }
+}
+
+/// W312: a power of a load that is a signal and has no value in the
+/// operating point is 0 in the phasor solution of the steady state and in a
+/// frequency scan (which takes excluded components too).
+fn check_load_operating_points(model: &Model, d: &mut Vec<Diagnostic>) {
+    let steady_state = model.simulation.initialization == Initialization::SteadyState;
+    for (i, c) in model.components.iter().enumerate() {
+        let Component::VoltageDependentLoad(l) = c else {
+            continue;
+        };
+        let mut solutions = Vec::new();
+        if steady_state && l.initialization == ComponentInitialization::Include {
+            solutions.push("in the phasor solution of the steady state");
+        }
+        if model.frequency_scan.is_some() {
+            solutions.push("in the frequency scan");
+        }
+        let fields = l.powers_without_start();
+        if !solutions.is_empty() && !fields.is_empty() {
+            d.push(
+                Diagnostic::warning(
+                    "W312",
+                    format!("components[{i}]"),
+                    format!(
+                        "the operating_point of \"{}\" does not give {}: the power, given by a \
+                         signal, is 0 {}",
+                        l.name,
+                        fields.join(" and "),
+                        solutions.join(" and ")
+                    ),
+                    "Give \"operating_point\" the values that the signals have at t = 0, for a \
+                     scan those at which the network is scanned. For a power of 0, write 0 there.",
+                )
+                .about_components([l.name.as_str()]),
+            );
+        }
     }
 }
 
@@ -2208,13 +2256,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.17"));
+        let d = validate(&model("0.18"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.16\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.17\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17"
             ),
             "{}",
             d[0].hint

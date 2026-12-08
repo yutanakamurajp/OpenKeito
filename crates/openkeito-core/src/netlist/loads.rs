@@ -1,9 +1,11 @@
-//! Loads and injections: the constant-impedance load and the three-phase
-//! current source.
+//! Loads and injections: the constant-impedance load, the load whose powers
+//! depend on its voltage, and the three-phase current source.
 
 use openkeito_model::{self as model, PHASES};
 
-use super::{phase_differences, Builder, Expansion, Quantity, Term, PHASE_SHIFT_DEG};
+use super::{
+    phase_differences, phase_quantities, Builder, Expansion, Quantity, Term, PHASE_SHIFT_DEG,
+};
 use crate::element;
 
 /// Each phase: R = V^2/P in parallel with L = V^2/(w Q) (Q > 0) or
@@ -41,7 +43,6 @@ pub(super) fn three_phase_load(b: &mut Builder, l: &model::ThreePhaseLoad) -> Ex
                 saved: (0.0, 0.0),
                 changes: Vec::new(),
                 next_change: 0,
-                dc_short: 0.0,
             }));
             terms.push(Term::Current(e, 0, 1.0));
         } else if q < 0.0 {
@@ -63,6 +64,26 @@ pub(super) fn three_phase_load(b: &mut Builder, l: &model::ThreePhaseLoad) -> Ex
     }
     Expansion {
         currents,
+        voltages: phase_differences(bus, [neutral; 3]),
+    }
+}
+
+/// One element for the three phases, whose voltages it measures together.
+pub(super) fn voltage_dependent_load(
+    b: &mut Builder,
+    l: &model::VoltageDependentLoad,
+) -> Expansion {
+    let bus = b.bus(&l.bus);
+    let neutral = b.node(&l.neutral);
+    let powers = [&l.active_power_mw, &l.reactive_power_mvar].map(|p| match p {
+        model::Setpoint::Value(v) => element::LoadPower::Constant(1e6 * v),
+        model::Setpoint::Signal(s) => element::LoadPower::Signal(b.signal(s)),
+    });
+    let e = b.push(Box::new(element::VoltageDependentLoad::new(
+        l, bus, neutral, powers,
+    )));
+    Expansion {
+        currents: phase_quantities(e, "", 1.0).collect(),
         voltages: phase_differences(bus, [neutral; 3]),
     }
 }

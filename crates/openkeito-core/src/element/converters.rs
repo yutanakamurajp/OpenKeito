@@ -100,7 +100,9 @@ pub(crate) struct ConverterDcSource {
     pub floor_v: f64,
     /// The power drawn in the dc solution, in watt.
     pub power_w: f64,
-    /// The voltage of the linearization.
+    /// The rated dc voltage, where the linearization starts, and its present
+    /// voltage.
+    pub rated_v: f64,
     pub v_guess: f64,
     /// The largest peak phase voltage as a multiple of the dc voltage / 2.
     pub modulation_limit: f64,
@@ -184,6 +186,9 @@ impl Element for ConverterDcSource {
         }
         self.v_guess = v;
         OperatingPoint::MatrixChanged
+    }
+    fn restart_dc(&mut self) {
+        self.v_guess = self.rated_v;
     }
     fn init_from_dc(&mut self, x: &[f64]) {
         let v = super::volt(x, self.source.a) - super::volt(x, self.source.b);

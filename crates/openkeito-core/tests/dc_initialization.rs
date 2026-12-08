@@ -139,14 +139,13 @@ fn an_inductor_of_the_dc_part_is_a_short_circuit() {
         vec![node("b"), current("L")],
     );
     let r = run(&m);
-    // The short circuit holds 1e-8 of the voltage of its nodes.
     assert!(
-        (r.first("I(L)") - 10.0).abs() <= 5e-8 * 10.0,
+        (r.first("I(L)") - 10.0).abs() <= 1e-12 * 10.0,
         "{}",
         r.first("I(L)")
     );
-    assert!((r.first("V(b)") - 100.0).abs() <= 5e-8 * 100.0);
-    assert!(r.drift("I(L)") <= 5e-8 * 10.0, "{}", r.drift("I(L)"));
+    assert!((r.first("V(b)") - 100.0).abs() <= 1e-12 * 100.0);
+    assert!(r.drift("I(L)") <= 1e-11 * 10.0, "{}", r.drift("I(L)"));
     assert!(r.codes().is_empty(), "{:?}", r.codes());
 }
 
@@ -530,4 +529,219 @@ fn a_dc_voltage_that_the_source_cannot_use_is_reported() {
         assert_eq!(d.code, "E206");
         assert!(d.hint.contains("dc_voltage_kv"), "{}", d.hint);
     }
+}
+
+// Inductors at the dc side of a converter (others: dc_inductors.rs) ------------
+
+fn dc_source(name: &str, a: &str, b: &str, volts: f64) -> Value {
+    json!({"type": "voltage_source", "name": name, "nodes": [a, b],
+        "waveform": {"type": "dc", "value": volts}})
+}
+
+fn resistor(name: &str, a: &str, b: &str, ohms: f64) -> Value {
+    json!({"type": "resistor", "name": name, "nodes": [a, b], "resistance_ohm": ohms})
+}
+
+fn inductor(name: &str, a: &str, b: &str, henries: f64) -> Value {
+    json!({"type": "inductor", "name": name, "nodes": [a, b], "inductance_h": henries})
+}
+
+const METHODS: [&str; 2] = ["2s-dirk", "trapezoidal"];
+
+/// The converter of `converter`, delivering `p_mw`, with a capacitor (or
+/// not) and `dc` at its dc side, without outputs of its own.
+fn converter_at(p_mw: f64, s_mva: f64, capacitor: bool, dc: Vec<Value>) -> Value {
+    let mut dc = dc;
+    if capacitor {
+        dc.push(json!({"type": "capacitor", "name": "CDC", "nodes": ["dc", "gnd"], "capacitance_f": 2e-4}));
+    }
+    let reference = json!({"type": "power", "active_power_mw": p_mw});
+    let mut m = converter("0.16", 1e-5, 0.04, reference, dc);
+    m["components"][1]["rated_power_mva"] = s_mva.into();
+    m.as_object_mut().unwrap().remove("outputs");
+    m
+}
+
+/// `dc_power` at the rating `s_mva`.
+fn dc_power_at(p_mw: f64, s_mva: f64) -> f64 {
+    p_mw * 1e6 + (dc_power(p_mw) - p_mw * 1e6) * S_MVA / s_mva
+}
+
+#[test]
+fn a_converter_with_inductors_at_its_dc_side_starts_at_its_operating_point() {
+    let l = 1e-2;
+    let (e, rb, rl) = (12.5e3, 2.0, 96.0);
+    // Rectifier: V = sqrt(-P R); inverter: the higher root of V (E - V) / R = P.
+    let p = dc_power(-1.5);
+    let rectifier = ((-p * rl).sqrt(), (-p / rl).sqrt());
+    let p = dc_power(1.6);
+    let v = (e + (e * e - 4.0 * p * rb).sqrt()) / 2.0;
+    let inverter = (v, p / v);
+    for (what, p_mw, dc, (v, i)) in [
+        (
+            "rectifier, L at the dc node",
+            -1.5,
+            vec![inductor("L", "dc", "y", l), resistor("RL", "y", "gnd", rl)],
+            rectifier,
+        ),
+        (
+            "rectifier, L to gnd",
+            -1.5,
+            vec![resistor("RL", "dc", "y", rl), inductor("L", "y", "gnd", l)],
+            rectifier,
+        ),
+        (
+            "inverter, L at the dc node",
+            1.6,
+            vec![
+                dc_source("EB", "e", "gnd", e),
+                resistor("RB", "e", "k", rb),
+                inductor("L", "k", "dc", l),
+            ],
+            inverter,
+        ),
+        (
+            "inverter, L at the source",
+            1.6,
+            vec![
+                dc_source("EB", "e", "gnd", e),
+                inductor("L", "e", "k", l),
+                resistor("RB", "k", "dc", rb),
+            ],
+            inverter,
+        ),
+        (
+            "inverter, L to gnd",
+            1.6,
+            vec![
+                dc_source("EB", "e", "f", e),
+                resistor("RB", "e", "dc", rb),
+                inductor("L", "gnd", "f", l),
+            ],
+            inverter,
+        ),
+    ] {
+        for method in METHODS {
+            for capacitor in [true, false] {
+                let mut m = converter_at(p_mw, S_MVA, capacitor, dc.clone());
+                m["simulation"]["method"] = method.into();
+                let r = run(&m);
+                let errors = [
+                    (r.first("V(dc)") - v).abs() / v,
+                    (r.first("I(L)") - i).abs() / i,
+                ];
+                println!(
+                    "{what}, {method}, C {capacitor}: V {:.1e}, I {:.1e}",
+                    errors[0], errors[1]
+                );
+                assert!(errors[1] < 1e-9, "{what}: {errors:?}");
+                // Without a capacitor the converter, a source of current one
+                // step behind its power, acts on the inductor alone, which no
+                // run can hold (W220 is right there).
+                if capacitor {
+                    assert!(errors[0] < 1e-9, "{what}: {errors:?}");
+                    assert!(r.codes().is_empty(), "{what}: {:?}", r.stats.warnings);
+                    assert!(r.drift("V(dc)") <= 3e-6 * v, "{}", r.drift("V(dc)") / v);
+                }
+            }
+        }
+    }
+    // Without both, the dc side is the resistance and holds.
+    let r = run(&converter_at(
+        -1.5,
+        S_MVA,
+        false,
+        vec![resistor("RL", "dc", "gnd", rl)],
+    ));
+    assert!((r.first("V(dc)") - rectifier.0).abs() < 1e-9 * rectifier.0);
+    assert!(r.codes().is_empty(), "{:?}", r.stats.warnings);
+}
+
+#[test]
+fn the_dc_voltage_of_a_converter_settles_only_where_its_power_can_be_drawn() {
+    // 12.5 kV behind 2 ohm gives at most E^2 / (4 R) = 19.5 MW. Close to it
+    // Newton's method comes nearer by half per solution, and the run must not
+    // take one on the way; beyond it the voltages jump about.
+    let (e, rb, s) = (12.5e3, 2.0, 60.0);
+    let largest = e * e / (4.0 * rb);
+    let dc = |l: bool| {
+        let mut dc = vec![dc_source("EB", "e", "gnd", e), resistor("RB", "e", "k", rb)];
+        if l {
+            dc.push(inductor("L", "k", "dc", 1e-2));
+        } else {
+            dc[1] = resistor("RB", "e", "dc", rb);
+        }
+        dc
+    };
+    // The power at the bus for the power `p` of the dc side.
+    let at_bus = |p: f64| {
+        let (mut lo, mut hi) = (0.0, 60.0);
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            if dc_power_at(mid, s) < p {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    };
+    for with_l in [true, false] {
+        for share in [0.5, 0.9, 0.99, 0.999999] {
+            let mut m = converter_at(at_bus(share * largest), s, true, dc(with_l));
+            m["simulation"]["end_time_s"] = 1e-4.into();
+            let v = 0.5 * e * (1.0 + (1.0 - share).sqrt());
+            let got = run(&m).first("V(dc)");
+            println!(
+                "{share} of the largest power, L {with_l}: {:.1e}",
+                (got - v) / v
+            );
+            assert!((got - v).abs() < 1e-9 * v, "{share}: {got} {v}");
+        }
+        for share in [1.0001, 1.01, 1.28, 2.0, 2.6] {
+            let m = converter_at(at_bus(share * largest), s, true, dc(with_l));
+            let err = try_run(&m)
+                .err()
+                .expect("no operating point")
+                .to_diagnostic();
+            assert_eq!(err.code, "E206", "{share}: {err:?}");
+        }
+    }
+}
+
+#[test]
+fn a_converter_behind_a_blocking_diode_starts_at_its_operating_point() {
+    // While the diode blocks, the converter cannot draw its power through it:
+    // from 5 ohm on, the iteration settles only from a conducting diode.
+    let (e, p_mw) = (12.5e3, 1.5);
+    let p = dc_power(p_mw);
+    let diode = || json!({"type": "diode", "name": "D", "nodes": ["x", "dc"]});
+    for r in [2.0, 5.0, 10.0] {
+        let v = (e + (e * e - 4.0 * p * (r + 1e-3)).sqrt()) / 2.0;
+        for dc in [
+            vec![
+                dc_source("EB", "e", "gnd", e),
+                resistor("RB", "e", "x", r),
+                diode(),
+            ],
+            vec![
+                dc_source("EB", "e", "f", e),
+                resistor("RB", "e", "x", r),
+                diode(),
+                inductor("L", "gnd", "f", 1e-2),
+            ],
+        ] {
+            let got = run(&converter_at(p_mw, S_MVA, true, dc));
+            assert!((got.first("V(dc)") - v).abs() < 1e-9 * v, "{r}");
+            assert!(got.codes().is_empty(), "{r}: {:?}", got.stats.warnings);
+        }
+    }
+    // Beyond the largest power E^2 / (4 R) it settles from neither state.
+    let dc = vec![
+        dc_source("EB", "e", "gnd", e),
+        resistor("RB", "e", "x", 30.0),
+        diode(),
+    ];
+    let err = try_run(&converter_at(p_mw, S_MVA, true, dc)).err().unwrap();
+    assert_eq!(err.to_diagnostic().code, "E206");
 }

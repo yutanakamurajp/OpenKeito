@@ -141,7 +141,6 @@ fn unit(
             saved: (0.0, 0.0),
             changes: mag_lin_changes,
             next_change: 0,
-            dc_short: 0.0,
         }));
     }
     b.push(Box::new(element::IdealTransformer {

@@ -38,7 +38,7 @@ use super::parts::{
     eval_terms, peak_magnitudes, Counts, Entry, PartError, PartGroup, PartRun, Plain,
 };
 use super::report::{cancel_reversals, push_event};
-use super::split::{At, Crossings, Scheduled, SAFE_PART};
+use super::split::{scheduled_times, At, Crossings, Scheduled, SAFE_PART};
 use super::stages::StepKind;
 use super::{
     ControllerHook, DampWatch, GridPoint, Matrix, RunStats, SimError, Simulator, Stages, Steady,
@@ -192,11 +192,7 @@ impl Simulator {
                 .map(|k| self.made(k))
                 .filter(inside)
                 .collect();
-            let mut action_times: Vec<f64> = range
-                .clone()
-                .flat_map(|e| self.elements[e].action_times())
-                .collect();
-            action_times.sort_by(f64::total_cmp);
+            let action_times = scheduled_times(&self.elements[range.clone()], self.h);
             let crossings = Crossings::of_some(&self.elements, range.clone());
             let two_state = self.two_state.iter().filter(|e| inside(e)).count();
             let stage_history = !ends.is_empty()

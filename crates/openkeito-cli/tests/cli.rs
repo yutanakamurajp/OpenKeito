@@ -276,7 +276,8 @@ fn schema_and_components_are_machine_readable() {
             "frequency_dependent_line",
             "two_level_bridge",
             "three_phase_switch",
-            "electrolyzer_stack"
+            "electrolyzer_stack",
+            "voltage_dependent_load"
         ]
     );
     assert_eq!(

@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.16"` is the current version;
-`"0.1"` to `"0.15"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.17"` is the current version;
+`"0.1"` to `"0.16"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -47,7 +47,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.16"` is the cur
 | Type | What it is |
 |---|---|
 | `resistor`, `inductor`, `capacitor` | linear R, L and C between two nodes |
-| `voltage_source`, `current_source` | ideal sources with a waveform (`dc`, `sine`, `step`) |
+| `voltage_source`, `current_source` | ideal sources with a waveform: `dc`, `sine`, `step` and, from `"0.17"`, `table`, `ramp`, `double_exponential` and `heidler` ([below](#source-waveforms)) |
 | `switch` | switch (circuit breaker) commanded by times or, from `"0.16"`, by a control signal ([`command`](#breakers)); ideal by default, or with `on_resistance_ohm` / `off_resistance_ohm` from `"0.13"`; opens at a current zero by default and closes at a voltage zero with `close_at_voltage_zero` (`"0.16"`) |
 | `three_phase_switch` | three-phase switch between two buses: a `switch` per phase, each opening and closing at its own zero ([below](#breakers), `"0.16"`) |
 | `diode`, `controlled_switch`, `thyristor` | resistors with two values; the diode by its voltage and current, the switch by a gate signal, the thyristor as a diode that a gate signal must fire to turn on (with an optional turn-off time from `"0.14"`) |
@@ -59,6 +59,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.16"` is the cur
 | `three_phase_source` | balanced voltage source behind a coupled impedance |
 | `three_phase_current_source` | balanced current injection |
 | `three_phase_load` | constant impedance in star for a given P and Q |
+| `voltage_dependent_load` | load whose powers follow its voltage (constant power, current or impedance, any exponent, ZIP) and whose P and Q can be control signals ([below](#voltage-dependent-load), `"0.17"`) |
 | `coupled_rl` | three (or [N](#lines-and-coupled-branches-of-n-conductors)) coupled series branches |
 | `pi_line` | line as cascaded pi sections, of three phases or N conductors |
 | `bergeron_line` | line with distributed constant parameters (travelling waves), of three phases or N conductors |
@@ -73,7 +74,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.16"` is the cur
 | `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (37 components and 40 control blocks in format version `"0.16"`).
+complete list (38 components and 40 control blocks in format version `"0.17"`).
 
 ## Results of a run
 
@@ -376,8 +377,8 @@ only, and has neither a path nor a time in it.
   for [N conductors](#lines-and-coupled-branches-of-n-conductors) with N×N matrices;
   `"0.15"` adds the
   [`frequency_dependent_line`](#frequency-dependent-line) and `sparkover_voltage_v` on
-  `nonlinear_resistor` (an arrester with a [series gap](#nonlinear-elements)); `"0.16"` (the
-  current version) adds the [`two_level_bridge`](#two-level-bridge), the
+  `nonlinear_resistor` (an arrester with a [series gap](#nonlinear-elements)); `"0.16"`
+  adds the [`two_level_bridge`](#two-level-bridge), the
   [`three_phase_switch`](#breakers), `command` and `close_at_voltage_zero` on `switch`, the
   control block [`table_2d`](#controls), `count_from` on `timer`, the
   [`electrolyzer_stack`](#electrolyzer-stack) and the fault ride-through fields of the
@@ -385,12 +386,87 @@ only, and has neither a path nor a time in it.
   `pll_freeze_voltage_pu`, `pll_release_voltage_pu`, a signal as `priority` and
   `current_limit_pu`) with `priority_signal` and a signal as `maximum` of `dq_limiter` and
   `hold` of `pi_dq` and `pll`, and the steady-state initialization solves the
-  [dc part](#steady-state-initialization) of a model of this version. Models of an older
+  [dc part](#steady-state-initialization) of a model of this version or a later one; `"0.17"`
+  (the current version) adds the [`voltage_dependent_load`](#voltage-dependent-load) and the
+  waveforms `table`, `ramp`, `double_exponential` and `heidler` of the
+  [sources](#source-waveforms). Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
   since `"0.6"`) is not an addition: it changes nothing, and an older version accepts it
   without E102.
+
+## Source waveforms
+
+The `waveform` of a `voltage_source` (V) or a `current_source` (A). With x = t − `start_time_s`
+(0 by default):
+
+| `type` | Value |
+|---|---|
+| `dc` | `value` |
+| `sine` | `offset` + `amplitude`·sin(2π·`frequency_hz`·t + `phase_deg`) |
+| `step` | `before`, then `after` from `time_s` on: a switching action (see [Conventions](#conventions)) |
+| `table` | the points (`times_s`, `values`) joined by straight lines; the first value before the first time, the last after the last |
+| `ramp` | 0 up to x = 0, `peak` at x = `front_time_s`, then the straight line that has `peak`/2 at x = `half_value_time_s`, down to 0 and 0 from there on; without `half_value_time_s` the peak holds |
+| `double_exponential` | `amplitude`·(e^(−αx) − e^(−βx)) for x > 0, with α = `alpha_per_s` (the tail) and β = `beta_per_s` > α (the front) |
+| `heidler` | (`peak`/η)·k/(1 + k)·e^(−x/T2) for x > 0, with k = (x/T1)ⁿ, T1 = `front_time_constant_s`, T2 = `decay_time_constant_s`, n = `exponent` (10 by default) and η = e^(−(T1/T2)·(n·T2/T1)^(1/n)) |
+
+```json
+{"type": "current_source", "name": "STROKE", "nodes": ["gnd", "top"], "waveform":
+ {"type": "heidler", "peak": 30000.0, "front_time_constant_s": 1.8e-6, "decay_time_constant_s": 9.5e-5,
+  "start_time_s": 5e-6}}
+```
+
+The last four need format version `"0.17"`. They are functions of the time: every stage of a
+step takes the value at its own time, with no delay, and no event is recorded. At the grid
+points they are their closed forms to rounding (1.8e-15 at a peak of 10). With `"switching":
+"interpolated"` a step is divided at the points of a table, the corners of a ramp and the start
+of a double exponential, so that the error stays of second order where they lie within a step
+(2.2e-5 in place of 6.6e-5 of the peak in an R-C circuit at 1/30 of its time constant, a
+quarter at half the step). A step that holds more than 10 such points (a table finer than the
+steps) is divided only at the sharp ones, where the slope jumps by at least half of the steepest
+slope that the waveform has in the step: where a surge sets in or turns at a peak. Between them
+its stages take the table at their own times, like a function. Use a time step shorter than the
+front: a finer table does not replace it. A 1.2/50 µs surge (time constant of the front 0.4 µs)
+on an R-C circuit of 1 µs at steps of 1 µs has an error of 1.4e-4 of the largest voltage with a
+table of 10 points per step, every one of which divides it, and of 1.1e-2 to 1.4e-2 with 11 to
+200 points per step (1e-1 with `"switching": "grid"`); a front of 5 µs on a circuit of 5 µs has
+5e-6 and 6e-4 (2e-3). These errors are those of 2S-DIRK. Under the trapezoidal rule, that of the
+1.2/50 µs surge with more than 10 points per step is ten times as large: at 50 points per step, a
+circuit of 1.1 µs and 20 places of the start within a step, the median was 7.3e-2 and the largest
+1.3e-1, against 8.2e-3 and 1.3e-2 under 2S-DIRK (the built-in `double_exponential` has the same
+errors under both). Times that are not ascending and tables without one value per time are E242,
+other values out of range E130.
+
+- The peak of a double exponential is below `amplitude`: it is at x = ln(β/α)/(β − α).
+- The factor η of the function of Heidler is an approximation for T1 short against T2. For n =
+  10 the peak is up to 0.9 % below `peak` for T1 up to T2/10 (0.3 % for T1 = 19 µs and T2 = 485
+  µs), 4.4 % below it at T2/2 and 9 % as T1 comes near T2; for n = 2 it is up to 7 % above
+  `peak` for T1 up to T2/10 (6 % for T1 = 1.8 µs and T2 = 95 µs), 11 % below it at T2/2 and 24 %
+  near T2. T1 ≥ T2 is an error (E130): with the two exchanged the peak would be wrong by orders
+  of magnitude.
+- A [controlled source](#controlled-sources) with the same function one time step ahead gives
+  the same rows to rounding (2.6e-13 of the largest value) in a circuit without storage, under
+  the trapezoidal rule, and for waveforms of straight lines whose corners lie on grid points.
+  Under 2S-DIRK a curved waveform differs within a step: the controlled source follows its
+  chord, the independent one the function itself.
+- With `"initialization": "steady_state"` these waveforms count with their value at t = 0, as a
+  dc source (format `"0.16"` on): a surge that starts later is 0 there, and the circuit starts
+  in the steady state of its sines. The comparison with the steady state ends when the waveform
+  leaves that value.
+
+Example: `examples/lightning_waveforms.json` (one stroke with the four waveforms).
+
+The function: F. Heidler, "Travelling current source model for LEMP calculation," *Proc. 6th
+Int. Zurich Symp. on EMC*, 157–162, 1985, which secondary sources give as its origin (not read
+here). The calculation of its constants: F. Heidler, J. M. Cvetić, B. V. Stanić, "Calculation
+of lightning current parameters," *IEEE Trans. Power Delivery* 14(2), 399–404, 1999,
+doi:10.1109/61.754080; the formula of η was not checked against the text of the paper. T1 = 19
+µs and T2 = 485 µs with n = 10 above are constants of IEC 62305-1:2006, annex B, as V. Javor,
+"New functions for representing IEC 62305 standard and other typical lightning stroke
+currents," *J. Lightning Research* 4 (Suppl. 2: M2), 50–59, 2012,
+doi:10.2174/1652803401204010050, quotes them; the standard itself was not read, and whether its
+edition of 2024 has the same constants was not checked.
 
 ## Dependent sources
 
@@ -784,6 +860,92 @@ voltage zero:
   `examples/capacitor_bank_sync.json` closes a capacitor bank with and without
   `close_at_voltage_zero`.
 
+## Voltage-dependent load
+
+```json
+{"type": "voltage_dependent_load", "name": "LD1", "bus": "b3", "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0,
+ "active_power_mw": "p_set", "reactive_power_mvar": 1.5,
+ "voltage_dependence": {"type": "exponential", "active_exponent": 0.0, "reactive_exponent": 0.0},
+ "minimum_voltage_pu": 0.7,
+ "operating_point": {"active_power_mw": 5.0, "reactive_power_mvar": 1.5}}
+```
+
+Format version `"0.17"`. A balanced load in star that takes P = P0·p(u) and Q = Q0·q(u) at the
+voltage u, in per unit of `rated_voltage_kv`. P0 (`active_power_mw`, ≥ 0) and Q0
+(`reactive_power_mvar`, positive inductive, default 0) are numbers or the names of control
+signals in MW and Mvar: a load step or a ramp is written as a signal.
+
+- **Dependence.** `{"type": "exponential"}`: p = u^`active_exponent`, q = u^`reactive_exponent`
+  (−2 to 10): 0, the default, is constant power, 1 constant current, 2 constant impedance.
+  `{"type": "zip", "active": {"impedance": z, "current": i, "power": p}, "reactive": {…}}`:
+  z·u² + i·u + p with shares that add up to 1 (E310); shares may be negative while the active
+  power stays ≥ 0 from `minimum_voltage_pu` to 2 per unit (E310).
+- **The circuit.** Each phase is a conductance in parallel with an inductance (Q0 > 0) or a
+  capacitance (Q0 < 0) from the bus to `neutral`, as in a `three_phase_load`, whose values
+  follow u. With the exponents 2 the values are constant and the load is that
+  `three_phase_load` (1e-13 of the rated values through a fault, under both methods; 2e-9 for
+  the current of the capacitance at t = 0). The reactive power holds at `rated_frequency_hz`
+  and changes with the frequency as that of an inductance or a capacitance; a dependence of the
+  powers on the frequency is not modelled.
+- **The measured voltage.** u² is the mean of va² + vb² + vc² (the phases against the neutral)
+  over the last period of `rated_frequency_hz`, over the square of the rated line-to-line
+  voltage: the root of the mean of the squares of the three rms voltages. Nothing else is
+  filtered. For balanced voltages the sum is constant at every instant, so u has no ripple,
+  also off the rated frequency. The active power over a period is therefore P(u) also in an
+  unbalanced network (the sum of the three phases; each phase takes its share by its own
+  voltage). After a step of the voltage u² follows in a straight line over one period, in which
+  the load is the impedance it was on its way to the new one: the power first moves with the
+  square of the voltage and then returns. A period must hold at least 20 time steps (E130).
+- **The signals** act one time step late, along straight lines between grid points, like those
+  of a [controlled source](#controlled-sources), and so does u. A step of P0 is a step of the
+  conductance: the current of the inductances in front of the load follows with their own time
+  constant.
+- **Low voltage.** Below `minimum_voltage_pu` (0.7 by default, greater than 0, at most 1) the
+  values stay those at that voltage: the load is a constant impedance. The current has no jump
+  there. With the voltage moved from 1 to 0.4 per unit and back in 4 s, the amplitude of the
+  current of a constant power agrees with S/u above the threshold and S·u/0.7² below it within
+  4.9e-5 and changes by at most 3.1e-5 of the rated current in a step of 50 µs.
+- **Start.** With `"initialization": "steady_state"` the load takes P(u) and Q(u) of the solved
+  voltage: the phasor solution is repeated until they agree. `operating_point` gives P0 and Q0
+  for powers that are signals (their values at t = 0); each of its two fields may be left out. A
+  power that is a number is that number also here: a different value in `operating_point` is an
+  error (E311). A signal without a value there counts as 0 (W312). A voltage of the steady state
+  below `minimum_voltage_pu` is W311: also where no higher voltage carries the power (over a
+  reactance X at unity power factor, more than E²/(2X)). When the solutions do not settle (500
+  of them), the run stops with E207: there is no operating point, or the iteration did not
+  reach one that is close to the largest power the network can bring or below
+  `minimum_voltage_pu`. Without a steady state, u before t = 0 is taken as that of the first
+  solution.
+- **Frequency scan.** In a [frequency scan](#frequency-scan) the load is the impedance of its
+  P0 and Q0 at the rated voltage. For a power that is a signal they are those of
+  `operating_point`, also without a steady state; a signal without a value there is 0 (W312), so
+  that this part of the load is missing in the scanned impedance.
+- The currents `I(LD1.a)` etc. flow from the bus into the load. The signals `LD1.voltage_pu`
+  (u), `LD1.active_power_mw` and `LD1.reactive_power_mvar` (what it takes at u) are read by a
+  `measurement` of a `component_signal`. The load delivers no active power: where the signal of
+  P0 is below 0 it takes none (W310).
+- A change of P0 or Q0 by a signal is not a switching action. A run that starts in the steady
+  state is compared with it to the end, and a load step gives W220, as a step of any other
+  control signal does.
+
+Behind a strong source at 0.9, 1 and 1.1 per unit, a load of constant power whose signal steps
+from 5 to 8 MW takes P0 within 3.2e-4 at every instant from 1 ms after the step on (5.4e-9 over
+the last period; Q0 within 2.1e-5), under both methods. The steady-state voltage of a constant
+power behind an impedance agrees with the closed form within 1e-10. A machine alone on 300 MW
+behind 0.2 per unit falls by 0.464 Hz after +55.5 MW and +40 Mvar of constant power and by
+0.337 Hz with a constant impedance, which takes 327 MW in place of 355.5 MW
+(`crates/openkeito-core/tests/voltage_dependent_load.rs`).
+
+Examples: `examples/load_step.json` (two islands, constant power and constant impedance),
+`examples/data_center.json` (a pulsed power that leaves the grid at a voltage dip).
+
+IEEE Task Force on Load Representation for Dynamic Performance, "Load representation for
+dynamic performance analysis," *IEEE Trans. Power Systems* 8(2), 472–482, 1993,
+doi:10.1109/59.260837, and "Standard load models for power flow and dynamic performance
+simulation," 10(3), 1302–1313, 1995, doi:10.1109/59.466523 (the exponential and the polynomial
+model). How the values follow the voltage is described in
+[numerical-method.md](numerical-method.md#voltage-dependent-loads).
+
 ## Steady-state initialization
 
 `"simulation": {..., "initialization": "steady_state"}` starts the run from the
@@ -793,33 +955,128 @@ switches in their initial state and faults not started; inductor currents and ca
 voltages at t = 0 are taken from it. Diodes and controlled switches are not allowed (their
 steady state is not a sine), except diodes on the dc part below.
 
-**Dc part (format `"0.16"`).** In a model of version `"0.16"` the steady state is the
+**Dc part (format `"0.16"` on).** In a model of version `"0.16"` or later the steady state is the
 phasor solution plus a dc solution: the solution at zero frequency of the sources that
-have a constant value at t = 0 (a `dc` waveform, the value `before` of a `step`), of the dc
+have a constant value at t = 0 (a `dc` waveform, the value `before` of a `step`, the value at
+t = 0 of the other [waveforms](#source-waveforms) but a sine), of the dc
 sides of the converters (`dc_nodes`) and of the [electrolyzer stacks](#electrolyzer-stack).
 On a linear network the sum is exact. The dc solution covers the dc part: the sets of
 nodes that the conducting paths of the included components join (gnd does not join them)
-and that hold such a source and a component besides the dc sides of converters. In it a
-capacitor is open, an inductor a short circuit (a conductance set so that its voltage is
-1e-8 of that of its nodes, which leaves about 1e-8 of error in its current), a
+and that hold such a source and a component besides the dc sides of converters. A dependent
+source passes the dc value of the nodes that control it on to its output, so the set of its
+output is solved with theirs. Nothing passes the other way: where no dc source reaches what it
+reads (the measured current of an ac circuit), that is at 0 V and 0 A dc, and the components
+there need no dc model. In the dc solution a
+capacitor is open, an inductor an exact short circuit (0 V, with its current as an unknown), a
 `nonlinear_resistor` takes the segment of its dc voltage, a `diode` the state of its dc
 voltage and current, and the dc side of a converter draws the power that the sources of the
 converter deliver in the phasor solution (the power of its operating point plus R·|i|² of
 its reactor; the value of `<name>.p_dc` at t = 0) as a constant power, solved by Newton's
 method from the rated dc voltage: where two voltages give that power (a source behind a
 resistance) the higher one, and none at or below a tenth of the rated dc voltage. These
-operating points are iterated until they agree with the solution (at most 50 solutions,
+operating points are iterated until they agree with the solution (at most 50 solutions, and
+with diodes 50 more that start from conducting diodes;
 E206 otherwise, also for a direct current into a node of the dc part that only capacitors
 reach, which has no steady state). After the dc solution, the dc side of a converter whose
 solved voltage limits its source below the voltage its operating point needs
 (`modulation_limit`·V_dc/2) gives W293, as the rated dc voltage does in validation. A component on
 the dc part must have a dc model: resistors, inductors, capacitors, sources, switches,
 diodes, nonlinear resistors, dependent sources, electrolyzer stacks and the dc sides of
-converters (E184 otherwise). A sine source on the same set of nodes adds its phasor
-solution there; a diode there is E182, and a nonlinear resistor W186 (the phasor solution
-takes the segment through the origin). Controlled sources are not on the dc part: their
-value at t = 0 comes from the controls, after the steady state. Before `"0.16"` a dc source
-is E180 and dc components on the dc nodes of a converter are W294, as before. Control blocks are not part of
+converters (E184 otherwise). A sine source on the same set of nodes, or one that acts on it
+through a dependent source, adds its phasor solution there; a nonlinear resistor there is W186
+(the phasor solution takes the segment through the origin). A diode on the same set as a sine
+source is E182. A diode that a sine reaches only through a dependent source must block through
+the whole period, under the dc voltage and the sine together; otherwise the run stops with E206,
+also where the diode conducts through the whole period and a small sine does not switch it.
+Controlled sources are not on the dc part: their value at t = 0 comes from the controls, after
+the steady state. Before `"0.16"` a dc source is E180 and dc components on the dc nodes of a
+converter are W294, as before.
+
+Inductors on the dc part:
+
+- A loop of inductors and voltage sources whose dc voltages do not cancel has no steady state:
+  its current grows without end. An inductor across a dc source, alone or in series with
+  others, between two sources of different voltages or behind an ideal closed switch is E206,
+  which names the loop. A resistance in the loop (that of the winding, the on-state resistance
+  of a switch or diode) gives it a steady state. Voltages that differ by the rounding of their
+  values cancel.
+- A loop of inductors alone (two in parallel, a triangle), or with voltage sources that cancel,
+  carries any current in the steady state. The run takes the one without flux linkage round the
+  loop, Σ ±L·i = 0: the currents of inductors in parallel are in inverse proportion to their
+  inductances, L₁i₁ = L₂i₂. The circuit arrives there from rest when its sources rise together,
+  and the order and the directions of the components do not matter. Give the inductors their
+  winding resistances where those decide the shares.
+- A part of the circuit that only inductors join to the rest and that holds a capacitor (a dc link
+  between reactors in both poles) starts with a wrong voltage to gnd in the row of t = 0: that row
+  is solved over 1e-6 of a time step h, in which the rounding of the capacitor current acts on the
+  large impedance of the inductors. The error is about 1e-4·LC/h² of the source voltage and was at
+  most 42 % of it in 1620 circuits (100 V to 50 kV, 0.1 to 10 mH, 10 µF to 0.1 F, steps of 1 to 100
+  µs). With 1 mF between two reactors of 1 mH at 1500 V and a step of 10 µs the voltage was 447 V in
+  place of 1485 V. The inductor currents start within 1e-7 of their values there. Under 2S-DIRK the
+  voltage is right one step later; under the trapezoidal rule it goes on swinging, by up to 560 V at
+  1500 V, depending on the order of the components. 1 nF from one pole to gnd removed the error in
+  both.
+- W220 reports that error where it is large, but not for LC/h² below about 10. Without the warning,
+  the voltages of circuits with one level of voltage were wrong by up to 9.3e-4 of the source voltage
+  (by more in a low-voltage circuit that a capacitor joins to a high voltage, see "W220 on the dc
+  part" below), and the small currents of a light load by more: with 0.1 F at 800 V, a load of
+  100 kΩ and a step of 1 µs under the trapezoidal rule, the current of the return reactor started at
+  its 7.9 mA, was 5.3 mA one step later, 7.0 mA (11 % off) after two steps and 7.87 mA after five.
+- A part that only capacitors and open switches join to the rest of the circuit is E206, although
+  it has a steady state: a bus with an open breaker, an inductor and a capacitor to gnd in series,
+  or a bus with a capacitor, an inductor and an open switch in series. Start such a model with
+  `"initialization": "none"`.
+- The dc side of a converter needs a capacitor when an inductor is at its dc node: the
+  converter is there a current source one time step behind its power, and the run leaves the
+  dc solution, which it starts from, at once (W220).
+
+Dependent sources on the dc part:
+
+- What the output drives is on the dc part as soon as a dc source reaches the set of the nodes
+  that control it, also where the value read is 0 V dc because a capacitor blocks the direct
+  current. A component without a dc model there, such as a transformer, is E184.
+- An inductor between the output of a `vcvs` or `ccvs` and nodes of a given voltage is a loop
+  without resistance whose voltage the gain decides. It is E206, also where that voltage is 0 and
+  the circuit has a steady state (an inductor from the input to the output of a follower of gain
+  1). Rarely, the rounding hides that the equations are singular, and the run starts with an
+  arbitrary share of the current of the loop, without a warning: one of 27 447 random circuits
+  did, with −322 A in place of −8.9 A, and whether it does depends on the order of the components.
+  Give the inductors of such a loop their winding resistances.
+- The output of a `vccs` or `cccs` into nodes that only capacitors hold (an integrator) is E206,
+  also where the source reads 0 V or 0 A dc and the circuit has a steady state. So is the output of
+  a `vcvs` or `ccvs` whose circuit only capacitors join to the rest (an isolated output with a Y
+  capacitor to gnd). A resistor of 1 MΩ from that circuit to gnd gives it a solution.
+- A capacitor in parallel with the output of a `vcvs` or `ccvs` can have a large current in the row of
+  t = 0 only, without W220: 1334 A in place of 0 A with a `vcvs` in one random circuit (which gave
+  W222), and 7.1e6 A in place of 0 A with a `ccvs` and 4.4 mF in another, without any warning. One
+  step later the currents were 0 A and 1.5e-4 A.
+- A diode that conducts is E206 as soon as a sine reaches it through a dependent source, also
+  with a sine of 1 mV. The rounding of the current in the neutral of a balanced three-phase circuit
+  can count as such a sine: 10 of 600 circuits with currents of the size of a fault, read by a `ccvs`
+  of 100 Ω, stopped for this reason, and none of 720 with ordinary loads.
+- Where a dependent source reads 0 V or 0 A dc, W220 can come although the waveforms are right: its
+  output holds a circuit at 0 V, and the rounding there is compared with next to nothing. A `ccvs`
+  of 0.1 Ω that reads the current of the link capacitor at 1500 V gave W220 in 50 of 60 runs, with
+  voltages within 2e-5 V of the solution. Look at `max_dc_voltage_deviation_v` in `summary.json`:
+  where it is negligible, so is the warning.
+
+**W220 on the dc part.** The departure of each connected set is compared with its own largest
+voltage, but with at least 1e-2 of the largest voltage of the sets that capacitors join to it (the
+exact rule is at the end of this section). Two limits remain:
+
+- A low-voltage circuit that a capacitor joins to a high voltage can leave its steady state by up to
+  1e-5 of the high voltage without W220: 0.3 % of 5 V beside 1500 V, 10 % of 48 V beside 500 kV. With
+  4 nF between 500 kV and 48 V, a load of 1 A left out of the steady state took the low side from 47.1
+  to 45.1 V (4.2 %) without the warning. The same holds for the rounding in the row of t = 0
+  described above: in 34 of 4000 random pairs of circuits (1.5 to 500 kV and 5 to 400 V) the low side
+  was wrong by more than 1e-3 without W220, by up to 31 % at t = 0 and by up to 7.1 % for the rest of
+  the run (1.7 V of 24 V to gnd under the trapezoidal rule, with currents right within 1e-8). Check
+  the voltages of the low side against a calculation by hand.
+- With supercapacitors of 1 F and more and short steps W220 can come from rounding alone: in 6 of 72
+  runs with 1 F at 1 µs and in 6 of 72 with 10 F at 10 µs, with voltages within 2e-5 of the bus
+  voltage, and in none up to 0.1 F.
+
+Control blocks are not part of
 the phasor solution: they start from their own initial values on the circuit's steady state
 (warning W183; see [Controls](#controls) for how to make them start in theirs). Actions at
 t = 0 take effect after the row at t = 0 as usual.
@@ -850,9 +1107,13 @@ values and are left out. It is of the size of the integration error,
 phasors (rms, angle with cosine reference, real and imaginary parts) of every node voltage
 and every recorded quantity. With a dc part, the node voltages there are compared with
 their dc value plus the sine (`max_dc_voltage_deviation_v` and
-`relative_dc_voltage_deviation`, relative to the largest dc value of a node of the dc part,
-written only for a model with a dc part), and the currents of its components are left out of
-the comparison of the currents; W220 looks at both.
+`relative_dc_voltage_deviation`, relative to the largest dc value or amplitude of the sine of a
+node of the same connected set, the largest ratio of all sets; written only for a model with a
+dc part; at least relative to 1e-2 of the largest one of the sets that capacitors join to it, as
+the node between the capacitor and the resistor of a snubber has no voltage of its own; where
+inductors hold a whole set at 0 V dc without a sine, relative to 1e-3 of the voltage that the
+largest current of an inductor gives across the smallest resistance of a node), and the currents
+of its components are left out of the comparison of the currents; W220 looks at both.
 
 ## Controls
 
@@ -1727,7 +1988,9 @@ machine), with the swing equation 2H dω/dt = T_m − T_e − D(ω − 1).
   `iq_pu`, `field_current_pu`, `field_voltage_pu`, `mechanical_torque_pu`, and
   `initial_field_voltage_pu` and `initial_mechanical_torque_pu`, the inputs that hold the
   initial operating point.
-- An excitation system and a governor are control blocks. Their references are
+- An excitation system and a governor are control blocks. `openkeito.dynamics` (Python)
+  writes those of standard models (TGOV1, IEEEG1, a hydro turbine, SEXS, ST1A, AC1C, PSS1A;
+  [python.md](python.md#machine-controls)). Their references are
   `initial_value` blocks, so that the controls hold the operating point the machine starts
   from: `examples/machine_avr_governor.json` has a static exciter (a lag with gain and
   ceiling, Vref = Vt + Efd0/KA at t = 0) and a governor with droop and a turbine lag
@@ -1761,13 +2024,13 @@ errors, with W warnings.
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
 | E180–E184, W183–W186 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186) |
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular |
-| E200–E206 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206) |
+| E200–E207 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207) |
 | E210 | run | writing the result failed |
 | W220–W222 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222) |
 | E230, E231, W230, W231 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
-| E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, lookup tables (`piecewise_linear`, `table_2d`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
+| E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, `table` waveforms, lookup tables (`piecewise_linear`, `table_2d`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
@@ -1776,6 +2039,7 @@ errors, with W warnings.
 | E290–E292, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
+| E310, E311, W310–W312 | validation; run (W310, W311) | `voltage_dependent_load`: shares that do not add up to 1 or give a negative active power (E310); a power that is a number with another value in `operating_point` (E311: more than 1e-6 of it and 1e-9 MW apart); a signal of the active power below 0 (W310), a steady state below `minimum_voltage_pu` (W311), a power given by a signal without a value in `operating_point`, in a steady state or a frequency scan (W312) |
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |
 | E400–E403 | validation | batch files |
 | E500–E507 | validation | schedule files (see [python.md](python.md#schedules-and-time-slices)) |

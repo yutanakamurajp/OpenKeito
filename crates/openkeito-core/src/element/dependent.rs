@@ -8,7 +8,7 @@
 //! current lies in the node equations of the output, its row (or the
 //! entries of a source of current) at the nodes that control it.
 
-use super::{add, phasor, stamp_branch_current, volt, Element, Node, Stage};
+use super::{add, phasor, stamp_branch_current, volt, DcBranch, Element, Node, Port, Stage};
 use crate::linalg::{Complex64, Stamp};
 
 /// V(p) - V(q) = gain (V(cp) - V(cq)). Unknown: the output current from p
@@ -35,6 +35,9 @@ impl Element for Vcvs {
     }
     fn is_dependent_source(&self) -> bool {
         true
+    }
+    fn separate_ports(&self) -> Option<Vec<Port>> {
+        Some(vec![(self.p, self.q, Some(self.k))])
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         stamp_branch_current(m, self.p, self.q, self.k, true);
@@ -67,6 +70,9 @@ impl Element for Vccs {
     }
     fn is_dependent_source(&self) -> bool {
         true
+    }
+    fn separate_ports(&self) -> Option<Vec<Port>> {
+        Some(vec![(self.p, self.q, None)])
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         let g = self.gain;
@@ -110,6 +116,15 @@ impl Element for Cccs {
     }
     fn is_dependent_source(&self) -> bool {
         true
+    }
+    fn separate_ports(&self) -> Option<Vec<Port>> {
+        Some(vec![
+            (self.sp, self.sq, Some(self.k)),
+            (self.p, self.q, None),
+        ])
+    }
+    fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
+        Some((self.sp, self.sq, DcBranch::Voltage(0.0)))
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         stamp_branch_current(m, self.sp, self.sq, self.k, true);
@@ -165,6 +180,15 @@ impl Element for Ccvs {
     }
     fn is_dependent_source(&self) -> bool {
         true
+    }
+    fn separate_ports(&self) -> Option<Vec<Port>> {
+        Some(vec![
+            (self.sp, self.sq, Some(self.k)),
+            (self.p, self.q, Some(self.k + 1)),
+        ])
+    }
+    fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
+        Some((self.sp, self.sq, DcBranch::Voltage(0.0)))
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         stamp_branch_current(m, self.sp, self.sq, self.k, true);

@@ -256,6 +256,7 @@ database line by line.
 | `bergeron_line` | rectangle with a bar at each end and `τ` | composed |
 | `frequency_dependent_line` | rectangle with a bar at each end and `τ(ω)` | composed |
 | `three_phase_load` | filled arrow away from the bus | composed |
+| `voltage_dependent_load` | the filled arrow of the load, crossed by the line of a non-linear characteristic | composed |
 | `fault` | flash with an arrowhead | IEC (flashover) |
 | `electrolyzer_stack` | rectangle with three cells (bars) inside | composed |
 | `nonlinear_resistor`, `nonlinear_inductor` | resistor, or inductor with a core, crossed by the line of a non-linear characteristic | IEC |
@@ -263,7 +264,7 @@ database line by line.
 | control blocks (40) | rectangle with a mark: `Σ`, `∫`, `K`, `PI`, `1/(1+sT)`, `G(s)`, `×`, `÷`, `f(u)`, `z(x,y)`, `PLL`, `abc/dq0`, `DLL`, `timer`, `S R`, `S/H`, `ZOH`, `d/dt`, a small curve for a limiter, a dead band, a hysteresis loop, a step, a ramp, a sine, a triangle wave, a time series, a piecewise linear curve | |
 
 Every type of `openkeito components` has an entry in `CIRCUIT` or `CONTROL` of
-`src/symbols.js` (37 and 40). A type without one is drawn as a dashed box with its name;
+`src/symbols.js` (38 and 40). A type without one is drawn as a dashed box with its name;
 the tests and `build.mjs` fail while there is one, so a new component gets its symbol with
 it.
 
@@ -412,7 +413,7 @@ configuration, build image, headers, serving, limits; Wrangler: `pages`; compres
 of this has been run: deploying is done by the maintainer.
 
 What the page needs from a host is little: static files, `text/javascript` for `.js`, ideally
-`application/wasm` for `.wasm`. `web/dist` is 65 files and 6.28 MB (38 examples; limits of
+`application/wasm` for `.wasm`. `web/dist` is 68 files and 6.63 MB (41 examples; limits of
 Pages: 20 000 files, 25 MiB per file).
 
 ### Direct upload (recommended)

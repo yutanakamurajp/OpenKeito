@@ -13,6 +13,7 @@ mod converters;
 mod dependent;
 mod fd_line;
 mod lines;
+mod loads;
 mod machines;
 mod nonlinear;
 mod passive;
@@ -24,6 +25,7 @@ pub(crate) use converters::*;
 pub(crate) use dependent::*;
 pub(crate) use fd_line::*;
 pub(crate) use lines::*;
+pub(crate) use loads::*;
 pub(crate) use machines::*;
 pub(crate) use nonlinear::*;
 pub(crate) use passive::*;
@@ -31,23 +33,29 @@ pub(crate) use sources::*;
 pub(crate) use switches::*;
 pub(crate) use transformers::*;
 
-use openkeito_model::Diagnostic;
+use openkeito_model::{Corner, Diagnostic};
 
 use crate::linalg::{Complex64, RealPart, Scalar, Stamp};
 use crate::sim::Stages;
 
-/// The conductance that first stands for a short circuit (an inductor) in
-/// the dc solution of the steady state, as a multiple of the conductance the
-/// other elements give its nodes.
-pub(crate) const SHORT_RATIO: f64 = 1e8;
-/// The voltage across a short circuit in the dc solution, as a fraction of
-/// the voltage of its nodes, to which its conductance is then set: the
-/// error of the short is about this fraction, and so is the rounding of its
-/// current (about the rounding of the node voltages over this fraction).
-pub(crate) const SHORT_VOLTAGE: f64 = 1e-8;
-
 /// Index of a node voltage among the unknowns; `None` is the reference node.
 pub type Node = Option<usize>;
+
+/// A branch without resistance in the dc solution of the steady state: its
+/// voltage does not depend on its current.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DcBranch {
+    /// A given voltage in volt (0 for a closed ideal switch or a sense port),
+    /// which the element stamps itself.
+    Voltage(f64),
+    /// An inductance in henry: 0 V dc. The solution adds its current as an
+    /// unknown (`sim/dc.rs`).
+    Inductance(f64),
+}
+
+/// A port of an element whose ports are not connected to each other: its
+/// nodes, and the unknown of the current between them, if it has one.
+pub type Port = (Node, Node, Option<usize>);
 
 /// One implicit stage of a time step.
 ///
@@ -333,6 +341,21 @@ pub trait Element: Send {
     fn action_times(&self) -> Vec<f64> {
         Vec::new()
     }
+    /// The times, in ascending order, at which the slope of the waveform of a
+    /// source jumps. No action, but with switching instants within steps the
+    /// solver ends a part there too, so that no stage formula is laid across
+    /// the corner; of too many in one step it takes the sharp ones
+    /// (`sim::split::scheduled_times`). Fixed for the run.
+    fn corners(&self) -> Vec<Corner> {
+        Vec::new()
+    }
+    /// The time up to which the source of the element is the one of the
+    /// steady state a run starts from (a surge that sets in later). Fixed for
+    /// the run; the comparison with the steady state ends there. A source
+    /// that acts (`action_times`, `pre_step`) ends it by its action.
+    fn steady_until(&self) -> f64 {
+        f64::INFINITY
+    }
     /// True when `read_signals` with these signals would switch the element.
     /// The solver looks for the instant within a step from which this holds,
     /// with the signals previewed at times within the step.
@@ -371,6 +394,12 @@ pub trait Element: Send {
     /// resistor): how often the signal was outside the limits (warning W272).
     fn limited_signal(&self) -> Option<LimitedSignal> {
         None
+    }
+    /// For a load whose active power is a signal: the number of grid points
+    /// at which the signal was below 0 and the power taken as 0 (warning
+    /// W310).
+    fn negative_power_points(&self) -> u64 {
+        0
     }
     /// True for an element that needs the present time before its states
     /// change at a grid point or an instant within a step (`set_time`). Fixed
@@ -430,6 +459,20 @@ pub trait Element: Send {
     fn rhs_phasor(&self, _omega: f64, _b: &mut [Complex64]) {}
     /// Phasor of current `k` in the phasor solution `x`.
     fn current_phasor(&self, k: usize, omega: f64, x: &[Complex64]) -> Complex64;
+    /// True for an element whose current in the steady state is no linear
+    /// function of its voltages (a load of constant power). Only these
+    /// elements are asked by `update_phasor`. The answer is fixed for the
+    /// run.
+    fn has_phasor_operating_point(&self) -> bool {
+        false
+    }
+    /// Compares the phasor stamp and sources with the phasor solution `x`
+    /// of the steady state and moves them when they disagree, as
+    /// `update_operating_point` does for a stage. A frequency scan does not
+    /// ask: it takes the element as it is built.
+    fn update_phasor(&mut self, _omega: f64, _x: &[Complex64]) -> OperatingPoint {
+        OperatingPoint::Consistent
+    }
     /// Sets the state at t = 0 to the steady state of the phasor solution
     /// `x`: x(0) = sqrt(2) Re(X).
     fn init_from_phasor(&mut self, _omega: f64, _x: &[Complex64]) {}
@@ -446,10 +489,22 @@ pub trait Element: Send {
     // the solution at zero frequency of the dc sources, which the phasor
     // solution adds its sines to.
 
-    /// Receives, before the dc solution, the diagonal entry that the
-    /// elements give every unknown of its part (with the short circuits at
-    /// 0): the scale of the conductance of a short circuit.
-    fn prepare_dc(&mut self, _diagonal: &[f64]) {}
+    /// The branch from a to b without resistance that the element is there,
+    /// in its present state.
+    fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
+        None
+    }
+    /// For an element that relates nodes without connecting them (a
+    /// dependent source): its ports. `None` when the entries of `stamp_dc`
+    /// connect what they relate.
+    fn separate_ports(&self) -> Option<Vec<Port>> {
+        None
+    }
+    /// For a capacitor: its nodes, which no direct current joins but which
+    /// move together.
+    fn dc_open(&self) -> Option<(Node, Node)> {
+        None
+    }
     /// Adds the element at zero frequency. The default passes the real
     /// stamp on, which is right for elements without states (their stamp
     /// does not use `alpha`).
@@ -465,9 +520,21 @@ pub trait Element: Send {
     fn update_dc(&mut self, _x: &[f64], _tol: &Tolerance) -> OperatingPoint {
         OperatingPoint::Consistent
     }
+    /// Starts the iteration of the operating points again, after it did not
+    /// settle: a diode conducting, a converter at its rated dc voltage.
+    fn restart_dc(&mut self) {}
+    /// For a diode: true when the sine of the phasor solution `ac`, which was
+    /// solved with the diode blocking, and the dc solution `x` together do not
+    /// keep it blocking through the whole period.
+    fn sine_switches(&self, _ac: &[Complex64], _x: &[f64], _tol: &Tolerance) -> bool {
+        false
+    }
     /// Adds the dc solution `x` to the state at t = 0 that
     /// `init_from_phasor` set.
     fn init_from_dc(&mut self, _x: &[f64]) {}
+    /// For a `DcBranch::Inductance`: adds its current in the dc solution to
+    /// the state at t = 0 that `init_from_phasor` set.
+    fn add_dc_current(&mut self, _i: f64) {}
     /// For the dc side of a converter: takes the power its sources deliver
     /// in the phasor solution `x` of its part, which it draws from its dc
     /// nodes.

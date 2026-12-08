@@ -21,7 +21,7 @@
 //! (`settle`). No part is shorter than `min_part`: an instant closer than
 //! that to a grid point, or to the instant before it, is moved there.
 
-use openkeito_model::Method;
+use openkeito_model::{Corner, Method};
 
 use super::parts::Layout;
 use super::report::{cancel_reversals, push_event};
@@ -33,6 +33,11 @@ use crate::element::{Element, SignalResponse, Stage, Tolerance};
 /// well conditioned. The validation knows it: it checks the series
 /// impedances for the stage coefficient of such a part (E139).
 const MIN_PART: f64 = openkeito_model::SHORTEST_STEP_PART;
+/// The largest number of corners of waveforms at which a step is divided.
+const MAX_CORNERS: usize = 10;
+/// In a step with more corners, a corner is sharp when its slope jumps by at
+/// least this fraction of the steepest slope that the waveform has there.
+const SHARP_CORNER: f64 = 0.5;
 /// The fraction above which a part is never refused.
 pub(super) const SAFE_PART: f64 = 0.05;
 /// The largest condition estimate allowed for the matrix of a part. A part
@@ -190,6 +195,72 @@ impl Crossings {
             }
         }
     }
+}
+
+/// The times, in ascending order, at which a part of a time step ends without
+/// a look at the solution: the actions of the elements, and the corners of
+/// waveforms in the steps of length `h` that hold at most `MAX_CORNERS` of
+/// them. In a step with more (a table finer than the steps) the stages take
+/// the waveform at their own times, as with switching at grid points: every
+/// corner would cost a factorization, and all of them together would reach
+/// the limit of instants, which is there for elements that keep switching.
+/// Only the sharp corners divide such a step, where the waveform starts to
+/// move or turns at a peak: a fine table is smooth between them, and the
+/// stages follow it as they follow a function.
+pub(super) fn scheduled_times(elements: &[Box<dyn Element>], h: f64) -> Vec<f64> {
+    let step_of = |t: f64| (t / h).floor();
+    let instants = |mut corners: Vec<f64>| {
+        corners.sort_by(f64::total_cmp);
+        // The corners of several sources at one time are one instant.
+        corners.dedup_by(|b, a| *b - *a <= MIN_PART * h);
+        // No part ends this close to a grid point.
+        corners.retain(|t| {
+            let x = t / h;
+            (x - x.round()).abs() > MIN_PART
+        });
+        corners
+    };
+    let mut times: Vec<f64> = elements.iter().flat_map(|e| e.action_times()).collect();
+    let corners: Vec<Vec<Corner>> = elements
+        .iter()
+        .map(|e| e.corners())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut full = Vec::new();
+    let all = instants(corners.iter().flatten().map(|c| c.time_s).collect());
+    for step in all.chunk_by(|a, b| step_of(*a) == step_of(*b)) {
+        if step.len() <= MAX_CORNERS {
+            times.extend(step);
+        } else {
+            full.push(step_of(step[0]));
+        }
+    }
+    if !full.is_empty() {
+        let mut sharp = Vec::new();
+        for waveform in &corners {
+            for step in waveform.chunk_by(|a, b| step_of(a.time_s) == step_of(b.time_s)) {
+                let k = step_of(step[0].time_s);
+                if full.binary_search_by(|f| f.total_cmp(&k)).is_err() {
+                    continue;
+                }
+                let steepest = step
+                    .iter()
+                    .fold(0.0_f64, |m, c| m.max(c.before.abs()).max(c.after.abs()));
+                let jumps = step.iter().filter(|c| {
+                    let jump = (c.after - c.before).abs();
+                    jump > 0.0 && jump >= SHARP_CORNER * steepest
+                });
+                sharp.extend(jumps.map(|c| c.time_s));
+            }
+        }
+        for step in instants(sharp).chunk_by(|a, b| step_of(*a) == step_of(*b)) {
+            if step.len() <= MAX_CORNERS {
+                times.extend(step);
+            }
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    times
 }
 
 /// A switching instant that is known before a part is solved.

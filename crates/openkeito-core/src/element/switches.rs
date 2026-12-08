@@ -3,7 +3,7 @@
 //! controlled switch and thyristor).
 
 use super::{
-    add, instant, phasor, stamp_branch_current, stamp_conductance, volt, Element, Node,
+    add, instant, phasor, stamp_branch_current, stamp_conductance, volt, DcBranch, Element, Node,
     OperatingPoint, SignalResponse, Stage, SwitchAction, Tolerance,
 };
 use crate::linalg::{Complex64, Stamp};
@@ -291,6 +291,13 @@ impl Element for Switch {
                 stamp_conductance(m, self.a, self.b, 1.0);
             }
         }
+    }
+    fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
+        (self.breaker.closed && self.g_on.is_none()).then_some((
+            self.a,
+            self.b,
+            DcBranch::Voltage(0.0),
+        ))
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
         self.branch_current(x)
@@ -743,6 +750,14 @@ impl Element for TwoState {
         } else {
             OperatingPoint::Consistent
         }
+    }
+    fn restart_dc(&mut self) {
+        self.on = true;
+    }
+    fn sine_switches(&self, ac: &[Complex64], x: &[f64], tol: &Tolerance) -> bool {
+        let sine = std::f64::consts::SQRT_2 * (phasor(ac, self.a) - phasor(ac, self.b)).norm();
+        let dc = volt(x, self.a) - volt(x, self.b);
+        sine > tol.voltage && (self.on || dc + sine > tol.voltage)
     }
     fn init_from_dc(&mut self, x: &[f64]) {
         self.i_last = self.conduction_current(x);
