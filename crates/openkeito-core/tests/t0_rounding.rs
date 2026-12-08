@@ -1,0 +1,443 @@
+//! The rounding of the solution at t = 0+ (#143): over 1e-6 of a time step a
+//! capacitance is a very large conductance and an inductance a very small one.
+//! Every circuit here is in a dc steady state with a closed form: the first
+//! row must show it, and under the trapezoidal rule nothing may swing after it.
+
+mod common;
+
+use common::run_model;
+use serde_json::{json, Value};
+
+const METHODS: [&str; 2] = ["2s-dirk", "trapezoidal"];
+
+fn source(name: &str, a: &str, b: &str, volts: f64) -> Value {
+    json!({"type": "voltage_source", "name": name, "nodes": [a, b],
+        "waveform": {"type": "dc", "value": volts}})
+}
+
+fn resistor(name: &str, a: &str, b: &str, ohms: f64) -> Value {
+    json!({"type": "resistor", "name": name, "nodes": [a, b], "resistance_ohm": ohms})
+}
+
+fn inductor(name: &str, a: &str, b: &str, henries: f64) -> Value {
+    json!({"type": "inductor", "name": name, "nodes": [a, b], "inductance_h": henries})
+}
+
+fn capacitor(name: &str, a: &str, b: &str, farads: f64) -> Value {
+    json!({"type": "capacitor", "name": name, "nodes": [a, b], "capacitance_f": farads})
+}
+
+fn current(name: &str, a: &str, b: &str, amperes: f64) -> Value {
+    json!({"type": "current_source", "name": name, "nodes": [a, b],
+        "waveform": {"type": "dc", "value": amperes}})
+}
+
+fn diode(name: &str, a: &str, b: &str, on: f64, off: f64) -> Value {
+    json!({"type": "diode", "name": name, "nodes": [a, b],
+        "on_resistance_ohm": on, "off_resistance_ohm": off})
+}
+
+/// (The solution of the nodal equations stays where it is within 1e-7 of the
+/// largest voltage, 1.5e-4 V of 1500 V.)
+///
+/// Runs 50 steps of `h` in every rotation of the components, with both
+/// methods and both linear solvers. Compares the quantities of `exact`
+/// (name, value, allowed error at t = 0, allowed error later).
+fn check(what: &str, components: &[Value], h: f64, exact: &[(&str, f64, f64, f64)]) {
+    for method in METHODS {
+        for solver in ["dense", "sparse"] {
+            for first in 0..components.len() {
+                let mut components = components.to_vec();
+                components.rotate_left(first);
+                let r = run_model(&json!({
+                    "format": "openkeito-model", "version": "0.16",
+                    "simulation": {"time_step_s": h, "end_time_s": 50.0 * h, "method": method,
+                        "initialization": "steady_state", "linear_solver": solver},
+                    "components": components}));
+                let case = format!("{what}, {method}, {solver}, from component {first}");
+                for &(name, value, at_start, later) in exact {
+                    let k = r.col(name);
+                    for (step, row) in r.rows.iter().enumerate() {
+                        let d = (row[k] - value).abs();
+                        let allowed = if step == 0 { at_start } else { later };
+                        assert!(d <= allowed, "{case}: {name} = {} at step {step}", row[k]);
+                    }
+                }
+                assert!(
+                    r.stats.warnings.iter().all(|w| w.code != "W220"),
+                    "{case}: {:?}",
+                    r.stats.warnings
+                );
+            }
+        }
+    }
+}
+
+/// 1500 V, a reactor in each pole and a capacitor between them: V(n) was
+/// -1029 V in place of 0 at t = 0, and swung by up to 500 V afterwards under
+/// the trapezoidal rule.
+#[test]
+fn a_dc_link_between_two_reactors_starts_at_its_voltage() {
+    let i = 1500.0 / 10.1;
+    let link = [
+        source("E", "s", "gnd", 1500.0),
+        resistor("R1", "s", "a", 0.1),
+        inductor("L1", "a", "p", 1e-3),
+        capacitor("C1", "p", "n", 1e-3),
+        resistor("RL", "p", "n", 10.0),
+        inductor("L2", "n", "gnd", 1e-3),
+    ];
+    let exact = [
+        ("V(p)", 10.0 * i, 1.5e-4, 1.5e-4),
+        ("V(n)", 0.0, 1.5e-4, 1.5e-4),
+        ("I(L1)", i, 1e-9, 1e-9),
+        ("I(L2)", i, 1e-9, 1e-9),
+        ("I(C1)", 0.0, 1.5e-4, 1.5e-4),
+    ];
+    check("link", &link, 1e-5, &exact);
+}
+
+/// The same with 0.1 F, a load of 100 kohm and 100 ohm from each pole to gnd:
+/// no warning was given, and I(L2) was 11 % off under the trapezoidal rule.
+#[test]
+fn the_small_current_of_a_lightly_loaded_link_is_right() {
+    let link = [
+        resistor("R1", "s", "a", 1.0),
+        resistor("RL", "p", "n", 1e5),
+        capacitor("C1", "p", "n", 0.1),
+        resistor("RG", "n", "gnd", 100.0),
+        inductor("L2", "n", "b", 1e-4),
+        inductor("L1", "a", "p", 1e-4),
+        resistor("R2", "b", "gnd", 0.01),
+        source("E", "s", "gnd", 800.0),
+        resistor("RG2", "p", "gnd", 100.0),
+    ];
+    // n: RL from p, RG and R2 to gnd.
+    let low = 1.0 / (1.0 / 100.0 + 1.0 / 0.01);
+    let p = 800.0 / (1.0 + 1.0 * (1.0 / 100.0 + 1.0 / (1e5 + low)));
+    let n = p * low / (1e5 + low);
+    let exact = [
+        ("V(n)", n, 1e-9, 1e-5),
+        ("I(L2)", n / 0.01, 1e-9, 1e-7),
+        ("I(RL)", (p - n) / 1e5, 1e-9, 1e-9),
+    ];
+    check("light load", &link, 1e-6, &exact);
+}
+
+/// An electrolyzer stack behind blocking diodes, with the 25 mF of its double
+/// layer: 14 mA flow, and the right-hand side held them beside 6e11 A. V(n2)
+/// was -0.92 V in place of 0, without a warning.
+#[test]
+fn a_stack_behind_blocking_diodes_starts_at_its_current() {
+    let stack = json!({"type": "electrolyzer_stack", "name": "EL", "nodes": ["n2", "n3"],
+        "cells_in_series": 200, "electrode_area_m2": 2.5, "temperature_c": 70.0,
+        "reversible_voltage_v": 1.18, "ohmic_coefficients": [0.000218, -4.25e-07],
+        "overvoltage_coefficients": [0.11793, 0.0, 0.0],
+        "current_density_coefficients": [-0.14529, 11.794, 395.68], "faraday_efficiency": 0.98,
+        "double_layer_capacitance_f_per_m2": 2.0});
+    let circuit = [
+        stack,
+        diode("D0", "n1", "gnd", 0.0013, 230e3),
+        inductor("L1", "gnd", "n2", 0.00023),
+        source("V2", "n3", "n1", 1080.0),
+        source("V3", "n2", "n4", 82.6),
+        resistor("R4", "n5", "gnd", 0.35),
+        diode("D5", "n3", "n5", 0.00041, 29e3),
+    ];
+    // The current of the bisection of the stack equation with both diodes
+    // blocking.
+    let i = -0.013859334707586858;
+    let exact = [("V(n2)", 0.0, 1e-9, 1e-6), ("I(L1)", i, 1e-9, 1e-9)];
+    check("stack", &circuit, 1e-5, &exact);
+}
+
+/// Without a capacitance: 770 kA round a loop of 1.3 mohm beside an inductor to
+/// gnd. V(n1) was 53 mV in place of 0.
+#[test]
+fn a_small_resistance_beside_an_inductor_leaves_no_voltage() {
+    let circuit = [
+        inductor("L0", "gnd", "n1", 0.0025),
+        diode("D1", "n1", "n2", 0.0022, 48e6),
+        source("V2", "n2", "n1", 1000.0),
+        resistor("R3", "n1", "n2", 0.0013),
+    ];
+    check("loop", &circuit, 1e-6, &[("V(n1)", 0.0, 1e-4, 1e-4)]);
+}
+
+/// A capacitor that a stiff circuit holds: the voltages were right and its
+/// current at t = 0 was the rounding of C v / eps (0.24 mA).
+#[test]
+fn the_current_of_a_capacitor_at_rest_is_zero_in_the_first_row() {
+    let circuit = [
+        resistor("R0", "n1", "gnd", 42.0),
+        resistor("R1", "n2", "n1", 26.0),
+        capacitor("C2", "n1", "gnd", 0.026),
+        json!({"type": "current_source", "name": "J3", "nodes": ["n1", "gnd"],
+            "waveform": {"type": "dc", "value": 3.2}}),
+        source("V4", "gnd", "n2", 17.0),
+    ];
+    let v = -(3.2 + 17.0 / 26.0) / (1.0 / 42.0 + 1.0 / 26.0);
+    let exact = [("V(n1)", v, 1e-9, 1e-9), ("I(C2)", 0.0, 4e-6, 4e-6)];
+    check("capacitor", &circuit, 1e-6, &exact);
+}
+
+/// A capacitor that a closed switch bypasses, at 7300 V against gnd: the
+/// voltages and the current of the capacitor were right, and the 33 mA of the
+/// source were 0.15 % off.
+#[test]
+fn the_small_current_beside_a_bypassed_capacitor_is_right() {
+    let circuit = [
+        source("V0", "n1", "gnd", -7300.0),
+        json!({"type": "switch", "name": "W1", "nodes": ["n1", "n2"], "initially_closed": true}),
+        capacitor("C2", "n2", "n1", 0.00029),
+        diode("D3", "n1", "gnd", 0.056, 220e3),
+    ];
+    let i = 7300.0 / 220e3;
+    let exact = [("I(V0)", i, 1e-5 * i, 1e-5 * i)];
+    check("bypassed capacitor", &circuit, 1e-6, &exact);
+}
+
+/// 17 kA round a loop without a capacitance, whose only way to gnd is an
+/// inductor: in double precision the inductor currents at their node leave
+/// 1.8e-12 A, some mV on the 1e9 ohm of L0 over eps. That is what remains
+/// (docs/numerical-method.md); it is no departure (W220).
+#[test]
+fn a_large_current_that_passes_a_node_leaves_millivolts() {
+    let circuit = [
+        inductor("L0", "n1", "gnd", 0.00099),
+        inductor("L1", "n1", "n2", 0.098),
+        resistor("R2", "n3", "n1", 0.058),
+        current("J3", "gnd", "n2", 19.0),
+        source("V4", "n2", "n3", 1000.0),
+        inductor("L5", "n1", "n2", 3.3e-6),
+        current("J6", "n3", "gnd", 4.4),
+    ];
+    let exact = [("V(n1)", 0.0, 4e-3, 4e-3), ("V(n2)", 0.0, 4e-3, 4e-3)];
+    check("large current", &circuit, 1e-6, &exact);
+}
+
+/// Every voltage is 0: the two solutions differ by the rounding of 0, which is
+/// no reason to leave the dc solution (W220).
+#[test]
+fn rounding_where_every_voltage_is_zero_is_no_departure() {
+    let cccs = |name: &str, output: [&str; 2], sense: [&str; 2], gain: f64| {
+        json!({"type": "cccs", "name": name, "output": output, "sense": sense,
+            "gain_a_per_a": gain})
+    };
+    let circuit = [
+        resistor("R0", "gnd", "n1", 0.013),
+        cccs("G1", ["n2", "gnd"], ["gnd", "n3"], -7.7),
+        json!({"type": "current_source", "name": "J2", "nodes": ["gnd", "n3"],
+            "waveform": {"type": "dc", "value": 120.0}}),
+        diode("D3", "n2", "n1", 0.0049, 35e3),
+        cccs("G5", ["gnd", "n2"], ["n1", "gnd"], 0.44),
+        json!({"type": "vcvs", "name": "A6", "output": ["gnd", "n1"],
+            "control": ["gnd", "n2"], "gain_v_per_v": -0.11}),
+    ];
+    check("zero", &circuit, 1e-6, &[("V(n2)", 0.0, 1e-12, 1e-12)]);
+}
+
+/// The dc link beside a 50 Hz circuit that is divided at its line: every part
+/// has its own second solution, and the waveforms of the line stay those of
+/// the undivided run.
+#[test]
+fn every_part_of_a_divided_circuit_starts_right() {
+    let sine = json!({"type": "voltage_source", "name": "G", "nodes": ["g", "gnd"],
+        "waveform": {"type": "sine", "amplitude": 800.0, "frequency_hz": 50.0}});
+    let line = json!({"type": "bergeron_line", "name": "LINE", "nodes": [["x"], ["y"]],
+        "length_km": 30.0, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.1]],
+            "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[12e-9]]}});
+    let components = [
+        sine,
+        resistor("RG", "g", "x", 1.0),
+        line,
+        resistor("RY", "y", "gnd", 300.0),
+        capacitor("CY", "y", "gnd", 1e-6),
+        source("E", "s", "gnd", 1500.0),
+        resistor("R1", "s", "a", 0.1),
+        inductor("L1", "a", "p", 1e-3),
+        capacitor("C1", "p", "n", 1e-3),
+        resistor("RL", "p", "n", 10.0),
+        inductor("L2", "n", "gnd", 1e-3),
+    ];
+    for method in METHODS {
+        let run = |partitioning: &str| {
+            run_model(&json!({
+                "format": "openkeito-model", "version": "0.16",
+                "simulation": {"time_step_s": 1e-5, "end_time_s": 1e-3, "method": method,
+                    "initialization": "steady_state", "partitioning": partitioning},
+                "components": components}))
+        };
+        let (whole, divided) = (run("off"), run("every_line"));
+        assert_eq!(whole.stats.parts, 1);
+        assert!(divided.stats.parts > 1);
+        for r in [&whole, &divided] {
+            let (n, y) = (r.col("V(n)"), r.col("V(y)"));
+            for (row, w) in r.rows.iter().zip(&whole.rows) {
+                assert!(row[n].abs() < 1.5e-4, "{method}: V(n) = {}", row[n]);
+                assert!(
+                    (row[y] - w[y]).abs() < 1e-8,
+                    "{method}: {} {}",
+                    row[y],
+                    w[y]
+                );
+            }
+            assert!(r.stats.warnings.iter().all(|w| w.code != "W220"));
+        }
+    }
+}
+
+/// The link with a voltage limiter from the negative pole to gnd, at 0 V: the
+/// first solution takes it far beyond its knee, and it must come back with the
+/// second one.
+#[test]
+fn a_limiter_follows_the_voltage_of_the_second_solution() {
+    let link = [
+        source("E", "s", "gnd", 1500.0),
+        resistor("R1", "s", "a", 0.1),
+        inductor("L1", "a", "p", 1e-3),
+        capacitor("C1", "p", "n", 1e-3),
+        resistor("RL", "p", "n", 10.0),
+        inductor("L2", "n", "gnd", 1e-3),
+        json!({"type": "nonlinear_resistor", "name": "N", "nodes": ["n", "gnd"],
+            "characteristic": {"type": "table", "symmetric": true,
+                "voltage_v": [1.0, 2.0], "current_a": [1e-6, 1e-3]}}),
+    ];
+    let exact = [
+        ("V(n)", 0.0, 1.5e-4, 1.5e-4),
+        ("I(N)", 0.0, 1e-9, 1e-9),
+        ("I(L2)", 1500.0 / 10.1, 1e-9, 1e-9),
+    ];
+    check("limiter", &link, 1e-5, &exact);
+}
+
+/// The link with a current source as its load: without a small resistance in
+/// the circuit, the largest current across the smallest one is no scale for a
+/// voltage. With a bleeder of 1 Mohm V(n) was +-134 V to the end of the run,
+/// without a resistance +-621 V. With 5 V, 5 kA, 10 mH and a step of 0.1 us,
+/// 1e-12 of that scale are the 5 V themselves.
+#[test]
+fn a_link_that_feeds_a_current_source_starts_at_its_voltage() {
+    for (volts, amperes, henries, farads, bleeder, h, allowed) in [
+        (400.0, 200.0, 1e-4, 1e-4, Some(1e6), 1e-6, 4e-5),
+        (400.0, 2000.0, 1e-4, 1e-4, Some(1e6), 1e-6, 4e-5),
+        (1500.0, 1000.0, 1e-3, 1e-5, None, 1e-6, 1.5e-4),
+        (24.0, 1000.0, 1e-2, 1e-2, Some(1e6), 1e-6, 5e-3),
+        (24.0, 1000.0, 1e-2, 1e-2, None, 1e-6, 5e-3),
+        (5.0, 5000.0, 1e-2, 1e-4, Some(1e9), 1e-7, 5e-3),
+    ] {
+        let mut link = vec![
+            source("E", "s", "gnd", volts),
+            inductor("L1", "s", "p", henries),
+            capacitor("C1", "p", "n", farads),
+            current("JL", "p", "n", amperes),
+            inductor("L2", "n", "gnd", henries),
+        ];
+        link.extend(bleeder.map(|ohms| resistor("RB", "p", "n", ohms)));
+        let i = amperes + bleeder.map_or(0.0, |ohms| volts / ohms);
+        let exact = [
+            ("V(n)", 0.0, allowed, allowed),
+            ("V(p)", volts, allowed, allowed),
+            ("I(L2)", i, 1e-9 * i, 1e-9 * i),
+        ];
+        let what = format!("{volts} V, {amperes} A, {bleeder:?}");
+        check(&what, &link, h, &exact);
+    }
+}
+
+/// Without a steady state: 3 kV switched onto 4.3 mF at t = 0, an impulse of
+/// 1e12 A. The current through L0 settles within 0.3 us, so V(n1) is 0 at the
+/// end; under the trapezoidal rule it was up to 1545 V.
+#[test]
+fn a_capacitor_charged_at_the_start_leaves_no_voltage_behind() {
+    let circuit = [
+        inductor("L1", "n2", "n1", 0.0031),
+        inductor("L8", "n4", "n3", 0.00074),
+        source("V9", "n1", "n4", 3000.0),
+        capacitor("C3", "n4", "n1", 0.0043),
+        inductor("L0", "n1", "gnd", 4.8e-5),
+        resistor("R5", "n3", "gnd", 140.0),
+        resistor("R2", "n3", "n2", 0.02),
+    ];
+    for method in METHODS {
+        for solver in ["dense", "sparse"] {
+            for first in 0..circuit.len() {
+                let mut components = circuit.to_vec();
+                components.rotate_left(first);
+                let r = run_model(&json!({
+                    "format": "openkeito-model", "version": "0.16",
+                    "simulation": {"time_step_s": 1e-5, "end_time_s": 6e-5, "method": method,
+                        "initialization": "none", "linear_solver": solver},
+                    "components": components}));
+                let v = r.rows.last().unwrap()[r.col("V(n1)")];
+                assert!(v.abs() < 0.1, "{method}, {solver}, from {first}: {v}");
+            }
+        }
+    }
+}
+
+/// Capacitive three-phase loads whose neutral only 0.5 H or 1 Mohm joins to
+/// gnd: it is at 0 V in a balanced circuit. The neutral of the voltage
+/// dependent load, whose capacitances are its own, was at 6.5 kV.
+#[test]
+fn the_neutral_of_a_capacitive_load_starts_at_zero() {
+    let source = json!({"type": "three_phase_source", "name": "G", "bus": "b", "neutral": "gnd",
+        "line_voltage_rms_v": 6600.0, "frequency_hz": 50.0, "impedance": {"type": "sequence",
+            "r1_ohm": 0.1, "l1_h": 1e-3, "r0_ohm": 0.1, "l0_h": 3e-3}});
+    let load = |exponent: Option<f64>, mvar: f64| {
+        let mut l = json!({"type": "three_phase_load", "name": "LD", "bus": "b", "neutral": "m",
+            "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0, "active_power_mw": 1.0,
+            "reactive_power_mvar": mvar});
+        if let Some(n) = exponent {
+            l["type"] = "voltage_dependent_load".into();
+            l["voltage_dependence"] = json!({"type": "exponential",
+                "active_exponent": n, "reactive_exponent": n});
+        }
+        l
+    };
+    let neutrals = [
+        inductor("ZN", "m", "gnd", 0.5),
+        resistor("ZN", "m", "gnd", 1e6),
+    ];
+    for neutral in neutrals {
+        for (exponent, mvar) in [
+            (None, -50.0),
+            (Some(2.0), -50.0),
+            (Some(2.0), -1.0),
+            (Some(1.5), -5.0),
+        ] {
+            for h in [1e-6, 1e-5] {
+                let components = [source.clone(), load(exponent, mvar), neutral.clone()];
+                for method in METHODS {
+                    for first in 0..3 {
+                        let mut components = components.to_vec();
+                        components.rotate_left(first);
+                        let r = run_model(&json!({
+                            "format": "openkeito-model", "version": "0.17",
+                            "simulation": {"time_step_s": h, "end_time_s": 100.0 * h,
+                                "method": method, "initialization": "steady_state"},
+                            "components": components}));
+                        let case = format!("{neutral} {exponent:?} {mvar} {h} {method} {first}");
+                        let m = r.col("V(m)");
+                        for row in &r.rows {
+                            assert!(row[m].abs() < 6.6e-3, "{case}: V(m) = {}", row[m]);
+                        }
+                        // What the load takes is what the source gives (at t = 0
+                        // within what the first solution may keep).
+                        let (load, source) = (r.col("I(LD.a)"), r.col("I(G.a)"));
+                        for (step, row) in r.rows.iter().enumerate() {
+                            let sum = (row[load] + row[source]).abs();
+                            let allowed = if step == 0 { 1e-5 } else { 1e-9 } * row[source].abs();
+                            assert!(sum < allowed + 1e-7, "{case}: {sum} A left at step {step}");
+                        }
+                        assert!(
+                            r.stats.warnings.iter().all(|w| w.code != "W220"),
+                            "{case}: {:?}",
+                            r.stats.warnings
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

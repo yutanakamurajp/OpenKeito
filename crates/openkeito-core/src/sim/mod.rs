@@ -9,6 +9,7 @@ mod pool;
 mod report;
 mod split;
 mod stages;
+mod start;
 mod steady;
 mod switching;
 
@@ -937,7 +938,7 @@ impl Simulator {
         w: &mut Work,
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
-        if !self.simple {
+        if !self.simple || stage.is_initial() {
             return self.solve_parts(lu, stage, t, w, stats);
         }
         self.solve_whole(lu.parts[0].active(), stage, t, &mut w.b, &mut w.x, stats)
@@ -977,7 +978,11 @@ impl Simulator {
     ) -> Result<(), SimError> {
         self.port_currents(stage, t, &mut w.port_b);
         w.ahead_ready = false;
-        let use_other = !self.operating_points.is_empty() && self.ensure_boundary(stage.alpha);
+        // The stage reads the entries of the links where it writes the matrix
+        // again: to iterate, and for the second solution at t = 0+.
+        let initial = stage.is_initial();
+        let use_other =
+            (initial || !self.operating_points.is_empty()) && self.ensure_boundary(stage.alpha);
         let boundary = if use_other {
             &self.boundary_other.1
         } else {
@@ -996,7 +1001,12 @@ impl Simulator {
                 alpha_regular: self.alpha_regular,
             };
             let (b, x) = (&mut w.b[unknowns.clone()], &mut w.x[unknowns]);
-            if let Err(e) = run.stage(stage, t, &w.port_b, b, x, &mut counts) {
+            let result = if initial {
+                run.start_stage(stage, t, &w.port_b, b, x, &mut counts)
+            } else {
+                run.stage(stage, t, &w.port_b, b, x, &mut counts)
+            };
+            if let Err(e) = result {
                 failed = Some((p, e));
                 break;
             }

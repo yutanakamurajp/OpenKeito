@@ -107,6 +107,83 @@ a steady-state run against the phasor solution at `t = ε`; under the trapezoida
 committing the first `t = 0+` stage shifts initial states by O(ε·dy/dt). Circuits for
 which ε = 1e-6 h succeeds are unaffected.
 
+**Rounding.** Over ε a capacitance is a conductance C/ε and an inductance one of ε/L, with the
+ratio LC/ε² (1e16 for 1 mH and 1 mF at h = 10 µs), and the right-hand side holds the current
+C·v/ε (1.5e11 A for 1500 V). The rounding of these numbers acts like a current from the circuit
+to gnd. Where only inductances and large resistances lead there (a dc link between a reactor in
+each pole), it becomes a voltage of about 1e-4·LC/h² of the source voltage. The condition
+estimate does not show it: the scaled pivots of that circuit give 1e9. Every `t = 0+` stage is
+therefore solved a second time, after its operating points have settled, with the current i of
+every capacitance (of capacitors, pi lines, converters, stacks and loads) as an unknown of its own
+and the equation v − i·ε/C = v_start: the same
+equations without a large number, in which i cancels exactly between its two nodes. Iterative
+refinement (as in [the dc part](#the-dc-part)) closes what the rounding of small resistances
+leaves. The second solution replaces the first where the two differ:
+
+- a voltage by more than 1e-7 of the largest of the connected set. A set has no voltage when its
+  largest one is below 2.8e-14 of what its largest current gives across its smallest resistance:
+  what is there is rounding, and only a difference above that bound counts. (That product is no
+  scale for a set with a voltage: 2 kA across a bleeder of 1 MΩ are 2e9 V.) In a circuit without
+  resistances, where ε/L is the largest conductance, the bound can exceed a real voltage at the edge
+  of what is practical, and the first solution stays: of 2160 links this was so in 96, all with 1 to
+  5 V, 5 to 50 kA and 10 mH or more and with no resistance below 1 GΩ (−1.8 V in place of 0 at t = 0
+  with 5 V, 50 kA and two reactors of 1 H).
+- the current of a capacitance by more than 1e-6 of the largest current of the set,
+- another current by more than 1e-5 of itself (and 1e-9 of the largest).
+
+The operating points then follow the second solution. So they do where they do not settle with the
+first one: the limiter of a link between two reactors was thrown to and fro by the wrong voltage
+(E205 in 25 of 84 runs, and in none now). Elsewhere, and where the matrix of the
+second solution is singular to working precision or its refinement does not settle, the first one
+stays, to the last bit; no example of the repository comes nearer to these limits than a factor
+of 10. The first solution still decides whether ε is widened (W222).
+
+This costs one more factorization of every part (the two stages of the trapezoidal rule share it),
+another where a matrix changes when `t = 0+` is solved again or the operating points follow, and the
+solutions of the refinement: 1 to 4 factorizations and 2 to 16 solutions per run in the 41 examples.
+`factorizations` and `solves` of `summary.json` count them. The steps after the start take as many
+operations as before; [performance.md](performance.md#changes-that-must-not-slow-down-other-models)
+has the measured times.
+
+In 1620 links between two reactors (100 V to 50 kV, 0.1 to 10 mH, 10 µF to 0.1 F, h = 1 to 100 µs,
+both methods, three orders of the components) the row of t = 0 was off by up to 42 % of the source
+voltage with the first solution alone, and is within 1e-15 of it; under the trapezoidal rule the
+voltage to gnd no longer swings. The same holds with a current source as the load: in 864 links (400
+to 1500 V, 50 to 1000 A, no resistance or a bleeder of 10 kΩ to 1 MΩ, every order of the components)
+852 were off by more than 1e-3 of the source voltage, by up to 68 %, and none is, with 3.5e-8 at
+most. Of 15 037 random dc circuits, compared with their exact solution in every voltage and current
+of every row, 1272 were off by more than 1e-3 (of the own value, at least 1e-3 of the largest of the
+circuit) without W220 with the first solution alone, and 58 are; of 2979 without a resistance below
+1 kΩ, 341 were and 100 are. Five things remain:
+
+- The states are doubles. A node that only inductances and current sources reach has a voltage of
+  about 1e-16·L·I/ε, where I is the largest current that passes it (2 mV beside 17 kA with 1 mH at
+  h = 1 µs), and a loop of capacitances and voltage sources a current of about 1e-16·C·V/ε, where V
+  is not the voltage of the capacitance but the largest node voltage of the connected part (4 µA
+  with 0.18 mF at 1000 V and h = 1 µs; 73 A with 6.7 mF at 2.2 kV beside a node at 12.8 MV and h =
+  0.1 µs).
+- The trapezoidal rule takes the derivative of a capacitor voltage, i/C, from the solution at
+  `t = 0+`, and the bound on i is relative to the largest current of the connected set: 5 mA beside
+  5 kA. In a small capacitance that is a fast change of its voltage: 0.1 mA in 1 nF are 2.5 V in half
+  a step of 50 µs. So the voltages to gnd of a large dc link with 1 to 100 nF from its poles to gnd,
+  earthed by a large resistance or inductance, jump in the first step although the row of t = 0 is
+  right (#157): by more than 1e-3 of the source voltage in 7 of 1296 links of 1 and 10 mF (0.67 % at
+  most) and in 67 of 864 of 30 mF to 10 F (4.0 % at most), 61 of these without W220. 2S-DIRK keeps no
+  derivative from `t = 0+` and has no such error (5e-7 at most in the first 1296).
+- Under the trapezoidal rule the first of the two stages at `t = 0+` (below) is kept (#156). Where the
+  initial values contradict the sources it moves the states by a jump, and a first solution that
+  agrees with the second one within 1e-7 can be off by 1e-14: the second stage multiplies that by
+  C/ε or L/ε, and the rule never damps it. A steady-state start has no such jump. In six circuits
+  looked at, all started with `"initialization": "none"`, taking the second solution in that stage
+  in every case removed the error; it is not done because it would change the last digits of every
+  run of the trapezoidal rule.
+- The regular steps have the same rounding with h in place of ε: for LC/h² of 1e9 the voltage to
+  gnd is uncertain by 4e-6 of the largest voltage, and a current of some µA beside 1 F at 1 µs is not
+  resolved.
+- Which of two values of this size comes out depends on the order of the components. In 56 of the
+  15 037 circuits a quantity is further off than with the first solution alone; over every rotation
+  of the components, both methods and both linear solvers, 4 of them stay so, by at most 3.5 µA.
+
 For the trapezoidal rule, which needs the derivatives at `t = 0+`, a first such solution,
 with the sources at 0, takes up any jump caused by initial conditions that contradict the
 sources and is kept as the state at t = 0; a second one, with the sources at ε and not kept,

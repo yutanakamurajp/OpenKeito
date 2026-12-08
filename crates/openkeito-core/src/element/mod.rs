@@ -219,6 +219,31 @@ pub trait Element: Send {
     fn update_operating_point(&mut self, _t: f64, _stage: &Stage, _x: &[f64]) -> OperatingPoint {
         OperatingPoint::Consistent
     }
+    /// Number of capacitances of the element whose currents are unknowns of
+    /// their own in the solution at t = 0+ (`sim/start.rs`).
+    fn capacitances(&self) -> usize {
+        0
+    }
+    /// In place of `stamp` and `rhs` in that solution, for `stage` at time `t`:
+    /// the equations with the currents as the unknowns from `first` on.
+    fn stamp_start(
+        &self,
+        _t: f64,
+        _stage: &Stage,
+        _first: usize,
+        _m: &mut dyn Stamp,
+        _b: &mut [f64],
+    ) {
+    }
+    /// The current of capacitance `k` as the node voltages `x` give it.
+    fn capacitance_current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
+        self.current(k, t, stage, x)
+    }
+    /// Receives these currents: `current` of the stage counts them, and a
+    /// capacitor takes its derivative from its own (the others take theirs from
+    /// the node voltages). `None` when they follow from the node voltages as in
+    /// any other stage.
+    fn set_start_currents(&mut self, _i: Option<&[f64]>) {}
     /// Updates the element's state from the stage solution `x`.
     fn advance(&mut self, _stage: &Stage, _x: &[f64]) {}
     /// Called at the start of a step at time `t`; pushes the switching

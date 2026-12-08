@@ -81,6 +81,7 @@ pub(super) fn electrolyzer_stack(b: &mut Builder, s: &model::ElectrolyzerStack) 
             v_start: 0.0,
             f_prev: 0.0,
             saved: (0.0, 0.0),
+            i_start: None,
         }));
     }
     Expansion::two_terminal(e, a, bb)

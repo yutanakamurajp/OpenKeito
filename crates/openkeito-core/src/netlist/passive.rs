@@ -63,6 +63,7 @@ pub(super) fn capacitor(b: &mut Builder, k: &model::Capacitor) -> Expansion {
         v_start: k.initial_voltage_v,
         f_prev: 0.0,
         saved: (0.0, 0.0),
+        i_start: None,
     }));
     Expansion::two_terminal(e, a, bb)
 }

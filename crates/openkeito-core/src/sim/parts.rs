@@ -40,6 +40,8 @@ pub(super) struct Part {
     pub elements: Range<usize>,
     /// Its unknowns among the unknowns of the circuit.
     pub unknowns: Range<usize>,
+    /// True for the node voltages among them.
+    pub is_voltage: Vec<bool>,
     pub solver: Solver,
     /// Its elements with an operating point, numbered within the part.
     pub operating_points: Vec<usize>,
@@ -168,6 +170,7 @@ impl Layout {
             layout.parts.push(Part {
                 elements: part.elements.clone(),
                 unknowns: part.unknowns.clone(),
+                is_voltage: net.is_voltage[part.unknowns.clone()].to_vec(),
                 solver,
                 operating_points: Vec::new(),
                 ports,
@@ -342,11 +345,11 @@ impl Layout {
 
 /// The factors of the matrix of a part for one stage coefficient.
 pub(super) struct Slot {
-    alpha: f64,
+    pub alpha: f64,
     /// The version of the part (`Simulator::versions`) they were computed
     /// for: they hold while it stays.
-    version: u64,
-    factors: Factors<f64>,
+    pub version: u64,
+    pub factors: Factors<f64>,
 }
 
 /// The factors of a part: those of the regular stages and those of one
@@ -359,6 +362,8 @@ pub(super) struct PartLu {
     other: Option<Slot>,
     /// `other` is the one in use.
     use_other: bool,
+    /// Those of the second solution at t = 0+ (`start.rs`).
+    pub start: Option<Slot>,
 }
 
 impl PartLu {
@@ -544,6 +549,29 @@ impl PartRun<'_> {
             .map_err(PartError::NonFinite)
     }
 
+    /// Moves the operating points of the elements of the part to the solution
+    /// `x` of `stage`: whether one moved, and whether the matrix changed.
+    #[inline]
+    pub(super) fn move_operating_points(
+        &mut self,
+        t: f64,
+        stage: &Stage,
+        x: &[f64],
+    ) -> (bool, bool) {
+        let (mut any_moved, mut matrix_changed) = (false, false);
+        for &i in &self.part.operating_points {
+            match self.elements[i].update_operating_point(t, stage, x) {
+                OperatingPoint::Consistent => {}
+                OperatingPoint::RhsChanged => any_moved = true,
+                OperatingPoint::MatrixChanged => {
+                    matrix_changed = true;
+                    any_moved = true;
+                }
+            }
+        }
+        (any_moved, matrix_changed)
+    }
+
     /// Collects non-converged component names when `MAX_OPERATING_POINT_ITERATIONS`
     /// is reached.
     #[cold]
@@ -603,18 +631,7 @@ impl PartRun<'_> {
                 )?;
                 break;
             }
-            let mut matrix_changed = false;
-            let mut any_moved = false;
-            for &i in &self.part.operating_points {
-                match self.elements[i].update_operating_point(t, stage, x) {
-                    OperatingPoint::Consistent => {}
-                    OperatingPoint::RhsChanged => any_moved = true,
-                    OperatingPoint::MatrixChanged => {
-                        matrix_changed = true;
-                        any_moved = true;
-                    }
-                }
-            }
+            let (any_moved, matrix_changed) = self.move_operating_points(t, stage, x);
             if !any_moved {
                 break;
             }

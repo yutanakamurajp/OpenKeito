@@ -42,7 +42,8 @@ fn run_writes_a_csv_that_matches_the_analytic_solution() {
     assert_eq!(summary["result"]["rows"], 10001);
     assert_eq!(summary["result"]["columns"][0]["name"], "V(n3)");
     assert_eq!(summary["result"]["columns"][1]["unit"], "A");
-    assert_eq!(summary["solver"]["factorizations"], 2);
+    // The steps, t = 0+ and its second solution.
+    assert_eq!(summary["solver"]["factorizations"], 3);
     assert_eq!(summary["model"]["sha256"].as_str().unwrap().len(), 64);
     let on_disk: Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();

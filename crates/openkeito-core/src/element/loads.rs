@@ -33,8 +33,8 @@ use std::f64::consts::{PI, SQRT_2};
 use openkeito_model::{self as model, Diagnostic, VoltageDependence};
 
 use super::{
-    inject, instant, phasor, stamp_conductance, volt, Element, Followed, Node, OperatingPoint,
-    SignalResponse, Stage,
+    inject, instant, phasor, stamp_branch_current, stamp_conductance, volt, Element, Followed,
+    Node, OperatingPoint, SignalResponse, Stage,
 };
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
@@ -176,6 +176,11 @@ impl Branches {
         self.g + self.gamma / alpha + self.c * alpha
     }
 
+    /// Without the capacitance.
+    fn rest(self) -> Branches {
+        Branches { c: 0.0, ..self }
+    }
+
     fn admittance(&self, omega: f64) -> Complex64 {
         Complex64::new(self.g, omega * self.c - self.gamma / omega)
     }
@@ -221,6 +226,9 @@ pub(crate) struct VoltageDependentLoad {
     guess: [f64; 3],
     y: States,
     saved: States,
+    /// The currents of the capacitances at t = 0+ where they are unknowns of
+    /// the solution.
+    i_start: Option<[f64; 3]>,
     /// Grid points at which the signal of P0 was below 0.
     negative: u64,
     /// The phasor solution: what the matrix holds, and the rest as currents
@@ -260,6 +268,7 @@ impl VoltageDependentLoad {
             guess: [0.0; 3],
             y: States::default(),
             saved: States::default(),
+            i_start: None,
             negative: 0,
             phasor_stamped: Branches::default(),
             phasor_rest: [Complex64::ZERO; 3],
@@ -344,11 +353,12 @@ impl VoltageDependentLoad {
 
     /// The current of phase `k` that does not depend on its voltage in the
     /// stage: what the flux and the charge bring from the start of the step,
-    /// and the difference to the stamped values at the guess.
+    /// and the difference of the values `now` to the `stamped` ones at the
+    /// guess.
     #[inline]
-    fn known_current(&self, k: usize, now: &Branches, stage: &Stage) -> f64 {
+    fn known_current(&self, k: usize, now: &Branches, stamped: &Branches, stage: &Stage) -> f64 {
         let (alpha, c) = (stage.alpha, stage.c);
-        let difference = now.conductance(alpha) - self.stamped.conductance(alpha);
+        let difference = now.conductance(alpha) - stamped.conductance(alpha);
         difference * self.guess[k] + now.gamma * (self.y.flux[k] + c / alpha * self.y.flux_rate[k])
             - now.c * (alpha * self.y.v[k] + c * self.y.v_rate[k])
     }
@@ -383,14 +393,53 @@ impl Element for VoltageDependentLoad {
                 b,
                 self.bus[k],
                 self.neutral,
-                self.known_current(k, &now, stage),
+                self.known_current(k, &now, &self.stamped, stage),
             );
         }
     }
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
         let v = volt(x, self.bus[k]) - volt(x, self.neutral);
+        let now = self.branches_at(t);
+        if let Some(i) = self.i_start.filter(|_| stage.is_initial()) {
+            let stamped = self.stamped.rest();
+            return stamped.conductance(stage.alpha) * v
+                + self.known_current(k, &now.rest(), &stamped, stage)
+                + i[k];
+        }
         self.stamped.conductance(stage.alpha) * v
-            + self.known_current(k, &self.branches_at(t), stage)
+            + self.known_current(k, &now, &self.stamped, stage)
+    }
+    fn capacitances(&self) -> usize {
+        if self.stamped.c > 0.0 {
+            3
+        } else {
+            0
+        }
+    }
+    fn stamp_start(&self, t: f64, stage: &Stage, first: usize, m: &mut dyn Stamp, b: &mut [f64]) {
+        let (now, stamped) = (self.branches_at(t), self.stamped.rest());
+        for k in 0..3 {
+            let (p, row) = (self.bus[k], first + k);
+            stamp_conductance(m, p, self.neutral, stamped.conductance(stage.alpha));
+            let known = self.known_current(k, &now.rest(), &stamped, stage);
+            inject(b, p, self.neutral, known);
+            // Until the operating point follows, the capacitance may be 0.
+            let holds = now.c > 0.0;
+            stamp_branch_current(m, p, self.neutral, row, holds);
+            if holds {
+                m.add(row, row, -1.0 / (stage.alpha * now.c));
+                b[row] = self.y.v[k];
+            } else {
+                m.add(row, row, 1.0);
+            }
+        }
+    }
+    fn capacitance_current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
+        let v = volt(x, self.bus[k]) - volt(x, self.neutral);
+        stage.alpha * self.branches_at(t).c * (v - self.y.v[k])
+    }
+    fn set_start_currents(&mut self, i: Option<&[f64]>) {
+        self.i_start = i.map(|i| [i[0], i[1], i[2]]);
     }
     fn has_operating_point(&self) -> bool {
         true
@@ -589,7 +638,68 @@ impl Element for VoltageDependentLoad {
 
 #[cfg(test)]
 mod tests {
-    use super::Window;
+    use super::*;
+
+    /// The equations with the currents of the capacitances as unknowns hold for
+    /// any node voltages and the currents that follow from them, also where the
+    /// values differ from the ones in the matrix.
+    #[test]
+    fn the_start_equations_of_a_capacitive_load_are_those_of_the_stage() {
+        use crate::sparse::Triplets;
+        let model = serde_json::from_value(serde_json::json!({
+            "name": "LD", "bus": "b", "neutral": "m", "rated_voltage_kv": 6.6,
+            "rated_frequency_hz": 50.0, "active_power_mw": 1.0, "reactive_power_mvar": -5.0,
+            "voltage_dependence": {"type": "exponential",
+                "active_exponent": 1.0, "reactive_exponent": 1.0}}))
+        .unwrap();
+        let powers = [LoadPower::Constant(1e6), LoadPower::Constant(-5e6)];
+        let bus = [Some(0), Some(1), Some(2)];
+        let mut e = VoltageDependentLoad::new(&model, bus, Some(3), powers);
+        e.y.v = [5.0, -7.0, 2.0];
+        e.guess = [1.0, 2.0, 3.0];
+        e.stamped.g *= 1.0005;
+        e.stamped.c *= 0.9995;
+        let stage = Stage {
+            alpha: 1e6,
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: false,
+        };
+        let mut x = vec![11.0, 3.0, -8.0, 2.0];
+        let total = [0, 1, 2].map(|k| e.current(k, 0.0, &stage, &x));
+        let own = [0, 1, 2].map(|k| e.capacitance_current(k, 0.0, &stage, &x));
+        // The stage takes the difference to the matrix at the guess.
+        let difference = stage.alpha * (e.branches_at(0.0).c - e.stamped.c);
+        let guessed = [0, 1, 2].map(|k| difference * (x[k] - x[3] - e.guess[k]));
+        x.extend(own);
+        let mut m = Triplets {
+            entries: Vec::new(),
+        };
+        assert_eq!(e.capacitances(), 3);
+        let mut b = vec![0.0; 7];
+        e.stamp_start(0.0, &stage, 4, &mut m, &mut b);
+        // What leaves every node, and the equations of the capacitances.
+        let mut sum: Vec<f64> = b.iter().map(|b| -b).collect();
+        for (row, col, value) in m.entries {
+            sum[row] += value * x[col];
+        }
+        let size = total.iter().fold(0.0_f64, |a, i| a.max(i.abs()));
+        for k in 0..3 {
+            assert!(
+                (sum[k] - total[k] - guessed[k]).abs() < 1e-12 * size,
+                "{sum:?} {total:?}"
+            );
+            assert!(sum[4 + k].abs() < 1e-12, "{sum:?}");
+        }
+        e.set_start_currents(Some(&own));
+        for k in 0..3 {
+            let i = e.current(k, 0.0, &stage, &x);
+            assert!(
+                (i - total[k] - guessed[k]).abs() < 1e-12 * size,
+                "{i} {total:?}"
+            );
+        }
+    }
 
     /// The mean of the values joined by straight lines, over a window of
     /// `length` steps that ends at value n.

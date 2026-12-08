@@ -189,8 +189,10 @@ fn operating_points_that_do_not_converge_end_in_e205() {
         }
         other => panic!("unexpected error {other:?}"),
     }
-    // One solution, and one more for every iteration.
-    assert_eq!(stats.solves, 1 + MAX_OPERATING_POINT_ITERATIONS);
+    // One solution, and one more for every iteration; then as many iterations
+    // from the second solution at t = 0+, each refined at least once.
+    let first = 1 + MAX_OPERATING_POINT_ITERATIONS;
+    assert!(stats.solves >= first + 2 * first, "{}", stats.solves);
     let d = err.to_diagnostic();
     assert_eq!(d.code, "E205");
     assert_eq!(d.path, "R2");
@@ -207,9 +209,10 @@ fn a_circuit_without_such_elements_is_not_iterated() {
     let (_, stats) = run_rows(sim);
     assert_eq!(stats.operating_point_iterations, 0);
     assert_eq!(stats.max_operating_point_iterations, 0);
-    // t = 0+, the regular matrix; t = 0+ and two stages for each of 10 steps.
-    assert_eq!(stats.factorizations, 2);
-    assert_eq!(stats.solves, 21);
+    // t = 0+, its second solution, the regular matrix; t = 0+, the second
+    // solution with one refinement, and two stages for each of 10 steps.
+    assert_eq!(stats.factorizations, 3);
+    assert_eq!(stats.solves, 23);
 }
 
 /// A 1 S conductance to gnd that keeps what `prepare` received.
@@ -353,8 +356,9 @@ fn a_value_read_at_t_0_is_in_the_first_row() {
     for row in &rows {
         assert!((row[0] - 6.0).abs() < 1e-14, "{row:?}");
     }
-    // t = 0+ twice, then two stages for each of 5 steps.
-    assert_eq!(stats.solves, 12);
+    // t = 0+ twice, each with a second solution and one refinement, then two
+    // stages for each of 5 steps.
+    assert_eq!(stats.solves, 16);
     assert!(stats.events.is_empty());
 }
 
@@ -456,5 +460,57 @@ fn a_measurement_reads_the_signal_of_an_element_at_the_grid_point() {
     for (k, row) in rows.iter().enumerate() {
         // Columns: V(n1), I(R1), I(J1), S(m).
         assert_eq!(row[3], k as f64, "row {k}");
+    }
+}
+
+/// In place of a line: a capacitance to gnd at either end, at 0 V. Its entries
+/// in the matrices of the parts depend on the stage coefficient.
+struct Shunts(f64);
+
+impl Element for Shunts {
+    fn name(&self) -> &str {
+        "LINE"
+    }
+    fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
+        m.add(0, 0, alpha * self.0);
+        m.add(1, 1, alpha * self.0);
+    }
+    fn current(&self, _k: usize, _t: f64, _stage: &Stage, _x: &[f64]) -> f64 {
+        0.0
+    }
+    fn current_phasor(&self, _k: usize, _omega: f64, _x: &[Complex64]) -> Complex64 {
+        Complex64::ZERO
+    }
+    fn decoupled_ends(&self) -> Option<[Vec<usize>; 2]> {
+        Some([vec![0], vec![1]])
+    }
+}
+
+#[test]
+fn the_second_solution_at_t_0_reads_the_links_of_its_own_interval() {
+    // 1 V behind 1 ohm onto 1 uF: 1e-6 V at t = 0+, over eps = 1e-12 s. With
+    // the entries of the regular stages it would be 0.2 to 0.3 V.
+    for method in ["2s-dirk", "trapezoidal"] {
+        let text = format!(
+            r#"{{"format": "openkeito-model", "version": "0.16",
+                "simulation": {{"time_step_s": 1e-6, "end_time_s": 1e-6, "method": "{method}",
+                    "partitioning": "every_line"}},
+                "components": [
+                  {{"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {{"type": "dc", "value": 1.0}}}},
+                  {{"type": "resistor", "name": "R1", "nodes": ["n1", "n2"], "resistance_ohm": 1.0}},
+                  {{"type": "bergeron_line", "name": "LINE", "nodes": [["n2"], ["n3"]], "length_km": 1.0,
+                    "per_km": {{"type": "matrix", "resistance_ohm_per_km": [[0.1]],
+                      "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[12e-9]]}}}},
+                  {{"type": "resistor", "name": "R2", "nodes": ["n3", "gnd"], "resistance_ohm": 1.0}}
+                ],
+                "outputs": [{{"type": "node_voltage", "node": "n2"}}]}}"#
+        );
+        let model = openkeito_model::load_str(&text).unwrap().model;
+        let mut sim = Simulator::from_model(&model).unwrap();
+        let link = sim.layout.links_from;
+        assert_eq!(sim.layout.links.len(), 1);
+        sim.elements[link] = Box::new(Shunts(1e-6));
+        let (rows, _) = run_rows(sim);
+        assert!((rows[0][0] - 1e-6).abs() < 1e-11, "{method}: {:?}", rows[0]);
     }
 }

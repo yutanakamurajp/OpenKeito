@@ -2,9 +2,9 @@
 //! the capacitance matrix.
 
 use super::{
-    branch_voltages, inject, instant, matrix_currents, phasor, stamp_conductance,
-    stamp_conductance_matrix, volt, DcBranch, Element, LimitedSignal, Node, SignalResponse, Stage,
-    SwitchAction,
+    branch_voltages, inject, instant, matrix_currents, phasor, stamp_branch_current,
+    stamp_conductance, stamp_conductance_matrix, volt, DcBranch, Element, LimitedSignal, Node,
+    SignalResponse, Stage, SwitchAction,
 };
 use crate::linalg::{Complex64, Scalar, Stamp};
 use crate::sim::Stages;
@@ -209,6 +209,8 @@ pub(crate) struct Capacitor {
     pub f_prev: f64,
     /// (v_start, f_prev) stored by `save`.
     pub saved: (f64, f64),
+    /// The current at t = 0+ where it is an unknown of the solution.
+    pub i_start: Option<f64>,
 }
 
 impl Capacitor {
@@ -229,7 +231,21 @@ impl Element for Capacitor {
         inject(b, self.a, self.b, -self.equivalent(stage));
     }
     fn current(&self, _k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
+        if let Some(i) = self.i_start.filter(|_| stage.is_initial()) {
+            return i;
+        }
         stage.alpha * self.c * (volt(x, self.a) - volt(x, self.b)) - self.equivalent(stage)
+    }
+    fn capacitances(&self) -> usize {
+        1
+    }
+    fn stamp_start(&self, _t: f64, stage: &Stage, first: usize, m: &mut dyn Stamp, b: &mut [f64]) {
+        stamp_branch_current(m, self.a, self.b, first, true);
+        m.add(first, first, -1.0 / (stage.alpha * self.c));
+        b[first] = self.v_start;
+    }
+    fn set_start_currents(&mut self, i: Option<&[f64]>) {
+        self.i_start = i.map(|i| i[0]);
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.current(0, 0.0, stage, x);
@@ -631,6 +647,8 @@ pub(crate) struct CapacitanceMatrix<const M: usize = 3> {
     pub v_start: [f64; M],
     pub f_prev: [f64; M],
     saved: ([f64; M], [f64; M]),
+    /// The currents at t = 0+ where they are unknowns of the solution.
+    i_start: Option<[f64; M]>,
 }
 
 impl<const M: usize> CapacitanceMatrix<M> {
@@ -644,6 +662,7 @@ impl<const M: usize> CapacitanceMatrix<M> {
             v_start: [0.0; M],
             f_prev: [0.0; M],
             saved: ([0.0; M], [0.0; M]),
+            i_start: None,
         }
     }
 
@@ -695,7 +714,34 @@ impl<const M: usize> Element for CapacitanceMatrix<M> {
         }
     }
     fn current(&self, k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
-        self.currents(stage, x)[k]
+        match self.i_start {
+            Some(i) if stage.is_initial() => i[k],
+            _ => self.currents(stage, x)[k],
+        }
+    }
+    fn capacitances(&self) -> usize {
+        self.n
+    }
+    fn set_start_currents(&mut self, i: Option<&[f64]>) {
+        self.i_start = i.map(|i| std::array::from_fn(|k| i.get(k).copied().unwrap_or(0.0)));
+    }
+    // Every equation divided by its own capacitance.
+    fn stamp_start(&self, _t: f64, stage: &Stage, first: usize, m: &mut dyn Stamp, b: &mut [f64]) {
+        for k in 0..self.n {
+            let row = first + k;
+            stamp_branch_current(m, self.a[k], self.b[k], row, false);
+            m.add(row, row, -1.0 / (stage.alpha * self.c[k][k]));
+            for j in 0..self.n {
+                let share = self.c[k][j] / self.c[k][k];
+                if let Some(a) = self.a[j] {
+                    m.add(row, a, share);
+                }
+                if let Some(b) = self.b[j] {
+                    m.add(row, b, -share);
+                }
+                b[row] += share * self.v_start[j];
+            }
+        }
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let v = branch_voltages(x, &self.a, &self.b, self.n);
@@ -745,5 +791,47 @@ mod tests {
             invert(&[[4.0, 0.0, 0.0], [0.0; 3], [0.0; 3]], 1).unwrap()[0][0],
             0.25
         );
+    }
+
+    /// The equations with the currents of the capacitances as unknowns hold
+    /// for any node voltages and the currents that follow from them.
+    #[test]
+    fn the_start_equations_of_coupled_capacitances_are_those_of_the_stage() {
+        use crate::sparse::Triplets;
+        let c = [[3e-6, -1e-6, 0.0], [-1e-6, 2e-6, 0.0], [0.0; 3]];
+        let nodes = ([Some(0), Some(1), None], [Some(2), None, None]);
+        let mut e = CapacitanceMatrix::new("C".into(), 2, nodes.0, nodes.1, c);
+        e.v_start = [5.0, -7.0, 0.0];
+        let stage = Stage {
+            alpha: 1e3,
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: false,
+        };
+        let mut x = vec![11.0, 3.0, 2.0];
+        x.extend([e.current(0, 0.0, &stage, &x), e.current(1, 0.0, &stage, &x)]);
+        let mut m = Triplets {
+            entries: Vec::new(),
+        };
+        let mut b = vec![0.0; 5];
+        e.stamp_start(0.0, &stage, 3, &mut m, &mut b);
+        let mut sum = vec![0.0; 5];
+        for (row, col, value) in m.entries {
+            sum[row] += value * x[col];
+        }
+        let expected = [x[3], x[4], -x[3], b[3], b[4]];
+        for (a, e) in sum.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-12, "{sum:?} {expected:?}");
+        }
+        // The currents of the solution at t = 0+ hold in its stages only.
+        e.set_start_currents(Some(&[0.25, -0.5]));
+        let regular = Stage {
+            commit: true,
+            ..stage
+        };
+        assert_eq!(e.current(1, 0.0, &stage, &x), -0.5);
+        assert_eq!(e.current(1, 0.0, &regular, &x), x[4]);
+        e.set_start_currents(None);
+        assert_eq!(e.current(1, 0.0, &stage, &x), x[4]);
     }
 }

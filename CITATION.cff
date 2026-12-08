@@ -18,8 +18,8 @@ authors:
     given-names: "Yuta"
     orcid: "https://orcid.org/0000-0003-4570-5437"
     email: "yutanakamurajp@users.noreply.github.com"
-version: "0.24.0"
-date-released: "2026-12-08"
+version: "0.24.1"
+date-released: "2026-12-09"
 license:
   - MIT
   - Apache-2.0

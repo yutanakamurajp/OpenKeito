@@ -54,6 +54,7 @@ pub(super) fn three_phase_load(b: &mut Builder, l: &model::ThreePhaseLoad) -> Ex
                 v_start: 0.0,
                 f_prev: 0.0,
                 saved: (0.0, 0.0),
+                i_start: None,
             }));
             terms.push(Term::Current(e, 0, 1.0));
         }

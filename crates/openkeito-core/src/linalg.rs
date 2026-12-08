@@ -368,7 +368,7 @@ impl Scales {
     /// relative to. A set without a source, which is all 0, gets the rounding
     /// of the other sets through the pivots of a dependent source that reads
     /// it: no entry is below 1e-14 of the largest.
-    fn terms(&self, entries: &[(usize, usize, f64)], b: &[f64], x: &[f64]) -> Vec<f64> {
+    pub fn terms(&self, entries: &[(usize, usize, f64)], b: &[f64], x: &[f64]) -> Vec<f64> {
         let mut largest = self.largest(x);
         // The smallest and the largest conductance at a node of every set.
         let mut range = vec![(f64::INFINITY, 0.0_f64); self.set.len()];

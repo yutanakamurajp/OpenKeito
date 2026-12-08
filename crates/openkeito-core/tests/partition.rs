@@ -395,8 +395,8 @@ fn a_ring_divides_into_its_buses_and_gives_the_same_result() {
 
 #[test]
 fn a_fault_factorizes_the_matrix_of_its_part_only() {
-    // Without the fault, a run factorizes every matrix twice at the start
-    // (for t = 0+ and for the regular stages), after the one of the steady
+    // Without the fault, a run factorizes every matrix three times at the start
+    // (for t = 0+, its second solution and the regular stages), after the one of the steady
     // state. With the fault, the matrix of the faulted bus again at every
     // instant with an action: the fault and the three current zeros at
     // which it is cleared. The undivided run factorizes its one matrix as
@@ -409,10 +409,10 @@ fn a_fault_factorizes_the_matrix_of_its_part_only() {
             .factorizations
     };
     for method in ["2s-dirk", "trapezoidal"] {
-        assert_eq!(count(method, "off", false), 1 + 2);
-        assert_eq!(count(method, "every_line", false), 1 + 2 * parts as u64);
-        assert_eq!(count(method, "off", true), 1 + 2 + 4);
-        assert_eq!(count(method, "every_line", true), 1 + 2 * parts as u64 + 4);
+        assert_eq!(count(method, "off", false), 1 + 3);
+        assert_eq!(count(method, "every_line", false), 1 + 3 * parts as u64);
+        assert_eq!(count(method, "off", true), 1 + 3 + 4);
+        assert_eq!(count(method, "every_line", true), 1 + 3 * parts as u64 + 4);
     }
 }
 

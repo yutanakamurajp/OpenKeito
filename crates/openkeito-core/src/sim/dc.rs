@@ -57,13 +57,13 @@ const LEAST_OF_ALL: f64 = 1e-12;
 pub(super) const LEAST_BESIDE_CAPACITORS: f64 = 1e-2;
 
 /// Disjoint sets of 0..n.
-struct Sets(Vec<usize>);
+pub(super) struct Sets(Vec<usize>);
 
 impl Sets {
-    fn new(n: usize) -> Sets {
+    pub fn new(n: usize) -> Sets {
         Sets((0..n).collect())
     }
-    fn find(&mut self, mut i: usize) -> usize {
+    pub fn find(&mut self, mut i: usize) -> usize {
         while self.0[i] != i {
             self.0[i] = self.0[self.0[i]];
             i = self.0[i];
@@ -71,7 +71,7 @@ impl Sets {
         i
     }
     /// Joins the sets of `a` and `b`; false when they were one already.
-    fn join(&mut self, a: usize, b: usize) -> bool {
+    pub fn join(&mut self, a: usize, b: usize) -> bool {
         let (a, b) = (self.find(a), self.find(b));
         self.0[a] = b;
         a != b

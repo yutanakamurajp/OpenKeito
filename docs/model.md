@@ -1006,22 +1006,14 @@ Inductors on the dc part:
   inductances, L₁i₁ = L₂i₂. The circuit arrives there from rest when its sources rise together,
   and the order and the directions of the components do not matter. Give the inductors their
   winding resistances where those decide the shares.
-- A part of the circuit that only inductors join to the rest and that holds a capacitor (a dc link
-  between reactors in both poles) starts with a wrong voltage to gnd in the row of t = 0: that row
-  is solved over 1e-6 of a time step h, in which the rounding of the capacitor current acts on the
-  large impedance of the inductors. The error is about 1e-4·LC/h² of the source voltage and was at
-  most 42 % of it in 1620 circuits (100 V to 50 kV, 0.1 to 10 mH, 10 µF to 0.1 F, steps of 1 to 100
-  µs). With 1 mF between two reactors of 1 mH at 1500 V and a step of 10 µs the voltage was 447 V in
-  place of 1485 V. The inductor currents start within 1e-7 of their values there. Under 2S-DIRK the
-  voltage is right one step later; under the trapezoidal rule it goes on swinging, by up to 560 V at
-  1500 V, depending on the order of the components. 1 nF from one pole to gnd removed the error in
-  both.
-- W220 reports that error where it is large, but not for LC/h² below about 10. Without the warning,
-  the voltages of circuits with one level of voltage were wrong by up to 9.3e-4 of the source voltage
-  (by more in a low-voltage circuit that a capacitor joins to a high voltage, see "W220 on the dc
-  part" below), and the small currents of a light load by more: with 0.1 F at 800 V, a load of
-  100 kΩ and a step of 1 µs under the trapezoidal rule, the current of the return reactor started at
-  its 7.9 mA, was 5.3 mA one step later, 7.0 mA (11 % off) after two steps and 7.87 mA after five.
+- A part of the circuit that only inductors join to the rest starts with the voltages of the dc
+  solution, also with a large capacitor in it (a dc link between reactors in both poles); up to
+  v0.24.0 the row of t = 0 was wrong there. What is left is the rounding of the numbers
+  ([numerical-method.md](numerical-method.md#start-of-the-run)):
+  some mV at t = 0 on a node whose only way to gnd is an inductor, beside a loop of 17 kA; and in
+  the later rows 4e-6 of the largest voltage of the circuit for LC/h² of 1e9, and some µA in the
+  current of a light load beside 1 F at steps of 1 µs. Under the trapezoidal rule a small capacitor
+  from such a link to gnd is a case of its own (at the end of this part).
 - A part that only capacitors and open switches join to the rest of the circuit is E206, although
   it has a steady state: a bus with an open breaker, an inductor and a capacitor to gnd in series,
   or a bus with a capacitor, an inductor and an open switch in series. Start such a model with
@@ -1046,35 +1038,56 @@ Dependent sources on the dc part:
   also where the source reads 0 V or 0 A dc and the circuit has a steady state. So is the output of
   a `vcvs` or `ccvs` whose circuit only capacitors join to the rest (an isolated output with a Y
   capacitor to gnd). A resistor of 1 MΩ from that circuit to gnd gives it a solution.
-- A capacitor in parallel with the output of a `vcvs` or `ccvs` can have a large current in the row of
-  t = 0 only, without W220: 1334 A in place of 0 A with a `vcvs` in one random circuit (which gave
-  W222), and 7.1e6 A in place of 0 A with a `ccvs` and 4.4 mF in another, without any warning. One
-  step later the currents were 0 A and 1.5e-4 A.
+- A capacitor in parallel with the output of a `vcvs` can have a large current in the row of t = 0,
+  without W220: 1334 A in place of 0 A in one random circuit, in 3 of 24 orders of its components
+  (all 24 gave W222). Under 2S-DIRK it was 0 A one step later; under the trapezoidal rule it can go
+  on. A circuit with a `ccvs` and 4.4 mF that had 7.1e6 A up to v0.24.0 now has 0 A in all 24 orders.
 - A diode that conducts is E206 as soon as a sine reaches it through a dependent source, also
   with a sine of 1 mV. The rounding of the current in the neutral of a balanced three-phase circuit
   can count as such a sine: 10 of 600 circuits with currents of the size of a fault, read by a `ccvs`
   of 100 Ω, stopped for this reason, and none of 720 with ordinary loads.
 - Where a dependent source reads 0 V or 0 A dc, W220 can come although the waveforms are right: its
   output holds a circuit at 0 V, and the rounding there is compared with next to nothing. A `ccvs`
-  of 0.1 Ω that reads the current of the link capacitor at 1500 V gave W220 in 50 of 60 runs, with
-  voltages within 2e-5 V of the solution. Look at `max_dc_voltage_deviation_v` in `summary.json`:
+  of 0.1 Ω that reads the current of the link capacitor at 1500 V gave W220 in 35 of 60 runs, with
+  voltages within 2e-7 V of the solution. Look at `max_dc_voltage_deviation_v` in `summary.json`:
   where it is negligible, so is the warning.
 
 **W220 on the dc part.** The departure of each connected set is compared with its own largest
 voltage, but with at least 1e-2 of the largest voltage of the sets that capacitors join to it (the
-exact rule is at the end of this section). Two limits remain:
+exact rule is in [numerical-method.md](numerical-method.md#the-dc-part)). Two limits remain:
 
 - A low-voltage circuit that a capacitor joins to a high voltage can leave its steady state by up to
   1e-5 of the high voltage without W220: 0.3 % of 5 V beside 1500 V, 10 % of 48 V beside 500 kV. With
   4 nF between 500 kV and 48 V, a load of 1 A left out of the steady state took the low side from 47.1
-  to 45.1 V (4.2 %) without the warning. The same holds for the rounding in the row of t = 0
-  described above: in 34 of 4000 random pairs of circuits (1.5 to 500 kV and 5 to 400 V) the low side
-  was wrong by more than 1e-3 without W220, by up to 31 % at t = 0 and by up to 7.1 % for the rest of
-  the run (1.7 V of 24 V to gnd under the trapezoidal rule, with currents right within 1e-8). Check
-  the voltages of the low side against a calculation by hand.
-- With supercapacitors of 1 F and more and short steps W220 can come from rounding alone: in 6 of 72
-  runs with 1 F at 1 µs and in 6 of 72 with 10 F at 10 µs, with voltages within 2e-5 of the bus
-  voltage, and in none up to 0.1 F.
+  to 45.1 V (4.2 %) without the warning. The rounding can do the same: in 3 of 4000 random pairs of
+  circuits (1.5 to 500 kV and 5 to 400 V) the low side was wrong by more than 1e-3 without W220, all
+  three with 5 V beside 500 kV, by up to 1.0 % at t = 0 and by up to 0.12 % for the rest of the run.
+  Check the voltages of the low side against a calculation by hand.
+- A circuit without a small resistance can leave its steady state far without W220. Where 1e-3 of
+  the voltage that its largest inductor current gives across its smallest resistance is above its
+  own voltages, the departure is compared with that. At 400 V, with two reactors of 0.1 mH, 0.1 mF
+  and a load of 2 kA as a current source, a further load of 100 A left out of the steady state took
+  the link from 400 to 329 V without the warning when the only resistance was a bleeder of 1 MΩ.
+  With a bleeder of 1 kΩ, or none, W220 came. Look at `max_dc_voltage_deviation_v` there.
+
+Without the steady state (`"initialization": "none"`) the row of t = 0 is solved in the same way.
+
+**The start under the trapezoidal rule.** Two cases are left with `"method": "trapezoidal"`, mostly
+without a warning. 2S-DIRK, the default, has neither: use it for such models.
+
+- A small capacitor from a pole of a large dc link to gnd (1 to 100 nF: a Y capacitor, the
+  capacitance of a cable), where a large resistance or inductance earths the circuit, started from
+  the steady state. The row of t = 0 is right, and the voltages to gnd jump in the next one; with a
+  resistance the error then decays with its time constant with the small capacitors. At 400 V, with
+  two reactors of 0.1 mH, 10 mF, 5 kA, 1 nF at each pole, 1 MΩ and steps of 50 µs, the pole at 0 V
+  went to −2.7 V and was at −1.0 V 2 ms after the start. With links of 1 and 10 mF, 7 of 1296 circuits
+  were off by more than 1e-3 of the source voltage, by up to 0.67 %; with 30 mF to 10 F, 67 of 864, by
+  up to 4.0 %.
+- Initial values that the sources contradict, with `"initialization": "none"` (a capacitor at 0 V
+  across a source of 1 kV, an inductor at 0 A in series with a current source). The jump at t = 0
+  becomes the state, its rounding is then multiplied by C/ε or L/ε, and the error alternates in sign
+  to the end of the run: −40 kA in place of 420 A through 1.7 mF between a dc source and a sine source
+  at steps of 1 µs. Initial values that fit the sources avoid it too.
 
 Control blocks are not part of
 the phasor solution: they start from their own initial values on the circuit's steady state

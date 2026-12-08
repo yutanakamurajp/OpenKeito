@@ -173,8 +173,8 @@ fn closing_switch_energizes_an_rl_branch() {
         assert_eq!(out.stats.events[0].action, "close");
         assert!((out.stats.events[0].time_s - 1e-3).abs() < 1e-12);
         // t = 0 and the closing each need a factorization; the first output
-        // row adds one.
-        assert_eq!(out.stats.factorizations, 3);
+        // row adds one, and its second solution another.
+        assert_eq!(out.stats.factorizations, 4);
     }
 }
 

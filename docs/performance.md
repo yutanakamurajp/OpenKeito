@@ -326,6 +326,35 @@ solver code. `openkeito run` of 0.15.0 and of the build with the dependent sourc
 The rows and events of the 24 examples of 0.15.0 (57 CSV files) and their `validate`
 documents are those of 0.15.0 to the byte.
 
+0.24.1 solves the row of t = 0 a second time
+([numerical-method.md](numerical-method.md#start-of-the-run)). This adds operations at the start of
+every run and none to the steps after it. Times of 0.24.0 and of the solver of 0.24.1 in turn, on
+another machine than above: one core of an AMD Ryzen 7 PRO 4750G, Windows, with a load of about 10 %
+from other processes (2026-12-09). Medians of 62 pairs of runs, `timing.run_s` (without reading the
+model). The last column is the spread of 0.24.0 against itself; a smaller change is not a finding.
+
+| Case | 0.24.0 | 0.24.1 | Change | Spread |
+|---|---|---|---|---|
+| Dc link between two reactors, 1 step | 0.158 ms | 0.168 ms | +0.011 ms | 0.008 ms |
+| Ring of 100 buses, pi lines, 1 step | 2.307 ms | 4.065 ms | +1.711 ms | 0.107 ms |
+| Ring of 400 buses, pi lines, 1 step | 8.964 ms | 15.03 ms | +6.06 ms | 0.32 ms |
+| Ring of 100 buses divided at its lines, 1 step | 1.730 ms | 2.060 ms | +0.351 ms | 0.053 ms |
+| Dc link between two reactors, 200 000 steps | 69.42 ms | 71.12 ms | +1.73 ms (2.4 %) | 0.19 ms |
+| Ring of 10 buses, pi lines, 20 000 steps | 67.74 ms | 67.49 ms | −0.28 ms | 0.36 ms |
+| Ring of 100 buses, pi lines, 20 000 steps | 632.8 ms | 638.1 ms | +5.1 ms | 9.1 ms |
+| Ring of 400 buses, pi lines, 5000 steps | 747.6 ms | 757.5 ms | +9.6 ms (1.3 %) | 5.2 ms |
+| Ring of 100 buses divided at its lines, 20 000 steps | 1134 ms | 1174 ms | +38.9 ms (3.5 %) | 5.4 ms |
+| `rlc` | 11.95 ms | 11.98 ms | +0.01 ms | 0.12 ms |
+| `machine_avr_governor` | 142.8 ms | 147.0 ms | +4.3 ms (3.0 %) | 0.6 ms |
+| `data_center` | 71.03 ms | 71.13 ms | +0.20 ms | 0.48 ms |
+| `electrolyzer` | 120.6 ms | 121.0 ms | +0.2 ms | 1.2 ms |
+| `two_level_bridge` | 189.5 ms | 189.8 ms | +0.4 ms | 1.4 ms |
+
+Four of the ten long runs take 1.3 to 3.5 % longer. In the divided ring and the dc link the start
+explains only 0.35 ms and 0.01 ms of that; the cause of the rest is not known yet. The rows and events
+of the 41 examples and the three device models of 0.24.0 (104 CSV files) are those of 0.24.0 to the
+byte.
+
 ## WebAssembly (M5)
 
 `openkeito-wasm` (wasm32-unknown-unknown, one thread) under Node 24 against the native

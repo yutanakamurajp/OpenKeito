@@ -100,6 +100,7 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
                 v_start: 0.0,
                 f_prev: 0.0,
                 saved: (0.0, 0.0),
+                i_start: None,
             }));
         }
         let (rg, lg) = f.grid_side;
