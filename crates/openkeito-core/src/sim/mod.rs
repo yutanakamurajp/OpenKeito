@@ -3,6 +3,7 @@
 mod dc;
 mod each;
 mod error;
+mod growth;
 mod operating_point;
 mod parts;
 mod pool;
@@ -100,6 +101,8 @@ pub(in crate::sim) struct Work {
     /// Buffered output rows handed to the sink in batches of `OUTPUT_BATCH`.
     out_times: Vec<f64>,
     out_values: Vec<f64>,
+    /// The largest values of the output columns, for W223.
+    growth: growth::Growth,
     /// The switching actions of the grid point being handled.
     actions: Vec<(String, SwitchAction)>,
     /// The control signals previewed at a time within a step.
@@ -298,6 +301,13 @@ pub struct Simulator {
     /// a diode that changes its state, an operating point that moves a
     /// stamp): factors are those of the version they were computed for.
     versions: Vec<u64>,
+    /// The zones of every element (`netlist::Netlist::zones`), and for the
+    /// elements with decoupled ends (the lines) their two zones.
+    zones: Vec<[u32; 2]>,
+    line_zones: Vec<Option<[u32; 2]>>,
+    /// The zones in which a switching action took effect at the present
+    /// time, collected until the lines are told (`after_action_all`).
+    acted: Vec<bool>,
     /// The elements in the order in which the components of the model made
     /// them, when that is not the order of `elements`.
     order: Option<Vec<usize>>,
@@ -599,8 +609,17 @@ impl Simulator {
             .collect();
         let crossings = split::Crossings::of(&net.elements);
         let action_times = split::scheduled_times(&net.elements, h);
+        let line_zones = net
+            .elements
+            .iter()
+            .zip(&net.zones)
+            .map(|(e, z)| e.decoupled_ends().map(|_| *z))
+            .collect();
         Ok(Simulator {
             versions: vec![0; layout.parts.len()],
+            zones: net.zones.clone(),
+            line_zones,
+            acted: vec![false; net.zone_count.max(1)],
             layout,
             order,
             boundary_regular: Vec::new(),
@@ -776,6 +795,33 @@ impl Simulator {
         if let Some(p) = self.layout.part_of(e) {
             self.versions[p] += 1;
         }
+        self.acted_in(e);
+    }
+
+    /// Notes that element `e` took a switching action at the present time.
+    #[inline]
+    fn acted_in(&mut self, e: usize) {
+        for z in self.zones[e] {
+            self.acted[z as usize] = true;
+        }
+    }
+
+    /// `Element::after_action` for every element, `after_action_at_ends`
+    /// with the zones of the actions noted since the last call for the
+    /// lines. When no zone was noted, every line is told at both ends.
+    fn after_action_all(&mut self) {
+        let any = self.acted.iter().any(|&a| a);
+        for (e, zones) in self.elements.iter_mut().zip(&self.line_zones) {
+            match zones {
+                Some([a, b]) => e.after_action_at_ends(if any {
+                    [self.acted[*a as usize], self.acted[*b as usize]]
+                } else {
+                    [true, true]
+                }),
+                None => e.after_action(),
+            }
+        }
+        self.acted.fill(false);
     }
 
     /// Asks every element for the switching actions it takes at time `t`
@@ -784,9 +830,10 @@ impl Simulator {
         if self.layout.is_whole() {
             // One part: every action changes its matrix.
             let mut any_changed = false;
-            for e in self.elements.iter_mut() {
-                if e.pre_step_changed(t, tol, actions) {
+            for e in 0..self.elements.len() {
+                if self.elements[e].pre_step_changed(t, tol, actions) {
                     any_changed = true;
+                    self.acted_in(e);
                 }
             }
             if any_changed {
@@ -1338,6 +1385,7 @@ impl Simulator {
         }
         w.out_times.push(t);
         w.out_values.extend_from_slice(&w.row);
+        w.growth.note(&w.row);
         if w.out_times.len() >= OUTPUT_BATCH {
             Self::flush_output(w, sink, stats)?;
         }
@@ -1788,6 +1836,7 @@ impl Simulator {
             measured: vec![0.0; self.measurements.len()],
             out_times: Vec::with_capacity(OUTPUT_BATCH),
             out_values: Vec::with_capacity(OUTPUT_BATCH * self.probes.len()),
+            growth: growth::Growth::new(1 + self.steps / self.interval.max(1), self.probes.len()),
             actions: Vec::new(),
             preview: vec![0.0; self.controls.values.len()],
             vertices: Vec::new(),
@@ -1843,8 +1892,53 @@ impl Simulator {
         self.pool = None;
         run_result?;
         flush_result?;
+        self.growth_warning(&w.growth, stats);
         self.finish(steady.as_ref(), stats);
         Ok(())
+    }
+
+    /// W223 for the output columns whose values were still growing fast at
+    /// the end of the run (`growth`).
+    fn growth_warning(&self, growth: &growth::Growth, stats: &mut RunStats) {
+        let found = growth.growing();
+        if found.is_empty() {
+            return;
+        }
+        const LISTED: usize = 6;
+        let columns = self.columns();
+        let mut list: Vec<String> = found
+            .iter()
+            .take(LISTED)
+            .map(|&(c, ratio)| {
+                if ratio.is_finite() {
+                    format!("{} ({ratio:.1e} times)", columns[c].name)
+                } else {
+                    format!("{} (from 0)", columns[c].name)
+                }
+            })
+            .collect();
+        if found.len() > LISTED {
+            list.push(format!("and {} more", found.len() - LISTED));
+        }
+        let names: Vec<&str> = found
+            .iter()
+            .map(|&(c, _)| columns[c].name.as_str())
+            .collect();
+        stats.warnings.push(Diagnostic::warning(
+            "W223",
+            names.join(", "),
+            format!(
+                "values still growing fast at the end of the run: the largest |value| of the \
+                 last twentieth of the rows is more than 1e3 times that of the first four \
+                 fifths, and doubled at least from twentieth to twentieth over the last five: {}",
+                list.join(", ")
+            ),
+            "The run may be numerically unstable, or the circuit itself unstable (a control \
+             loop, a negative resistance). Run again with half the time_step_s, and with \
+             \"method\": \"trapezoidal\", and compare: a growth that changes with them is \
+             numerical. For lines, a travel time below two time steps (W235) reads the delays \
+             by a straight line.",
+        ));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2230,6 +2324,9 @@ impl Simulator {
         stats: &mut RunStats,
     ) -> Result<GridPoint, SimError> {
         let mut changed = false;
+        // What touched the zones since the last action (the diodes settled
+        // after it) is not an action now.
+        self.acted.fill(false);
         let mut opened_at_zero = false;
         // `matrix.lu` already holds the regular matrix of the present states.
         let mut fresh = false;
@@ -2275,9 +2372,7 @@ impl Simulator {
             self.crossings.start_valid = false;
         }
         if changed {
-            for e in self.elements.iter_mut() {
-                e.after_action();
-            }
+            self.after_action_all();
             if let Some(s) = steady.as_mut() {
                 s.active = false;
             }

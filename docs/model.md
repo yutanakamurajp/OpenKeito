@@ -616,11 +616,12 @@ single-phase (three of them make a three-phase one).
   - Every mode needs a travel time of at least `time_step_s` (E230 names the travel times
     and the largest step); a shorter line is a `pi_line`.
   - A travel time that is a whole number of time steps is reproduced without error. Any
-    other one is interpolated linearly between the stored values, which is of second order
-    but smooths: a component of frequency f loses up to (2πf·`time_step_s`)²/8 of its
-    amplitude per travel time, and a steep front is spread over one more step each time
-    it is read. Where fronts matter, choose `time_step_s` so that it divides the travel
-    times.
+    other one is read at the same place of the step from four stored steps, by the cubic
+    through them (of fourth order); a steep front is spread over about three steps each
+    time it is read, with an overshoot of up to 1/16 of it. Below two time steps the
+    reading is a straight line between two steps, which smooths more (W235). Where fronts
+    matter, choose `time_step_s` so that it divides the travel times
+    ([numerical-method.md](numerical-method.md#travelling-wave-lines)).
   - The lumped resistance is accurate to about (R/Zc)²/8 (W230 when R exceeds Zc); the
     parameters do not depend on frequency.
   - The columns are those of a pi line: `I(LINE1.0.a)` … `I(LINE1.1.c)` from the bus into
@@ -749,7 +750,8 @@ frequencies ([Python](python.md#frequency-dependent-line)):
   per decade between them, where the parts of a split step lie (E233), and, under the
   trapezoidal rule, that no
   pole of Yc is faster than 2/`time_step_s` (W234: such a state would oscillate from step to
-  step after a jump; the default 2S-DIRK damps it).
+  step after a jump; the default 2S-DIRK damps it). A travel time below two time steps is
+  W235, as for a `bergeron_line`.
 - Columns: those of a `bergeron_line` (`I(L1.0.a)` … or `I(L1.0.1)` …, `U(L1.a)` …).
 - The circuit is divided at the line like at a `bergeron_line`; the steady state (phasors,
   frequency scan) is the two-port of the fitted functions.
@@ -2039,8 +2041,8 @@ errors, with W warnings.
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular |
 | E200–E207 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207) |
 | E210 | run | writing the result failed |
-| W220–W222 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222) |
-| E230, E231, W230, W231 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` |
+| W220–W223 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes) |
+| E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line`; a travel time below two time steps, read by a straight line (W235, both lines) |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
 | E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, `table` waveforms, lookup tables (`piecewise_linear`, `table_2d`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |

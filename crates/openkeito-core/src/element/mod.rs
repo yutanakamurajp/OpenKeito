@@ -359,6 +359,17 @@ pub trait Element: Send {
     /// before and after the action apart. Not called at t = 0, where the
     /// solution at t = 0+ is the one after the actions.
     fn after_action(&mut self) {}
+    /// In place of `after_action` for an element with `decoupled_ends`:
+    /// `ends[e]` is true when the action took effect among the elements
+    /// that end `e` is joined to without a travelling-wave line between
+    /// (its zone, `netlist::Netlist::zones`), however the circuit is divided
+    /// for the solution. A line marks the value just after the action in
+    /// the history of those ends only.
+    fn after_action_at_ends(&mut self, ends: [bool; 2]) {
+        if ends[0] || ends[1] {
+            self.after_action();
+        }
+    }
     /// The times at which the element acts on its own (`pre_step` pushes an
     /// action): a switch closing at a given time, the step of a source.
     /// Fixed for the run. The solver ends a part at each of them and calls

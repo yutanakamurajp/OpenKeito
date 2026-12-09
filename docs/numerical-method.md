@@ -1702,25 +1702,51 @@ difference of their second-order terms. Validation warns when R exceeds Z_c (W23
 (trapezoidal rule), t + h/2 and t + h (the half steps after an action), and the solutions
 at t = 0+ and the trial solution of the diode states at their own times; each needs a_o
 and a_e one travel time earlier. The element keeps a of both ends from the solution of
-every stage of every step: the grid points and the stages between them. A value between
-two samples is their linear interpolation.
+every stage of every step: the grid points and the stages between them. A stage reads the
+samples of its own place in the step: the stage at t + c·h reads those at c of earlier
+steps, never a value of another stage.
 
 - A travel time of a whole number of steps (the quotient τ/h within 1e-9 of it) reads the
   sample of the same stage of an earlier step: no interpolation. A line between sources
-  and resistors then follows the lattice diagram to rounding with either method.
-- Otherwise, between samples a distance d·h apart (d = 1 with the trapezoidal rule; γ and
-  1 − γ with 2S-DIRK) at the place w of that distance, the error is
-  w(1 − w)/2·(d·h)²·a″: second order. A sine of angular frequency ω is multiplied by
-  1 − w(1 − w)(ω·d·h)²/2 each time it is read: a loss of at most (ωh)²/8 per travel
-  time. The weights are positive, so no frequency is amplified whatever the terminations
-  (a lossless line between an ideal source and an open end stays bounded); interpolation
-  of higher order does not have this property, which is why it is linear. The price is
-  that fast components die out and that a front is spread over one more step each time it
-  is read. A time step that divides the travel times avoids both.
+  and resistors then follows the lattice diagram to rounding with either method. When an
+  action took effect at the grid point read, 2S-DIRK reads the value before it at the end
+  of a step and the trapezoidal rule the value after it: the solution at the end of a
+  2S-DIRK step is that for an incoming wave that was still the value before the action in
+  the whole step, and the stages of the next step take the jump, which is right for an
+  input that is constant by pieces; the trapezoidal rule uses the grid point for the start
+  of the next step too, and either value is half a step off. Against the same circuit at
+  a fortieth of the step (lossless τ = 7h, a source closed onto it at a grid point, the far
+  end at C, L ∥ R or L ∥ C, the rows next to a front left out): 0.04, 0.03 and 0.06 % of the
+  largest value (root mean square) under 2S-DIRK, 0.72, 0.64 and 0.94 % under the
+  trapezoidal rule (`crates/openkeito-core/tests/line_stability.rs`).
+- Otherwise, with τ = q·h (k = ⌊q⌋ ≥ 2), a stage reads the samples of its place k − 1,
+  k, k + 1 and k + 2 steps back with the weights of the cubic Lagrange polynomial through
+  them at q, whose middle interval holds q. Below two steps (1 ≤ q < 2) only one and two
+  steps back exist, and the reading is the straight line between them; validation warns
+  (W235). The error of the cubic is that of a fourth derivative, (q − k + 1)(q − k)
+  (k + 1 − q)(k + 2 − q)/24·h⁴·a⁗; a jump is spread over three readings with an overshoot
+  of at most 1/16 of it on each side (the weights at q = k + ½ are −1/16, 9/16, 9/16,
+  −1/16), and each further reading spreads it again.
+- **What is proved and what is not.** A stage that reads only its own place sees one
+  filter of the samples of that place, the same for every stage, and the gain of the cubic
+  of the middle interval is at most 1 at every frequency (as for a fractional delay of a
+  filter whose length is close to twice the delay [Laakso et al. 1996]). For a
+  `bergeron_line` and for a lossless line (a `frequency_dependent_line` with constant Yc and
+  P = 1) between passive terminations this, with A-stability of the method, keeps the run
+  bounded. Reading the samples of the two stages of 2S-DIRK between each other, by a
+  straight line as up to 0.24.1, is two different filters, and passive circuits grew without
+  bound: a lossless line of 50 km between 10.38 mH and 22.99 nF at 51.37 µs reached 9.9e241
+  in 1e5 steps, the same between 18.29 mH and 34.54 nF at 127 µs 1.8e284, and 2 km of a
+  fitted line of three conductors between 0.1122 mH and 2.463 nF at 2.887 µs stopped with
+  E201 (issue #161); all three stay bounded now under both methods
+  (`line_stability.rs`). For a `frequency_dependent_line` whose Yc and P are rational
+  functions no proof is known: it is checked by numbers only (below).
 - Before t = 0 the history is not stored: it is zero, or the sine of the steady state
   (below), evaluated at the time asked for. The solution at t = 0+ is the sample of t = 0.
   The two are kept apart, so a wave that starts at t = 0 arrives whole in the row of the
-  first grid point at or after τ, also when τ is between grid points.
+  first grid point at or after τ, also when τ is between grid points: a reading whose four
+  steps reach t = 0 takes the two samples next to its place, between them by a straight
+  line, as at an action (below).
 - Every reading must lie at or before the start of the step being solved: τ ≥ h for every
   mode. Then the stage at the end of a step reads at most the grid point at its start, and
   earlier stages read before it. Validation refuses a shorter line (E230, which names the
@@ -1728,20 +1754,82 @@ two samples is their linear interpolation.
 - Solutions that are not kept do not move the history: the trial solution of the diode
   states only reads it, and t = 0+ solved again replaces the sample of t = 0. `save` and
   `restore` give back the history of the start of a step.
-- A switching action (at a grid point after its row, or at an instant within a split
-  step) leaves two samples at its time: the solution before it, and the value just after
-  it. The solver tells every element that an action took effect; the value just after it
-  is on the straight line through the first two solutions that follow (at t + γh and
-  t + h with 2S-DIRK), which is exact for a wave that jumps and is then level, and of
-  second order for one that starts to rise from the old value (a source behind an
-  inductance). Readings up to the time of the action get the first sample, later ones
-  the second: a front is not spread over the stage after the action, and with a whole
-  number of steps the far end has the wave in the row of t + τ, as for a wave that starts
-  at t = 0.
+- **Actions.** A switching action (at a grid point after its row, or at an instant within
+  a split step) can make a wave jump. The ends of the lines in the part of the circuit where
+  it took effect (the circuit cut at every line, found from the model whether the run
+  divides it or not, so that a divided run gives the bits of the undivided one) keep a
+  second sample at its time, the value just after it, marked as that end's; the other ends
+  read on as before. The value just after it is on the straight line through the first two
+  solutions that follow (at t + γh and t + h with 2S-DIRK), which is exact for a wave that
+  jumps and is then level, and of second order for one that starts to rise from the old
+  value (a source behind an inductance). A reading of a line whose four steps hold an
+  action in the part of either end (or t = 0) takes, at both ends, the two samples next to
+  its place by a straight line, the samples up to the time of a mark getting the first value
+  and later ones the second: a front is not spread over the stage after the action, and the
+  cubic does not ring on it. The four steps of such a reading are not at the same places
+  (the step of an action is split at its instant, or holds the second sample), so the cubic
+  through them would not be the filter whose growth is bounded either. After 8 actions in
+  the parts of its two ends together a line reads the old way for good, also for a whole
+  number of steps; an action in a part that holds both ends counts for each end, so a line
+  whose ends are in one part (a ring, a resistance from end to end) reads so after 4. A
+  `bergeron_line` then reads as up to 0.24.1. A `frequency_dependent_line` reads the delayed
+  values so too, but keeps its convolution of P per stage (below), so it does not return to
+  0.24.1: run so from its first travel time on, it differed from 0.24.1 by 0.7 to 1.4 % of
+  the largest values on a lossless line of three conductors and 1.5 to 3.7 % on a fitted
+  line of one. These rules are not proved; they come from the
+  spectral radius of the one-step matrix of a lossless line between lossless one-ports (L,
+  C, L and C in series or in parallel, τ/h from 2 to 20, 90 cases) and from scans (below).
+  With both ends by the cubic no radius exceeds 1, and with both the old way 1 of 90 does
+  (the growth of #161). With one end the old way and the other by the cubic 7 of 90 exceed
+  1 (up to 1.0006 per step): an end that read the old way through the steps of the actions
+  of its own part only, with a switch that carries almost nothing acting every 2 to 10
+  steps, made lossless lines grow that 0.24.1 kept bounded (to 6.7e72 in 6e4 steps with
+  `switching` "grid"). Both ends changing together between the two ways every k steps
+  (the old way through 4 of them) exceed 1 where the old way does not in 5 of 90 at k = 10
+  and 2 of 90 at k = 20 and 50, and holding the old way 40 steps longer still in 1 of 90 at
+  k = 50; such lines grew in the scans too (to 5e2 in 4e5 steps). A few changes do not
+  make a line grow; the lock after 8 actions keeps them few. Then a line that switches
+  often reads the delayed values as up to 0.24.1 and grows where 0.24.1 grew (below). Up to the previous
+  version of this change an end kept at most one mark per 20 steps and read the old way
+  only near its own actions; now every action is marked.
 - In a step that is split at switching instants the stages lie at the times of the parts;
-  the element is told where each part lies in the step, keeps their solutions as samples
-  like any others and reads each stage on its own (the history terms of a regular step
-  are computed together, when the step before it ends).
+  the element is told where each part lies in the step and keeps their solutions as
+  samples like any others. A reading of a place within such a step takes the sample at
+  that place, or the straight line between the two samples next to it, and the stages of
+  the step read each on its own (the history terms of a regular step are computed
+  together, when the step before it ends).
+- **Scans.** Passive circuits of lines between inductances and capacitances, 1e5 steps,
+  counted as growing when the largest value of the last 2 of 20 windows exceeds 3 times
+  that of the windows 4 to 8 (beats of an undamped circuit stay below that), or failing.
+  Growing under 2S-DIRK in 0.24.1 and now: one lossless line between L and C at random
+  (τ/h from 1 to 40, L and C from 1e-2 to 1e3 of Zc·h and h/Zc) 63 and 0 of 2000; fitted
+  lines of three conductors of 2, 20 and 50 km between L and C at random 2 and 0 of 450;
+  steps of 1 to 50 µs, L of 1 to 200 mH and C of 1 nF to 10 µF on five fitted lines 17
+  and 0 of 440; random lossless and lossy lines of three conductors (rational P) 10 and 0
+  of 300; travel times within 0.05 of a whole number of steps on the fitted lines 0 and 0
+  of 500 (the largest ratio now 2.31, a beat of a large L and C); a resistance at one far
+  end switched within the steps every 1, 2, 5 or 14 steps (`switching` "interpolated",
+  4e4 steps) 18 and 5 of 480 on random lines and 0 and 0 of 480 on the fitted ones; two
+  ends switched 6 and 0 of 480; a line with a resistance in parallel and one end switched
+  5 and 5 of 480 (lines that switch often read as in 0.24.1). Under the trapezoidal rule
+  none grew in 0.24.1 or now. W223 was given in none of these runs. A second set of
+  circuits, made independently to check this change (one and three conductors of
+  `bergeron_line`, lossless and all-pass `frequency_dependent_line`, 40 fitted lines,
+  networks of lines with diodes and arresters solved whole and divided, switches in series
+  and at the ends acting every 1 to 21 steps): of 19 820 runs 144 grew in 0.24.1 and 53
+  now. Two of them 0.24.1 kept below 3: one is level at 1e-16 (rounding), and one (three
+  conductors, a switch in series every 2 steps) grows in 0.24.1 as well when run four times
+  longer (to 5.6e3; now to 1.2e10). With a switch of 1e9 / 1e10 ohm at one or both ends
+  acting every 2 to 20 steps (2 700 runs) none grows now that 0.24.1 kept bounded. Under the
+  trapezoidal rule, with a line end switched within every step or every 5 or 20 steps (1 080
+  runs of the second set), 26 grew in 0.24.1 and 10 now, those 10 switched every step and
+  with the same values as in 0.24.1 (up to 3.7e57): lines that switch often grow where 0.24.1 grew, under either
+  method. A rerun of the second set by those who made it (15 920 runs) counted 135 in
+  0.24.1 and 45 now, the same picture. The circuits of the scans that grew in 0.24.1, or with
+  the forms tried before (the quadratic per stage, the cubic through actions, an end apart
+  from the other near actions), are in `line_stability.rs`. The cubic reading is what stops
+  the growth of #161: with the convolution of P per stage taken out (back to straight lines
+  from one solution to the next) none of the first scans grew either.
 
 **Phasors.** With a(t − τ) → e^{−jωτ}·A the same equations give, per mode with
 p = e^{−jωτ}, the admittance (1 − p)/((1 + pρ)·z) to equal voltages at both ends and
@@ -1753,8 +1841,9 @@ initialization and the frequency scan use it. A lossless line is singular where
 phasors of a, and the history before t = 0 is √2·Re(A·e^{jωt}); the solution at t = 0+,
 whose sources are 1e-6 of a step late, is taken back to t = 0 along that sine. With a
 whole number of steps and no other states, the run then stays on the steady state to
-rounding (2e-14 in the test); otherwise it departs by the interpolation error above and
-the error of the method in the rest of the circuit.
+rounding (2e-14 in the test); otherwise it departs by the error of the reading above (and
+of the first readings, which reach t = 0) and the error of the method in the rest of the
+circuit.
 
 ### Frequency-dependent lines
 
@@ -1797,21 +1886,36 @@ P = 1) this is the `bergeron_line` without resistance: f = a/Z_c.
   as an RC network in the same way. 2S-DIRK damps a pole with |p|·h ≫ 1 as it damps any
   stiff state; the trapezoidal rule leaves it oscillating from step to step after a jump
   (its factor (α + p)/(α − p) tends to −1), which validation reports (W234).
-- **P** is applied by recursive convolution [Semlyen, Dabuleanu 1975]: between two
-  solutions (two stages, or a stage and an action) f is taken as a straight line, and each
-  state z′ = q z + f moves exactly over the interval Δ:
-  z(t) = e^{qΔ}·z(t − Δ) + a₀·f(t − Δ) + a₁·f(t) with a₁ = (e^{qΔ} − 1 − qΔ)/(q²Δ) and
-  a₀ = (e^{qΔ} − 1)/q − a₁ (series in qΔ below |qΔ| = 1e-3). This is stable for every pole
-  and does not depend on the method. g = d·f + Σ Re(c·z) is computed at every stage.
+- **P** is applied by recursive convolution [Semlyen, Dabuleanu 1975], with the states
+  of every stage kept apart: the stage at t + c·h moves its own states z′ = q z + f from the
+  same place of the step before, over one step h, as the delay reads its own place. f is
+  the straight line between the values of that stage one step apart, and the states move
+  exactly over the step: z(h) = e^{qh}·z(0) + a₀·f(0) + a₁·f(h). Where the stage has no
+  value one step back (the start, a split step, an action at that end, below) the states
+  are integrated from the last solution by a straight line, as up to 0.24.1. For every
+  stage this is the exact convolution of P with f drawn as a broken line through the
+  values of that stage, a triangle of one step on each side of every value: the
+  convolution passes f with P_d(θ) = Σₖ P(j(θ + 2πk)/h)·Λ(θ + 2πk), Λ the transform of
+  the triangle, which is at least 0 with the sum over k equal to 1, so |P_d| is at most
+  sup|P(jω)| for P as a whole, whatever the signs of its residues. That holds for any
+  fit with |P| ≤ 1, the condition W233 checks. The quadratic through the values of the
+  last three steps, tried in its place, has a negative weight (about −h/12) and no such
+  bound: with an all-pass P = (a − s)/(a + s) (|P| = 1) it reached |P_d| = 1.15 at
+  a·h ≈ 0.5 to 1.7 and grew between inductors under both methods (`fd_line.rs` unit tests
+  check |P_d| ≤ 1 of the straight line for such P; `line_stability.rs` runs those circuits).
+  g = d·f + Σ Re(c·z) is computed at every stage.
 - **Delay.** g of both ends is kept and read one travel time later exactly as `a` of a
-  `bergeron_line` (the samples of every stage, linear interpolation between them, τ ≥ h,
-  E230, the steady state before t = 0, two samples at a switching action, the parts of a
+  `bergeron_line` (every stage its own place, the cubic through four steps, τ ≥ h, E230,
+  W235 below two steps, the steady state before t = 0, the marks of actions, the parts of a
   split step). The element of the history is a `bergeron_line` without resistance and with
   ρ = 1, which hands each end what the other recorded.
-- **Switching actions.** f can jump at an action. Until the second solution after it, the
+- **Switching actions.** f can jump at an action. At an end that keeps a mark of it (as a
+  `bergeron_line` does, at every action of its part) the states of every stage are integrated
+  from the solutions as up to 0.24.1: until the second solution after the action, the
   first one stands for the interval from the action on; with the second one, the value of f
   just after the action is taken on the straight line through the two (as a `bergeron_line`
-  takes `a`), and the interval is integrated again from it. g does not jump (`fit_line` gives P
+  takes `a`), and the interval is integrated again from it. The stages then keep their
+  own states again from the steps after it. g does not jump (`fit_line` gives P
   no constant when it has poles; a constant written by hand makes g jump by d·Δf, which
   d·f includes): g just after the action is d·f + Σ Re(r·z) with that f and
   the states z of P at the action, and the delays keep it and g of the first solution as
@@ -1844,28 +1948,35 @@ solution of the same functions in the frequency domain (a Fourier series of peri
 to 40 MHz, compared at every row). With τ a whole number of steps the fronts (of the step
 at t = 0 and of the switching action at 200 µs) arrive at a row, where the taper of the
 reference rounds the corner (4.3e-4 of the source voltage at every step); at the other rows
-the difference is 5.7e-5, 1.4e-5 and 3.6e-6 at h = 1, 0.5 and 0.25 µs (2S-DIRK; 1.6e-4,
-4.1e-5 and 1.0e-5 with the trapezoidal rule). With τ = 50.3 steps it is 4.0e-3, 5.4e-4 and
-2.3e-4 (6.6e-3, 2.1e-3 and 3.5e-4), largest next to the fronts. A switch that closes at
-20.37 µs, within a step of 1 µs, gives 6.1e-5 (2.8e-4) off the front. The steady state is
-the two-port of the fitted functions to 1e-12, and a run from it stays within 2.23e-8 (the far
-end with the trapezoidal rule; 1.0e-8 with 2S-DIRK). Fitted lines
+the difference is 1.1e-4, 2.8e-5 and 7.1e-6 at h = 1, 0.5 and 0.25 µs (2S-DIRK; 1.6e-4,
+4.1e-5 and 1.0e-5 with the trapezoidal rule). Up to 0.24.1, whose stages integrated P from
+one solution to the next by straight lines, it was 5.7e-5, 1.4e-5 and 3.6e-6 under
+2S-DIRK (the same under the trapezoidal rule, whose only stage is the grid point): the
+straight line of every stage over a whole step reaches across the arrival of a front,
+which is no action at the end that receives it and has no mark there.
+With τ = 50.3 steps it is 4.0e-3, 5.4e-4 and 2.3e-4 (6.6e-3, 2.1e-3 and 3.5e-4), largest
+next to the fronts, as up to 0.24.1. A switch that closes at 20.37 µs, within a step of
+1 µs, gives 2.3e-4 (2.8e-4) off the front (6.1e-5 under 2S-DIRK up to 0.24.1). The steady
+state is the two-port of the fitted functions to 1e-12, and a run from it stays within
+9.9e-9 (the far end, with either method). Fitted lines
 of 50 km energized at one conductor behind 100 ohm and 2 mH (`test_fd_line.py`) follow the
 modal solution in the frequency domain (the same constant W, the exact Yc and A, no fit)
-within 1 ms after the arrival to 8.4e-4 of the source voltage for one conductor and
-5.6e-3 to 6.2e-3 for three phases with and without a ground wire at h = 1 µs; the largest
-differences are at the fronts and fall with the step (3 phases: 5.7e-3, 3.8e-3, 1.3e-3 and
-6.4e-4 at 1, 0.5, 0.25 and 0.1 µs). What the constant transformation leaves out is measured
+within 1 ms after the arrival to 1.2e-3 of the source voltage for one conductor and
+5.6e-3 to 7.0e-3 for three phases with and without a ground wire at h = 1 µs; the largest
+differences are at the fronts and fall with the step (3 phases: 5.7e-3, 3.8e-3, 8.7e-4 and
+6.6e-4 at 1, 0.5, 0.25 and 0.1 µs; up to 0.24.1 8.4e-4 for one conductor, 6.2e-3 with
+the ground wire, and 1.3e-3 and 6.4e-4 at 0.25 and 0.1 µs). What the constant transformation leaves out is measured
 against the exact solution in the phase domain (the modes of Z·Y at every frequency): 3.4 %
 of the source voltage for the untransposed three phases (`transform_error` 0.049), the same
 with the ground wire eliminated (0.048), and 12.6 % with the ground wire kept as a fourth
 conductor (`transform_error` 0.58). A model in the phase domain [Morched, Gustavsen, Tartibi
 1999] would remove it (not done).
 
-**Steep fronts.** The delay is read by linear interpolation between the samples of g, as for
-a `bergeron_line`: when τ is not a whole number of steps, a reading at the fraction θ of a
-step is off by about ½·θ·(1 − θ)·h²·|g″|. g″ is largest at a front, where the fast poles of
-P shape it, so the step has to resolve the front: its rise time should span several steps.
+**Steep fronts.** The delay is read by the cubic through four steps, as for a
+`bergeron_line`: when τ is not a whole number of steps, a reading is off by the error of the
+cubic, which grows with the fourth derivative of g and rings by up to 1/16 of a jump. g
+changes fastest at a front, where the fast poles of P shape it, so the step has to resolve
+the front: its rise time should span several steps.
 The 2 mH of the source above make the front rise in about 4 µs. A step behind the 100 ohm
 alone, whose front at the far end rises in well below a microsecond, differs from the modal
 solution at the first arrival by 21 % of the source voltage for the untransposed three
@@ -3711,6 +3822,11 @@ Harnefors and Francis et al.
   phenomena in polyphase systems," Proceedings of the IEE, vol. 110, no. 12,
   pp. 2200–2212, 1963, doi:10.1049/piee.1963.0314 (the modes of a line of many conductors
   as the eigenvectors of the product of its impedance and admittance matrices).
+- T. I. Laakso, V. Välimäki, M. Karjalainen, U. K. Laine, "Splitting the unit delay [FIR/all pass filters
+  design]," IEEE Signal Processing Magazine, vol. 13, no. 1,
+  pp. 30–60, 1996, doi:10.1109/79.482137 ([Laakso et al. 1996]: Lagrange interpolation for
+  a fractional delay, whose gain stays at most 1 when the delay is near the middle of the
+  filter, p. 41).
 - J. R. Marti, "Accurate modelling of frequency-dependent transmission lines in
   electromagnetic transient simulations," IEEE Trans. Power Apparatus and Systems,
   vol. PAS-101, no. 1, pp. 147–157, 1982, doi:10.1109/TPAS.1982.317332 (the

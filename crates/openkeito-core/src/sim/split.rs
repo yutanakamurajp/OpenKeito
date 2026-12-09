@@ -435,6 +435,9 @@ impl Simulator {
             w.instant_states.clone_from(&start);
         }
         let mut changed = false;
+        // What touched the zones since the last action (the diodes settled
+        // after it) is not an action now.
+        self.acted.fill(false);
         let mut reversed = Vec::new();
         if let Some(max) = theta_max {
             for n in 0..self.located.len() {
@@ -485,7 +488,10 @@ impl Simulator {
                         self.touch(i);
                     }
                     // The diode states are settled below.
-                    SignalResponse::Fired => changed = true,
+                    SignalResponse::Fired => {
+                        changed = true;
+                        self.acted_in(i);
+                    }
                     // A thyristor that its gate starts or stops firing
                     // changes its zero-crossing function: the value at the
                     // start of the next part is taken again.
@@ -510,9 +516,7 @@ impl Simulator {
         if changed {
             self.crossings.start_valid = false;
             stats.instants_within_steps += 1;
-            for e in self.elements.iter_mut() {
-                e.after_action();
-            }
+            self.after_action_all();
             if let Some(s) = steady.as_mut() {
                 s.active = false;
             }

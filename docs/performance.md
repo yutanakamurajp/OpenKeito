@@ -351,9 +351,74 @@ model). The last column is the spread of 0.24.0 against itself; a smaller change
 | `two_level_bridge` | 189.5 ms | 189.8 ms | +0.4 ms | 1.4 ms |
 
 Four of the ten long runs take 1.3 to 3.5 % longer. In the divided ring and the dc link the start
-explains only 0.35 ms and 0.01 ms of that; the cause of the rest is not known yet. The rows and events
+explains only 0.35 ms and 0.01 ms of that. In the divided ring the rest came from `PartRun::stage`,
+which 0.24.1 no longer inlined into the loop of the steps (see 0.24.2 below). The rows and events
 of the 41 examples and the three device models of 0.24.0 (104 CSV files) are those of 0.24.0 to the
 byte.
+
+0.24.2 reads the delayed values of `bergeron_line` and `frequency_dependent_line` with a cubic
+through four steps (#161), which costs time in every model with such lines, and marks
+`PartRun::stage` `#[inline(always)]` again (#163). Times of 0.24.1, of 0.24.2 without the inlining
+and of 0.24.2, in turn, on one P core of the machine above (mask `0x400`, a load below 5 %,
+2026-12-09), `timing.run_s`, medians of 31 pairs for the ring and of 15 rounds for the examples:
+
+| Case | 0.24.1 | 0.24.2 without inlining | 0.24.2 |
+|---|---|---|---|
+| Ring of 100 buses divided at its `bergeron_line`s, 20 000 steps | 528.2 ms | 857.3 ms | 851.2 ms |
+| `line_energization` | 4.74 ms | 5.16 ms | 5.15 ms |
+| `line_areas` | 20.05 ms | 22.11 ms | 21.90 ms |
+| `ground_wire_line` | 10.50 ms | 11.80 ms | 11.77 ms |
+| `frequency_dependent_line` | 39.77 ms | 44.99 ms | 44.51 ms |
+| `gapped_arrester` | 43.00 ms | 51.13 ms | 47.10 ms |
+| `lightning_waveforms` | 4.55 ms | 6.19 ms | 6.03 ms |
+
+The inlining alone changed the divided ring by −6.8, −5.2 and −7.7 ms in three runs of 31 pairs,
+against a spread of ±7.3 ms between two copies of one build; the disassembly shows `PartRun::stage`
+inlined into `PartGroup::run` again. Rings of pi lines, the dc link of 200 000 steps,
+`two_level_bridge` and `machine_avr_governor` showed no difference with the inlining, which
+changes no output.
+
+The cubic cost more than it needs: every stage searched the samples of four steps for every mode
+and at each end, and the ring of lines without division took twice as long as with 0.24.1 (the
+`advance` of a line, two stages per step, took 239 ns against 69 ns, `time_of_the_elements_of_a_ring`,
+100 lines). A complete step without a mark does not change afterwards, so 0.24.2 takes the values of
+both ends at the places of the regular stages once, when the step is complete, and the cubic adds
+them up (114 ns); the result is the same to the bit (the 41 examples: rows, events, warnings and
+the numbers of solutions). Times of 0.24.1, of 0.24.2 before this change (the tree of the version
+number) and of 0.24.2, on the same core (load below 5 % before each set; 6.5 to 6.8 % during
+the runs, which count for about 4 %, 2026-12-09), `timing.run_s`, medians of 31 pairs; the last
+column is the widest spread of each build against itself:
+
+| Case | 0.24.1 | before | 0.24.2 | 0.24.2 / 0.24.1 | Spread |
+|---|---|---|---|---|---|
+| Ring of 100 buses divided at its `bergeron_line`s, 20 000 steps | 528.8 ms | 853.5 ms | 569.4 ms | 1.077 | 6.3 ms |
+| The same ring of `bergeron_line`s, not divided, 20 000 steps | 333.2 ms | 677.6 ms | 420.4 ms | 1.262 | 7.6 ms |
+| `frequency_dependent_line` | 39.16 ms | 44.41 ms | 42.44 ms | 1.084 | 0.47 ms |
+| `gapped_arrester` | 42.98 ms | 51.26 ms | 45.23 ms | 1.052 | 5.5 ms |
+| `ground_wire_line` | 10.69 ms | 11.98 ms | 11.06 ms | 1.034 | 0.20 ms |
+| `lightning_waveforms` | 4.551 ms | 6.041 ms | 4.910 ms | 1.079 | 0.10 ms |
+| `line_areas` | 20.46 ms | 22.59 ms | 20.90 ms | 1.022 | 0.45 ms |
+| `line_energization` | 4.828 ms | 5.240 ms | 4.989 ms | 1.033 | 0.12 ms |
+| Ring of 100 buses, pi lines, 20 000 steps | 358.6 ms | 358.6 ms | 358.8 ms | 1.001 | 2.7 ms |
+| Dc link between two reactors, 200 000 steps | 28.81 ms | 29.12 ms | 29.38 ms | 1.020 | 0.30 ms |
+| `machine_avr_governor` | 61.80 ms | 61.74 ms | 61.64 ms | 0.997 | 0.97 ms |
+| `two_level_bridge` | 79.24 ms | 79.75 ms | 79.78 ms | 1.007 | 1.05 ms |
+
+What remains is the work of the cubic itself: four values per stage and mode against the two of a
+straight line, and the values kept at every step. The ring without division has less else to do
+per line than the divided one, so the same time per line weighs more there. The dc link has no
+line; its +0.26 ms [+0.08, +0.33] against the tree before is as wide as its spread.
+
+On one core of an AMD Ryzen 9 9900X under Linux (WSL, 2026-12-10, 31 rounds, `timing.run_s`) the
+ratios to 0.24.1 are larger: 1.17 and 1.19 for the divided ring (two runs), 1.32 for the ring not
+divided and 1.03 to 1.11 for the six examples; the change gains 224 to 238 ms on the divided ring
+there. A `frequency_dependent_line` whose end switches within every step (40 000 steps) does not
+gain, because near actions the cubic searches the samples as before: 338.7 ms with 0.24.1,
+373.2 ms before the change and 371.3 ms after it. On that machine the ring of pi lines, which has no
+travelling-wave line, took 1.3 and 2.5 % longer after the change than before it (two runs, beyond
+the spread of 1.2 to 2.9 ms), 0.5 and 1.6 % longer than with 0.24.1; the change does not touch its
+code, and the cause (perhaps where the code lies in the executable) is not known. The dc link,
+`two_level_bridge` and `machine_avr_governor` showed no difference there.
 
 ## WebAssembly (M5)
 

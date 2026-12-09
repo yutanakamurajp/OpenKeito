@@ -678,17 +678,29 @@ impl Simulator {
 
     /// `Element::after_action` for the elements of part `p` and the ends of
     /// links in it.
+    /// The lines among them are told at the ends in the zones noted for
+    /// the action (`Simulator::after_action_all`).
     fn after_action_of(&mut self, p: usize) {
-        for e in &mut self.elements[self.layout.parts[p].elements.clone()] {
-            e.after_action();
+        let any = self.acted.iter().any(|&a| a);
+        let told = |acted: &[bool], z: u32| !any || acted[z as usize];
+        for e in self.layout.parts[p].elements.clone() {
+            match self.line_zones[e] {
+                Some([a, b]) => self.elements[e]
+                    .after_action_at_ends([told(&self.acted, a), told(&self.acted, b)]),
+                None => self.elements[e].after_action(),
+            }
         }
         let each = self.each.as_ref().expect("switching steps part by part");
         for &(l, end) in &each.parts[p].ends {
-            self.elements[self.layout.links[l].element]
-                .link_ends()
-                .expect("a link")
-                .after_action_end(end);
+            let element = self.layout.links[l].element;
+            if told(&self.acted, self.zones[element][end]) {
+                self.elements[element]
+                    .link_ends()
+                    .expect("a link")
+                    .after_action_end(end);
+            }
         }
+        self.acted.fill(false);
     }
 
     /// `Element::save` (or with `restore`, `Element::restore`) for the
@@ -903,6 +915,9 @@ impl Simulator {
         stats: &mut RunStats,
     ) -> Result<GridPoint, SimError> {
         let mut changed = false;
+        // What touched the zones since the last action (the diodes settled
+        // after it) is not an action now.
+        self.acted.fill(false);
         let mut opened_at_zero = false;
         let mut fresh = false;
         self.extend_damping_of(p, t0, &w.x);
@@ -992,7 +1007,10 @@ impl Simulator {
                     restamped = true;
                     self.touch(i);
                 }
-                SignalResponse::Fired => switched = true,
+                SignalResponse::Fired => {
+                    switched = true;
+                    self.acted_in(i);
+                }
                 SignalResponse::Switched(action) => {
                     switched = true;
                     let name = e.name().to_string();
@@ -1312,6 +1330,9 @@ impl Simulator {
             }
         }
         let mut changed = false;
+        // What touched the zones since the last action (the diodes settled
+        // after it) is not an action now.
+        self.acted.fill(false);
         let mut reversed = Vec::new();
         if let Some(max) = theta_max {
             for n in 0..self.located.len() {
@@ -1363,7 +1384,10 @@ impl Simulator {
                         push_event(stats, t, &name, action);
                         self.touch(i);
                     }
-                    SignalResponse::Fired => changed = true,
+                    SignalResponse::Fired => {
+                        changed = true;
+                        self.acted_in(i);
+                    }
                     SignalResponse::ValueChanged => {
                         self.each_mut().parts[p].crossings.start_valid = false
                     }

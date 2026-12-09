@@ -33,6 +33,43 @@ enum Delay {
     Fraction(f64),
 }
 
+/// How a travel time of d steps that is not a whole number is read: the
+/// values at the place of the stage being solved in the steps `nearest`,
+/// `nearest + 1`, ... back (`count` of them), weighted by the Lagrange
+/// polynomial through them at d. Four steps (a cubic, d in the middle
+/// interval) from d = 2 on, two (a straight line) below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Taps {
+    nearest: i64,
+    count: usize,
+    weights: [f64; 4],
+}
+
+impl Taps {
+    fn of(d: f64) -> Taps {
+        let k = d.floor() as i64;
+        let (nearest, count) = if k >= 2 { (k - 1, 4) } else { (1, 2) };
+        let mut weights = [0.0; 4];
+        for (i, w) in weights.iter_mut().enumerate().take(count) {
+            let b = (nearest + i as i64) as f64;
+            *w = (0..count)
+                .filter(|&j| j != i)
+                .map(|j| (nearest + j as i64) as f64)
+                .fold(1.0, |w, c| w * (d - c) / (b - c));
+        }
+        Taps {
+            nearest,
+            count,
+            weights,
+        }
+    }
+
+    /// The step furthest back.
+    fn furthest(&self) -> i64 {
+        self.nearest + self.count as i64 - 1
+    }
+}
+
 /// The values of every mode at both ends: `[end][mode]`.
 pub(super) type Waves<const M: usize> = [[f64; M]; 2];
 
@@ -44,7 +81,39 @@ struct Sample<const M: usize> {
     /// Place in its time step, in (0, 1]; 1 is the grid point at its end.
     fraction: f64,
     a: Waves<M>,
+    /// 0 for the solution of a stage. The second sample at the place of a
+    /// switching action (the value just after it, a mark) has a bit for
+    /// every end whose part the action took effect in (bit e for end e):
+    /// only these ends see it.
+    marks: u8,
+    /// A bit for every end whose part took a switching action between the
+    /// sample before this one and this one (marked or not): the readings
+    /// of that end through the step of this sample do not use the cubic
+    /// (`BergeronLine::look`).
+    acts: u8,
 }
+
+impl<const M: usize> Sample<M> {
+    /// True when the readings of the ends in `ends` (bits as in `marks`)
+    /// see this sample.
+    #[inline(always)]
+    fn seen_by(&self, ends: u8) -> bool {
+        self.marks == 0 || self.marks & ends != 0
+    }
+}
+
+/// Both ends, as bits of `Sample::marks`.
+const BOTH_ENDS: u8 = 0b11;
+
+/// After this many actions in the parts of its two ends together, a line
+/// reads every delayed value the old way (the straight line between
+/// neighbouring samples, as up to 0.24.1) for the rest of the run. Each
+/// action makes both ends read the old way through the steps around it
+/// (`BergeronLine::look`); a reading that changes between the two ways
+/// again and again makes a passive circuit grow, at a period of about 10 to
+/// 20 steps even when both ends change together (docs/numerical-method.md,
+/// "Actions"), and a few changes do not.
+const LOCK_ACTIONS: u32 = 8;
 
 /// Where a value of the history is found.
 #[derive(Debug, Clone, Copy)]
@@ -57,13 +126,23 @@ enum Reading {
     Between(u64, u64, f64),
 }
 
+/// How a mode reads the value of an end (`BergeronLine::look`).
+#[derive(Debug, Clone, Copy)]
+enum Look {
+    /// One travel time back.
+    Old(Reading),
+    /// At the same place in the steps of `Taps`.
+    Taps([Reading; 4]),
+}
+
 /// What is still to do about a switching action.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
     None,
     /// An action took effect at the present time and no stage has been
-    /// solved since: the next sample is of the circuit after it.
-    Taken,
+    /// solved since: the next sample is of the circuit after it, and the
+    /// ends of these bits (`Sample::marks`) get a mark.
+    Taken(u8),
     /// The sample of the value just after the action has this number and
     /// place (in steps from t = 0), and holds the value of the first
     /// solution after the action, which lies at the second place.
@@ -127,7 +206,11 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
     g: Mat<M>,
     /// The time step, from `prepare`.
     step_s: f64,
+    /// The method is the trapezoidal rule (from `prepare`).
+    trapezoidal: bool,
     delay: [Delay; M],
+    /// How a travel time that is not a whole number of steps is read.
+    taps: [Taps; M],
     /// The history of both ends; when the ends are solved apart, that of
     /// end 0 (`Apart::hist` is that of end 1).
     hist: History<M>,
@@ -196,25 +279,168 @@ struct History<const M: usize> {
     /// The time step being solved (grid point `step` is its start).
     step: u64,
     action: Action,
-    /// (number of samples, step, `action`) stored by `save`.
-    saved: (u64, u64, Action),
+    /// The place (in steps from t = 0) of the last mark of each end; minus
+    /// infinity before the first.
+    last_mark: [f64; 2],
+    /// The ends whose part took an action since the last sample, for the
+    /// next one (`Sample::acts`).
+    acted: u8,
+    /// The time step of the last action in the part of each end; minus 1
+    /// before the first.
+    last_act: [i64; 2],
+    /// The number of actions in the part of each end so far.
+    actions: [u32; 2],
+    /// (number of samples, step, `action`, `last_mark`, `acted`,
+    /// `last_act`, `actions`) stored by `save`.
+    saved: (u64, u64, Action, [f64; 2], u8, [i64; 2], [u32; 2]),
     /// The part of the present time step being solved, when the step is
     /// split at a switching instant (`begin_part`): its start and its length
     /// as fractions of the time step, and whether it ends at the grid point.
     part: Option<(f64, f64, bool)>,
+    /// The places in a time step of the stages of a regular step
+    /// (`BergeronLine::regular`).
+    places: [Option<f64>; 2],
+    /// For every complete time step kept (from `first_step` on), `a` of
+    /// both ends at the places of `places` in it, as `at_place` finds them
+    /// and `BergeronLine::value_at` reads them, taken when the step was
+    /// completed; `None` for a step with a mark. Such a step does not change
+    /// afterwards: `restore` removes it, and the samples that `push` and
+    /// `BergeronLine::amend_after_action` set again after an action lie in
+    /// a step with a mark (the first solution after it is in the step of
+    /// the mark). Without a mark every end finds the same samples. The
+    /// cubic reading (`BergeronLine::tap_values`), which reads four steps
+    /// per stage and mode, takes them from here.
+    ///
+    /// Kept in a ring indexed by the number of the step (`step & mask`),
+    /// with room for every step kept: an entry holds for the steps from
+    /// `first_step` to the present one, which `at_places_of` checks.
+    at_places: Vec<Option<[Waves<M>; 2]>>,
 }
 
 impl<const M: usize> History<M> {
+    fn new() -> Self {
+        History {
+            samples: VecDeque::new(),
+            dropped: 0,
+            first: VecDeque::from([1]),
+            first_step: 0,
+            step: 0,
+            action: Action::None,
+            last_mark: [f64::NEG_INFINITY; 2],
+            acted: 0,
+            last_act: [-1; 2],
+            actions: [0; 2],
+            saved: (
+                0,
+                0,
+                Action::None,
+                [f64::NEG_INFINITY; 2],
+                0,
+                [-1; 2],
+                [0; 2],
+            ),
+            part: None,
+            places: [None; 2],
+            at_places: Vec::new(),
+        }
+    }
+
     /// Starts the history at t = 0 with `a`.
     fn begin(&mut self, a: Waves<M>) {
         self.action = Action::None;
         self.samples.clear();
-        self.samples.push_back(Sample { fraction: 1.0, a });
+        self.samples.push_back(Sample {
+            fraction: 1.0,
+            a,
+            marks: 0,
+            acts: 0,
+        });
         self.dropped = 0;
         self.first.clear();
         self.first.push_back(1);
         self.first_step = 0;
         self.step = 0;
+        self.last_mark = [f64::NEG_INFINITY; 2];
+        self.acted = 0;
+        self.last_act = [-1; 2];
+        self.actions = [0; 2];
+    }
+
+    /// A switching action took effect at the present time in the parts of
+    /// the ends in `ends` (bits as in `Sample::marks`): they get a mark.
+    /// True when there is any.
+    fn act(&mut self, ends: u8) -> bool {
+        self.acted |= ends;
+        for e in 0..2 {
+            if ends & (1 << e) != 0 {
+                self.last_act[e] = self.step as i64;
+                self.actions[e] += 1;
+            }
+        }
+        let marks = ends & BOTH_ENDS;
+        if marks == 0 {
+            return false;
+        }
+        self.action = match self.action {
+            Action::Taken(before) => Action::Taken(before | marks),
+            _ => Action::Taken(marks),
+        };
+        true
+    }
+
+    /// True when a mark that `end` sees lies at a place in [lo, hi) (in
+    /// steps from t = 0).
+    fn marked_in(&self, lo: f64, hi: f64, end: usize) -> bool {
+        if self.last_mark[end] < lo - 1e-9 || self.samples.is_empty() {
+            return false;
+        }
+        let bit = 1 << end;
+        let total = self.dropped + self.samples.len() as u64;
+        let first = (lo.floor().max(0.0) as u64).max(self.first_step);
+        let last = (hi.floor().max(0.0) as u64).min(self.step);
+        for step in first..=last {
+            let i = (step - self.first_step) as usize;
+            let end_of_step = self.first.get(i + 1).copied().unwrap_or(total);
+            for number in self.first[i]..end_of_step.min(total) {
+                let s = self.sample(number);
+                if s.marks & bit != 0 {
+                    let t = step as f64 + s.fraction;
+                    if lo <= t + 1e-9 && t < hi - 1e-9 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// True when the part of `end` took an action in one of the time steps
+    /// from `first` to `last` (by `Sample::acts`).
+    fn acted_in(&self, first: i64, last: i64, end: usize) -> bool {
+        if self.last_act[end] < first || self.samples.is_empty() {
+            return false;
+        }
+        let bit = 1 << end;
+        let total = self.dropped + self.samples.len() as u64;
+        let first = first.max(self.first_step as i64).max(0) as u64;
+        let last = last.min(self.step as i64);
+        if last < first as i64 {
+            return false;
+        }
+        for step in first..=last as u64 {
+            let i = (step - self.first_step) as usize;
+            let end_of_step = self.first.get(i + 1).copied().unwrap_or(total);
+            if (self.first[i]..end_of_step.min(total)).any(|n| self.sample(n).acts & bit != 0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when no mark (of either end) lies at or after the place `from`.
+    #[inline(always)]
+    fn unmarked_from(&self, from: f64) -> bool {
+        self.last_mark[0] < from && self.last_mark[1] < from
     }
 
     /// Keeps `a` as the value of the solution of `stage`, which is not a
@@ -225,16 +451,16 @@ impl<const M: usize> History<M> {
         let position = self.step as f64 + place;
         match self.action {
             Action::None => {}
-            Action::Taken => {
+            Action::Taken(marks) => {
                 // The first solution after an action. The circuit changed at
                 // the start of this part, where the last sample (of the
                 // solution before the action) lies: a second sample there
-                // holds the value just after it. Readings up to that place
-                // see the old circuit and later ones the new one, so the
-                // front of the action is not spread over the stage, and a
-                // travel time of whole steps reads it without a step of
-                // delay. Until the next solution is known the value is that
-                // of this one.
+                // holds the value just after it, for the ends that got a
+                // mark. Their readings up to that place see the old circuit
+                // and later ones the new one, so the front of the action is
+                // not spread over the stage, and a travel time of whole
+                // steps reads it without a step of delay. Until the next
+                // solution is known the value is that of this one.
                 let total = self.dropped + self.samples.len() as u64;
                 let in_step = total > self.first[(self.step - self.first_step) as usize];
                 let fraction = if in_step {
@@ -242,8 +468,19 @@ impl<const M: usize> History<M> {
                 } else {
                     0.0
                 };
-                self.samples.push_back(Sample { fraction, a });
-                self.action = Action::Sampled(total, self.step as f64 + fraction, position);
+                self.samples.push_back(Sample {
+                    fraction,
+                    a,
+                    marks,
+                    acts: 0,
+                });
+                let at = self.step as f64 + fraction;
+                for (e, last) in self.last_mark.iter_mut().enumerate() {
+                    if marks & (1 << e) != 0 {
+                        *last = at;
+                    }
+                }
+                self.action = Action::Sampled(total, at, position);
             }
             Action::Sampled(number, at, first) => {
                 // The second solution after the action: the value just
@@ -264,7 +501,13 @@ impl<const M: usize> History<M> {
                 }
             }
         }
-        self.samples.push_back(Sample { fraction: place, a });
+        self.samples.push_back(Sample {
+            fraction: place,
+            a,
+            marks: 0,
+            acts: self.acted,
+        });
+        self.acted = 0;
         if place >= 1.0 {
             // The step is complete; the next one is whole unless
             // `begin_part` says otherwise.
@@ -273,6 +516,11 @@ impl<const M: usize> History<M> {
             self.forget(keep);
             self.first
                 .push_back(self.dropped + self.samples.len() as u64);
+            let values = self.values_at_places(self.step - 1);
+            let mask = self.at_places.len().wrapping_sub(1);
+            if let Some(slot) = self.at_places.get_mut((self.step - 1) as usize & mask) {
+                *slot = values;
+            }
             return true;
         }
         false
@@ -292,12 +540,20 @@ impl<const M: usize> History<M> {
             self.dropped + self.samples.len() as u64,
             self.step,
             self.action,
+            self.last_mark,
+            self.acted,
+            self.last_act,
+            self.actions,
         );
     }
 
     fn restore(&mut self) {
-        let (samples, step, action) = self.saved;
+        let (samples, step, action, last_mark, acted, last_act, actions) = self.saved;
+        self.actions = actions;
         self.action = action;
+        self.last_mark = last_mark;
+        self.acted = acted;
+        self.last_act = last_act;
         self.samples
             .truncate(samples.saturating_sub(self.dropped) as usize);
         self.step = step;
@@ -341,9 +597,10 @@ impl<const M: usize> History<M> {
 
     /// Where the history holds the place `fraction` in [0, 1) of the time
     /// step `step` >= 0, which lies at or before the start of the present
-    /// step.
+    /// step, for the ends `ends` (bits as in `Sample::marks`: the marks of
+    /// other ends are passed over).
     #[inline(always)]
-    fn find(&self, step: u64, fraction: f64) -> Reading {
+    fn find(&self, step: u64, fraction: f64, ends: u8) -> Reading {
         debug_assert!(step < self.step || (step == self.step && fraction == 0.0));
         if self.samples.is_empty() {
             return Reading::Before(0.0);
@@ -360,14 +617,20 @@ impl<const M: usize> History<M> {
             // there, the value after it (the first sample of the step, at
             // 0): what the grid point sent on is what the circuit was from
             // then on.
-            let after = start < self.dropped + self.samples.len() as u64
-                && self.sample(start).fraction == 0.0;
+            let after = start < self.dropped + self.samples.len() as u64 && {
+                let s = self.sample(start);
+                s.fraction == 0.0 && s.seen_by(ends)
+            };
             return Reading::At(if after { start } else { before });
         }
         let end = self.first[(step + 1 - self.first_step) as usize];
         let mut from = 0.0;
         for number in start..end {
-            let at = self.sample(number).fraction;
+            let s = self.sample(number);
+            if !s.seen_by(ends) {
+                continue;
+            }
+            let at = s.fraction;
             if fraction <= at {
                 // Weights 0 and 1 at a sample: its value to the last bit.
                 return Reading::Between(before, number, (fraction - from) / (at - from));
@@ -382,6 +645,58 @@ impl<const M: usize> History<M> {
     #[inline(always)]
     fn sample(&self, number: u64) -> &Sample<M> {
         &self.samples[(number - self.dropped) as usize]
+    }
+
+    /// Where the history holds the place `x` in (0, 1] of the complete time
+    /// step `step`, for the ends `ends`: at 1 its grid point at the end, the
+    /// value before an action there.
+    #[inline(always)]
+    fn at_place(&self, step: u64, x: f64, ends: u8) -> Reading {
+        if x >= 1.0 && step >= self.first_step && step < self.step {
+            return Reading::At(self.first[(step + 1 - self.first_step) as usize] - 1);
+        }
+        self.find(step, x.min(1.0 - f64::EPSILON), ends)
+    }
+
+    /// `at_places` of the time step `step`: `None` unless it is complete,
+    /// kept and without a mark.
+    #[inline(always)]
+    fn at_places_of(&self, step: i64) -> Option<&[Waves<M>; 2]> {
+        if step < self.first_step as i64 || step >= self.step as i64 {
+            return None;
+        }
+        let mask = self.at_places.len().wrapping_sub(1);
+        self.at_places.get(step as usize & mask)?.as_ref()
+    }
+
+    /// `at_places` of the complete time step `step`: `a` of both ends at
+    /// `places`, unless the step has a mark.
+    #[inline(never)]
+    fn values_at_places(&self, step: u64) -> Option<[Waves<M>; 2]> {
+        let i = (step - self.first_step) as usize;
+        let total = self.dropped + self.samples.len() as u64;
+        let end_of_step = self.first.get(i + 1).copied().unwrap_or(total);
+        if (self.first[i]..end_of_step.min(total)).any(|n| self.sample(n).marks != 0) {
+            return None;
+        }
+        let mut values = [[[0.0; M]; 2]; 2];
+        for (v, x) in values.iter_mut().zip(self.places) {
+            let Some(x) = x else { continue };
+            // As `BergeronLine::value_at` reads them.
+            match self.at_place(step, x, BOTH_ENDS) {
+                Reading::Before(_) => return None,
+                Reading::At(number) => *v = self.sample(number).a,
+                Reading::Between(before, after, weight) => {
+                    let (p, q) = (self.sample(before), self.sample(after));
+                    for end in 0..2 {
+                        for k in 0..M {
+                            v[end][k] = (1.0 - weight) * p.a[end][k] + weight * q.a[end][k];
+                        }
+                    }
+                }
+            }
+        }
+        Some(values)
     }
 }
 
@@ -435,17 +750,10 @@ impl<const M: usize> BergeronLine<M> {
             modes: m,
             g: in_phases(&w, m.map(|m| 1.0 / m.z), n),
             step_s: 0.0,
+            trapezoidal: false,
             delay: [Delay::Whole(1); M],
-            hist: History {
-                samples: VecDeque::new(),
-                dropped: 0,
-                first: VecDeque::from([1]),
-                first_step: 0,
-                step: 0,
-                action: Action::None,
-                saved: (0, 0, Action::None),
-                part: None,
-            },
+            taps: [Taps::of(1.5); M],
+            hist: History::new(),
             apart: None,
             keep: 3,
             steady: None,
@@ -516,11 +824,6 @@ impl<const M: usize> BergeronLine<M> {
         }
     }
 
-    #[inline]
-    fn sample(&self, number: u64) -> &Sample<M> {
-        &self.hist.samples[(number - self.hist.dropped) as usize]
-    }
-
     /// The place one travel time `delay` before the place `fraction` of a
     /// step: whole steps from the start of that step and a fraction in
     /// [0, 1).
@@ -539,45 +842,6 @@ impl<const M: usize> BergeronLine<M> {
             fraction = 0.0;
         }
         (step, fraction)
-    }
-
-    /// Where mode `k` reads for `stage` of the present step, one travel time
-    /// earlier. `regular` is the number of the stage in a regular step.
-    #[inline]
-    fn locate(&self, k: usize, stage: &Stage, regular: Option<usize>) -> Reading {
-        if stage.is_initial() {
-            let tau = self.modes[k].tau;
-            return Reading::Before(stage.time_fraction / stage.alpha - tau);
-        }
-        let (back, fraction) = match regular {
-            Some(j) => self.places[j][k],
-            None => Self::back(self.delay[k], self.hist.place(stage)),
-        };
-        let step = self.hist.step as i64 + back;
-        if step < 0 {
-            Reading::Before((step as f64 + fraction) * self.step_s)
-        } else {
-            self.hist.find(step as u64, fraction)
-        }
-    }
-
-    /// `a` of mode `k` at both ends at `reading`.
-    #[inline]
-    fn value(&self, k: usize, reading: Reading) -> [f64; 2] {
-        match reading {
-            Reading::Before(t) => self.before_start(k, t),
-            Reading::At(number) => {
-                let s = self.sample(number);
-                [s.a[0][k], s.a[1][k]]
-            }
-            Reading::Between(before, after, weight) => {
-                let (p, q) = (self.sample(before), self.sample(after));
-                [
-                    (1.0 - weight) * p.a[0][k] + weight * q.a[0][k],
-                    (1.0 - weight) * p.a[1][k] + weight * q.a[1][k],
-                ]
-            }
-        }
     }
 
     /// The history term of `stage` of the present step.
@@ -625,24 +889,223 @@ impl<const M: usize> BergeronLine<M> {
     /// The history term of `stage` of the present step, from the history.
     /// `regular` is the number of the stage in a regular step.
     fn read(&self, stage: &Stage, regular: Option<usize>) -> Cached<M> {
-        let mut readings = [Reading::Before(0.0); M];
-        let mut e = [[0.0; M]; 2];
-        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
-            readings[k] = if self.same[k] < k {
-                readings[self.same[k]]
-            } else {
-                self.locate(k, stage, regular)
-            };
-            let a = self.value(k, readings[k]);
-            let (across, back) = (0.5 * (1.0 + mode.rho), 0.5 * (1.0 - mode.rho));
-            e[0][k] = across * a[1] + back * a[0];
-            e[1][k] = across * a[0] + back * a[1];
-        }
+        let hists = [&self.hist, &self.hist];
+        let e = self.waves_in(hists, &self.hist, stage, regular);
         Cached {
             alpha: stage.alpha.to_bits(),
             fraction: self.hist.place(stage).to_bits(),
             e,
             j: [self.sources(&e[0]), self.sources(&e[1])],
+        }
+    }
+
+    /// E of every mode at both ends for `stage` of the present step of
+    /// `at` (one of `hists`, the histories of end 0 and end 1, which may be
+    /// one). `regular` is the number of the stage in a regular step.
+    #[inline(always)]
+    fn waves_in(
+        &self,
+        hists: [&History<M>; 2],
+        at: &History<M>,
+        stage: &Stage,
+        regular: Option<usize>,
+    ) -> Waves<M> {
+        let mut looks: [Option<[Look; 2]>; M] = [None; M];
+        let mut e = [[0.0; M]; 2];
+        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
+            let a = match self.tap_values(hists, at, k, stage, regular) {
+                Some(a) => a,
+                None => {
+                    // A mode read alike (`same`) has its look already: it
+                    // did not have `tap_values` either.
+                    let look = match looks[self.same[k]] {
+                        Some(look) if self.same[k] < k => look,
+                        _ => self.look(hists, at, k, stage, regular),
+                    };
+                    looks[k] = Some(look);
+                    [
+                        self.value_of(hists[0], k, 0, &look[0]),
+                        self.value_of(hists[1], k, 1, &look[1]),
+                    ]
+                }
+            };
+            let (across, back) = (0.5 * (1.0 + mode.rho), 0.5 * (1.0 - mode.rho));
+            e[0][k] = across * a[1] + back * a[0];
+            e[1][k] = across * a[0] + back * a[1];
+        }
+        e
+    }
+
+    /// `a` of mode `k` at both ends where `look` reads the cubic through
+    /// four steps (`Look::Taps`) for the stage `regular` of a regular step,
+    /// from the values those steps keep at its place
+    /// (`History::at_places`): the same numbers in the same order as
+    /// `value_of`, without searching the samples. `None` where `look` reads
+    /// otherwise, or a step read has no such values (a mark in it, not
+    /// complete at the other end): `look` then reads.
+    #[inline(always)]
+    fn tap_values(
+        &self,
+        hists: [&History<M>; 2],
+        at: &History<M>,
+        k: usize,
+        stage: &Stage,
+        regular: Option<usize>,
+    ) -> Option<[f64; 2]> {
+        let j = regular?;
+        if !matches!(self.delay[k], Delay::Fraction(_))
+            || stage.is_initial()
+            || at.samples.is_empty()
+            || hists[0].actions[0] + hists[1].actions[1] >= LOCK_ACTIONS
+        {
+            return None;
+        }
+        // The conditions of `look` for the cubic.
+        let x = at.place(stage);
+        let m = at.step as i64;
+        let taps = &self.taps[k];
+        let (first, last) = (m - taps.furthest(), m - taps.nearest);
+        let (lo, hi) = (first as f64 + x, last as f64 + x);
+        if (lo <= 1e-9 && hi > 1e-9)
+            || (0..2).any(|e| hists[e].acted_in(first, last, e) || hists[e].marked_in(lo, hi, e))
+        {
+            return None;
+        }
+        // As `value_of` adds them up, end by end.
+        let mut a = [0.0; 2];
+        let weights = taps.weights.iter().take(taps.count);
+        if std::ptr::eq(hists[0], hists[1]) {
+            for (back, w) in (0..).zip(weights) {
+                let v = &hists[0].at_places_of(last - back)?[j];
+                a[0] += w * v[0][k];
+                a[1] += w * v[1][k];
+            }
+        } else {
+            for (e, a) in a.iter_mut().enumerate() {
+                for (back, w) in (0..).zip(weights.clone()) {
+                    let v = &hists[e].at_places_of(last - back)?[j];
+                    *a += w * v[e][k];
+                }
+            }
+        }
+        Some(a)
+    }
+
+    /// Where mode `k` reads `a` of each end for `stage` of the present step
+    /// of `at` (one of `hists`, the histories of end 0 and end 1, which may
+    /// be one), one travel time earlier. `regular` is the number of the
+    /// stage in a regular step.
+    ///
+    /// A travel time of d steps that is not a whole number reads the place
+    /// of the stage in the steps around d back, by `Taps`: the same weights
+    /// for every stage, which keeps the growth of a line between passive
+    /// terminations bounded under 2S-DIRK (docs/numerical-method.md). Where
+    /// those steps reach t = 0 or an action in the part of either end, both
+    /// ends read one travel time back by linear interpolation between the
+    /// neighbouring samples (the old way), which keeps the jump of an action
+    /// sharp; after `LOCK_ACTIONS` actions the line reads the old way for
+    /// good. A whole number of steps reads that place directly; at a grid
+    /// point with an action, 2S-DIRK reads the value before the action and
+    /// the trapezoidal rule the one after it (the old way after
+    /// `LOCK_ACTIONS` actions).
+    #[inline]
+    fn look(
+        &self,
+        hists: [&History<M>; 2],
+        at: &History<M>,
+        k: usize,
+        stage: &Stage,
+        regular: Option<usize>,
+    ) -> [Look; 2] {
+        let one_back = |e: usize| {
+            Look::Old(match self.place_back(at, k, stage, regular) {
+                Err(t) => Reading::Before(t),
+                Ok((step, fraction)) => hists[e].find(step, fraction, 1 << e),
+            })
+        };
+        if stage.is_initial()
+            || at.samples.is_empty()
+            || hists[0].actions[0] + hists[1].actions[1] >= LOCK_ACTIONS
+        {
+            return [one_back(0), one_back(1)];
+        }
+        let x = at.place(stage);
+        let m = at.step as i64;
+        match self.delay[k] {
+            Delay::Whole(n) => {
+                if x >= 1.0 && !self.trapezoidal && m - n >= 0 {
+                    let j = (m - n) as u64;
+                    return [0, 1].map(|e| Look::Old(hists[e].at_place(j, 1.0, 1 << e)));
+                }
+                [one_back(0), one_back(1)]
+            }
+            Delay::Fraction(_) => {
+                let taps = &self.taps[k];
+                let lo = (m - taps.furthest()) as f64 + x;
+                let hi = (m - taps.nearest) as f64 + x;
+                if lo <= 1e-9 && hi > 1e-9 {
+                    // t = 0 lies among the places read.
+                    return [one_back(0), one_back(1)];
+                }
+                let read = |e: usize, ends: u8| {
+                    let mut r = [Reading::Before(0.0); 4];
+                    for (i, r) in r.iter_mut().enumerate().take(taps.count) {
+                        let j = m - taps.nearest - i as i64;
+                        *r = if j < 0 {
+                            Reading::Before((j as f64 + x) * self.step_s)
+                        } else {
+                            hists[e].at_place(j as u64, x, ends)
+                        };
+                    }
+                    Look::Taps(r)
+                };
+                // An action in the part of an end among the steps read: the
+                // samples of those steps are not at the same places, and
+                // the cubic through them is not the filter whose growth is
+                // bounded. Both ends read the old way there: one end by the
+                // cubic and the other the old way is a filter that can grow.
+                let (first, last) = (m - taps.furthest(), m - taps.nearest);
+                if (0..2)
+                    .any(|e| hists[e].acted_in(first, last, e) || hists[e].marked_in(lo, hi, e))
+                {
+                    return [one_back(0), one_back(1)];
+                }
+                if std::ptr::eq(hists[0], hists[1])
+                    && hists[0].unmarked_from((m - taps.furthest()) as f64 - 1e-9)
+                {
+                    // No mark of either end among the steps read.
+                    let r = read(0, BOTH_ENDS);
+                    return [r, r];
+                }
+                [read(0, 1), read(1, 2)]
+            }
+        }
+    }
+
+    /// `a` of mode `k` at `end` as `look` says, in `h`.
+    #[inline]
+    fn value_of(&self, h: &History<M>, k: usize, end: usize, look: &Look) -> f64 {
+        match look {
+            Look::Old(r) => self.value_at(h, k, end, *r),
+            Look::Taps(r) => {
+                let taps = &self.taps[k];
+                (0..taps.count).fold(0.0, |s, i| {
+                    s + taps.weights[i] * self.value_at(h, k, end, r[i])
+                })
+            }
+        }
+    }
+
+    /// `a` of mode `k` at `end` at `reading` of `h`.
+    #[inline(always)]
+    fn value_at(&self, h: &History<M>, k: usize, end: usize, reading: Reading) -> f64 {
+        match reading {
+            Reading::Before(t) => self.before_start(k, t)[end],
+            Reading::At(number) => h.sample(number).a[end][k],
+            Reading::Between(before, after, weight) => {
+                let (p, q) = (h.sample(before), h.sample(after));
+                (1.0 - weight) * p.a[end][k] + weight * q.a[end][k]
+            }
         }
     }
 
@@ -670,24 +1133,6 @@ impl<const M: usize> BergeronLine<M> {
             Err((step as f64 + fraction) * self.step_s)
         } else {
             Ok((step as u64, fraction))
-        }
-    }
-
-    /// `a` of mode `k` at both ends at `reading` of `h` (ends solved apart).
-    fn value_in(&self, h: &History<M>, k: usize, reading: Reading) -> [f64; 2] {
-        match reading {
-            Reading::Before(t) => self.before_start(k, t),
-            Reading::At(number) => {
-                let s = h.sample(number);
-                [s.a[0][k], s.a[1][k]]
-            }
-            Reading::Between(before, after, weight) => {
-                let (p, q) = (h.sample(before), h.sample(after));
-                [
-                    (1.0 - weight) * p.a[0][k] + weight * q.a[0][k],
-                    (1.0 - weight) * p.a[1][k] + weight * q.a[1][k],
-                ]
-            }
         }
     }
 
@@ -741,32 +1186,7 @@ impl<const M: usize> BergeronLine<M> {
     fn read_apart(&self, stage: &Stage, regular: Option<usize>, end: usize) -> Cached<M> {
         let hists = [self.hist_of(0), self.hist_of(1)];
         let at = hists[end];
-        let mut readings = [[Reading::Before(0.0); M]; 2];
-        let mut e = [[0.0; M]; 2];
-        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
-            if self.same[k] < k {
-                readings[0][k] = readings[0][self.same[k]];
-                readings[1][k] = readings[1][self.same[k]];
-            } else {
-                match self.place_back(at, k, stage, regular) {
-                    Err(t) => {
-                        readings[0][k] = Reading::Before(t);
-                        readings[1][k] = Reading::Before(t);
-                    }
-                    Ok((step, fraction)) => {
-                        readings[0][k] = hists[0].find(step, fraction);
-                        readings[1][k] = hists[1].find(step, fraction);
-                    }
-                }
-            }
-            let a = [
-                self.value_in(hists[0], k, readings[0][k])[0],
-                self.value_in(hists[1], k, readings[1][k])[1],
-            ];
-            let (across, back) = (0.5 * (1.0 + mode.rho), 0.5 * (1.0 - mode.rho));
-            e[0][k] = across * a[1] + back * a[0];
-            e[1][k] = across * a[0] + back * a[1];
-        }
+        let e = self.waves_in(hists, at, stage, regular);
         Cached {
             alpha: stage.alpha.to_bits(),
             fraction: at.place(stage).to_bits(),
@@ -793,16 +1213,9 @@ impl<const M: usize> BergeronLine<M> {
 
     /// Starts the history at t = 0 with `a`.
     fn begin(&mut self, a: Waves<M>) {
-        self.hist.action = Action::None;
         self.cache.set(None);
         self.ahead = [None; 2];
-        self.hist.samples.clear();
-        self.hist.samples.push_back(Sample { fraction: 1.0, a });
-        self.hist.dropped = 0;
-        self.hist.first.clear();
-        self.hist.first.push_back(1);
-        self.hist.first_step = 0;
-        self.hist.step = 0;
+        self.hist.begin(a);
         if let Some(apart) = &mut self.apart {
             apart.hist.begin(a);
         }
@@ -846,10 +1259,14 @@ impl<const M: usize> BergeronLine<M> {
         self.hist.step as f64 + self.hist.place(stage)
     }
 
-    /// True for the first solution after a switching action.
+    /// For the first solution after a switching action, the ends that got a
+    /// mark (bits as in `Sample::marks`); 0 otherwise.
     #[inline]
-    pub(crate) fn action_taken(&self) -> bool {
-        self.hist.action == Action::Taken
+    pub(crate) fn action_taken(&self) -> u8 {
+        match self.hist.action {
+            Action::Taken(marks) => marks,
+            _ => 0,
+        }
     }
 
     /// The place (in time steps from t = 0) of the action and of the first
@@ -867,15 +1284,20 @@ impl<const M: usize> BergeronLine<M> {
     /// by the value just after the action (`just_after`) and the value of
     /// that solution (`first`), before the second solution is recorded:
     /// both are known, so `record` does not take the value just after the
-    /// action back along the straight line through the two solutions.
-    pub(crate) fn amend_after_action(&mut self, just_after: Waves<M>, first: Waves<M>) {
+    /// action back along the straight line through the two solutions. Only
+    /// the ends in `ends` (bits as in `Sample::marks`) are replaced.
+    pub(crate) fn amend_after_action(&mut self, ends: u8, just_after: Waves<M>, first: Waves<M>) {
         if let Action::Sampled(number, _, _) = self.hist.action {
             for (k, a) in [(number, just_after), (number + 1, first)] {
                 if k >= self.hist.dropped {
                     if let Some(sample) =
                         self.hist.samples.get_mut((k - self.hist.dropped) as usize)
                     {
-                        sample.a = a;
+                        for end in 0..2 {
+                            if ends & (1 << end) != 0 {
+                                sample.a[end] = a[end];
+                            }
+                        }
                     }
                 }
             }
@@ -931,61 +1353,7 @@ impl<const M: usize> BergeronLine<M> {
             self.record_both_apart(stage, a);
             return;
         }
-        let place = self.hist.place(stage);
-        let position = self.hist.step as f64 + place;
-        match self.hist.action {
-            Action::None => {}
-            Action::Taken => {
-                // The first solution after an action. The circuit changed at
-                // the start of this part, where the last sample (of the
-                // solution before the action) lies: a second sample there
-                // holds the value just after it. Readings up to that place
-                // see the old circuit and later ones the new one, so the
-                // front of the action is not spread over the stage, and a
-                // travel time of whole steps reads it without a step of
-                // delay. Until the next solution is known the value is that
-                // of this one.
-                let total = self.hist.dropped + self.hist.samples.len() as u64;
-                let in_step =
-                    total > self.hist.first[(self.hist.step - self.hist.first_step) as usize];
-                let fraction = if in_step {
-                    self.hist.samples.back().map_or(0.0, |s| s.fraction)
-                } else {
-                    0.0
-                };
-                self.hist.samples.push_back(Sample { fraction, a });
-                self.hist.action =
-                    Action::Sampled(total, self.hist.step as f64 + fraction, position);
-            }
-            Action::Sampled(number, at, first) => {
-                // The second solution after the action: the value just
-                // after it is on the straight line through the two. A wave
-                // that jumps with the action and is then level stays as it
-                // is; one that starts to rise from the old value (a source
-                // behind an inductance) is taken back to it, to second
-                // order.
-                self.hist.action = Action::None;
-                if number >= self.hist.dropped && position > first {
-                    let back = (first - at) / (position - first);
-                    let after = &mut self.hist.samples[(number - self.hist.dropped) as usize].a;
-                    for end in 0..2 {
-                        for k in 0..self.n {
-                            after[end][k] += (after[end][k] - a[end][k]) * back;
-                        }
-                    }
-                }
-            }
-        }
-        self.hist.samples.push_back(Sample { fraction: place, a });
-        if place >= 1.0 {
-            // The step is complete; the next one is whole unless
-            // `begin_part` says otherwise.
-            self.hist.part = None;
-            self.hist.step += 1;
-            self.hist.forget(self.keep);
-            self.hist
-                .first
-                .push_back(self.hist.dropped + self.hist.samples.len() as u64);
+        if self.hist.push(stage, a, self.keep, self.n) {
             let regular = self.regular;
             for (j, stage) in regular.iter().enumerate() {
                 self.ahead[j] = stage.map(|stage| self.read(&stage, Some(j)));
@@ -1093,10 +1461,14 @@ impl<const M: usize> Element for BergeronLine<M> {
                 longest = longest.max(whole);
             } else {
                 self.delay[k] = Delay::Fraction(steps);
-                longest = longest.max(steps.ceil());
+                self.taps[k] = Taps::of(steps);
+                longest = longest
+                    .max(steps.ceil())
+                    .max(self.taps[k].furthest() as f64);
             }
         }
         self.step_s = h;
+        self.trapezoidal = stages.method == openkeito_model::Method::Trapezoidal;
         self.apart = None;
         // One more than the reach, for a step that is solved again after
         // `restore`.
@@ -1107,14 +1479,25 @@ impl<const M: usize> Element for BergeronLine<M> {
         let room = 2 * self.keep as usize + 3;
         self.hist.samples = VecDeque::with_capacity(room);
         self.hist.first = VecDeque::with_capacity(self.keep as usize + 2);
+        self.hist.at_places = vec![None; (self.keep as usize + 2).next_power_of_two()];
         // No sample yet: the solution at t = 0+ brings the first.
         self.begin([[0.0; M]; 2]);
         self.hist.samples.clear();
         self.steady = None;
-        self.hist.saved = (0, 0, Action::None);
+        self.hist.saved = (
+            0,
+            0,
+            Action::None,
+            [f64::NEG_INFINITY; 2],
+            0,
+            [-1; 2],
+            [0; 2],
+        );
         self.regular = [None; 2];
+        self.hist.places = [None; 2];
         for (j, stage) in stages.regular.iter().enumerate().take(2) {
             self.regular[j] = Some(*stage);
+            self.hist.places[j] = Some(stage.time_fraction);
             for k in 0..self.n {
                 self.places[j][k] = Self::back(self.delay[k], stage.time_fraction);
             }
@@ -1188,9 +1571,25 @@ impl<const M: usize> Element for BergeronLine<M> {
         self.clear_apart(false);
     }
     fn after_action(&mut self) {
-        self.hist.action = Action::Taken;
-        if let Some(apart) = &mut self.apart {
-            apart.hist.action = Action::Taken;
+        self.after_action_at_ends([true, true]);
+    }
+    fn after_action_at_ends(&mut self, ends: [bool; 2]) {
+        let bits = ends[0] as u8 | (ends[1] as u8) << 1;
+        if bits == 0 {
+            return;
+        }
+        match &mut self.apart {
+            None => {
+                self.hist.act(bits);
+            }
+            Some(apart) => {
+                if ends[0] {
+                    self.hist.act(1);
+                }
+                if ends[1] {
+                    apart.hist.act(2);
+                }
+            }
         }
         // What was computed ahead for this step may read the grid point at
         // its start, which gets a second value.
@@ -1340,7 +1739,7 @@ impl<const M: usize> LinkEnds for BergeronLine<M> {
         self.clear_apart(false);
     }
     fn after_action_end(&mut self, end: usize) {
-        self.hist_of_mut(end).action = Action::Taken;
+        self.hist_of_mut(end).act(1 << end);
         self.cache.set(None);
         self.ahead = [None; 2];
         self.clear_apart(false);
@@ -1457,45 +1856,120 @@ mod tests {
     }
 
     #[test]
-    fn a_fraction_of_a_step_is_interpolated_between_the_neighbouring_samples() {
+    fn a_fraction_of_a_step_reads_the_cubic_through_the_same_place_of_four_steps() {
         // tau = 2.4 steps, trapezoidal rule: samples at the grid points only.
-        // Linear interpolation is exact for a ramp.
+        // The end of step 4 reads the grid points 1 to 4 (one to four steps
+        // back from 5) with the weights of the cubic through them at 2.6:
+        // exact for a polynomial of degree 3.
         let (mut l, stages) = started(2.4e-5, Method::Trapezoidal, 1.0);
-        let v = |place: f64| 1.0 + place;
+        assert_eq!(
+            l.taps[0],
+            Taps {
+                nearest: 1,
+                count: 4,
+                weights: Taps::of(2.4).weights
+            }
+        );
+        let v = |place: f64| 1.0 + place * place * place;
         for _ in 0..4 {
             step(&mut l, &stages.regular, v);
         }
-        // The end of step 4 reads at 5 - 2.4 = 2.6.
         let got = received(&l, &stages.regular[0]);
-        assert!((got - 2.0 * v(2.6)).abs() < 1e-14, "{got}");
-        // The first half step after an action reads at 4.5 - 2.4 = 2.1.
+        assert!((got - 2.0 * v(2.6)).abs() < 1e-12, "{got}");
+        // The first half step after an action reads the same place (0.5 of
+        // the step) of the steps 1 to 4 back, between the grid points: a ramp
+        // is read exactly.
+        let (mut l, stages) = started(2.4e-5, Method::Trapezoidal, 1.0);
+        let ramp = |place: f64| 1.0 + place;
+        for _ in 0..4 {
+            step(&mut l, &stages.regular, ramp);
+        }
         let got = received(&l, &stages.half_steps[0]);
-        assert!((got - 2.0 * v(2.1)).abs() < 1e-14, "{got}");
-        // Between two samples of a curve the error is that of the chord:
-        // for v = place^2 at 2.6, 2 * 0.6 * 0.4.
+        assert!((got - 2.0 * ramp(2.1)).abs() < 1e-13, "{got}");
+        // For place^4 the error is that of the cubic through 1, 2, 3 and 4:
+        // (2.6 - 1)(2.6 - 2)(2.6 - 3)(2.6 - 4).
         let (mut l, stages) = started(2.4e-5, Method::Trapezoidal, 0.0);
         for _ in 0..4 {
-            step(&mut l, &stages.regular, |place| place * place);
+            step(&mut l, &stages.regular, |place| place.powi(4));
         }
         let got = received(&l, &stages.regular[0]);
-        assert!((got - 2.0 * (2.6 * 2.6 + 0.6 * 0.4)).abs() < 1e-13, "{got}");
+        let error = 1.6 * 0.6 * -0.4 * -1.4;
+        assert!(
+            (got - 2.0 * (2.6_f64.powi(4) - error)).abs() < 1e-11,
+            "{got}"
+        );
+    }
+
+    /// The values that the cubic takes from `History::at_places` are those
+    /// that `look` and `value_of` read from the samples, to the last bit,
+    /// for a line solved whole and one whose ends are solved apart, before
+    /// and after an action (whose steps it leaves to `look`).
+    #[test]
+    fn the_cubic_reads_the_kept_values_as_the_samples() {
+        for apart in [false, true] {
+            let stages = Stages::new(Method::TwoStageDirk, 1e-5);
+            let mut l = line(3.4e-5, 2.0);
+            l.prepare(&stages).unwrap();
+            if apart {
+                l.split();
+            }
+            for stage in &stages.initial {
+                let x = solution(&l, stage, 0.3);
+                l.advance(stage, &x);
+            }
+            let v = |place: f64| (place * 1.7).sin() + 0.3 * (place * 0.31).cos();
+            let (mut kept, mut searched) = (0, 0);
+            for s in 0..60 {
+                if s == 25 {
+                    l.after_action();
+                }
+                for (j, stage) in stages.regular.iter().enumerate() {
+                    let hists = [l.hist_of(0), l.hist_of(1)];
+                    for at in hists {
+                        for k in 0..l.n {
+                            let look = l.look(hists, at, k, stage, Some(j));
+                            let read = [
+                                l.value_of(hists[0], k, 0, &look[0]),
+                                l.value_of(hists[1], k, 1, &look[1]),
+                            ];
+                            match l.tap_values(hists, at, k, stage, Some(j)) {
+                                Some(a) => {
+                                    kept += 1;
+                                    assert_eq!(
+                                        a.map(f64::to_bits),
+                                        read.map(f64::to_bits),
+                                        "apart {apart}, step {s}, stage {j}, mode {k}"
+                                    );
+                                }
+                                None => searched += 1,
+                            }
+                        }
+                    }
+                }
+                step(&mut l, &stages.regular, v);
+            }
+            // The steps near t = 0 and the action are searched.
+            assert!(kept > 500 && searched > 20, "{kept} {searched}");
+        }
     }
 
     #[test]
-    fn stages_between_grid_points_are_samples_too() {
-        // tau = 1.5 steps with 2S-DIRK: the end of a step reads half a step
-        // into an earlier one, between its stage at gamma and its end.
+    fn stages_read_the_same_place_of_earlier_steps() {
+        // tau = 1.5 steps with 2S-DIRK: a stage reads its own place one and
+        // two steps back, half of each (a straight line: below 2 steps there
+        // are not four steps to read).
         let (mut l, stages) = started(1.5e-5, Method::TwoStageDirk, 0.0);
+        assert_eq!((l.taps[0].nearest, l.taps[0].count), (1, 2));
         // 0 V at the grid points and 0.5 V at the first stages.
         let v = |place: f64| if place.fract() == 0.0 { 0.0 } else { 0.5 };
         for _ in 0..3 {
             step(&mut l, &stages.regular, v);
         }
-        // 4 - 1.5 = 2.5: between the stage at 2 + gamma (a = 1) and the grid
-        // point 3 (a = 0).
-        let got = received(&l, &stages.regular[1]);
-        let expected = (1.0 - 0.5) / (1.0 - GAMMA);
-        assert!((got - expected).abs() < 1e-14, "{got} {expected}");
+        // The end of the step reads the grid points 2 and 3, the first stage
+        // the stages of steps 2 and 3: no value of one place is mixed into
+        // another.
+        assert_eq!(received(&l, &stages.regular[1]), 0.0);
+        assert_eq!(received(&l, &stages.regular[0]), 1.0);
     }
 
     #[test]
@@ -1688,11 +2162,15 @@ mod tests {
                     }
                 });
                 // The step that ends at grid point 5 reads values before the
-                // action at its first stage (at 2 + gamma) and the value
-                // after it at its end (grid point 3).
+                // action at its first stage (at 2 + gamma), and under 2S-DIRK
+                // the value before it at its end (grid point 3) too. The
+                // value after it is kept beside, marked for both ends.
                 assert_eq!(received(&l, &stages.regular[0]), 2.0);
-                let at_end = received(&l, &stages.regular[1]);
-                assert!((at_end - 2.0 * after).abs() < 1e-14, "{at_end} {after}");
+                assert_eq!(received(&l, &stages.regular[1]), 2.0);
+                let mark = l.hist.samples.iter().find(|s| s.marks != 0).unwrap();
+                assert_eq!((mark.fraction, mark.marks), (0.0, BOTH_ENDS));
+                let kept = mark.a[0][0];
+                assert!((kept - 2.0 * after).abs() < 1e-14, "{kept} {after}");
                 // The next one reads the first solution after the action.
                 step(&mut l, &stages.regular, |_| second);
                 assert_eq!(received(&l, &stages.regular[0]), 2.0 * first);

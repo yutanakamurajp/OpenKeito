@@ -349,6 +349,33 @@ fn convolution(q: Complex64, dt: f64) -> [Complex64; 3] {
     [e, i0 - i1, i1]
 }
 
+/// What a stage left for the stage at the same place of the next step
+/// (`FdLink::advance`): its place in steps from t = 0, the states of P of
+/// both ends after it and f.
+#[derive(Debug)]
+struct StageState<const M: usize> {
+    position: f64,
+    z: [Vec<Vec<Complex64>>; 2],
+    f: Waves<M>,
+}
+
+impl<const M: usize> Clone for StageState<M> {
+    fn clone(&self) -> Self {
+        StageState {
+            position: self.position,
+            z: self.z.clone(),
+            f: self.f,
+        }
+    }
+    fn clone_from(&mut self, source: &Self) {
+        self.position = source.position;
+        for (z, s) in self.z.iter_mut().zip(&source.z) {
+            z.clone_from(s);
+        }
+        self.f = source.f;
+    }
+}
+
 /// The weights of `convolution` for the intervals that come again (those of
 /// the regular stages), per mode and pole.
 #[derive(Debug, Clone, Default)]
@@ -382,13 +409,22 @@ pub(crate) struct FdLink<const M: usize> {
     /// The steady state: omega and the phasors of f of both ends.
     steady_f: Option<(f64, [Vec<Complex64>; 2])>,
     /// After the first solution after a switching action: the states of P
-    /// at the action and f of that solution.
+    /// at the action, f of that solution and the ends that got a mark.
     after: Option<States<M>>,
     saved: ([Vec<Vec<Complex64>>; 2], Waves<M>, f64, Option<States<M>>),
+    /// What the stages of the last two steps or so left, for the stages at
+    /// the same places after them; `spare` keeps the room of those that
+    /// were let go.
+    stages: Vec<StageState<M>>,
+    spare: Vec<StageState<M>>,
+    /// The place of the first solution after the last mark of each end:
+    /// what the stages left before it is not used.
+    last_action: [f64; 2],
+    saved_stages: (Vec<StageState<M>>, [f64; 2]),
 }
 
-/// The states of P of both ends and a value of f.
-type States<const M: usize> = ([Vec<Vec<Complex64>>; 2], Waves<M>);
+/// The states of P of both ends, a value of f and the ends that got a mark.
+type States<const M: usize> = ([Vec<Vec<Complex64>>; 2], Waves<M>, u8);
 
 impl<const M: usize> FdLink<M> {
     #[allow(clippy::too_many_arguments)]
@@ -426,6 +462,50 @@ impl<const M: usize> FdLink<M> {
             steady_f: None,
             after: None,
             saved: ([zero.clone(), zero], [[0.0; M]; 2], 0.0, None),
+            stages: Vec::new(),
+            spare: Vec::new(),
+            last_action: [f64::NEG_INFINITY; 2],
+            saved_stages: (Vec::new(), [f64::NEG_INFINITY; 2]),
+        }
+    }
+
+    /// Keeps what the stage at `position` with f leaves (the states of P are
+    /// those of now), and lets go of what no stage reads any more.
+    fn keep_stage(&mut self, position: f64, f: &Waves<M>) {
+        let mut i = 0;
+        while i < self.stages.len() {
+            if self.stages[i].position <= position - 1.5 {
+                let old = self.stages.swap_remove(i);
+                self.spare.push(old);
+            } else {
+                i += 1;
+            }
+        }
+        let mut s = self.spare.pop().unwrap_or_else(|| StageState {
+            position,
+            z: self.z.clone(),
+            f: *f,
+        });
+        s.position = position;
+        for (z, now) in s.z.iter_mut().zip(&self.z) {
+            z.clone_from(now);
+        }
+        s.f = *f;
+        self.stages.push(s);
+    }
+
+    /// Moves the states of P of `end` over `dt` seconds in which f goes in
+    /// a straight line from `start` to `end_value`.
+    fn integrate_end(&mut self, end: usize, dt: f64, start: &Waves<M>, end_value: &Waves<M>) {
+        if dt <= 0.0 {
+            return;
+        }
+        let i = self.weights(dt);
+        for k in 0..self.n {
+            let weights = &self.weights.entries[i].1[k];
+            for (z, [e, a0, a1]) in self.z[end][k].iter_mut().zip(weights) {
+                *z = *e * *z + *a0 * start[end][k] + *a1 * end_value[end][k];
+            }
         }
     }
 
@@ -462,23 +542,6 @@ impl<const M: usize> FdLink<M> {
         }
         self.weights.entries.push((key, w));
         self.weights.entries.len() - 1
-    }
-
-    /// Moves the states of P over `dt` seconds in which f goes in a
-    /// straight line from `start` to `end`.
-    fn integrate(&mut self, dt: f64, start: &Waves<M>, end_value: &Waves<M>) {
-        if dt <= 0.0 {
-            return;
-        }
-        let i = self.weights(dt);
-        for end in 0..2 {
-            for k in 0..self.n {
-                let weights = &self.weights.entries[i].1[k];
-                for (z, [e, a0, a1]) in self.z[end][k].iter_mut().zip(weights) {
-                    *z = *e * *z + *a0 * start[end][k] + *a1 * end_value[end][k];
-                }
-            }
-        }
     }
 
     /// g = d f + sum weight Re(c z) of mode `k` at `end`.
@@ -535,6 +598,8 @@ impl<const M: usize> Element for FdLink<M> {
         self.last = 0.0;
         self.steady_f = None;
         self.after = None;
+        self.spare.append(&mut self.stages);
+        self.last_action = [f64::NEG_INFINITY; 2];
         Ok(())
     }
     fn stamp(&self, _alpha: f64, _m: &mut dyn Stamp) {}
@@ -605,6 +670,8 @@ impl<const M: usize> Element for FdLink<M> {
             }
             self.f_last = f0;
             self.last = 0.0;
+            self.spare.append(&mut self.stages);
+            self.last_action = [f64::NEG_INFINITY; 2];
             self.delays.record(stage, g);
             return;
         }
@@ -619,9 +686,11 @@ impl<const M: usize> Element for FdLink<M> {
         // after the action follows from that f and the states of P at the
         // action (which do not jump), so the delays keep it as it is
         // instead of taking g back along a straight line, which the fast
-        // poles of P bend.
+        // poles of P bend. All this for the ends that got a mark only: at
+        // the other ends f is taken as it comes.
         if let (Some((at, first)), Some(after)) = (self.delays.action_sampled(), self.after.take())
         {
+            let marks = after.2;
             if position > first && first > at {
                 let back = (first - at) / (position - first);
                 let mut start = [[0.0; M]; 2];
@@ -631,32 +700,72 @@ impl<const M: usize> Element for FdLink<M> {
                         start[end][k] = f1 + (f1 - f[end][k]) * back;
                     }
                 }
-                self.z.clone_from(&after.0);
                 let mut just_after = [[0.0; M]; 2];
-                for end in 0..2 {
+                let mut g1 = [[0.0; M]; 2];
+                for end in (0..2).filter(|e| marks & (1 << e) != 0) {
+                    self.z[end].clone_from(&after.0[end]);
                     for k in 0..n {
                         just_after[end][k] = self.output(end, k, start[end][k]);
                     }
-                }
-                self.integrate((first - at) * self.step_s, &start, &after.1);
-                let mut g1 = [[0.0; M]; 2];
-                for end in 0..2 {
+                    self.integrate_end(end, (first - at) * self.step_s, &start, &after.1);
                     for k in 0..n {
                         g1[end][k] = self.output(end, k, after.1[end][k]);
                     }
                 }
-                self.delays.amend_after_action(just_after, g1);
+                self.delays.amend_after_action(marks, just_after, g1);
             }
         }
         let taken = self.delays.action_taken();
-        self.after = taken.then(|| (self.z.clone(), f));
-        let start = if taken { f } else { self.f_last };
-        self.integrate((position - self.last) * self.step_s, &start, &f);
+        if taken != 0 {
+            self.after = Some((self.z.clone(), f, taken));
+            for (end, last) in self.last_action.iter_mut().enumerate() {
+                if taken & (1 << end) != 0 {
+                    *last = position;
+                }
+            }
+        }
+        // H is convolved per stage: the states of P at this stage follow from
+        // those that the stage at the same place one step earlier left, over
+        // a whole step in which f is the straight line between the values of
+        // f at that place one step apart. That is the exact convolution of P
+        // with f drawn as a broken line through the values at that place (a
+        // triangle of a step on each side of every value), whose weights in
+        // frequency are positive and sum to 1: |P_d| stays at most sup |P|
+        // for any sum of poles. Where no such stage is (a step that was
+        // split, the first steps, a mark), from the last solution, with f
+        // straight between the two.
+        let h = self.step_s;
+        for end in 0..2 {
+            let marked = taken & (1 << end) != 0;
+            let one = if marked {
+                None
+            } else {
+                self.stages.iter().position(|s| {
+                    (s.position - (position - 1.0)).abs() < 1e-9
+                        && s.position > self.last_action[end] + 1e-9
+                })
+            };
+            let Some(one) = one else {
+                let start = if marked { f } else { self.f_last };
+                self.integrate_end(end, (position - self.last) * h, &start, &f);
+                continue;
+            };
+            let line = self.weights(h);
+            let f1 = self.stages[one].f[end];
+            self.z[end].clone_from(&self.stages[one].z[end]);
+            for k in 0..n {
+                let z = &mut self.z[end][k];
+                for (z, [e, a0, a1]) in z.iter_mut().zip(&self.weights.entries[line].1[k]) {
+                    *z = *e * *z + *a0 * f1[k] + *a1 * f[end][k];
+                }
+            }
+        }
         for end in 0..2 {
             for k in 0..n {
                 g[end][k] = self.output(end, k, f[end][k]);
             }
         }
+        self.keep_stage(position, &f);
         self.f_last = f;
         self.last = position;
         self.delays.record(stage, g);
@@ -667,12 +776,20 @@ impl<const M: usize> Element for FdLink<M> {
     fn after_action(&mut self) {
         self.delays.after_action();
     }
+    fn after_action_at_ends(&mut self, ends: [bool; 2]) {
+        self.delays.after_action_at_ends(ends);
+    }
     fn save(&mut self) {
         self.delays.save();
         for a in &mut self.admittances {
             a.save();
         }
-        self.saved = (self.z.clone(), self.f_last, self.last, self.after.clone());
+        self.saved.0.clone_from(&self.z);
+        self.saved.1 = self.f_last;
+        self.saved.2 = self.last;
+        self.saved.3.clone_from(&self.after);
+        self.saved_stages.0.clone_from(&self.stages);
+        self.saved_stages.1 = self.last_action;
     }
     fn restore(&mut self) {
         self.delays.restore();
@@ -683,6 +800,8 @@ impl<const M: usize> Element for FdLink<M> {
         self.f_last = self.saved.1;
         self.last = self.saved.2;
         self.after.clone_from(&self.saved.3);
+        self.stages.clone_from(&self.saved_stages.0);
+        self.last_action = self.saved_stages.1;
     }
     fn phasor_singular(&self, omega: f64) -> Option<usize> {
         if (0..self.n).all(|k| self.mode_response(k, omega).2.norm() > 1e-12) {
@@ -756,5 +875,98 @@ impl<const M: usize> Element for FdLink<M> {
             unknowns.dedup();
             unknowns
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Poles q h of P: real from -0.001 to -100, and pairs.
+    fn poles() -> Vec<Complex64> {
+        let mut q: Vec<Complex64> = (-30..=20)
+            .map(|k| Complex64::new(-(10f64.powf(k as f64 / 10.0)), 0.0))
+            .collect();
+        for a in [0.01, 0.1, 1.0, 10.0] {
+            for b in [0.1, 1.0, 3.0, 10.0] {
+                q.push(Complex64::new(-a, b));
+            }
+        }
+        q
+    }
+
+    #[test]
+    fn the_straight_line_is_exact_for_a_ramp_and_its_weights_are_positive() {
+        // z' = q z + u with u = 1 + 2 t from z(0) = 0.5 over a step of 0.7.
+        let h = 0.7;
+        let u = |t: f64| 1.0 + 2.0 * t;
+        for q in poles() {
+            let q = q / h;
+            let [e, a0, a1] = convolution(q, h);
+            let got = e * 0.5 + a0 * u(0.0) + a1 * u(h);
+            let n = 200_000;
+            let dt = h / n as f64;
+            let exact = (0..n).fold(Complex64::new(0.0, 0.0), |s, k| {
+                let t = (k as f64 + 0.5) * dt;
+                s + (q * (h - t)).exp() * u(t) * dt
+            }) + (q * h).exp() * 0.5;
+            assert!(
+                (got - exact).norm() < 1e-8 * (1.0 + exact.norm()),
+                "{q}: {got} {exact}"
+            );
+            // The dc value is exact: (a0 + a1)/(1 - e) = -1/q.
+            let dc = (a0 + a1) / (Complex64::new(1.0, 0.0) - e);
+            assert!((dc + q.inv()).norm() < 1e-12 * dc.norm(), "{q}: {dc}");
+            if q.im == 0.0 {
+                // Both weights are integrals of e^{q (h - t)} against the
+                // triangle halves (h - t)/h and t/h: positive.
+                assert!(a0.re > 0.0 && a1.re > 0.0, "{q}: {a0} {a1}");
+            }
+        }
+    }
+
+    /// P_d at e^{i theta} for P(s) = d + sum c/(s - q) (pairs written out),
+    /// with the straight line over steps of h.
+    fn discrete(d: f64, terms: &[(Complex64, Complex64)], h: f64, theta: f64) -> Complex64 {
+        let z = Complex64::new(0.0, -theta).exp();
+        terms.iter().fold(Complex64::new(d, 0.0), |sum, &(c, q)| {
+            let [e, a0, a1] = convolution(q, h);
+            sum + c * (a0 * z + a1) / (Complex64::new(1.0, 0.0) - e * z)
+        })
+    }
+
+    #[test]
+    fn the_convolution_of_a_stage_does_not_amplify_an_all_pass() {
+        // P with |P(j w)| = 1 at every w and residues of both signs: the first
+        // order all-pass (a - s)/(a + s) = -1 + 2a/(s + a), and the second
+        // order (s^2 - b s + c)/(s^2 + b s + c) = 1 - 2 b s/(s^2 + b s + c).
+        // The straight line convolves P with f drawn as a broken line (a
+        // triangle kernel, positive, summing to 1 over the aliases), so
+        // |P_d| <= sup |P| = 1. The parabola through three steps, tried in
+        // its place, reached 1.15 here and grew in the time domain.
+        let h = 1.0;
+        let one = Complex64::new(1.0, 0.0);
+        let mut cases: Vec<(f64, Vec<(Complex64, Complex64)>)> = Vec::new();
+        for k in -30..=20 {
+            let a = 10f64.powf(k as f64 / 10.0);
+            cases.push((-1.0, vec![(one * 2.0 * a, -one * a)]));
+        }
+        for b in [0.05, 0.3, 1.0, 3.0] {
+            for c in [0.01, 0.3, 1.0, 4.0, 30.0] {
+                // Poles of s^2 + b s + c and the residues of -2 b s/(...).
+                let root = Complex64::new(b * b - 4.0 * c, 0.0).sqrt();
+                let (p1, p2) = ((-root - b) * 0.5, (root - b) * 0.5);
+                let r1 = p1 * (-2.0 * b) / (p1 - p2);
+                let r2 = p2 * (-2.0 * b) / (p2 - p1);
+                cases.push((1.0, vec![(r1, p1), (r2, p2)]));
+            }
+        }
+        for (d, terms) in &cases {
+            for k in 0..=2000 {
+                let theta = std::f64::consts::PI * k as f64 / 2000.0;
+                let p = discrete(*d, terms, h, theta).norm();
+                assert!(p <= 1.0 + 1e-9, "{d} {terms:?} at {theta}: {p}");
+            }
+        }
     }
 }

@@ -254,7 +254,10 @@ impl Simulator {
                     self.touch(i);
                 }
                 // The diode states are settled: see `SignalResponse::Fired`.
-                SignalResponse::Fired => switched = true,
+                SignalResponse::Fired => {
+                    switched = true;
+                    self.acted_in(i);
+                }
                 SignalResponse::Switched(action) => {
                     switched = true;
                     let name = e.name().to_string();

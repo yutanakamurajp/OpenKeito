@@ -835,11 +835,19 @@ fn a_line_energized_within_a_step_carries_the_front_from_that_instant() {
             assert!((row[1] - 100.0).abs() < 1e-9, "at {t}");
         }
     }
-    // At grid points the switch closes at 130 us, and the far end reads the
-    // value after the action one travel time later: complete at 230 us,
-    // 6.3 us after the front is due.
+    // At grid points the switch closes at 130 us. A travel time of whole
+    // steps reads, under 2S-DIRK, the value before an action at a grid point
+    // there (the end of the step, which the stages of the next step take
+    // the jump from, docs/numerical-method.md): the far end is at 0 at
+    // 230 us and complete from the next row, 240 us.
     assert!(first_full(&out) < arrival + h);
-    assert!((first_full(&grid) - (1.3e-4 + tau)).abs() < 1e-12);
+    let at = grid
+        .t
+        .iter()
+        .position(|t| (t - (1.3e-4 + tau)).abs() < 1e-12)
+        .unwrap();
+    assert!(grid.rows[at][0].abs() < 1e-9, "{}", grid.rows[at][0]);
+    assert!((first_full(&grid) - (1.3e-4 + tau + h)).abs() < 1e-12);
 }
 
 // ---------------------------------------------------------------------------

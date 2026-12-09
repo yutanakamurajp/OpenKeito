@@ -557,7 +557,19 @@ fn the_example_clears_the_follow_current_at_its_zero_and_divides() {
     assert!(closes[0] > 3.0068e-3 && closes[0] < 3.008e-3, "{closes:?}");
     assert!((opens[0] - 0.01).abs() < 1e-5, "{opens:?}");
     assert_eq!(events(&on, "close"), closes);
-    assert_eq!(events(&on, "open"), opens);
+    // The opening is found at the zero of the follow current, which the
+    // parts on their own reach by other half steps and readings of the
+    // lines (below): its instant agrees to rounding (1 unit in the last
+    // place since the lines read the old way near the actions of their
+    // part).
+    let on_opens = events(&on, "open");
+    assert_eq!(on_opens.len(), opens.len());
+    for (a, b) in on_opens.iter().zip(&opens) {
+        assert!(
+            (a - b).abs() <= 4.0 * f64::EPSILON * b.abs(),
+            "{on_opens:?} {opens:?}"
+        );
+    }
     // Solved over the whole circuit at every action, the divided circuit
     // gives the undivided one to rounding. When the parts take their own
     // actions, the parts without the gap no longer take the half steps of

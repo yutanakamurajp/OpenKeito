@@ -493,6 +493,50 @@ pub fn line_modes(per_km: &LineParameters, length_km: f64) -> Option<LineModes> 
 /// that number.
 pub const TRAVEL_TIME_TOLERANCE: f64 = 1e-9;
 
+/// Below this many time steps of travel time a line reads its delayed
+/// values by a straight line between two steps instead of the cubic through
+/// four (W235).
+pub const CUBIC_READING_STEPS: f64 = 2.0;
+
+/// W235 for the modes (name, travel time) of a line whose travel time is
+/// between one and `CUBIC_READING_STEPS` time steps, or nothing. One whole
+/// step (to `TRAVEL_TIME_TOLERANCE`) is read exactly and is not reported.
+pub(crate) fn short_travel_time_warning(
+    line: &str,
+    kind: &str,
+    path: String,
+    modes: &[(String, f64)],
+    h: f64,
+) -> Option<Diagnostic> {
+    let short: Vec<String> = modes
+        .iter()
+        .filter(|(_, tau)| {
+            let q = tau / h;
+            q < CUBIC_READING_STEPS * (1.0 - TRAVEL_TIME_TOLERANCE)
+                && (q - 1.0).abs() > TRAVEL_TIME_TOLERANCE
+        })
+        .map(|(name, tau)| format!("{name} {tau:e} s ({:.3} steps)", tau / h))
+        .collect();
+    if short.is_empty() {
+        return None;
+    }
+    let shortest = modes.iter().fold(f64::INFINITY, |a, (_, t)| a.min(*t));
+    Some(Diagnostic::warning(
+        "W235",
+        path,
+        format!(
+            "\"{line}\" has a travel time below two time steps of {h:e} s: {}",
+            short.join(", ")
+        ),
+        format!(
+            "Below two steps a {kind} reads its delayed values by a straight line between \
+             two steps instead of the cubic through four, which spreads and damps the fronts \
+             (errors of more than 10 % are possible). Set time_step_s to {:e} or less.",
+            shortest / CUBIC_READING_STEPS
+        ),
+    ))
+}
+
 /// Above this coupling between two modes of the resistance matrix a line
 /// cannot be a `bergeron_line` (E231), and above `COUPLING_WARNING` the
 /// model gets a warning (W231).
@@ -703,6 +747,18 @@ impl ComponentSpec for BergeronLine {
             .map(|&k| format!("{} {:e} s", names[k], modes.modes[k].travel_time_s))
             .collect();
         if short.is_empty() {
+            let travel: Vec<(String, f64)> = self
+                .distinct_modes(n)
+                .iter()
+                .map(|&k| (names[k].clone(), modes.modes[k].travel_time_s))
+                .collect();
+            d.extend(short_travel_time_warning(
+                &self.name,
+                "bergeron_line",
+                format!("{p}.length_km"),
+                &travel,
+                h,
+            ));
             return;
         }
         let shortest = modes
@@ -741,7 +797,7 @@ impl ComponentSpec for BergeronLine {
         ComponentInfo {
             type_name: "bergeron_line",
             category: "circuit",
-            summary: "Line of three phases (buses) or N conductors (nodes, format 0.14) with distributed constant parameters (travelling waves, Bergeron's method): one mode per conductor, each a lossless line with Zc = sqrt(L/C) and travel time length*sqrt(L*C), its resistance lumped as R/4 at each end and R/2 in the middle. Every mode needs a travel time of at least one time step (E230); a shorter line is a pi_line. A travel time that is not a whole number of time steps is interpolated linearly, which smooths steep fronts.",
+            summary: "Line of three phases (buses) or N conductors (nodes, format 0.14) with distributed constant parameters (travelling waves, Bergeron's method): one mode per conductor, each a lossless line with Zc = sqrt(L/C) and travel time length*sqrt(L*C), its resistance lumped as R/4 at each end and R/2 in the middle. Every mode needs a travel time of at least one time step (E230); a shorter line is a pi_line. A travel time that is not a whole number of time steps is read at the same place of the step by the cubic through four stored steps (a straight line between two below two steps, W235), which spreads steep fronts over about three steps.",
             sign_convention: "Terminal currents I(<name>.0.a) etc. flow from the bus into the line at buses[0], I(<name>.1.a) etc. at buses[1]; with nodes, I(<name>.0.1) ... I(<name>.0.N) at nodes[0] and I(<name>.1.k) at nodes[1]. Branch voltages U(<name>.a) are V(buses[0].p) - V(buses[1].p), U(<name>.k) V(nodes[0][k-1]) - V(nodes[1][k-1]).",
             parameters: vec![
                 catalog::name(),
@@ -938,6 +994,30 @@ mod tests {
             "per_km": {"type": "sequence", "r1_ohm_per_km": 0.0, "l1_h_per_km": 1.6e-3, "c1_f_per_km": 1e-8,
                        "r0_ohm_per_km": 0.0, "l0_h_per_km": 1.6e-3, "c0_f_per_km": 1e-8}}"#;
         assert!(load_str(&model(line, 10e-6)).is_ok());
+    }
+
+    #[test]
+    fn a_travel_time_below_two_steps_is_w235() {
+        // 10 km: 33.8 us in the line modes, 45.8 us in the zero sequence.
+        // At 20 us the line modes are 1.69 steps, the zero sequence 2.29.
+        let d = load_str(&model(LINE, 20e-6)).unwrap();
+        assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
+        let w = &d.warnings[0];
+        assert_eq!(
+            (w.code, w.path.as_str()),
+            ("W235", "components[1].length_km")
+        );
+        assert!(w.message.contains("line modes 3.38"), "{}", w.message);
+        assert!(!w.message.contains("zero"), "{}", w.message);
+        assert!(w.hint.contains("time_step_s to 1.69"), "{}", w.hint);
+        // Two steps and more: no warning.
+        assert!(load_str(&model(LINE, 16e-6)).unwrap().warnings.is_empty());
+        // One whole step is read exactly: no warning either (Zc = 400 ohm and
+        // 4 us/km in every mode, 2.5 km).
+        let line = r#"{"type": "bergeron_line", "name": "L1", "buses": ["b1", "b2"], "length_km": 2.5,
+            "per_km": {"type": "sequence", "r1_ohm_per_km": 0.0, "l1_h_per_km": 1.6e-3, "c1_f_per_km": 1e-8,
+                       "r0_ohm_per_km": 0.0, "l0_h_per_km": 1.6e-3, "c0_f_per_km": 1e-8}}"#;
+        assert!(load_str(&model(line, 10e-6)).unwrap().warnings.is_empty());
     }
 
     #[test]

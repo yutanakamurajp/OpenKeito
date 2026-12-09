@@ -1,0 +1,123 @@
+{
+ "format": "openkeito-model",
+ "version": "0.17",
+ "name": "series_b1_series_7_3_24",
+ "simulation": {
+  "time_step_s": 1e-06,
+  "end_time_s": 0.12,
+  "method": "2s-dirk",
+  "initialization": "none",
+  "output_interval_steps": 4,
+  "switching": "interpolated"
+ },
+ "components": [
+  {
+   "type": "bergeron_line",
+   "name": "LN",
+   "nodes": [
+    [
+     "s0"
+    ],
+    [
+     "r0"
+    ]
+   ],
+   "length_km": 1.5635516754674306,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.0
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      0.0027006893600884023
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      1.0348125543048856e-08
+     ]
+    ]
+   }
+  },
+  {
+   "type": "inductor",
+   "name": "Ls0",
+   "nodes": [
+    "s0",
+    "gnd"
+   ],
+   "inductance_h": 2.2930640761108376e-05
+  },
+  {
+   "type": "current_source",
+   "name": "J",
+   "nodes": [
+    "gnd",
+    "s0"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 0.01
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "E",
+   "nodes": [
+    "e",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 1.0
+   }
+  },
+  {
+   "type": "controlled_switch",
+   "name": "S1",
+   "nodes": [
+    "e",
+    "s0"
+   ],
+   "gate": "g",
+   "on_resistance_ohm": 3.498499563215684,
+   "off_resistance_ohm": 87036.86261334448
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "s0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r0"
+  }
+ ],
+ "controls": [
+  {
+   "type": "constant",
+   "name": "duty",
+   "value": 0.6854215050489386
+  },
+  {
+   "type": "triangle_wave",
+   "name": "car",
+   "frequency_hz": 174480.30162202576,
+   "minimum": 0.0,
+   "maximum": 1.0,
+   "phase_deg": 14.339854143046345
+  },
+  {
+   "type": "comparator",
+   "name": "g",
+   "inputs": [
+    "duty",
+    "car"
+   ]
+  }
+ ]
+}

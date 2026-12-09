@@ -1,0 +1,140 @@
+{
+ "format": "openkeito-model",
+ "version": "0.17",
+ "name": "rev",
+ "simulation": {
+  "time_step_s": 1e-06,
+  "end_time_s": 0.39999999999999997,
+  "method": "2s-dirk",
+  "initialization": "none",
+  "output_interval_steps": 10,
+  "switching": "interpolated"
+ },
+ "components": [
+  {
+   "type": "bergeron_line",
+   "name": "LN",
+   "nodes": [
+    [
+     "s0"
+    ],
+    [
+     "r0"
+    ]
+   ],
+   "length_km": 1.4748298537776807,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.0
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      0.001419269105002158
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      1.2709386585322094e-08
+     ]
+    ]
+   }
+  },
+  {
+   "type": "inductor",
+   "name": "Ls0",
+   "nodes": [
+    "s0",
+    "gnd"
+   ],
+   "inductance_h": 0.00013698923274516612
+  },
+  {
+   "type": "capacitor",
+   "name": "Cr0",
+   "nodes": [
+    "r0",
+    "gnd"
+   ],
+   "capacitance_f": 7.845481385576435e-10
+  },
+  {
+   "type": "inductor",
+   "name": "Lr0",
+   "nodes": [
+    "r0",
+    "gnd"
+   ],
+   "inductance_h": 6.037343683854065e-05
+  },
+  {
+   "type": "current_source",
+   "name": "J",
+   "nodes": [
+    "gnd",
+    "s0"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 0.01
+   }
+  },
+  {
+   "type": "controlled_switch",
+   "name": "Ds0",
+   "nodes": [
+    "s0",
+    "gnd"
+   ],
+   "gate": "g",
+   "on_resistance_ohm": 1000000000.0,
+   "off_resistance_ohm": 10000000000.0
+  },
+  {
+   "type": "controlled_switch",
+   "name": "Dr0",
+   "nodes": [
+    "r0",
+    "gnd"
+   ],
+   "gate": "g",
+   "on_resistance_ohm": 1000000000.0,
+   "off_resistance_ohm": 10000000000.0
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "s0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r0"
+  }
+ ],
+ "controls": [
+  {
+   "type": "constant",
+   "name": "duty",
+   "value": 0.5
+  },
+  {
+   "type": "triangle_wave",
+   "name": "car",
+   "frequency_hz": 35178.811390340845,
+   "minimum": 0.0,
+   "maximum": 1.0,
+   "phase_deg": 294.7802185680373
+  },
+  {
+   "type": "comparator",
+   "name": "g",
+   "inputs": [
+    "duty",
+    "car"
+   ]
+  }
+ ]
+}

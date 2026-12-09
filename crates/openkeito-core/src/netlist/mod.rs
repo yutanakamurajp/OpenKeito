@@ -115,6 +115,16 @@ pub(crate) struct Netlist {
     /// The parts the circuit is divided into: one, unless the model asks
     /// for the division and has lines that allow it.
     pub parts: Vec<PartOf>,
+    /// The zone of every element, for each end of one with decoupled ends
+    /// (the same twice for the others): the sets of nodes that components
+    /// join, where a travelling-wave line joins the nodes of each of its
+    /// ends but not one end with the other. They are the parts of the
+    /// circuit divided at every line, whatever division it is solved with,
+    /// and tell a line which of its ends a switching action is behind
+    /// (`Element::after_action_at_ends`).
+    pub zones: Vec<[u32; 2]>,
+    /// The number of zones.
+    pub zone_count: usize,
     pub links: Vec<LinkOf>,
     /// The elements in the order in which the components of the model made
     /// them (the order of `elements` when the circuit is one part).
@@ -234,6 +244,10 @@ struct Builder<'a> {
     current_excluded: bool,
     /// Whether each pushed element is on the dc part of the steady state.
     element_dc: Vec<bool>,
+    /// The zones of every element (`Netlist::zones`), and those of the
+    /// component being expanded.
+    element_zones: Vec<[u32; 2]>,
+    current_zones: [u32; 2],
     current_dc: bool,
     /// The component being expanded is on the dc part (for a converter: its
     /// dc side).
@@ -353,6 +367,7 @@ impl Builder<'_> {
         self.elements.push(e);
         self.element_excluded.push(self.current_excluded);
         self.element_dc.push(self.current_dc);
+        self.element_zones.push(self.current_zones);
         index
     }
 
@@ -547,12 +562,7 @@ impl Division {
                 }
             }
         };
-        // The nodes of each end of the components with decoupled ends.
-        let ends = |c: &Component| match c {
-            Component::BergeronLine(l) => Some(l.ends().node_lists()),
-            Component::FrequencyDependentLine(l) => Some(l.ends().node_lists()),
-            _ => None,
-        };
+        let ends = line_ends;
         for c in &m.components {
             match ends(c) {
                 Some(ends) => ends.iter().for_each(|end| join(end)),
@@ -608,6 +618,16 @@ impl Division {
             component_part,
             joins,
         }
+    }
+}
+
+/// The nodes of each end of a component with decoupled ends (a
+/// travelling-wave line).
+fn line_ends(c: &Component) -> Option<[Vec<String>; 2]> {
+    match c {
+        Component::BergeronLine(l) => Some(l.ends().node_lists()),
+        Component::FrequencyDependentLine(l) => Some(l.ends().node_lists()),
+        _ => None,
     }
 }
 
@@ -709,6 +729,8 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         current_excluded: false,
         element_dc: Vec::with_capacity(m.components.len()),
         current_dc: false,
+        element_zones: Vec::with_capacity(m.components.len()),
+        current_zones: [0; 2],
         component_dc: false,
         parts: (0..division.parts)
             .map(|_| PartUnknowns::default())
@@ -734,10 +756,25 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         named_nodes.push(n.clone());
     }
 
+    // The zones: the parts of the circuit divided at every line.
+    let zoning = Division::of(m, true, false);
+    let zone_of: HashMap<&str, usize> =
+        zoning.nodes.iter().map(|(n, z)| (n.as_str(), *z)).collect();
+    let end_zone = |end: &[String], or: usize| {
+        end.iter()
+            .find_map(|n| zone_of.get(n.as_str()).copied())
+            .unwrap_or(or) as u32
+    };
+
     let mut raw_currents: Raw = Vec::new();
     let mut raw_voltages: Raw = Vec::new();
     for (index, c) in m.components.iter().enumerate() {
         b.current = division.component_part[index];
+        let own = zoning.component_part[index];
+        b.current_zones = match line_ends(c) {
+            Some([from, to]) => [end_zone(&from, own), end_zone(&to, own)],
+            None => [own as u32; 2],
+        };
         b.current_excluded = c.initialization() == model::ComponentInitialization::Exclude;
         b.component_dc = dc.component[index];
         b.current_dc = b.component_dc && !model::is_converter(c);
@@ -853,6 +890,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
     let excluded_from_steady_state: Vec<bool> =
         made.iter().map(|&old| b.element_excluded[old]).collect();
     let dc_part: Vec<bool> = made.iter().map(|&old| b.element_dc[old]).collect();
+    let zones: Vec<[u32; 2]> = made.iter().map(|&old| b.element_zones[old]).collect();
     let dc_at_rest = (dc.at_rest.iter())
         .map(|n| unknown(b.node_index[n]))
         .collect();
@@ -906,6 +944,8 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         dc_part,
         dc_at_rest,
         parts,
+        zones,
+        zone_count: zoning.parts,
         links,
         labels,
         is_voltage,

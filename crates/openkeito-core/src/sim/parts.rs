@@ -604,7 +604,7 @@ impl PartRun<'_> {
     /// solution. When a stamp changed, the factors in use are replaced by
     /// those of the present operating points; when only right-hand sides
     /// changed, they are used again.
-    #[inline]
+    #[inline(always)]
     pub fn stage(
         &mut self,
         stage: &Stage,

@@ -506,15 +506,16 @@ fn a_run_from_the_steady_state_stays_on_it() {
 fn interpolation_between_grid_points_is_of_second_order() {
     // tau = 100 1/3 steps of 10 us, and 200 2/3 steps of 5 us: under the
     // trapezoidal rule (samples at grid points only) both read at a place w
-    // with w (1 - w) = 2/9. Reading a sine of angular frequency W there
-    // multiplies it by 1 - eps, eps = (W h)^2/9: a small loss per travel
-    // time. With D = e^{-j theta} (1 - eps), the source sends
-    // a = 2 V_s/(1 + D^2) and the open end is at D a. Against the exact
-    // line, a moves by eps/cos(theta) of the open-end voltage and the
-    // open-end voltage by eps tan(theta), in quadrature. A run that starts
-    // on the exact steady state has the exact a in its history; the
-    // difference goes back and forth without loss, on top of the shift:
-    // the departure is close to eps (1 + sin theta)/cos theta.
+    // with w (1 - w) = 2/9. Linear interpolation there multiplies a sine of
+    // angular frequency W by 1 - eps, eps = (W h)^2/9: a small loss per
+    // travel time, which would shift the steady state by about
+    // eps (1 + sin theta)/cos theta of the open-end voltage. The cubic
+    // through the same place of four steps reads it to (W h)^4: no shift
+    // that shows. What is left is the start: the readings whose four steps
+    // reach t = 0 interpolate one travel time back between the neighbouring
+    // samples (t = 0 is read as an action), for the first steps only, and
+    // the error they make goes back and forth on the lossless line. It is
+    // still of second order, and below the shift.
     let length = (100.0 + 1.0 / 3.0) * 10e-6 / S_PER_KM;
     let theta = W * length * S_PER_KM;
     let mut departures = Vec::new();
@@ -531,9 +532,12 @@ fn interpolation_between_grid_points_is_of_second_order() {
         // The departure is relative to the largest node voltage, the open
         // end.
         let d = r.departure();
-        eprintln!("h = {h:e}: departure {d:.3e}, predicted {predicted:.3e}");
+        eprintln!("h = {h:e}: departure {d:.3e}, linear interpolation {predicted:.3e}");
+        // Measured: 0.806 of the prediction at both steps (1.218e-6 and
+        // 3.046e-7); the readings by the cubic add nothing of second order,
+        // and those of the first steps a part of the linear error.
         assert!(
-            d > 0.9 * predicted && d < 1.05 * predicted,
+            d > 0.75 * predicted && d < 0.85 * predicted,
             "{d} {predicted}"
         );
         departures.push(d);
@@ -541,9 +545,8 @@ fn interpolation_between_grid_points_is_of_second_order() {
     let ratio = departures[0] / departures[1];
     eprintln!("halving the step divides the departure by {ratio:.2}");
     assert!((3.8..4.2).contains(&ratio));
-    // 2S-DIRK also keeps the stages between the grid points, so the samples
-    // are closer and the error smaller, by a factor that depends on the
-    // place between them.
+    // 2S-DIRK also keeps the stages between the grid points, so the
+    // readings at the start are closer and the error smaller.
     let r = run(&model(
         "2s-dirk",
         10e-6,
@@ -763,9 +766,11 @@ fn the_modes_of_an_untransposed_line_arrive_one_after_the_other() {
     // A front that arrives between two grid points is in the row of the
     // next one, and the values between fronts are exact: the history before
     // t = 0 and the solution at 0+ are separate, so the first reading
-    // interpolates between equal values. Checked up to the first
-    // reflection from the source (the fastest mode at 3 tau), after which
-    // fronts have been read twice and are spread over a step.
+    // interpolates between equal values (the readings that reach t = 0 do
+    // so one travel time back, and the later ones read four equal values).
+    // Checked up to the first reflection from the source (the fastest mode
+    // at 3 tau), less the 3 steps by which the two readings of the cubic
+    // through four steps reach ahead of a front.
     let l = [
         [1.6e-3, 0.6e-3, 0.4e-3],
         [0.6e-3, 1.6e-3, 0.6e-3],
@@ -793,7 +798,7 @@ fn the_modes_of_an_untransposed_line_arrive_one_after_the_other() {
         let r = run(&model(
             method,
             h,
-            ((3.0 * tau[2] / h).floor() - 2.0) * h,
+            ((3.0 * tau[2] / h).floor() - 4.0) * h,
             "none",
             json!([
                 dc("Ea", "s.a", source[0]),
@@ -838,7 +843,7 @@ fn the_modes_of_an_untransposed_line_arrive_one_after_the_other() {
 // ------------------------------------------- fronts between grid points
 
 #[test]
-fn a_front_between_grid_points_is_in_the_next_row_and_spreads_by_a_step_per_reading() {
+fn a_front_between_grid_points_is_in_the_next_row_and_spreads_over_four_steps_per_reading() {
     // tau = 10.5 steps (26.25 km), Rs = 100 ohm, Rl = 1200 ohm.
     let (rs, rl) = (100.0, 1200.0);
     let tau = 26.25 * S_PER_KM;
@@ -854,36 +859,50 @@ fn a_front_between_grid_points_is_in_the_next_row_and_spreads_by_a_step_per_read
         ));
         let (vs, vr) = (r.series("V(s.a)"), r.series("V(r.a)"));
         // The first front left at t = 0+ and is read against the rest before
-        // t = 0, which is kept apart: it is whole in the row of the first
-        // grid point after tau (11 h).
+        // t = 0, which is kept apart (t = 0 is read as an action, between
+        // the neighbouring samples): it is whole in the row of the first
+        // grid point after tau (11 h), and nothing else arrives before its
+        // reflection, spread as below, reaches the load.
         let first = lattice(1.5 * tau, tau, rs, rl).1;
-        for (k, v) in vr.iter().enumerate().take(31) {
+        for (k, v) in vr.iter().enumerate().take(29) {
             let expected = if k >= 11 { first } else { 0.0 };
             assert!((v - expected).abs() < 1e-12 * E, "{method}: row {k}: {v}");
         }
         // Its reflection reaches the source at 2 tau = 21 h. The load sent
-        // it between its rows 10 and 11, and the source reads half a step
-        // from each: half of the front in row 21, all of it in row 22.
+        // it between its rows 10 and 11. The source reads it at the place of
+        // the row in the four steps 9 to 12 back, by the cubic through them
+        // at 10.5 (weights -1/16, 9/16, 9/16, -1/16): the jump J is spread
+        // over the rows 20 to 22, with an overshoot of J/16 on each side.
         let (before, after) = (
             lattice(tau, tau, rs, rl).0,
             lattice(2.5 * tau, tau, rs, rl).0,
         );
-        assert!((vs[20] - before).abs() < 1e-12 * E);
-        assert!((vs[22] - after).abs() < 1e-12 * E);
-        assert!(vs[21] > before.min(after) && vs[21] < before.max(after));
-        if method == "trapezoidal" {
-            assert!((vs[21] - 0.5 * (before + after)).abs() < 1e-12 * E);
+        let jump = after - before;
+        for (k, expected) in [
+            (19, before),
+            (20, before - jump / 16.0),
+            (21, before + jump / 2.0),
+            (22, after + jump / 16.0),
+            (23, after),
+        ] {
+            assert!(
+                (vs[k] - expected).abs() < 1e-12 * E,
+                "{method}: row {k}: {} {expected}",
+                vs[k]
+            );
         }
         // Later fronts have been read more often and are spread further,
         // but nothing is lost: the dc value is reached.
         let last = *vr.last().unwrap();
         assert!((last - E * rl / (rs + rl)).abs() < 1e-12 * E);
-        // Interpolated values lie between the samples: no value leaves the
-        // range of the lattice diagram.
+        // Every reading overshoots a jump by 1/16 of it at most: the values
+        // stay within the range of the lattice diagram widened by an eighth
+        // of it.
         let (low, high) = (0..40)
             .map(|k| lattice((k as f64 + 0.5) * tau, tau, rs, rl).1)
             .fold((0.0_f64, 0.0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        assert!(vr.iter().all(|v| *v >= low - 1e-9 && *v <= high + 1e-9));
+        let margin = (high - low) / 8.0;
+        assert!(vr.iter().all(|v| *v >= low - margin && *v <= high + margin));
     }
 }
 
@@ -895,13 +914,18 @@ fn a_switch_and_a_diode_at_the_ends_of_a_line() {
     // (10 steps); at the far end a diode in series with Rl = Zc. The switch
     // closes after the row of 50 us: the sending end is at E/2 from the row
     // of 60 us on. The line keeps the value before and the one after an
-    // action at a grid point apart, and the far end, one travel time later,
-    // reads the one after: the front is in the row of 150 us. The diode
-    // still blocks in that row (the open end doubles the wave to E) and
-    // conducts from the next step on: E/2 (1 + g) with the small reflection
-    // g of its on-resistance. Its closing is an action at 150 us as well:
+    // action at a grid point apart. Under the trapezoidal rule the far end,
+    // one travel time later, reads the one after: the front is in the row of
+    // 150 us. Under 2S-DIRK it reads the one before at the end of a step
+    // (the stages of the next step take the jump), so the front is in the
+    // row of 160 us. The diode still blocks in that row (the open end
+    // doubles the wave to E) and conducts from the next step on: E/2 (1 + g)
+    // with the small reflection g of its on-resistance. Its closing is an
+    // action at that grid point as well:
     // what the far end sends back from that grid point on is the matched
-    // value, so the one row at E does not come back to the source. The steps
+    // value, so the one row at E does not come back to the source, except
+    // under 2S-DIRK in the row of that grid point one travel time later
+    // (260 us), which reads the value before the action. The steps
     // after the two actions use the trial solution for the diode state, and
     // the half steps under the trapezoidal rule.
     for method in METHODS {
@@ -933,9 +957,10 @@ fn a_switch_and_a_diode_at_the_ends_of_a_line() {
                 )
             })
             .collect();
+        let late = if method == "2s-dirk" { 1 } else { 0 };
         assert_eq!(
             events,
-            [(50, "SW", "close"), (150, "D1", "close")],
+            [(50, "SW", "close"), (150 + 10 * late as i64, "D1", "close")],
             "{method}"
         );
         let g = 1e-3 / (2.0 * ZC + 1e-3);
@@ -943,11 +968,12 @@ fn a_switch_and_a_diode_at_the_ends_of_a_line() {
         for k in 0..vs.len() {
             let sending = match k {
                 0..=5 => 0.0,
+                26 if late == 1 => E,
                 _ => 0.5 * E,
             };
             let far = match k {
-                0..=14 => 0.0,
-                15 => E,
+                _ if k < 15 + late => 0.0,
+                _ if k == 15 + late => E,
                 _ => 0.5 * E * (1.0 + g),
             };
             // The off-resistance of the diode (1e6 ohm) and g reflect parts
@@ -1104,9 +1130,11 @@ fn split_steps_bring_the_waves_of_instants_within_steps_to_the_fine_grid() {
     // the line keeps the value before and the one after the action at that
     // place of the step. With a travel time of a whole number of steps the
     // rows read grid points, which lie on the same side of every front as in
-    // the reference: no difference at all. (The same holds at grid points
-    // here: the instant moves to the next grid point, which no row can
-    // tell.) With a travel time between grid points every reading
+    // the reference: no difference at all. At grid points the instant moves
+    // to the next grid point, and 2S-DIRK reads the value before an action
+    // there in the row of that grid point one travel time later: the row of
+    // every front is a step late, a mean difference that halves with the
+    // step. With a travel time between grid points every reading
     // interpolates, a front is spread over a step each time it is read, and
     // the rows next to a front differ: the mean difference falls with the
     // step, and with instants at grid points it is several times larger,
@@ -1174,7 +1202,10 @@ fn split_steps_bring_the_waves_of_instants_within_steps_to_the_fine_grid() {
         );
         if length_km == 25.0 {
             assert!(split[0] < 1e-12 * E && split[1] < 1e-12 * E, "{split:?}");
-            assert!(grid[0] < 1e-12 * E && grid[1] < 1e-12 * E, "{grid:?}");
+            assert!(
+                grid[1] > 0.4 * grid[0] && grid[1] < 0.6 * grid[0],
+                "{grid:?}"
+            );
         } else {
             assert!(split[0] < 0.5 * grid[0], "{split:?} {grid:?}");
             assert!(
@@ -1311,9 +1342,16 @@ fn lossless_line_feeding_a_diode_rectifier_matches_the_lattice_diagram() {
         // at h = 10 us and ~0.013-0.022 V at h = 5 us), shrinking by ~4x on
         // halving h. For tau = 25 us (fractional 2.5 steps at h = 10 us, whole
         // 5 steps at h = 5 us), h = 10 us adds chord interpolation (~0.4-0.7 V
-        // for omega h = 0.126 rad).
+        // for omega h = 0.126 rad), when the line keeps a value just after
+        // each action at both ends. It keeps it at the end in the part of
+        // the action only (the diode's): the source end, whose wave does not
+        // jump, is read as it was sampled, and with whole steps the error is
+        // that of the off-resistance of the diode, 3e-5 V, at both steps.
         assert!(errors[0] < 0.15, "{method}: {errors:?}");
-        assert!(errors[1] < errors[0] / 3.0, "{method}: {errors:?}");
+        assert!(
+            errors[1] < errors[0] / 3.0 || errors[1] < 1e-4,
+            "{method}: {errors:?}"
+        );
         assert!(errors[2] < 1.0, "{method}: {errors:?}");
         assert!(errors[3] < errors[2] / 10.0, "{method}: {errors:?}");
     }

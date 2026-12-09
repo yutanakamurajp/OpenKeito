@@ -16,7 +16,7 @@ use crate::check::{positive, range_error};
 use crate::diagnostic::Diagnostic;
 use crate::model::{Method, Simulation, GROUND};
 
-use super::lines::TRAVEL_TIME_TOLERANCE;
+use super::lines::{short_travel_time_warning, TRAVEL_TIME_TOLERANCE};
 
 /// The format version that added the component.
 const SINCE: &str = "0.15";
@@ -521,6 +521,20 @@ impl ComponentSpec for FrequencyDependentLine {
                      as a pi_line."
                 ),
             ));
+        } else {
+            let travel: Vec<(String, f64)> = self
+                .modes
+                .iter()
+                .enumerate()
+                .map(|(k, m)| (format!("mode {}", k + 1), m.travel_time_s))
+                .collect();
+            d.extend(short_travel_time_warning(
+                &self.name,
+                "frequency_dependent_line",
+                format!("{p}.modes"),
+                &travel,
+                h,
+            ));
         }
         // The conductance of every mode at every stage coefficient, and
         // between them where the parts of a split step lie (it need not be
@@ -589,7 +603,7 @@ impl ComponentSpec for FrequencyDependentLine {
         ComponentInfo {
             type_name: "frequency_dependent_line",
             category: "circuit",
-            summary: "Line of three phases (buses) or N conductors (nodes) whose parameters depend on the frequency (format 0.15): travelling waves in the modes of one constant real transformation W (v_mode = W v, i = W^T i_mode), each mode with its characteristic admittance Yc(s) and its propagation function A(s) = exp(-s tau) P(s) as rational functions fitted beforehand (openkeito.line_constants.fit_line: vector fitting of the impedance and admittance per km at many frequencies). Yc is solved with the stages of the method, P by recursive convolution, the delay as in a bergeron_line (linear interpolation, at least one time step, E230). The record fit (errors of the fit, what the constant transformation leaves out) is not used by the solver; it goes to the summary and gives W232 above 1e-3.",
+            summary: "Line of three phases (buses) or N conductors (nodes) whose parameters depend on the frequency (format 0.15): travelling waves in the modes of one constant real transformation W (v_mode = W v, i = W^T i_mode), each mode with its characteristic admittance Yc(s) and its propagation function A(s) = exp(-s tau) P(s) as rational functions fitted beforehand (openkeito.line_constants.fit_line: vector fitting of the impedance and admittance per km at many frequencies). Yc is solved with the stages of the method, P by recursive convolution, the delay as in a bergeron_line (the cubic through four steps, at least one time step, E230; W235 below two steps). The record fit (errors of the fit, what the constant transformation leaves out) is not used by the solver; it goes to the summary and gives W232 above 1e-3.",
             sign_convention: "As bergeron_line: I(<name>.0.a) etc. (I(<name>.0.k) with nodes) flow into the line at the first end, I(<name>.1.a) at the second; U(<name>.a) is V(from) - V(to).",
             parameters: vec![
                 catalog::name(),
@@ -739,6 +753,20 @@ mod tests {
         assert_eq!(d[0].code, "E230");
         assert!(d[0].message.contains("mode 1 1e-4 s"), "{}", d[0].message);
         assert!(d[0].hint.contains("time_step_s to 1e-4"), "{}", d[0].hint);
+    }
+
+    #[test]
+    fn a_travel_time_below_two_steps_is_w235() {
+        // tau = 1e-4 s: 1.67 steps of 6e-5 s, 2 of 5e-5 s (the end of the
+        // run, 1e-3 s, is few steps: W112 as well).
+        let w235 = |h: f64| {
+            codes(&model("0.15", h, "2s-dirk", line()))
+                .into_iter()
+                .filter(|c| c.0 != "W112")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(w235(6e-5), [("W235".into(), "components[1].modes".into())]);
+        assert!(w235(5e-5).is_empty());
     }
 
     #[test]

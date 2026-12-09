@@ -1,0 +1,236 @@
+{
+ "format": "openkeito-model",
+ "version": "0.17",
+ "name": "series_fd3_series_5_2_52",
+ "simulation": {
+  "time_step_s": 1e-06,
+  "end_time_s": 0.12,
+  "method": "2s-dirk",
+  "initialization": "none",
+  "output_interval_steps": 4,
+  "switching": "interpolated"
+ },
+ "components": [
+  {
+   "type": "frequency_dependent_line",
+   "name": "LN",
+   "nodes": [
+    [
+     "s0",
+     "s1",
+     "s2"
+    ],
+    [
+     "r0",
+     "r1",
+     "r2"
+    ]
+   ],
+   "transform": [
+    [
+     0.6412624841107981,
+     -0.22531314818007028,
+     1.324879870085565
+    ],
+    [
+     0.7802170400254985,
+     0.8787917029265767,
+     0.07191404961954122
+    ],
+    [
+     0.44591871149838747,
+     -0.1872339824917853,
+     1.2487608958602765
+    ]
+   ],
+   "modes": [
+    {
+     "travel_time_s": 2.319739642872792e-06,
+     "characteristic_admittance": {
+      "constant_s": 0.003214490353104857,
+      "poles_per_s": [],
+      "residues_s_per_s": []
+     },
+     "propagation": {
+      "constant": 1.0,
+      "poles_per_s": [],
+      "residues_per_s": []
+     }
+    },
+    {
+     "travel_time_s": 9.173189407068207e-06,
+     "characteristic_admittance": {
+      "constant_s": 0.0023790809063440883,
+      "poles_per_s": [],
+      "residues_s_per_s": []
+     },
+     "propagation": {
+      "constant": 1.0,
+      "poles_per_s": [],
+      "residues_per_s": []
+     }
+    },
+    {
+     "travel_time_s": 2.087524587093835e-06,
+     "characteristic_admittance": {
+      "constant_s": 0.0019186787771809097,
+      "poles_per_s": [],
+      "residues_s_per_s": []
+     },
+     "propagation": {
+      "constant": 1.0,
+      "poles_per_s": [],
+      "residues_per_s": []
+     }
+    }
+   ]
+  },
+  {
+   "type": "resistor",
+   "name": "Rr0",
+   "nodes": [
+    "r0",
+    "gnd"
+   ],
+   "resistance_ohm": 122.68212832449407
+  },
+  {
+   "type": "capacitor",
+   "name": "Cs1",
+   "nodes": [
+    "s1",
+    "s1x"
+   ],
+   "capacitance_f": 8.422136373873202e-08
+  },
+  {
+   "type": "inductor",
+   "name": "Ls1",
+   "nodes": [
+    "s1x",
+    "gnd"
+   ],
+   "inductance_h": 0.0006357366491430785
+  },
+  {
+   "type": "capacitor",
+   "name": "Cr1",
+   "nodes": [
+    "r1",
+    "r1x"
+   ],
+   "capacitance_f": 2.866724814140405e-10
+  },
+  {
+   "type": "inductor",
+   "name": "Lr1",
+   "nodes": [
+    "r1x",
+    "gnd"
+   ],
+   "inductance_h": 0.003344421092917091
+  },
+  {
+   "type": "inductor",
+   "name": "Ls2",
+   "nodes": [
+    "s2",
+    "gnd"
+   ],
+   "inductance_h": 0.0009250686455257314
+  },
+  {
+   "type": "capacitor",
+   "name": "Cr2",
+   "nodes": [
+    "r2",
+    "gnd"
+   ],
+   "capacitance_f": 1.6128138531767627e-09
+  },
+  {
+   "type": "current_source",
+   "name": "J",
+   "nodes": [
+    "gnd",
+    "s0"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 0.01
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "E",
+   "nodes": [
+    "e",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 1.0
+   }
+  },
+  {
+   "type": "controlled_switch",
+   "name": "S1",
+   "nodes": [
+    "e",
+    "s0"
+   ],
+   "gate": "g",
+   "on_resistance_ohm": 7.803260558062486,
+   "off_resistance_ohm": 2127138.886095566
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "s0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "s1"
+  },
+  {
+   "type": "node_voltage",
+   "node": "s2"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r1"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r2"
+  }
+ ],
+ "controls": [
+  {
+   "type": "constant",
+   "name": "duty",
+   "value": 0.6860784545386918
+  },
+  {
+   "type": "triangle_wave",
+   "name": "car",
+   "frequency_hz": 244537.5801982423,
+   "minimum": 0.0,
+   "maximum": 1.0,
+   "phase_deg": 24.427098409935077
+  },
+  {
+   "type": "comparator",
+   "name": "g",
+   "inputs": [
+    "duty",
+    "car"
+   ]
+  }
+ ]
+}
