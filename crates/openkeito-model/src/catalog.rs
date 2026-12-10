@@ -223,6 +223,14 @@ mod tests {
                                 | "pll_release_voltage_pu"
                         ))
                     || (info.type_name == "dq_limiter" && k == "priority_signal")
+                    // The example machine keeps a rigid shaft and no
+                    // saturation; their parameters describe them.
+                    || (info.type_name == "synchronous_machine"
+                        && matches!(k, "shaft" | "saturation"))
+                    // The example motor has its load as a polynomial,
+                    // which excludes the signal.
+                    || (info.type_name == "induction_machine"
+                        && k == "load_torque_signal")
                     || (matches!(info.type_name, "pi_dq" | "pll") && k == "hold")
             };
             if info.category == "circuit" {

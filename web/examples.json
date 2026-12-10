@@ -95,6 +95,20 @@
       "columns": ["I(G1.a)", "I(G1.b)", "I(G1.c)", "S(speed)", "S(vt)", "S(p)"]
     },
     {
+      "file": "torsional_shaft.json",
+      "group": "machines",
+      "title": "Torsional oscillations of a turbine-generator shaft",
+      "description": "The six-mass shaft of the first benchmark of subsynchronous resonance (1977). A three-phase fault on one of two lines, cleared by its breakers after 50 ms, excites the torsional modes (15.7 to 47.5 Hz) of the undamped shaft.",
+      "columns": ["S(t12)", "S(t23)", "S(t34)", "S(t45)", "S(t56)", "S(te)"]
+    },
+    {
+      "file": "induction_motor_start.json",
+      "group": "machines",
+      "title": "Induction motor: start, load step and voltage dip",
+      "description": "A 0.5 MVA induction motor started direct on line from rest draws about 4 times its rated current and accelerates in 1.9 s while the bus sags to 0.80 pu. Its fan load steps up at 2.5 s, and a fault at 3.2 s lowers the bus to 0.62 to 0.70 pu for 100 ms: the motor slows from 0.978 to 0.934 and draws up to 3.4 times its rated current when the voltage returns.",
+      "columns": ["I(M1.a)", "S(speed)", "S(te)", "S(tl)", "S(current)", "S(vt)"]
+    },
+    {
       "file": "partial_initialization.json",
       "group": "machines",
       "title": "Partial initialization: a load from zero state",

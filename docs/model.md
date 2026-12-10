@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.19"` is the current version;
-`"0.1"` to `"0.16"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.20"` is the current version;
+`"0.1"` to `"0.19"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -71,12 +71,13 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.19"` is the cur
 | `fault` | fault between phases and to ground, cleared at current zeros |
 | `three_phase_controlled_source`, `three_phase_controlled_current_source` | three-phase sources whose values are control signals |
 | `synchronous_machine` | Park's model with rotor windings and the swing equation |
+| `induction_machine` | squirrel-cage induction machine in the dq axes of its rotor, with its load torque ([below](#induction-machines), `"0.20"`) |
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
 | `two_level_bridge` | two-level three-phase bridge: a `controlled_switch` with an antiparallel `diode` in each of the six arms, with an optional dead time ([below](#two-level-bridge), `"0.16"`) |
 | `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (41 components and 41 control blocks in format version `"0.19"`).
+complete list (42 components and 41 control blocks in format version `"0.20"`).
 
 ## Results of a run
 
@@ -403,12 +404,14 @@ only, and has neither a path nor a time in it.
   `grid_forming_converter`, and from it on the default `threshold_pu` of the virtual impedance
   of a `grid_forming_converter` follows its operating point (1 in older versions: raising the
   version of a model that omits it changes the run of a converter above 1 per unit, unless
-  `"threshold_pu": 1` is written); `"0.19"` (the current version) adds the
+  `"threshold_pu": 1` is written); `"0.19"` adds the
   [`controlled_inductor` and `controlled_capacitor`](#controlled-inductor-and-capacitor),
   `frequency_dependence` of the [`voltage_dependent_load`](#voltage-dependent-load), the
   block [`frequency_meter`](#frequency-meter), and the values `"zero_state"` and
   `"operating_point"` of the `initialization` of a component
-  ([partial initialization](#partial-initialization)). Models of an older
+  ([partial initialization](#partial-initialization)); `"0.20"` (the current version) adds the
+  [`shaft`](#shaft-of-several-masses) and the [`saturation`](#magnetic-saturation) of a
+`synchronous_machine` and the [`induction_machine`](#induction-machines). Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
@@ -2347,7 +2350,8 @@ machine), with the swing equation 2H dω/dt = T_m − T_e − D(ω − 1).
   unsaturated, with open-circuit time constants in seconds (from short-circuit values:
   Td0′ = Td′·Xd/Xd′, Td0″ = Td″·Xd′/Xd″). Each reactance must be smaller than the one before:
   Xd > Xd′ > Xd″ > Xl > 0 and the same on the q axis (E280); Td0′ > Td0″ > 0 (E281). Xd″ and
-  Xq″ may differ. Magnetic saturation is not modelled.
+  Xq″ may differ. Magnetic saturation is given by `saturation` (format `"0.20"`,
+  [below](#magnetic-saturation)); without it the machine is unsaturated.
 - `neutral` is the star point of the stator: `{"type": "grounded"}` (default; with
   `resistance_ohm` and `inductance_h` through an impedance) or `{"type": "ungrounded"}`. The
   zero sequence has `x0_pu` (default `xl_pu`).
@@ -2388,6 +2392,195 @@ machine), with the swing equation 2H dω/dt = T_m − T_e − D(ω − 1).
   Xq″ are not one step late). The run summary counts the further solutions
   (`operating_point_iterations`): about one per stage during a fault, none in a steady state.
 
+### Shaft of several masses
+
+```json
+"shaft": {
+  "masses": [
+    {"name": "HP",  "inertia_h_s": 0.092897, "torque_share": 0.30},
+    {"name": "IP",  "inertia_h_s": 0.155589, "torque_share": 0.26},
+    {"name": "LPA", "inertia_h_s": 0.858670, "torque_share": 0.22},
+    {"name": "LPB", "inertia_h_s": 0.884215, "torque_share": 0.22},
+    {"name": "GEN"},
+    {"name": "EXC", "inertia_h_s": 0.0342165}
+  ],
+  "stiffness_pu_per_electrical_rad": [19.303, 34.929, 52.038, 70.858, 2.822],
+  "mutual_damping_pu": [0, 0, 0, 0, 0]
+}
+```
+
+Format version `"0.20"`. The field `shaft` of a `synchronous_machine` replaces the rigid rotor
+by 2 to 8 masses joined by torsional springs, in the order along the shaft (the turbine
+sections, the generator rotor, the exciter). Without it the machine is the rigid one, to the
+bit. Mass i moves by
+
+2H_i dω_i/dt = s_i T_m + T_(i−1) − T_i − D_i (ω_i − 1) [− T_e on the generator mass],
+dθ_i/dt = ω0 (ω_i − 1),
+
+where section k between masses k and k + 1 carries T_k = K_k (θ_k − θ_(k+1)) + Dm_k (ω_k − ω_(k+1))
+from mass k to mass k + 1, and the angles θ are electrical radians.
+
+- Exactly one mass has no `inertia_h_s`: the generator rotor. Its inertia is `inertia_h_s` of
+  the machine and its self damping `damping_pu` of the machine, and `speed_pu` and
+  `angle_rad` are its own. Every other mass has `inertia_h_s` (> 0, on `rated_power_mva`; a
+  table of M = 2H gives twice it), `torque_share` (the part s_i of the mechanical torque on
+  it, ≥ 0, default 0; the parts of all masses add up to 1 within 1e-9) and `damping_pu` (self
+  damping on the speed deviation, ≥ 0, default 0).
+- `stiffness_pu_per_electrical_rad` has one value per section (one fewer than the masses), in
+  per unit torque per electrical radian (> 0; a value per mechanical radian is divided by the
+  number of pole pairs); `mutual_damping_pu` the same (≥ 0, default 0). Anything else is E283.
+- The run starts with every mass at rated speed and the shaft twisted by the torques it
+  carries: section k carries T_m (s_1 + … + s_k), less T_e beyond the generator. This holds
+  for the steady-state initialization, for `"initialization": "operating_point"` and for
+  `"none"`. `initial_mechanical_torque_pu` is the torque of the whole shaft. The phasor
+  solutions of the steady state and of a frequency scan see the machine as before (Ra + jX);
+  the shaft is inside the machine and does not change how a divided circuit is solved.
+- Signals: `shaft_speed_<k>_pu` and `shaft_angle_<k>_rad` of mass k (k = 1 to the number of
+  masses, in the order of `masses`), and `shaft_torque_<k>_pu`, the torque that section k
+  carries from mass k to mass k + 1. A signal of a mass or a section that the shaft does not
+  have is E244. A machine without `shaft` offers its 15 signals as before. A governor reads
+  `speed_pu`, the speed of the generator mass.
+- The torsional natural frequencies are f = √(ω0 λ)/2π for the eigenvalues λ of (2H)⁻¹K
+  without the mode of the rigid shaft (`openkeito_model::Shaft::natural_frequencies_hz`). The
+  trapezoidal rule shortens a frequency by (2/h) atan(ωh/2), about (ωh)²/12; warning W281 is
+  given when the highest one times `time_step_s` exceeds 0.02 (a shortening of 0.13 %).
+- `examples/torsional_shaft.json` is the six-mass shaft of the first benchmark of
+  subsynchronous resonance (the values above) through a line fault.
+
+### Magnetic saturation
+
+```json
+"saturation": {
+  "open_circuit_curve": [[0.832058, 0.832058], [0.851141, 0.85], [0.916366, 0.9], [0.999319, 0.95],
+                         [1.1, 1.0], [1.218408, 1.05], [1.354545, 1.1], [1.508408, 1.15], [1.68, 1.2]],
+  "q_axis": "same"
+}
+```
+
+Format version `"0.20"`. The field `saturation` of a `synchronous_machine` multiplies the
+magnetizing inductances L_ad (and with `"q_axis": "same"` also L_aq) by the saturation factor
+Ks of the air-gap flux ψ_at = |ψ_ad + jψ_aq|, the flux behind `xl_pu`. Without it the machine
+is the unsaturated one, to the bit.
+
+- `open_circuit_curve`: points `[field current, terminal voltage]` of the open-circuit curve at
+  rated speed, in per unit (the field current of `field_current_pu`: 1 gives 1 pu on the
+  air-gap line), in increasing voltage, at least two. The first point lies on the air-gap line
+  (field current = voltage within 1e-9; below it the machine is unsaturated). With
+  ψ_I = field current − voltage at a point, Ks = V/(V + ψ_I) = 1/(1 + r), r = ψ_I/V.
+- Between the points r is joined by a monotone cubic through them (the slopes of Fritsch and
+  Butland: the weighted harmonic mean of the neighbouring secants, 0 at the first point and the
+  last secant at the last), so that Ks and its slope are continuous; beyond the last point ψ_I
+  goes on as the straight line of the slope of the cubic there. A curve whose ψ_I or ψ_I/V
+  decreases from a point to the next is E284: Ks would then increase with the flux (the cubic of
+  points of r that do not decrease does not decrease between them). So is a curve without
+  `q_axis`, with fewer than two points, with voltages that do not increase or with the first
+  point off the air-gap line. Between the points the curve of the machine is that cubic, not the
+  straight lines between them nor the curve the points were taken from. A coarse table taken
+  from a program that joins its points by straight lines can therefore change the field current
+  and what follows from it by about 2 %; give the curve at fine points to come close to it.
+- `q_axis`: `"same"` for a round rotor (L_aq saturates with L_ad, with the Ks of the air-gap
+  flux) or `"none"` (L_aq unsaturated: a salient-pole machine). Required.
+- `openkeito.dynamics.saturation_curve` (Python) makes the points of a curve given by its two
+  saturation factors S(1.0) and S(1.2), or by Asat, Bsat and ψ_T1 (Kundur's form; the book is
+  not checked); `saturation_factor` gives Ks of a curve. The curve above is
+  `saturation_curve(s10=0.1, s12=0.4)` up to 1.2, rounded to six digits.
+- The run starts in the steady state of the saturated machine: with the phasor solution, with
+  `"initialization": "operating_point"` and with `"none"`. `initial_field_voltage_pu` and the
+  field current are those of the saturated machine (Efd = I_fd in a steady state, on the
+  unsaturated base: 1 pu gives rated voltage at no load on the air-gap line).
+  `openkeito.transition.machine_inputs` gives the same Efd. The phasor solutions of the steady
+  state and of a frequency scan see the machine as before (Ra + j(Xd″ + Xq″)/2): the
+  saturation is inside the machine and does not change how a divided circuit is solved.
+- Warning W282 after a run whose air-gap flux exceeded 1.2 times the voltage of the last point
+  (the machine and its largest air-gap flux): there the curve is the straight line beyond the
+  last point; give points up to the flux the run reaches.
+- `examples/torsional_shaft.json` has this saturation, with the field current recorded.
+
+## Induction machines
+
+```json
+{"type": "induction_machine", "name": "M1", "bus": "b1",
+ "rated_power_mva": 0.5, "rated_voltage_kv": 0.4, "frequency_hz": 50.0,
+ "rs_pu": 0.03, "xls_pu": 0.1, "xm_pu": 3.0, "rr_pu": 0.025, "xlr_pu": 0.1,
+ "inertia_h_s": 0.5,
+ "load_torque": {"constant_pu": 0.0, "linear_pu": 0.0, "quadratic_pu": 0.78}}
+```
+
+Format version `"0.20"`. A squirrel-cage induction machine in the dq axes of its rotor: the
+stator and one short-circuited rotor winding on each axis, with constant parameters (the
+fifth-order model; Krause et al., *Analysis of Electric Machinery and Drive Systems*, 3rd ed.,
+2013, chapter 6: the book itself is not checked). There is no double cage, no saturation and no
+skin effect. In the motor convention, with the speed ω in per unit and the slip s = 1 − ω,
+
+2H dω/dt = T_e − T_load(ω).
+
+- The parameters are those of the equivalent circuit, in per unit of `rated_power_mva` and
+  `rated_voltage_kv`: `rs_pu` (≥ 0), `xls_pu`, `xm_pu`, `rr_pu` and `xlr_pu` (> 0, the rotor
+  referred to the stator), and `inertia_h_s` (> 0: the machine and its load; a locked rotor is
+  a large H such as 1e6). A value out of range is E130. The values of the example are chosen
+  for it (breakdown torque 2.06 pu at slip 0.126 at 1 pu); they are not those of a machine of a
+  publication.
+- The load torque is either `load_torque`, the polynomial T_load = `constant_pu` +
+  `linear_pu`·ω + `quadratic_pu`·ω² (a friction is `linear_pu`, a fan or a pump
+  `quadratic_pu`; the machine has no `damping_pu`), or `load_torque_signal`, a control signal
+  in per unit, positive against the rotation of a motor; not both (E330). Without either the
+  machine runs at no load. The polynomial is solved together with the speed within each stage
+  (the swing equation with it is a quadratic in ω); the signal acts one time step late, as the
+  mechanical torque of a synchronous machine. A negative load torque drives the machine: it
+  runs above synchronous speed as a generator.
+- `neutral` is `{"type": "ungrounded"}` by default (a motor in star or in delta: no
+  zero-sequence current) or `{"type": "grounded"}` with `resistance_ohm` and `inductance_h`
+  (zero-sequence impedance rs + 3R + j(xls + 3ωL)). An ungrounded machine behind an open breaker
+  leaves nodes that nothing holds (E143): ground its neutral, give the breaker an
+  `off_resistance_ohm`, or let it start closed.
+- Currents `I(M1.a)` etc. flow from the bus into the machine, as those of a
+  `synchronous_machine`: a motor has currents along its voltages. The signals `M1.<signal>`
+  use the motor convention: `speed_pu`, `slip`, `electrical_torque_pu`, `load_torque_pu`,
+  `active_power_pu` and `reactive_power_pu` (taken from the bus, on `rated_power_mva`),
+  `terminal_voltage_pu` (the amplitude of the positive sequence), `stator_current_pu` (the
+  amplitude of the stator current) and `initial_load_torque_pu`, the load torque at t = 0.
+- With `"initialization": "steady_state"` the run starts in the steady state of the machine
+  at the slip where T_e(s) = T_load(1 − s) at the terminal voltage of the phasor solution. In
+  the phasor solution the machine is the voltage E behind rs + jx′, x′ = xls + xm·xlr/(xm + xlr)
+  (the matrix of the solution does not change); E follows from the slip by the equivalent
+  circuit and the slip from the terminal voltage by the torque-slip curve of the Thévenin
+  equivalent of the machine at its terminals, on its stable part (between the slips of the
+  largest torque as a motor and as a generator). The phasor solution is repeated until E
+  changes by less than 1e-13 per unit; `initialization.phasor_solutions` in the summary counts
+  the solutions (2 against an infinite bus, 3 behind an impedance, 48 for four machines on one
+  impedance in the tests). A load torque beyond the largest torque that the network lets the
+  machine bring has no steady state: E331 names the machine, its voltage at the largest
+  torque and the range of torques it can carry.
+  With `load_torque_signal` the steady state is at `initial_slip`, and the signal starts
+  from the electrical torque there (`initial_load_torque_pu`).
+- With `"initialization": "none"`, with the machine excluded from the steady state
+  (`"initialization": "exclude"` on it) or with no voltage at its terminals in the steady state
+  (W330), the machine starts at `initial_slip` (default 0; 1 is standstill) without flux. No
+  voltage means that the network at the terminals cannot drive a tenth of the no-load current
+  of the machine, |1/Z(0)|, into a short circuit there (or a voltage below 1e-6 pu). Behind an
+  open breaker with `off_resistance_ohm` that is the case when the resistance exceeds about
+  10·|Z(0)|·V²/S, ten times |Z(0)| in ohm (V the rated voltage in kV, S the rated power in
+  MVA): for the machine of the tests (|Z(0)| = 3.10 pu, 0.5 MVA) 9.9 Ω at 0.4 kV and 675 Ω at
+  3.3 kV (1e3 to 1e9 Ω tested, with and without load), for the same machine of 0.2 MVA at
+  3.3 kV 1.7 kΩ. There the machine starts at rest with W330. With a smaller resistance the
+  network can magnetize the machine: it has a steady state, at no load near synchronous speed,
+  and under a load that the leakage cannot carry E331. A large value such as 1e6 Ω, or a
+  grounded neutral, leaves no doubt. It
+  does not accept `"zero_state"` or `"operating_point"` (E185). The machine does not take its
+  operating point from a power flow: the slip of the steady state follows from the load torque.
+- To the circuit the machine is a voltage behind rs + jx′, a constant conductance, and its
+  source is iterated within each stage as that of a synchronous machine (the machine is one: a
+  rotor of one winding per axis and no field voltage). A frequency scan sees rs + jx′ at each
+  frequency; a divided circuit, a time step split by switching and the threads are as for a
+  synchronous machine.
+- Warning W331 after a run in which the speed fell below −0.01 pu (the time of the first such
+  grid point): the rotor turned backwards, as under a load torque larger than the starting
+  torque. Switched on at standstill, the pulsating torque of the first periods turns the rotor
+  slightly backwards before it accelerates (to −6.4e-5, −3.7e-4 and −1.2e-3 pu under a constant
+  load of 5, 20 and 50 % of the starting torque in the tests); that is not reported.
+- `examples/induction_motor_start.json` starts a motor of 0.5 MVA from rest on a weak bus
+  with a fan load given by a control signal, steps the load and applies a voltage dip.
+
 ## Diagnostics
 
 Every error and warning has a `code`, the `path` of the place in the model
@@ -2422,12 +2615,13 @@ errors, with W warnings.
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
 | W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor` outside its limits (W272) |
-| E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
+| E280–E284, W280–W282 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings, the masses, sections and torque shares of a `shaft` (E283), the open-circuit curve and `q_axis` of `saturation` (E284); an unbalanced start; a time step long for the torsional natural frequencies of a shaft (W281); an air-gap flux beyond the open-circuit curve (W282) |
 | E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E310, E311, W310–W312 | validation; run (W310, W311) | `voltage_dependent_load`: shares that do not add up to 1 or give a negative active power (E310); a power that is a number with another value in `operating_point` (E311: more than 1e-6 of it and 1e-9 MW apart); a signal of the active power below 0 (W310), a steady state below `minimum_voltage_pu` (W311), a power given by a signal without a value in `operating_point`, in a steady state or a frequency scan (W312) |
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |
+| E330, E331, W330, W331 | validation; run (E331, W330, W331) | induction machines: both `load_torque` and `load_torque_signal` (E330); a steady state without a slip on the stable part of the torque-slip curve, a load torque beyond the largest torque at the solved voltage (E331); a steady state with no voltage at the terminals (a network that cannot drive a tenth of the no-load current of the machine), the machine starting at `initial_slip` without flux (W330); a speed below −0.01 pu (W331) |
 | E400–E403 | validation | batch files |
 | E500–E507 | validation | schedule files (see [python.md](python.md#schedules-and-time-slices)) |
 | E510–E517 | Python | requirement files of grid-connection tests, checked by `openkeito.requirements` (see [python.md](python.md#requirement-files)) |

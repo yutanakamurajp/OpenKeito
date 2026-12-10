@@ -2431,7 +2431,7 @@ T_e = ψ_d i_q − ψ_q i_d
 δ is the angle of the q axis against the reference cos(ω0 t) of the phasors, so in a steady
 state it is the power-flow angle of the voltage behind the q-axis reactance. The zero sequence
 is the branch Ra + 3 R_n, X0 + 3 X_n to gnd (none for an ungrounded star point). Magnetic
-saturation is not modelled.
+saturation is optional ([below](#magnetic-saturation-of-synchronous-machines)).
 
 ### From standard to fundamental parameters
 
@@ -2558,6 +2558,285 @@ Without steady-state initialization the machine starts with the fluxes and curre
 `"initialization": "operating_point"` (format `"0.19"`) the rotor, Efd and T_m start that way
 also in the steady-state initialization, and only the stator currents start on the phasor
 solution ([Steady-state initialization](#steady-state-initialization)).
+
+### Shaft of several masses
+
+With a `shaft` (format `"0.20"`, [model.md](model.md#shaft-of-several-masses)) the swing
+equation is that of each mass i (the generator mass g carries T_e):
+
+```text
+2 H_i dω_i/dt = s_i T_m + T_(i−1) − T_i − D_i (ω_i − 1) − [i = g] T_e,   dθ_i/dt = ω0 (ω_i − 1),
+T_k = K_k (θ_k − θ_(k+1)) + Dm_k (ω_k − ω_(k+1)).
+```
+
+The equations of the masses are linear, so the speeds of a stage follow in closed form. With
+the stage formula ω_i = ω̄_i + f_i/α and θ_i = θ̄_i + κ (ω_i − 1), κ = ω0/α, a section carries
+τ̄_k + c_k (ω_k − ω_(k+1)) with τ̄_k = K_k (θ̄_k − θ̄_(k+1)) and c_k = κ K_k + Dm_k, and the speeds
+solve the tridiagonal system
+
+```text
+(2 H_i α + c_(i−1) + c_i + D_i) ω_i − c_(i−1) ω_(i−1) − c_i ω_(i+1)
+    = 2 H_i α ω̄_i + s_i T_m + τ̄_(i−1) − τ̄_i + D_i − [i = g] T_e,
+```
+
+that is ω = A⁻¹b − T_e A⁻¹e_g. A is factored once per stage coefficient (Thomas' algorithm,
+with A⁻¹e_g), and the speed of the generator mass takes the place of the speed of the rigid
+rotor in the iteration of the stage: T_e of the guess of the dq currents gives ω_g and θ_g,
+and nothing else of the iteration changes. The rigid rotor keeps its own expression (the
+same equation for one mass), so a machine without a shaft gives the bits it gave before.
+The start twists the shaft by the torques it carries at rated speed (T_m = T_e): section k
+carries T_m (s_1 + … + s_k), less T_e beyond the generator, and turns by that over K_k.
+
+The torsional natural frequencies are f = √(ω0 λ)/2π for the eigenvalues λ of (2H)⁻¹K
+(computed as those of the symmetric M^(−1/2) K M^(−1/2), M = diag(2H)). The trapezoidal rule
+gives a frequency f as (2/h) atan(ωh/2), shorter by about (ωh)²/12; the 2S-DIRK method by
+about half of that, and it damps them only by its stability function: at 47.5 Hz and 100 µs
+a damping ratio of 9.8e-8 (an amplitude of 0.99971 after 10 s). The shortening accumulates
+as a phase error, which is what the error of a waveform over a second is. Measured
+([shaft.rs](../crates/openkeito-core/tests/shaft.rs)):
+
+- The shaft of the first benchmark model of subsynchronous resonance (IEEE SSR Task Force,
+  1977, Table III: six masses HP, IP, LPA, LPB, generator and exciter, H 0.092897, 0.155589,
+  0.858670, 0.884215, 0.868495 and 0.0342165 s, K 19.303, 34.929, 52.038, 70.858 and 2.822
+  per unit per radian on 377 rad, that is per electrical radian at 60 Hz, shares 0.30, 0.26,
+  0.22 and 0.22) has the natural frequencies 15.712, 20.211, 25.547 and 32.285 Hz for the
+  modes 1 to 4 of its Table IV (15.71, 20.21, 25.55, 32.28 Hz) and 47.456 Hz for mode 5,
+  which the table does not have.
+- That shaft free (the machine without field and without load, T_e = 0), the mechanical
+  torque stepped from 0 to 0.5, against the exact solution of the linear equations over 1 s:
+  largest error of the shaft torques and speeds over the largest value of each column
+  1.30e-3 (trapezoidal) and 6.28e-4 (2S-DIRK) at 100 µs, 3.24e-4 and 1.57e-4 at 50 µs
+  (ratio 4.00).
+- The frequencies fitted by least squares to the shaft torques of that run over 2 s: shorter
+  than the closed form by 8.1e-6 to 7.4e-5 (trapezoidal) and 3.9e-6 to 3.6e-5 (2S-DIRK) at
+  100 µs, the shortening of the stability functions of the two methods to three digits.
+- From a steady state against an infinite bus (a machine of 555 MVA at 60 Hz with that
+  shaft, 0.9 per unit) the torques of the sections are the shares of T_m (nothing beyond the
+  generator) within 1e-12 at t = 0 and move by 6.2e-5 (2S-DIRK) and 1.4e-4 (trapezoidal) of
+  T_m ≈ 0.9 over 1 s at 100 µs, the speeds by 1.2e-6 and 2.6e-6: the integration error of
+  the stator and the line, of the order (ω0 h)², as for the rigid rotor; the same from
+  `"initialization": "operating_point"`.
+- Two masses with K = 1e4 per unit per electrical radian (a spring mode near 295 Hz) through
+  a fault of 70 ms differ from the rigid rotor of the same inertia by 3.6e-4 in speed, 2.1e-4
+  rad in angle and 8.3e-4 of the rated current at 50 µs.
+
+### Magnetic saturation of synchronous machines
+
+With `saturation` (format `"0.20"`, [model.md](model.md#magnetic-saturation)) the magnetizing
+inductances are L_ad·Ks and (with `"q_axis": "same"`) L_aq·Ks, where Ks depends on the air-gap
+flux ψ_at = |ψ_ad + jψ_aq|, the flux behind the leakage reactance [Kundur, section 3.8, the
+book is not checked]. The d and the q axis are reduced by the same factor, as the
+open-circuit curve reduces the magnetizing reactance for the resultant magnetomotive force (the
+method in rms values of [Sakamoto and Takenaka, section 3.2.2]; their own model, which
+saturates the stator teeth position by position, is another one):
+
+```text
+Ks = ψ_at / (ψ_at + ψ_I(ψ_at)) = 1 / (1 + r(ψ_at)),   r = ψ_I / V of the open-circuit curve,
+ψ_a = L″(Ks) A,   1/L″ = 1/(Ks L_m) + Σ_k 1/L_k,   A = Σ_k ψ_k / L_k − i_s   (per axis)
+```
+
+(L_k the leakage inductances of the rotor windings of the axis, ψ_k their fluxes, i_s the stator
+current of the axis). The leakage reactance, the resistances and the rotor leakages do not
+saturate. An axis with Ks given is the unsaturated one with L_m·Ks, so everything of the
+machine above holds with those windings: the voltage behind X, the stage formula of the rotor
+fluxes and the iteration of a stage.
+
+**The curve between its points.** r is a monotone cubic through the points of r (Hermite, with
+the slopes of Fritsch and Butland: at an inner point the weighted harmonic mean of the two
+secants δ₋ and δ₊, (w₀ + w₁)/d = w₀/δ₋ + w₁/δ₊ with w₀ = 2h₊ + h₋ and w₁ = h₊ + 2h₋ of the
+lengths h₋ and h₊ of the two intervals, and 0 when either secant is 0) [Fritsch and Butland;
+Fritsch and Carlson; the papers are not checked; the formula of the inner slopes was checked
+against the documentation of SciPy's `PchipInterpolator`, which cites them]. The ends differ
+from that documentation: the slope is 0 at the first point, so that r is continuous with its
+slope against the r = 0 below it, and the last secant at the last point. Below the first point r = 0; beyond the last ψ_I is the straight line of its slope
+there. Points of r that do not decrease (E284 holds the curve to that) give a cubic that does
+not decrease, so Ks′ ≤ 0 everywhere. Straight lines between the points were tried first: Ks′
+then jumps at every point, and so does the derivative of e. In an earlier version of the fault
+test (another round-rotor machine, not that of the tests now, with a three-phase fault at its
+terminals against an infinite bus and the knee of the curve at 0.8, where Ks′ jumped from 0 to
+−0.39) the iteration of a stage that ended near the knee moved its solution from one side of it
+to the other and back until E205; taking the secant across a point for the stages that crossed
+one removed that but made the run converge to first order only. In the circuits of the fault
+and the load rejection of the tests now (below) straight lines do not give E205, but the order
+falls below the second: ratios of 2.06 to 3.19 for the field current in the fault and 1.97 for
+the terminal voltage with 2S-DIRK, measured separately with a build that joins the points by
+straight lines. With the cubic the order is the second (below). The cubic is not the curve the points were taken from: for the points of
+`saturation_curve(asat=0.031, bsat=6.93, psi_t1=0.8)` (every 0.05 from 0.85 to 1.5) ψ_I of
+the cubic differs from the exponential by at most 2.8e-4 of it between 0.9 and 1.45, by
+2.9e-2 between 0.85 and 0.9 (the slope at 0.85 follows the jump of that form at 0.8) and
+7.2e-3 between 1.45 and 1.5 (the end slope is the last secant); in a curve measured at points,
+what lies between them is not known either.
+
+**A stage.** In a stage the rotor fluxes of an axis are a linear function of its stator
+current once Ks is given (the reduced equations above, with the axis at L_m·Ks), and ψ_a
+follows from them. The one unknown is therefore ψ_at, the root of h(ψ) = |ψ_a(ψ)| − ψ, which
+decreases (a larger ψ gives a smaller Ks and a smaller |ψ_a|). The machine brackets it in
+[0, |ψ_a(0)|], the unsaturated value (widened should h be positive there), and solves it by
+Newton's method with the slope from a step of 1e-7 ψ, falling back to bisection when a step
+leaves the bracket; it stops when |h| ≤ 1e-15 max(ψ, 1), the bracket is that narrow, or a
+Newton step is below 1e-14 ψ. The iteration of the stage (the guess of the dq currents and
+Broyden's update) is the one above: Ks belongs to the guess of the currents. The derivative
+of ψ_a that e needs follows from those of the states by the chain rule: with N the derivative
+of ψ_at at a constant Ks and M = Σ ψ_a² L″/(Ks² L_m ψ_at) ≥ 0 over the saturating axes,
+
+```text
+dψ_at/dt = N / (1 − Ks′ M),    dψ_a/dt = L″ dA/dt + ψ_a L″/(Ks² L_m) · Ks′ dψ_at/dt,
+```
+
+and 1 − Ks′M ≥ 1 because Ks′ ≤ 0. Without `saturation` none of this runs: the machine gives the bits it gave before.
+
+**Start.** The steady state of the saturated machine is written in closed form: ψ_at =
+|V + (Ra + jX_l) I|, its Ks gives the saturated synchronous reactance of the q axis
+X_qs = X_l + Ks L_aq (L_aq with `"none"`), δ = arg(V + (Ra + jX_qs) I), the dq components and
+ψ_d, ψ_q as unsaturated, ψ_ad = ψ_d + X_l i_d and i_fd = ψ_ad/(Ks L_ad) + i_d, no damper
+currents. Efd = L_ad i_fd on the unsaturated base (1 pu gives rated voltage at no load on the
+air-gap line), so Efd = I_fd in a steady state, and the rotor fluxes are those of the
+saturated axes. The same holds for `"initialization": "operating_point"` and for `"none"`,
+and `openkeito.transition.machine_inputs` (Python) writes the same expressions. The phasor
+solutions of the steady state and of a frequency scan keep the source behind
+Ra + j(Xd″ + Xq″)/2: the saturation changes only the internal voltage that gives the operating
+point. The air-gap flux is recorded at the grid points, and warning W282 is given after a run
+in which it exceeded 1.2 times the voltage of the last point.
+
+Measured ([saturation.rs](../crates/openkeito-core/tests/saturation.rs); the 555 MVA machine
+of Kundur's examples 3.1 and 3.2 with a curve chosen for the tests, the air-gap line up to
+0.8 and ψ_I = 0.031 (exp(6.93 (V − 0.8)) − 1) at 0.9, 1.0, …, 1.3):
+
+- Open circuit, the field voltage of a point (V = 0.9, 1.1, 1.3) held: starting 0.002 below
+  it, the voltage is that of the point within 4.9e-8 after 90 s (−1.35e-8, −2.83e-8 and
+  −4.83e-8: what is left of the
+  transient of Td0′). Started at the points 0.9 to 1.2, the field voltage is the field current
+  of the point within 2e-12 and the voltage moves by 3e-9 to 4e-9, as that of the unsaturated
+  machine does on the same resistors.
+- On an infinite bus (P = 0.9 at 1 pu, a line of 0.003 + j0.3): Efd at t = 0 is the closed form
+  within 1e-9, also with `"operating_point"` (2.1142007 against 2.0287629 unsaturated; with the
+  points joined by straight lines it would be 2.120272, with the exponential they come from
+  2.114252). Over 1 s at 100 µs (2S-DIRK) the speed moves by 6.7e-7 (6.8e-7 unsaturated).
+- A three-phase fault of 70 ms at the terminals and a load rejection (the breaker opens and
+  leaves the machine at no load with Efd 2.2), 0.4 s at 100, 50 and 25 µs, both values of
+  `q_axis`: the differences of the field current shrink by 3.97 to 4.89 with both methods,
+  those of the terminal voltage by 3.70 to 4.38 with the trapezoidal rule. With 2S-DIRK the
+  terminal voltage shrinks unevenly also without saturation (5.45 for the fault and 0.69 for
+  the load rejection), because the fault and the breaker open at current zeros within the
+  steps; with saturation 1.67 to 2.99 and 0.66 to 0.68. The iteration of a stage needed at
+  most 4 further solutions; the root of the air-gap flux at most 8 Newton steps in 477 457
+  stages (3 or 4 in nearly all; 5 or more in 37), at most 4 to 6 in a steady state and a
+  fault from t = 0.
+- A curve on the air-gap line (ψ_I = 0) through a fault: the unsaturated machine within
+  1.3e-12 (not to the bit: the root is solved, and the current zeros move by rounding).
+- A fault at t = 0: the stages of zero length at t = 0+ keep the initial signals within
+  1e-14. A circuit divided by a line, with the machine in one part, gives the same bits on
+  one thread and on three; a frequency scan gives the same with and without saturation.
+
+## Induction machines
+
+`induction_machine` is the squirrel-cage machine of the equivalent circuit in the dq axes of
+its rotor [Krause et al., 3rd ed., chapter 6; the book is not checked]: one short-circuited
+rotor winding on each axis with the mutual reactance xm, the leakage xlr and the resistance
+rr, the stator with rs and xls, and no field winding. It is the element of the synchronous
+machine with these windings (L_ad = L_aq = xm, one rotor winding per axis, no field voltage):
+the same voltage e behind the same branch, now rs + jx′ with
+x′ = xls + xm·xlr/(xm + xlr) on both axes, so that the difference of the axes is 0, and the
+same iteration of a stage ([above](#the-iteration-of-a-stage)). A model without an induction
+machine runs exactly as before: every example gives the same result to the bit.
+
+The swing equation is that of a motor, 2H dω/dt = T_e − T_load(ω) with T_e of the motor
+direction (the negative of the generator torque of the element). With `load_torque`, T_load =
+c0 + c1 ω + c2 ω² is part of the stage: with the stage formula ω = ω̄ + (h a)(dω/dt), where ω̄
+holds the history, the equation of the stage is the quadratic
+
+```
+c2 ω² + (2H/(h a) + c1) ω + (c0 − T_e − (2H/(h a)) ω̄) = 0,
+```
+
+whose root near ω̄ is taken as −2q/(b + √(b² − 4 c2 q)) (b, q the linear and constant
+coefficients; −q/b when c2 = 0), so that the load is not one step late and a large
+`quadratic_pu` does not make the step unstable. With `load_torque_signal` the torque is an
+input that follows its signal one step late, as the mechanical torque of a synchronous
+machine.
+
+### Steady state
+
+The slip of the steady state depends on the voltage at the terminals, which depends on the
+machine. In the phasor solution the machine is the voltage E behind rs + jx′; for a slip s the
+equivalent circuit gives the impedance
+
+```
+Z(s) = rs + j xls + j xm (rr + j s xlr) / (rr + j s (xm + xlr))
+```
+
+(no division by s: Z(0) = rs + j(xls + xm), the machine at no load), and E = V (1 − (rs + jx′)/Z(s)).
+For a terminal voltage V the slip solves T_e(s) = T_load(1 − s) with the torque of the
+Thévenin equivalent of the machine at its terminals (V_th, R_th + jX_th seen from the rotor
+branch through xm):
+
+```
+T_e(s) = V_th² rr s / ((R_th s + rr)² + s² (X_th + xlr)²),
+```
+
+on its stable part between the slips of the largest torque as a generator and as a motor,
+±s_m with s_m = rr / |R_th + j(X_th + xlr)|, by bisection (the torque rises monotonically
+there). A load torque outside the range of T_e on that part is E331. The phasor solution is
+then solved again with the new E (the matrix stays the same, so only the right-hand side
+changes), until E changes by less than 1e-13 per unit.
+
+Plain substitution of this loop (solve, slip, E) converges slowly where the network is weak:
+22 solutions for a motor of 0.78 pu load behind 0.005 + j0.05 pu, 151 behind 0.05 + j0.5 pu
+at 0.9 of its largest torque, and from E = 0 it can stop on a false point of no voltage.
+The machine therefore learns the response of its terminal voltage to its own E from the last
+two solutions, V = a + bE, and solves V(s) = a / (1 − b (1 − (rs + jx′)/Z(s))) together with the
+torque balance for the slip (golden-section search for the extremes of the torque on
+s ∈ [−2, 2], then bisection); the first solution is plain (s = 0 when no slip balances the
+load at the voltage of E = 0). This needs 3 solutions in both cases above and 2 against an
+infinite bus. Several machines move each other's voltages: when two steps of this kind in a
+row make the change of E larger, the machine falls back to plain substitution for the rest of
+the steady state (four machines with loads of 0.2 to 0.78 pu on one source behind
+0.005 + j0.05 pu: 48 solutions). The count is `initialization.phasor_solutions` of the summary.
+
+Where no slip balances the load (beyond the largest torque that the network lets the machine
+bring), both ways end at the slip of the largest torque, and the steady state stops with E331,
+which gives the voltage there and the range of torques: behind 0.05 + j0.5 pu the largest torque
+is 0.526 pu at 0.64 pu. There the torque is flat, so that its slip is found only to about 1e-8
+and E moves by some 1e-9 between solutions; such a steady state ends when E changes by less than
+1e-6. (Before this rule a first step of the secant that moved E more than the probe at E = 0
+fell back to plain substitution, which alternated between the largest torque and slip 0 and
+ended with E207 after 500 solutions; a motor far beyond its largest torque could also settle at
+slip 0 at a voltage of a few percent.)
+
+From the solved V, I and s the machine starts in its steady state at δ = 0 (θ = ω0 t − π/2):
+the rotor fluxes ψ_r = −xm rr i / (rr + j s (xm + xlr)) of the dq current i out of the machine,
+their derivatives j s ω0 ψ_r in the rotor frame, ω = 1 − s and the torque of these fluxes. With
+`load_torque_signal` the slip is `initial_slip` and the signal starts from T_e there. Without
+the steady state (or with no voltage at the terminals, W330: below 1e-6 pu, or a
+short-circuit current of the network at the terminals, |a|/|b (rs + jx′)| from the learned
+response, below a tenth of the no-load current |1/Z(0)| of the machine, as behind an open
+breaker with a leakage resistance) the machine starts at
+`initial_slip` with no flux. A frequency scan sees rs + jx′ at each frequency, independent of
+the load.
+
+### Accuracy
+
+Measured with `crates/openkeito-core/tests/induction.rs` (machine of 0.5 MVA, rs 0.03, xls 0.1,
+xm 3.0, rr 0.025, xlr 0.1 pu, H 0.5 s; values chosen for the tests):
+
+- Steady state against an infinite bus: the slip at t = 0 agrees with the equivalent circuit to
+  3e-17; after 1 s at h = 100 µs the slip has moved by 7.4e-8 to 6.2e-7 (trapezoidal rule) and
+  3.6e-8 to 3.0e-7 (2S-DIRK) for loads 0.25 to 1.0 pu, falling by 4.00 when h is halved. With
+  load 0 the slip stays 0 (1e-14). As a generator (load −0.5 and −1.0 pu) 7.8e-8 and 2.3e-7.
+- Behind 0.005 + j0.05 pu with 0.78 pu load: 5.5e-7 (trapezoidal), 2.7e-7 (2S-DIRK); behind
+  0.05 + j0.5 pu at 0.9 of the largest torque (terminal voltage 0.74 pu): 3.8e-6 and 1.8e-6.
+- Free acceleration from rest on an infinite bus (0.6 s, no load), against the equations
+  solved by the classical Runge-Kutta method at 2.5 µs (in the rotor frame; in the synchronous
+  frame the two agree to 6e-12): at h = 100, 50 and 20 µs the largest error of the phase
+  currents is 7.9e-4, 2.0e-4, 3.2e-5 pu (trapezoidal) and 2.9e-4, 7.2e-5, 1.2e-5 pu (2S-DIRK),
+  that of the speed 1.0e-4, 2.6e-5, 4.1e-6 and 5.2e-5, 1.3e-5, 2.1e-6 pu; the machine takes 2.0
+  solutions per stage.
+- Locked rotor (H = 1e6) in its steady state: the current at t = 0 is that of the equivalent
+  circuit at s = 1 exactly; over the run its amplitude departs by 1.2e-5 of it at h = 100 µs and
+  2.9e-6 at 50 µs with 2S-DIRK (the default); the trapezoidal rule has its frequency error
+  (ω0 h)²/12, 8e-5 at 100 µs (7.7e-5 measured separately) and 8e-3 at 1 ms.
+- A divided circuit (a line between the machine and the source) gives the same result on 1 and
+  3 threads to the bit.
 
 ## Steady-state initialization
 
@@ -4329,6 +4608,10 @@ Harnefors and Francis et al.
 - P. C. Krause, O. Wasynczuk, S. D. Sudhoff, *Analysis of Electric Machinery and Drive
   Systems*, 2nd ed., Wiley-IEEE Press, 2002 (synchronous machines in the rotor reference
   frame).
+- P. C. Krause, O. Wasynczuk, S. D. Sudhoff, S. Pekarek, *Analysis of Electric Machinery
+  and Drive Systems*, 3rd ed., Wiley-IEEE Press, 2013, chapter 6 (the induction machine in
+  arbitrary reference frames, its steady-state equivalent circuit and free acceleration).
+  The book is not checked.
 - IEEE Std 1110, *IEEE Guide for Synchronous Generator Modeling Practices and Parameter
   Verification with Applications in Power System Stability Analyses* (model structures 2.1
   and 2.2).
@@ -4340,6 +4623,24 @@ Harnefors and Francis et al.
 - C. G. Broyden, "A class of methods for solving nonlinear simultaneous equations,"
   Mathematics of Computation, vol. 19, no. 92, pp. 577–593, 1965,
   doi:10.1090/S0025-5718-1965-0198670-6.
+- P. Kundur, *Power System Stability and Control* (as above), section 3.8 (magnetic
+  saturation: the saturation factor of the air-gap flux behind the leakage reactance, the
+  exponential form Asat, Bsat, ψ_T1). The book is not checked.
+- O. Sakamoto, K. Takenaka, "Development of a synchronous machine model considering the
+  magnetic saturation in the stator core for electromagnetic transient analysis of power
+  systems," CRIEPI research report R10025, 2011 (in Japanese), section 3.2.2: the method in rms
+  values, which reduces the magnetizing reactances of both axes by the same factor of the
+  open-circuit curve for the resultant magnetomotive force. That much was checked in it; the
+  expressions of Ks, L″ and the chain rule above are not in it.
+- F. N. Fritsch, J. Butland, "A method for constructing local monotone piecewise cubic
+  interpolants," SIAM J. Sci. Stat. Comput., vol. 5, no. 2, pp. 300–304, 1984,
+  doi:10.1137/0905021. The paper is not checked.
+- F. N. Fritsch, R. E. Carlson, "Monotone piecewise cubic interpolation," SIAM J. Numer.
+  Anal., vol. 17, no. 2, pp. 238–246, 1980, doi:10.1137/0717021. The paper is not checked.
+- SciPy, `scipy.interpolate.PchipInterpolator`, reference documentation,
+  https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpolate.PchipInterpolator.html
+  (the slopes at inner points as the weighted harmonic mean of the secants, citing the two
+  papers above): the source against which the formula of the inner slopes was checked.
 - P. Kundur, *Power System Stability and Control* (as above), section 3.6 (steady-state
   field voltage and torque of an operating point), section 11.1 (governor with droop,
   non-reheat turbine and their typical time constants) and the examples of chapters 12 and 13

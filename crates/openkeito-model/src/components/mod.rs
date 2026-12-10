@@ -400,6 +400,7 @@ component_types! {
     PhaseDomainLine,
     ControlledInductor,
     ControlledCapacitor,
+    InductionMachine,
 }
 
 impl Component {

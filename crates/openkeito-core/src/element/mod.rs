@@ -539,6 +539,22 @@ pub trait Element: Send {
     fn steady_state_warning(&self) -> Option<Diagnostic> {
         None
     }
+    /// A warning about the run as a whole, asked once at its end: a
+    /// saturated machine that went beyond its open-circuit curve (W282).
+    fn run_warning(&self) -> Option<Diagnostic> {
+        None
+    }
+    /// The error of an element whose operating point of the steady state
+    /// does not exist, asked once after the phasor solution has settled: an
+    /// induction machine whose load torque no slip meets (E331).
+    fn phasor_failure(&self) -> Option<crate::sim::SimError> {
+        None
+    }
+    /// True for an induction machine, whose steady state the phasor
+    /// solution finds by iterating on its slip.
+    fn iterates_slip(&self) -> bool {
+        false
+    }
 
     // The dc solution of the steady-state initialization (format 0.16 on,
     // `sim/steady.rs`): only the elements of the dc part are asked. It is

@@ -41,6 +41,11 @@
 //! evaluated at a guess of them; `update_operating_point` compares the guess
 //! with the solution and moves it, and the stage is solved until the machine
 //! and the circuit agree (`docs/numerical-method.md`).
+//!
+//! With a shaft of several masses (format 0.20) the swing equation is that of
+//! each mass; their speeds of a stage solve a tridiagonal system (`Shaft`),
+//! and that of the generator mass takes the place of the speed of the rigid
+//! rotor. Without a shaft the rigid rotor keeps its own expression.
 
 use std::cell::Cell;
 use std::f64::consts::PI;
@@ -49,7 +54,7 @@ use openkeito_model::{self as model, Diagnostic};
 
 use super::{inject, phasor, volt, Element, Followed, Node, OperatingPoint, SignalResponse, Stage};
 use crate::linalg::{Complex64, Stamp};
-use crate::sim::Stages;
+use crate::sim::{SimError, Stages};
 
 /// Change of the guess of the dq currents, in per unit, below which a stage
 /// counts as solved. It is far below the error of the integration.
@@ -267,7 +272,728 @@ struct Eval {
     mechanical_torque: f64,
     /// The voltage behind the branch ra, x in the phases, per unit.
     e: [f64; 3],
+    /// With a shaft: the speeds and the angles of its masses.
+    shaft: [f64; 2 * MASSES],
+    /// With saturation: the air-gap flux and the field current (that of
+    /// the reciprocal system); 0 without.
+    air_gap: f64,
+    field_current: f64,
 }
+
+/// The most masses of a shaft.
+const MASSES: usize = model::MAX_SHAFT_MASSES;
+
+/// A shaft of several masses (format 0.20). Its states are the speeds
+/// (`y[..MASSES]`) and the electrical angles (`y[MASSES..]`) of the masses;
+/// those of the generator mass are also `W` and `DELTA` of the machine.
+///
+/// With the stage formula w_i = w_bar_i + f_i / alpha and theta_i =
+/// theta_bar_i + kappa (w_i - 1), the torque of section k is
+/// tau_bar_k + c_k (w_k - w_(k+1)) with tau_bar_k = K_k (theta_bar_k -
+/// theta_bar_(k+1)) and c_k = kappa K_k + Dm_k, and the speeds of a stage
+/// solve the tridiagonal system
+///
+/// ```text
+/// (2 H_i alpha + c_(i-1) + c_i + D_i) w_i - c_(i-1) w_(i-1) - c_i w_(i+1)
+///     = 2 H_i alpha w_bar_i + s_i Tm + tau_bar_(i-1) - tau_bar_i + D_i [- Te],
+/// ```
+///
+/// Te on the generator mass only: w = A^-1 b - Te A^-1 e_gen.
+#[derive(Debug, Clone)]
+struct Shaft {
+    n: usize,
+    generator: usize,
+    inertia_2h: [f64; MASSES],
+    share: [f64; MASSES],
+    damping: [f64; MASSES],
+    stiffness: [f64; MASSES - 1],
+    mutual: [f64; MASSES - 1],
+    y: [f64; 2 * MASSES],
+    f_prev: [f64; 2 * MASSES],
+    saved: ([f64; 2 * MASSES], [f64; 2 * MASSES], [f64; 3 * MASSES]),
+    /// Speeds, angles and section torques at the last grid point.
+    out: [f64; 3 * MASSES],
+    factor: Cell<Option<ShaftFactor>>,
+}
+
+/// The tridiagonal matrix of a stage coefficient, factored (Thomas), and
+/// the speeds that a unit electrical torque gives.
+#[derive(Debug, Clone, Copy)]
+struct ShaftFactor {
+    alpha: f64,
+    /// c_k of the sections.
+    coupling: [f64; MASSES - 1],
+    /// Pivots and the multipliers of the elimination.
+    pivot: [f64; MASSES],
+    upper: [f64; MASSES],
+    /// A^-1 e_gen.
+    unit: [f64; MASSES],
+}
+
+impl Shaft {
+    fn new(s: &model::Shaft, generator_h_s: f64, generator_damping: f64) -> Shaft {
+        let n = s.masses.len();
+        let generator = s.generator().expect("a validated shaft");
+        let mut shaft = Shaft {
+            n,
+            generator,
+            inertia_2h: [0.0; MASSES],
+            share: [0.0; MASSES],
+            damping: [0.0; MASSES],
+            stiffness: [0.0; MASSES - 1],
+            mutual: [0.0; MASSES - 1],
+            y: [0.0; 2 * MASSES],
+            f_prev: [0.0; 2 * MASSES],
+            saved: ([0.0; 2 * MASSES], [0.0; 2 * MASSES], [0.0; 3 * MASSES]),
+            out: [0.0; 3 * MASSES],
+            factor: Cell::new(None),
+        };
+        for (k, h) in s.inertias(generator_h_s).into_iter().enumerate() {
+            shaft.inertia_2h[k] = 2.0 * h;
+        }
+        for (k, v) in s.shares().into_iter().enumerate() {
+            shaft.share[k] = v;
+        }
+        for (k, m) in s.masses.iter().enumerate() {
+            shaft.damping[k] = if k == generator {
+                generator_damping
+            } else {
+                m.damping_pu.unwrap_or(0.0)
+            };
+        }
+        shaft.stiffness[..n - 1].copy_from_slice(&s.stiffness_pu_per_electrical_rad);
+        shaft.mutual[..n - 1].copy_from_slice(&s.mutual_damping());
+        shaft
+    }
+
+    /// The factored matrix of the stage coefficient `alpha`.
+    fn factor(&self, alpha: f64, omega0: f64) -> ShaftFactor {
+        if let Some(f) = self.factor.get() {
+            if f.alpha == alpha {
+                return f;
+            }
+        }
+        let n = self.n;
+        let kappa = omega0 / alpha;
+        let mut coupling = [0.0; MASSES - 1];
+        for k in 0..n - 1 {
+            coupling[k] = kappa * self.stiffness[k] + self.mutual[k];
+        }
+        let mut pivot = [0.0; MASSES];
+        let mut upper = [0.0; MASSES];
+        for i in 0..n {
+            let left = if i > 0 { coupling[i - 1] } else { 0.0 };
+            let right = if i + 1 < n { coupling[i] } else { 0.0 };
+            let diagonal = self.inertia_2h[i] * alpha + left + right + self.damping[i];
+            // Row i: -c_(i-1) w_(i-1) + diagonal w_i - c_i w_(i+1). After
+            // the elimination w_i = z_i + upper_i w_(i+1).
+            pivot[i] = if i > 0 {
+                diagonal - left * upper[i - 1]
+            } else {
+                diagonal
+            };
+            upper[i] = right / pivot[i];
+        }
+        let mut f = ShaftFactor {
+            alpha,
+            coupling,
+            pivot,
+            upper,
+            unit: [0.0; MASSES],
+        };
+        let mut e = [0.0; MASSES];
+        e[self.generator] = 1.0;
+        f.unit = self.solve(&f, e);
+        self.factor.set(Some(f));
+        f
+    }
+
+    /// A^-1 b.
+    fn solve(&self, f: &ShaftFactor, b: [f64; MASSES]) -> [f64; MASSES] {
+        let n = self.n;
+        let mut z = [0.0; MASSES];
+        for i in 0..n {
+            let carried = if i > 0 {
+                f.coupling[i - 1] * z[i - 1]
+            } else {
+                0.0
+            };
+            z[i] = (b[i] + carried) / f.pivot[i];
+        }
+        for i in (0..n - 1).rev() {
+            z[i] += f.upper[i] * z[i + 1];
+        }
+        z
+    }
+
+    /// The speeds and the angles of a stage, for the electrical torque
+    /// `torque` and the mechanical torque `mechanical_torque`; `bar` gives
+    /// the known part of a state of the stage.
+    fn stage(
+        &self,
+        alpha: f64,
+        omega0: f64,
+        bar: impl Fn(usize) -> f64,
+        mechanical_torque: f64,
+        torque: f64,
+    ) -> [f64; 2 * MASSES] {
+        let n = self.n;
+        let f = self.factor(alpha, omega0);
+        let kappa = omega0 / alpha;
+        let mut tau = [0.0; MASSES - 1];
+        for k in 0..n - 1 {
+            tau[k] = self.stiffness[k] * (bar(MASSES + k) - bar(MASSES + k + 1));
+        }
+        let mut b = [0.0; MASSES];
+        for i in 0..n {
+            let left = if i > 0 { tau[i - 1] } else { 0.0 };
+            let right = if i + 1 < n { tau[i] } else { 0.0 };
+            b[i] = self.inertia_2h[i] * alpha * bar(i) + self.share[i] * mechanical_torque + left
+                - right
+                + self.damping[i];
+        }
+        let free = self.solve(&f, b);
+        let mut y = [0.0; 2 * MASSES];
+        for i in 0..n {
+            let w = free[i] - torque * f.unit[i];
+            y[i] = w;
+            y[MASSES + i] = bar(MASSES + i) + kappa * (w - 1.0);
+        }
+        y
+    }
+
+    /// The torque of each section from the states `y`.
+    fn torques(&self, y: &[f64; 2 * MASSES]) -> [f64; MASSES - 1] {
+        let mut t = [0.0; MASSES - 1];
+        for k in 0..self.n - 1 {
+            t[k] = self.stiffness[k] * (y[MASSES + k] - y[MASSES + k + 1])
+                + self.mutual[k] * (y[k] - y[k + 1]);
+        }
+        t
+    }
+
+    /// The signals of the states `y`: the speeds, the angles and the torques.
+    fn record(&mut self, y: &[f64; 2 * MASSES]) {
+        let n = self.n;
+        let t = self.torques(y);
+        self.out[..n].copy_from_slice(&y[..n]);
+        self.out[n..2 * n].copy_from_slice(&y[MASSES..MASSES + n]);
+        self.out[2 * n..3 * n - 1].copy_from_slice(&t[..n - 1]);
+    }
+
+    /// The steady state at rated speed with the mechanical and the
+    /// electrical torque `torque` and the generator at the angle `delta`:
+    /// section k carries Tm (s_1 + .. + s_k), less Te beyond the generator,
+    /// and twists by that over its stiffness.
+    fn initialize(&mut self, delta: f64, torque: f64) {
+        let (n, g) = (self.n, self.generator);
+        let mut carried = [0.0; MASSES - 1];
+        let mut sum = 0.0;
+        for k in 0..n - 1 {
+            sum += self.share[k];
+            carried[k] = if k >= g {
+                torque * sum - torque
+            } else {
+                torque * sum
+            };
+        }
+        let mut y = [0.0; 2 * MASSES];
+        y[..n].fill(1.0);
+        y[MASSES + g] = delta;
+        for k in (0..g).rev() {
+            y[MASSES + k] = y[MASSES + k + 1] + carried[k] / self.stiffness[k];
+        }
+        for k in g..n - 1 {
+            y[MASSES + k + 1] = y[MASSES + k] - carried[k] / self.stiffness[k];
+        }
+        self.y = y;
+        self.f_prev = [0.0; 2 * MASSES];
+        self.record(&y);
+    }
+}
+
+/// Air-gap flux below which the machine counts as unsaturated (Ks = 1).
+const NO_FLUX: f64 = 1e-12;
+/// The air-gap flux of a stage is solved to this residual.
+const AIR_GAP_TOLERANCE: f64 = 1e-15;
+/// A Newton step of the air-gap flux below this (relative) ends its
+/// iteration.
+const AIR_GAP_STEP: f64 = 1e-14;
+/// The most iterations of the root of the air-gap flux (and of widening
+/// its bracket); it takes a few with the safeguarded Newton.
+const AIR_GAP_ITERATIONS: usize = 60;
+
+/// Magnetic saturation (format 0.20): the magnetizing inductances times
+/// Ks = psi_at / (psi_at + psi_I(psi_at)) = 1 / (1 + r(psi_at)), with
+/// r = psi_I / V of the open-circuit curve joined between its points by a
+/// monotone cubic (Fritsch and Butland), and the air-gap flux
+/// psi_at = |psi_ad + j psi_aq|.
+///
+/// With Ks given, an axis is the unsaturated one with l_m times Ks, and
+/// psi_a = L'' A with A = sum psi_k / l_k - i_s and 1/L'' = 1/(Ks l_m) +
+/// sum 1/l_k (Kundur, section 3.8; the book is not checked). In a stage
+/// the rotor fluxes follow from the stage formula with that axis, so the
+/// one unknown is psi_at: the root of |psi_a(psi_at)| - psi_at, which
+/// decreases. Its derivative follows by the chain rule from those of the
+/// states: d(psi_at)/dt = N / (1 - Ks' M), M >= 0 (`derivatives`).
+///
+/// The cubic makes Ks' continuous. With straight lines between the points
+/// Ks' jumps at each point, and with it the voltage e: a step across a
+/// point has an error of first order, and in an earlier fault test (a
+/// three-phase fault at the terminals of another machine) the iteration of
+/// a stage that ended near a point moved the solution from one side of it
+/// to the other and back (E205).
+#[derive(Debug, Clone)]
+struct Saturation {
+    /// The voltages of the open-circuit curve, r = psi_I / V there (0 at
+    /// the first point, on the air-gap line) and dr/dV of the cubic.
+    voltage: Vec<f64>,
+    ratio: Vec<f64>,
+    tangent: Vec<f64>,
+    /// True when L_aq saturates with L_ad.
+    q: bool,
+    /// The unsaturated windings and the stator leakage.
+    d: model::AxisWindings,
+    q_windings: model::AxisWindings,
+    leakage: f64,
+    /// W282 above this air-gap flux.
+    warn_above: f64,
+    /// The largest air-gap flux at a grid point of the run.
+    largest: f64,
+}
+
+/// The air-gap flux of a stage and what follows from it.
+#[derive(Debug, Clone, Copy)]
+struct AirGap {
+    rotor_d: Vec2,
+    rotor_q: Vec2,
+    psi_ad: f64,
+    psi_aq: f64,
+    /// The saturated axes.
+    d: Axis,
+    q: Axis,
+    /// Ks and dKs/d(psi_at).
+    ks: f64,
+    slope: f64,
+}
+
+impl Saturation {
+    fn new(s: &model::MachineSaturation, w: &model::MachineWindings) -> Saturation {
+        let voltage: Vec<f64> = s.open_circuit_curve.iter().map(|p| p[1]).collect();
+        let (ratio, tangent) = model::saturation_cubic(&voltage, &s.excess());
+        Saturation {
+            warn_above: model::SATURATION_EXTENSION_WARNING * voltage[voltage.len() - 1],
+            voltage,
+            ratio,
+            tangent,
+            q: s.q_axis == Some(model::SaturationQAxis::Same),
+            d: w.d,
+            q_windings: w.q,
+            leakage: w.leakage_pu,
+            largest: 0.0,
+        }
+    }
+
+    /// Ks and dKs/d(psi_at) at the air-gap flux `psi`.
+    fn factor(&self, psi: f64) -> (f64, f64) {
+        if psi <= NO_FLUX {
+            return (1.0, 0.0);
+        }
+        let (r, dr) = model::saturation_ratio(&self.voltage, &self.ratio, &self.tangent, psi);
+        let sum = 1.0 + r;
+        (1.0 / sum, -dr / (sum * sum))
+    }
+
+    /// The axes with the magnetizing inductances times `ks` (on the q axis
+    /// only when it saturates).
+    fn axes(&self, ks: f64) -> (Axis, Axis) {
+        let mut d = self.d;
+        d.mutual_pu *= ks;
+        let mut q = self.q_windings;
+        if self.q {
+            q.mutual_pu *= ks;
+        }
+        (Axis::new(&d, self.leakage), Axis::new(&q, self.leakage))
+    }
+
+    /// The rotor fluxes and the air-gap fluxes of a stage at the air-gap
+    /// flux `psi`: with kappa = w0 / alpha, `known` the known parts of the
+    /// rotor fluxes (with the field voltage) and `i` the dq currents.
+    fn at(&self, psi: f64, kappa: f64, known: [Vec2; 2], i: Vec2) -> AirGap {
+        let (ks, slope) = self.factor(psi);
+        let (d, q) = self.axes(ks);
+        let (red_d, red_q) = (d.reduced(kappa), q.reduced(kappa));
+        let a_d = mul(&red_d.n, known[0]);
+        let a_q = mul(&red_q.n, known[1]);
+        let rotor_d = [a_d[0] - red_d.b[0] * i[0], a_d[1] - red_d.b[1] * i[0]];
+        let rotor_q = [a_q[0] - red_q.b[0] * i[1], a_q[1] - red_q.b[1] * i[1]];
+        // psi_s = k' psi_r - l_sub i_s and psi_a = psi_s + l_l i_s.
+        let psi_ad = dot(d.k, rotor_d) - (d.l_sub - self.leakage) * i[0];
+        let psi_aq = dot(q.k, rotor_q) - (q.l_sub - self.leakage) * i[1];
+        AirGap {
+            rotor_d,
+            rotor_q,
+            psi_ad,
+            psi_aq,
+            d,
+            q,
+            ks,
+            slope,
+        }
+    }
+
+    /// The air-gap flux of a stage: the root of |psi_a(psi)| - psi on
+    /// [0, its value unsaturated], by Newton's method with a slope from a
+    /// small step, kept inside the bracket by bisection.
+    fn stage(&self, kappa: f64, known: [Vec2; 2], i: Vec2) -> AirGap {
+        let residual = |a: &AirGap, psi: f64| a.psi_ad.hypot(a.psi_aq) - psi;
+        let unsaturated = self.at(0.0, kappa, known, i);
+        let mut lo = 0.0;
+        let mut hi = unsaturated.psi_ad.hypot(unsaturated.psi_aq);
+        if hi <= NO_FLUX {
+            return unsaturated;
+        }
+        // The residual decreases; should it not be below 0 there, widen.
+        let mut psi = hi;
+        let mut a = self.at(psi, kappa, known, i);
+        let mut r = residual(&a, psi);
+        let mut widen = 0;
+        while r > 0.0 && widen < AIR_GAP_ITERATIONS {
+            lo = hi;
+            hi *= 2.0;
+            psi = hi;
+            a = self.at(psi, kappa, known, i);
+            r = residual(&a, psi);
+            widen += 1;
+        }
+        for _ in 0..AIR_GAP_ITERATIONS {
+            if r.abs() <= AIR_GAP_TOLERANCE * psi.max(1.0) {
+                break;
+            }
+            if r > 0.0 {
+                lo = psi;
+            } else {
+                hi = psi;
+            }
+            if hi - lo <= AIR_GAP_TOLERANCE * hi {
+                break;
+            }
+            let step = 1e-7 * psi.max(1e-3);
+            let ahead = self.at(psi + step, kappa, known, i);
+            let slope = (residual(&ahead, psi + step) - r) / step;
+            let next = if slope < 0.0 { psi - r / slope } else { lo };
+            // A Newton step at the rounding of the residual ends it.
+            let done = (next - psi).abs() <= AIR_GAP_STEP * psi;
+            psi = if lo < next && next < hi {
+                next
+            } else {
+                0.5 * (lo + hi)
+            };
+            a = self.at(psi, kappa, known, i);
+            r = residual(&a, psi);
+            if done {
+                break;
+            }
+        }
+        a
+    }
+
+    /// d(psi_ad)/dt and d(psi_aq)/dt over w0 for those of the rotor fluxes
+    /// (`dr`, per axis) and of the dq currents (`di`), all over w0.
+    fn derivatives(&self, a: &AirGap, dr: [Vec2; 2], di: Vec2) -> Vec2 {
+        // L'' dA/dt: what the derivative would be at a constant Ks.
+        let (lpp_d, lpp_q) = (a.d.l_sub - self.leakage, a.q.l_sub - self.leakage);
+        let fixed = [
+            dot(a.d.k, dr[0]) - lpp_d * di[0],
+            dot(a.q.k, dr[1]) - lpp_q * di[1],
+        ];
+        let psi_at = a.psi_ad.hypot(a.psi_aq);
+        if psi_at <= NO_FLUX || a.slope == 0.0 {
+            return fixed;
+        }
+        // d(psi_a)/dKs = A dL''/dKs = psi_a L'' / (Ks^2 l_m).
+        let ks2 = a.ks * a.ks;
+        let by_ks_d = a.psi_ad * lpp_d / (ks2 * self.d.mutual_pu);
+        let by_ks_q = if self.q {
+            a.psi_aq * lpp_q / (ks2 * self.q_windings.mutual_pu)
+        } else {
+            0.0
+        };
+        let n = (a.psi_ad * fixed[0] + a.psi_aq * fixed[1]) / psi_at;
+        let m = (a.psi_ad * by_ks_d + a.psi_aq * by_ks_q) / psi_at;
+        let d_at = n / (1.0 - a.slope * m);
+        [
+            fixed[0] + by_ks_d * a.slope * d_at,
+            fixed[1] + by_ks_q * a.slope * d_at,
+        ]
+    }
+}
+
+/// Below this positive-sequence voltage at its terminals, per unit, an
+/// induction machine has no voltage in the steady state (W330).
+const NO_VOLTAGE: f64 = 1e-6;
+/// An induction machine also has no voltage in the steady state (W330)
+/// when the network at its terminals cannot drive this share of its no-load
+/// current |1 / Z(0)| into a short circuit there: it cannot magnetize the
+/// machine. An open breaker with a leakage resistance (off_resistance_ohm)
+/// leaves some 1e-4 to 0.1 pu at the terminals, at which the machine would
+/// otherwise find no slip under load (E331) or run at synchronous speed.
+const NO_SUPPLY: f64 = 0.1;
+/// W331 when the speed of an induction machine falls below the negative of
+/// this, per unit. Switched on at standstill, the pulsating torque of the
+/// first periods turns the rotor slightly backwards (to some -2e-3 pu under
+/// a constant load of half the starting torque) before it accelerates.
+const REVERSED_SPEED: f64 = 1e-2;
+/// Change of the voltage behind x' of an induction machine between two
+/// phasor solutions, per unit, below which the steady state is found. The
+/// slip follows it to about the same relative precision.
+const PHASOR_TOLERANCE: f64 = 1e-13;
+/// The same where no slip balances the torques and the steady state ends
+/// with E331: the machine is then at its largest torque, whose slip is
+/// found only to about the square root of the rounding (the torque is flat
+/// there), so that E moves by some 1e-9 from one solution to the next.
+const NO_SLIP_TOLERANCE: f64 = 1e-6;
+
+/// What makes an induction machine of the element (format 0.20) other than
+/// a synchronous machine: in the rotor frame it is a synchronous machine
+/// without field voltage, one short-circuited winding on each axis, whose
+/// mechanical torque is the load torque of a motor, -T_load(w). Its steady
+/// state is the slip that balances the torques at the terminal voltage of
+/// the phasor solution.
+#[derive(Debug, Clone)]
+struct Induction {
+    /// The coefficients of T_load = c0 + c1 w + c2 w^2, or `None` for a
+    /// signal (the input `mechanical_torque` of the element).
+    load: Option<[f64; 3]>,
+    initial_slip: f64,
+    /// The equivalent circuit, per unit.
+    rs: f64,
+    xls: f64,
+    xm: f64,
+    rr: f64,
+    xlr: f64,
+    /// The slip of the steady state.
+    slip: f64,
+    /// Without a slip that balances the torques at the last phasor
+    /// solution: the voltage, the least and the largest torque of the
+    /// stable part of the torque-slip curve and the load torque at
+    /// synchronous speed.
+    no_slip: Option<[f64; 4]>,
+    /// No voltage at the terminals in the steady state (W330).
+    no_voltage: bool,
+    /// The first time of a grid point with a negative speed (W331).
+    reversed: Option<f64>,
+    /// The load torque at t = 0.
+    initial_load: f64,
+    /// The phasor solutions the steady state took.
+    phasor_solutions: u64,
+    /// The voltage behind x' and the positive-sequence terminal voltage of
+    /// the last phasor solution, per unit, and b = dV/dE of the network
+    /// learned from the last two (secant).
+    last: Option<(Complex64, Complex64)>,
+    response: Option<Complex64>,
+    /// The change of E of the last phasor solution, whether that solution
+    /// took the secant, and whether the secant has been given up (two
+    /// steps of it in a row grew the change: other machines move V too)
+    /// for plain substitution.
+    last_change: f64,
+    last_secant: bool,
+    plain: bool,
+}
+
+impl Induction {
+    fn new(m: &model::InductionMachine) -> Induction {
+        Induction {
+            load: if m.load_torque_signal.is_some() {
+                None
+            } else {
+                Some(m.load_torque.unwrap_or_default().coefficients())
+            },
+            initial_slip: m.initial_slip,
+            rs: m.rs_pu,
+            xls: m.xls_pu,
+            xm: m.xm_pu,
+            rr: m.rr_pu,
+            xlr: m.xlr_pu,
+            slip: m.initial_slip,
+            no_slip: None,
+            no_voltage: false,
+            reversed: None,
+            initial_load: 0.0,
+            phasor_solutions: 0,
+            last: None,
+            response: None,
+            last_change: f64::INFINITY,
+            last_secant: false,
+            plain: false,
+        }
+    }
+
+    /// The coefficients of the load torque, with `signal` the value of the
+    /// signal.
+    #[inline]
+    fn coefficients(&self, signal: f64) -> [f64; 3] {
+        self.load.unwrap_or([signal, 0.0, 0.0])
+    }
+
+    /// The speed of a stage and the load torque there: with
+    /// w = w_bar + f / alpha, 2 H alpha (w - w_bar) = -Te - T_load(w), a
+    /// quadratic in w whose root near w_bar is taken (`inertia` is
+    /// 2 H alpha, `torque` the electrical torque of the generator
+    /// convention).
+    #[inline]
+    fn speed(&self, inertia: f64, bar: f64, torque: f64, signal: f64) -> (f64, f64) {
+        let c = self.coefficients(signal);
+        let b = inertia + c[1];
+        let q = c[0] + torque - inertia * bar;
+        let discriminant = b * b - 4.0 * c[2] * q;
+        let w = if c[2] == 0.0 || discriminant < 0.0 {
+            -q / b
+        } else {
+            -2.0 * q / (b + discriminant.sqrt())
+        };
+        (w, c[0] + c[1] * w + c[2] * w * w)
+    }
+
+    /// The impedance of the equivalent circuit at the slip `s`, per unit:
+    /// rs + j xls + j xm (rr + j s xlr) / (rr + j s (xm + xlr)); at s = 0
+    /// rs + j (xls + xm).
+    fn impedance(&self, s: f64) -> Complex64 {
+        let rotor = Complex64::new(self.rr, s * self.xlr)
+            / Complex64::new(self.rr, s * (self.xm + self.xlr));
+        Complex64::new(self.rs, self.xls) + Complex64::new(0.0, self.xm) * rotor
+    }
+
+    /// The Thevenin equivalent of the stator and the magnetizing reactance
+    /// seen from the rotor: |Zm / (Zs + Zm)|^2, Rth and Xth + xlr.
+    fn thevenin(&self) -> (f64, f64, f64) {
+        let zs = Complex64::new(self.rs, self.xls);
+        let zm = Complex64::new(0.0, self.xm);
+        let zth = zs * zm / (zs + zm);
+        ((zm / (zs + zm)).norm_sqr(), zth.re, zth.im + self.xlr)
+    }
+
+    /// The electrical torque (motor) at the slip `s` and the terminal
+    /// voltage `v`: Te = Vth^2 rr s / ((Rth s + rr)^2 + s^2 (Xth + xlr)^2),
+    /// the air-gap power |I_r|^2 rr / s written without dividing by s.
+    fn torque_at(&self, s: f64, v: f64) -> f64 {
+        let (k, rth, xt) = self.thevenin();
+        k * v * v * self.rr * s / ((rth * s + self.rr).powi(2) + (s * xt).powi(2))
+    }
+
+    /// The slip whose electrical torque equals the load torque, on the
+    /// stable part of the torque-slip curve between `bracket`, the slips of
+    /// the largest torques as a generator and as a motor, where the torque
+    /// increases with the slip. `voltage` gives the terminal voltage at a
+    /// slip. Without a root, the slip of the largest torque on the side of
+    /// the load and [least, largest torque].
+    fn balance_slip(
+        &self,
+        load: [f64; 3],
+        voltage: impl Fn(f64) -> f64,
+        bracket: (f64, f64),
+    ) -> Result<f64, (f64, [f64; 2])> {
+        let torque = |s: f64| self.torque_at(s, voltage(s));
+        let balance = |s: f64| {
+            let w = 1.0 - s;
+            torque(s) - (load[0] + load[1] * w + load[2] * w * w)
+        };
+        let (mut lo, mut hi) = bracket;
+        let range = [torque(lo), torque(hi)];
+        if balance(lo) > 0.0 {
+            return Err((lo, range));
+        }
+        if balance(hi) < 0.0 {
+            return Err((hi, range));
+        }
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            if balance(mid) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(0.5 * (lo + hi))
+    }
+
+    /// `balance_slip` at the terminal voltage `v`, whatever the slip: the
+    /// slips of the largest torques are -s_m and s_m, s_m = rr / |Rth + j
+    /// (Xth + xlr)|.
+    fn steady_slip(&self, v: f64, load: [f64; 3]) -> Result<f64, (f64, [f64; 2])> {
+        let (_, rth, xt) = self.thevenin();
+        let s_m = self.rr / rth.hypot(xt);
+        self.balance_slip(load, |_| v, (-s_m, s_m))
+    }
+
+    /// The slip that maximizes `f` on [lo, hi] (golden section; the torque
+    /// of the machine behind an impedance has one maximum on each side of
+    /// slip 0).
+    fn largest(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
+        let r = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let (mut a, mut b) = (lo, hi);
+        let mut c = b - r * (b - a);
+        let mut d = a + r * (b - a);
+        let (mut fc, mut fd) = (f(c), f(d));
+        while b - a > 1e-13 {
+            if fc > fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - r * (b - a);
+                fc = f(c);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + r * (b - a);
+                fd = f(d);
+            }
+        }
+        0.5 * (a + b)
+    }
+
+    /// The slip and the voltage behind x' of the steady state when the
+    /// positive-sequence terminal voltage responds to it as V = a + b E (the
+    /// network around the machine, learned from two phasor solutions):
+    /// with E = V (1 - Z' / Z(s)), V(s) = a / (1 - b (1 - Z' / Z(s))). The
+    /// slip solves the balance of the torques at |V(s)| between the slips of
+    /// the largest torques of that curve. `None` when the response gives no
+    /// finite voltage.
+    fn behind(
+        &self,
+        a: Complex64,
+        b: Complex64,
+        branch: Complex64,
+    ) -> Option<(f64, Complex64, Option<[f64; 2]>)> {
+        let at = |s: f64| a / (1.0 - b * (1.0 - branch / self.impedance(s)));
+        let magnitude = |s: f64| at(s).norm();
+        let (slip, failed) = match self.load {
+            None => (self.initial_slip, None),
+            Some(load) => {
+                let torque = |s: f64| self.torque_at(s, magnitude(s));
+                let motor = Self::largest(torque, 0.0, SLIP_SEARCH);
+                let generator = Self::largest(|s| -torque(s), -SLIP_SEARCH, 0.0);
+                match self.balance_slip(load, magnitude, (generator, motor)) {
+                    Ok(s) => (s, None),
+                    Err((s, range)) => (s, Some(range)),
+                }
+            }
+        };
+        let v = at(slip);
+        if !v.is_finite() {
+            return None;
+        }
+        Some((slip, v - branch * v / self.impedance(slip), failed))
+    }
+}
+
+/// The slips within which the largest torques of an induction machine
+/// behind the impedance of its network are sought.
+const SLIP_SEARCH: f64 = 2.0;
 
 /// An input of the machine: a control signal, or its value at t = 0.
 enum Input {
@@ -367,6 +1093,14 @@ pub(crate) struct SynchronousMachine {
     /// current of the phasor solution to that of the operating point, per
     /// unit.
     departure: Option<f64>,
+    /// A shaft of several masses; `None` for a rigid shaft.
+    shaft: Option<Shaft>,
+    /// Magnetic saturation; `None` for an unsaturated machine.
+    saturation: Option<Saturation>,
+    /// The names of the signals, in the order of `signal`.
+    signal_names: Vec<&'static str>,
+    /// An induction machine (format 0.20); `None` for a synchronous one.
+    induction: Option<Induction>,
     reduced: Cell<Option<Reduced>>,
     eval: Cell<Option<Eval>>,
 }
@@ -428,6 +1162,13 @@ impl SynchronousMachine {
             from_operating_point: false,
             operating_current: Complex64::ZERO,
             departure: None,
+            shaft: m
+                .shaft
+                .as_ref()
+                .map(|s| Shaft::new(s, m.inertia_h_s, m.damping_pu)),
+            saturation: m.saturation.as_ref().map(|s| Saturation::new(s, &w)),
+            signal_names: m.all_signals(),
+            induction: None,
             reduced: Cell::new(None),
             eval: Cell::new(None),
         };
@@ -443,6 +1184,174 @@ impl SynchronousMachine {
         machine.operating_current = i;
         machine.initialize(v, i);
         machine
+    }
+
+    /// An induction machine (format 0.20): the element of a synchronous
+    /// machine in the frame of the rotor, with one short-circuited winding
+    /// on each axis (`model::InductionMachine::windings`), no field voltage
+    /// and the load torque in place of the mechanical torque. `signal` is
+    /// that of the load torque. It starts at its initial slip without flux,
+    /// which the steady state replaces.
+    pub fn induction(m: &model::InductionMachine, bus: [Node; 3], signal: Option<usize>) -> Self {
+        let w = m.windings();
+        let omega0 = 2.0 * PI * m.frequency_hz;
+        let v_ll = m.rated_voltage_kv * 1e3;
+        let s = m.rated_power_mva * 1e6;
+        let z_base = v_ll * v_ll / s;
+        let zero = match m.neutral {
+            model::MachineNeutral::Grounded {
+                resistance_ohm,
+                inductance_h,
+            } => Some((
+                w.resistance_pu + 3.0 * resistance_ohm / z_base,
+                w.leakage_pu + 3.0 * omega0 * inductance_h / z_base,
+            )),
+            model::MachineNeutral::Ungrounded => None,
+        };
+        let d = Axis::new(&w.d, w.leakage_pu);
+        let q = Axis::new(&w.q, w.leakage_pu);
+        let mut machine = SynchronousMachine {
+            name: m.name.clone(),
+            bus,
+            omega0,
+            v_base: (2.0_f64 / 3.0).sqrt() * v_ll,
+            i_base: (2.0_f64 / 3.0).sqrt() * s / v_ll,
+            z_base,
+            ra: w.resistance_pu,
+            x: 0.5 * (d.l_sub + q.l_sub),
+            d,
+            q,
+            field_scale: 0.0,
+            inertia_2h: 2.0 * m.inertia_h_s,
+            damping: 0.0,
+            zero,
+            internal: Complex64::ZERO,
+            field_voltage: Input::Constant(0.0),
+            mechanical_torque: match signal {
+                Some(k) => Input::Signal(Followed::new(k)),
+                None => Input::Constant(0.0),
+            },
+            y: [0.0; STATES],
+            f_prev: [0.0; STATES],
+            saved: ([0.0; STATES], [0.0; STATES], [0.0; SIGNALS]),
+            guess: [0.0; 2],
+            pinned: (f64::NAN, 0.0, 0.0),
+            last_change: f64::INFINITY,
+            found: [0.0; 2],
+            tried: None,
+            sensitivity: [[0.0; 2]; 2],
+            memory: [Memory::default(); 2],
+            h: 1.0,
+            out: [0.0; SIGNALS],
+            unbalance: None,
+            from_operating_point: false,
+            operating_current: Complex64::ZERO,
+            departure: None,
+            shaft: None,
+            saturation: None,
+            signal_names: model::InductionMachine::SIGNALS.to_vec(),
+            induction: Some(Induction::new(m)),
+            reduced: Cell::new(None),
+            eval: Cell::new(None),
+        };
+        machine.initialize_at_rest();
+        machine
+    }
+
+    /// An induction machine at its initial slip without flux and current.
+    fn initialize_at_rest(&mut self) {
+        let m = self.induction.as_mut().expect("an induction machine");
+        let s = m.initial_slip;
+        let w = 1.0 - s;
+        // The load torque that a signal gives is not known before the run.
+        m.initial_load = m.load.map_or(0.0, |c| c[0] + c[1] * w + c[2] * w * w);
+        m.slip = s;
+        self.y = [0.0; STATES];
+        self.y[W] = w;
+        self.f_prev = [0.0; STATES];
+        self.f_prev[DELTA] = self.omega0 * (w - 1.0);
+        self.internal = Complex64::ZERO;
+        self.guess = [0.0; 2];
+        self.found = [0.0; 2];
+        self.pinned = (f64::NAN, 0.0, 0.0);
+        self.memory = [Memory::default(); 2];
+        self.eval.set(None);
+        self.out = [0.0; SIGNALS];
+        self.out[..9].copy_from_slice(&[
+            w,
+            s,
+            0.0,
+            m.initial_load,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            m.initial_load,
+        ]);
+    }
+
+    /// Sets the states of an induction machine to its steady state at the
+    /// slip of the phasor solution, with the terminal voltage phasor `v` and
+    /// the current phasor `i` out of the machine, per unit. With the angle
+    /// 0 of the rotor at t = 0 the dq values are those of the phasors in the
+    /// frame at -pi/2, and they turn at the slip frequency: the rotor fluxes
+    /// have the derivative j s w0 psi_r. From rr i_r + j s psi_r = 0 and
+    /// psi_r = (xm + xlr) i_r - xm i, psi_r = -xm rr i / (rr + j s (xm + xlr)).
+    fn initialize_induction(&mut self, v: Complex64, i: Complex64) {
+        let m = self.induction.as_mut().expect("an induction machine");
+        if m.no_voltage {
+            self.initialize_at_rest();
+            return;
+        }
+        let s = m.slip;
+        let w = 1.0 - s;
+        let theta = -PI / 2.0;
+        let frame = Complex64::from_polar(1.0, -theta);
+        let (vdq, idq) = (v * frame, i * frame);
+        let lr = m.xm + m.xlr;
+        let rotor = -m.xm * m.rr * idq / Complex64::new(m.rr, s * lr);
+        let rotor_derivative = Complex64::new(0.0, s * self.omega0) * rotor;
+        // psi_s = -(xm + xls) i + xm i_r, i_r = (psi_r + xm i) / (xm + xlr).
+        let i_r = (rotor + m.xm * idq) / lr;
+        let stator = -(m.xm + m.xls) * idq + m.xm * i_r;
+        let torque = (stator.conj() * idq).im;
+        let power = vdq * idq.conj();
+        m.initial_load = match m.load {
+            Some(c) => c[0] + c[1] * w + c[2] * w * w,
+            None => -torque,
+        };
+        let initial_load = m.initial_load;
+        let signal = m.load.is_none();
+        let i_abc = unpark(theta, [-idq.re, -idq.im]);
+        let di_abc = unpark(theta, [idq.im, -idq.re]).map(|x| self.omega0 * x);
+        self.y = [
+            rotor.re, 0.0, rotor.im, 0.0, w, 0.0, i_abc[0], i_abc[1], i_abc[2],
+        ];
+        self.f_prev = [0.0; STATES];
+        self.f_prev[FD] = rotor_derivative.re;
+        self.f_prev[Q1] = rotor_derivative.im;
+        self.f_prev[DELTA] = self.omega0 * (w - 1.0);
+        self.f_prev[IA..].copy_from_slice(&di_abc);
+        if signal {
+            self.mechanical_torque.set(initial_load);
+        }
+        self.guess = [idq.re, idq.im];
+        self.found = self.guess;
+        self.pinned = (f64::NAN, 0.0, 0.0);
+        self.memory = [Memory::default(); 2];
+        self.eval.set(None);
+        self.out = [0.0; SIGNALS];
+        self.out[..9].copy_from_slice(&[
+            w,
+            s,
+            -torque,
+            initial_load,
+            -power.re,
+            -power.im,
+            vdq.norm(),
+            idq.norm(),
+            initial_load,
+        ]);
     }
 
     /// ra + j x at the angular frequency `omega`, per unit.
@@ -477,6 +1386,10 @@ impl SynchronousMachine {
     /// the terminal voltage phasor `v` and the current phasor `i` out of
     /// the machine, both per unit (Kundur, section 3.6).
     fn initialize(&mut self, v: Complex64, i: Complex64) {
+        if self.saturation.is_some() {
+            self.initialize_saturated(v, i);
+            return;
+        }
         // The q axis lies along E = V + (ra + j xq) I.
         let e = v + Complex64::new(self.ra, self.q.l_sync) * i;
         let delta = if e.norm() > 1e-12 { e.arg() } else { v.arg() };
@@ -526,6 +1439,74 @@ impl SynchronousMachine {
             field_voltage,
             torque,
         ];
+        if let Some(shaft) = &mut self.shaft {
+            shaft.initialize(delta, torque);
+        }
+    }
+
+    /// `initialize` of a saturated machine (Kundur, section 3.8; the book is
+    /// not checked), in closed form: the air-gap flux is |V + (ra + j xl) I|,
+    /// its Ks gives the saturated synchronous reactance of the q axis and
+    /// with it the q axis, and the field current is psi_ad / (Ks l_ad) + i_d.
+    fn initialize_saturated(&mut self, v: Complex64, i: Complex64) {
+        let s = self.saturation.as_ref().expect("a saturated machine");
+        let air_gap = (v + Complex64::new(self.ra, s.leakage) * i).norm();
+        let (ks, _) = s.factor(air_gap);
+        let (d, q) = s.axes(ks);
+        let e = v + Complex64::new(self.ra, q.l_sync) * i;
+        let delta = if e.norm() > 1e-12 { e.arg() } else { v.arg() };
+        let theta = delta - PI / 2.0;
+        let frame = Complex64::from_polar(1.0, -theta);
+        let (vdq, idq) = (v * frame, i * frame);
+        let (vd, vq, id, iq) = (vdq.re, vdq.im, idq.re, idq.im);
+        let psi_d = vq + self.ra * iq;
+        let psi_q = -vd - self.ra * id;
+        // Without damper currents, psi_ad = Ks l_ad (i_fd - i_d).
+        let psi_ad = psi_d + s.leakage * id;
+        let i_fd = psi_ad / d.m[0] + id;
+        // The field voltage on the unsaturated base: 1 pu on the air-gap line.
+        let field_voltage = self.d.m[0] * i_fd;
+        let torque = psi_d * iq - psi_q * id;
+        let rotor_d = d.fluxes([i_fd, 0.0], id);
+        let rotor_q = q.fluxes([0.0, 0.0], iq);
+        let i_abc = unpark(theta, [-id, -iq]);
+        let di_abc = unpark(theta, [iq, -id]).map(|x| self.omega0 * x);
+        self.y = [
+            rotor_d[0], rotor_d[1], rotor_q[0], rotor_q[1], 1.0, delta, i_abc[0], i_abc[1],
+            i_abc[2],
+        ];
+        self.f_prev = [0.0; STATES];
+        self.f_prev[IA..].copy_from_slice(&di_abc);
+        self.field_voltage.set(field_voltage);
+        self.mechanical_torque.set(torque);
+        self.guess = [id, iq];
+        self.found = [id, iq];
+        self.pinned = (f64::NAN, 0.0, 0.0);
+        self.memory = [Memory::default(); 2];
+        self.eval.set(None);
+        self.out = [
+            1.0,
+            delta,
+            torque,
+            vd * id + vq * iq,
+            vq * id - vd * iq,
+            vd.hypot(vq),
+            vd,
+            vq,
+            id,
+            iq,
+            field_voltage,
+            field_voltage,
+            torque,
+            field_voltage,
+            torque,
+        ];
+        if let Some(s) = &mut self.saturation {
+            s.largest = air_gap;
+        }
+        if let Some(shaft) = &mut self.shaft {
+            shaft.initialize(delta, torque);
+        }
     }
 
     /// What belongs to the stage coefficient `alpha`.
@@ -598,6 +1579,9 @@ impl SynchronousMachine {
         let bar = |k: usize| self.y[k] + ca * self.f_prev[k];
         let field_voltage = self.field_voltage.at(t);
         let mechanical_torque = self.mechanical_torque.at(t);
+        if let Some(s) = &self.saturation {
+            return self.solve_saturated(s, t, stage, i, field_voltage, mechanical_torque);
+        }
         let [id, iq] = i;
         let a_d = mul(
             &red.d.n,
@@ -610,10 +1594,29 @@ impl SynchronousMachine {
         let pt_d = dot(self.d.k, rotor_d) - salient_d * id;
         let pt_q = dot(self.q.k, rotor_q) - salient_q * iq;
         let torque = pt_d * iq - pt_q * id;
-        let inertia = self.inertia_2h * stage.alpha;
-        let w = (bar(W) + (mechanical_torque - torque + self.damping) / inertia)
-            / (1.0 + self.damping / inertia);
-        let delta = bar(DELTA) + kappa * (w - 1.0);
+        let mut masses = [0.0; 2 * MASSES];
+        // Of an induction machine: the load torque at the speed of the stage.
+        let mut mechanical_torque = mechanical_torque;
+        let (w, delta) = match (&self.shaft, &self.induction) {
+            (None, None) => {
+                let inertia = self.inertia_2h * stage.alpha;
+                let w = (bar(W) + (mechanical_torque - torque + self.damping) / inertia)
+                    / (1.0 + self.damping / inertia);
+                (w, bar(DELTA) + kappa * (w - 1.0))
+            }
+            (_, Some(m)) => {
+                let inertia = self.inertia_2h * stage.alpha;
+                let (w, load) = m.speed(inertia, bar(W), torque, mechanical_torque);
+                mechanical_torque = load;
+                (w, bar(DELTA) + kappa * (w - 1.0))
+            }
+            (Some(shaft), None) => {
+                let bar = |k: usize| shaft.y[k] + ca * shaft.f_prev[k];
+                masses = shaft.stage(stage.alpha, self.omega0, bar, mechanical_torque, torque);
+                let g = shaft.generator;
+                (masses[g], masses[MASSES + g])
+            }
+        };
         let theta = self.omega0 * t + delta - PI / 2.0;
         let sc = sin_cos_phases(theta);
         // d(psi~)/dt / w0: the rotor fluxes by the stage formula, and the dq
@@ -637,6 +1640,110 @@ impl SynchronousMachine {
             field_voltage,
             mechanical_torque,
             e: unpark_sc(sc, [f_d - w * pt_q, f_q + w * pt_d]),
+            shaft: masses,
+            air_gap: 0.0,
+            field_current: 0.0,
+        };
+        self.eval.set(Some(e));
+        e
+    }
+
+    /// The speed and the angle of a stage (of the rigid rotor or the
+    /// generator mass of the shaft) for the electrical torque `torque`, and
+    /// the states of the shaft.
+    fn swing(
+        &self,
+        stage: &Stage,
+        mechanical_torque: f64,
+        torque: f64,
+    ) -> (f64, f64, [f64; 2 * MASSES]) {
+        let kappa = self.omega0 / stage.alpha;
+        let ca = stage.c / stage.alpha;
+        let bar = |k: usize| self.y[k] + ca * self.f_prev[k];
+        let mut masses = [0.0; 2 * MASSES];
+        let (w, delta) = match &self.shaft {
+            None => {
+                let inertia = self.inertia_2h * stage.alpha;
+                let w = (bar(W) + (mechanical_torque - torque + self.damping) / inertia)
+                    / (1.0 + self.damping / inertia);
+                (w, bar(DELTA) + kappa * (w - 1.0))
+            }
+            Some(shaft) => {
+                let bar = |k: usize| shaft.y[k] + ca * shaft.f_prev[k];
+                masses = shaft.stage(stage.alpha, self.omega0, bar, mechanical_torque, torque);
+                let g = shaft.generator;
+                (masses[g], masses[MASSES + g])
+            }
+        };
+        (w, delta, masses)
+    }
+
+    /// `solve` of a saturated machine: the air-gap flux of the stage first
+    /// (`Saturation::stage`), then the rotor as in `solve` with the axes it
+    /// saturates, and d(psi~)/dt by the chain rule.
+    fn solve_saturated(
+        &self,
+        s: &Saturation,
+        t: f64,
+        stage: &Stage,
+        i: Vec2,
+        field_voltage: f64,
+        mechanical_torque: f64,
+    ) -> Eval {
+        let kappa = self.omega0 / stage.alpha;
+        let ca = stage.c / stage.alpha;
+        let bar = |k: usize| self.y[k] + ca * self.f_prev[k];
+        let [id, iq] = i;
+        let known = [
+            [bar(FD) + kappa * field_voltage * self.field_scale, bar(D1)],
+            [bar(Q1), bar(Q2)],
+        ];
+        let a = s.stage(kappa, known, i);
+        // psi~ = psi_s + x i_s = psi_a + (x - l_l) i_s.
+        let extra = self.x - s.leakage;
+        let pt_d = a.psi_ad + extra * id;
+        let pt_q = a.psi_aq + extra * iq;
+        let torque = pt_d * iq - pt_q * id;
+        let (w, delta, masses) = self.swing(stage, mechanical_torque, torque);
+        let theta = self.omega0 * t + delta - PI / 2.0;
+        let sc = sin_cos_phases(theta);
+        let before = park_sc(sc, [bar(IA), bar(IA + 1), bar(IA + 2)]);
+        let did = (id + before[0]) / kappa + w * iq;
+        let diq = (iq + before[1]) / kappa - w * id;
+        let dr = [
+            [
+                (a.rotor_d[0] - bar(FD)) / kappa,
+                (a.rotor_d[1] - bar(D1)) / kappa,
+            ],
+            [
+                (a.rotor_q[0] - bar(Q1)) / kappa,
+                (a.rotor_q[1] - bar(Q2)) / kappa,
+            ],
+        ];
+        let [da_d, da_q] = s.derivatives(&a, dr, [did, diq]);
+        let f_d = da_d + extra * did;
+        let f_q = da_q + extra * diq;
+        let e = Eval {
+            t,
+            alpha: stage.alpha,
+            c: stage.c,
+            i,
+            y: [
+                a.rotor_d[0],
+                a.rotor_d[1],
+                a.rotor_q[0],
+                a.rotor_q[1],
+                w,
+                delta,
+            ],
+            torque,
+            sc,
+            field_voltage,
+            mechanical_torque,
+            e: unpark_sc(sc, [f_d - w * pt_q, f_q + w * pt_d]),
+            shaft: masses,
+            air_gap: a.psi_ad.hypot(a.psi_aq),
+            field_current: a.d.currents(a.rotor_d, id)[0],
         };
         self.eval.set(Some(e));
         e
@@ -790,12 +1897,53 @@ impl Element for SynchronousMachine {
         if stage.commit {
             self.y = y;
         }
+        if let Some(shaft) = &mut self.shaft {
+            for k in 0..2 * MASSES {
+                shaft.f_prev[k] = stage.alpha * (e.shaft[k] - shaft.y[k] - ca * shaft.f_prev[k]);
+            }
+            if stage.commit {
+                shaft.y = e.shaft;
+                if !stage.is_initial() {
+                    shaft.record(&e.shaft);
+                }
+            }
+        }
         // The signals belong to grid points: not to the stages of negligible
         // length at t = 0+, where they keep the values of the initial state.
-        if stage.commit && !stage.is_initial() {
+        let grid_point = stage.commit && !stage.is_initial();
+        let [vd, vq] = if grid_point && self.induction.is_some() {
+            park_sc(e.sc, self.voltages(x))
+        } else {
+            [0.0; 2]
+        };
+        if let Some(m) = self.induction.as_mut().filter(|_| grid_point) {
+            let [id, iq] = e.i;
+            let w = y[W];
+            if w < -REVERSED_SPEED && m.reversed.is_none() {
+                m.reversed = Some(t);
+            }
+            self.out[..9].copy_from_slice(&[
+                w,
+                1.0 - w,
+                -e.torque,
+                e.mechanical_torque,
+                -(vd * id + vq * iq),
+                -(vq * id - vd * iq),
+                vd.hypot(vq),
+                id.hypot(iq),
+                m.initial_load,
+            ]);
+        } else if stage.commit && !stage.is_initial() {
             let [vd, vq] = park_sc(e.sc, self.voltages(x));
             let [id, iq] = e.i;
-            let i_fd = self.d.currents([y[FD], y[D1]], id)[0];
+            let i_fd = if self.saturation.is_some() {
+                e.field_current
+            } else {
+                self.d.currents([y[FD], y[D1]], id)[0]
+            };
+            if let Some(s) = &mut self.saturation {
+                s.largest = s.largest.max(e.air_gap);
+            }
             self.out[..13].copy_from_slice(&[
                 y[W],
                 y[DELTA],
@@ -838,19 +1986,25 @@ impl Element for SynchronousMachine {
         }
     }
     fn signal_names(&self) -> Vec<String> {
-        model::SynchronousMachine::SIGNALS
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
+        self.signal_names.iter().map(|s| s.to_string()).collect()
     }
     fn signal(&self, k: usize) -> f64 {
-        self.out[k]
+        match &self.shaft {
+            Some(shaft) if k >= SIGNALS => shaft.out[k - SIGNALS],
+            _ => self.out[k],
+        }
     }
     fn save(&mut self) {
         self.saved = (self.y, self.f_prev, self.out);
+        if let Some(shaft) = &mut self.shaft {
+            shaft.saved = (shaft.y, shaft.f_prev, shaft.out);
+        }
     }
     fn restore(&mut self) {
         (self.y, self.f_prev, self.out) = self.saved;
+        if let Some(shaft) = &mut self.shaft {
+            (shaft.y, shaft.f_prev, shaft.out) = shaft.saved;
+        }
         self.eval.set(None);
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
@@ -876,6 +2030,112 @@ impl Element for SynchronousMachine {
             Complex64::ZERO
         };
         y1 * (v[k] - mean) + y0 * mean - source
+    }
+    fn has_phasor_operating_point(&self) -> bool {
+        self.induction.is_some()
+    }
+    /// Of an induction machine: the slip that balances the torques at the
+    /// positive-sequence voltage V of the solution, and the voltage behind
+    /// rs + j x' that draws the current of the equivalent circuit at that
+    /// slip, E = V - (rs + j x') V / Z(s). The matrix stays; the solution
+    /// is repeated until E no longer moves. The first solution (E = 0)
+    /// gives V at the slip of its voltage (or at slip 0 when the load
+    /// exceeds what that voltage holds); from the second on, the response of
+    /// the network V = a + b E, with b from the last two solutions (secant),
+    /// joins the equivalent circuit in the balance of the torques. Plain
+    /// substitution of V would need some hundred solutions on a weak network
+    /// and can settle at the largest torque from E = 0.
+    fn update_phasor(&mut self, omega: f64, x: &[Complex64]) -> OperatingPoint {
+        if self.induction.is_none() || !self.is_rated(omega) {
+            return OperatingPoint::Consistent;
+        }
+        let v = self.bus.map(|n| phasor(x, n));
+        let a = Complex64::from_polar(1.0, 2.0 * PI / 3.0);
+        let rms = self.v_base / std::f64::consts::SQRT_2;
+        let positive = (v[0] + a * v[1] + a * a * v[2]) / (3.0 * rms);
+        let branch = Complex64::new(self.ra, self.x);
+        let used = self.internal / rms;
+        let m = self.induction.as_mut().expect("an induction machine");
+        m.phasor_solutions += 1;
+        if let Some((e0, v0)) = m.last {
+            let moved = used - e0;
+            if moved.norm() > 1e-9 * used.norm().max(1e-3) {
+                m.response = Some((positive - v0) / moved);
+            }
+        }
+        m.last = Some((used, positive));
+        m.no_slip = None;
+        // The short-circuit current of the network at the terminals: with
+        // V = a + b E, Voc = a / (1 - b) and Zth = b (rs + j x') / (1 - b).
+        let unsupplied = m.response.is_some_and(|b| {
+            let z = (b * branch).norm();
+            z > 0.0 && (positive - b * used).norm() / z < NO_SUPPLY / m.impedance(0.0).norm()
+        });
+        let behind = m
+            .response
+            .filter(|_| !m.plain)
+            .and_then(|b| m.behind(positive - b * used, b, branch));
+        let secant = behind.is_some();
+        let internal = if positive.norm() <= NO_VOLTAGE || unsupplied {
+            m.no_voltage = true;
+            m.slip = m.initial_slip;
+            Complex64::ZERO
+        } else if let Some((s, e, failed)) = behind {
+            m.no_voltage = false;
+            m.slip = s;
+            if let (Some([least, largest]), Some(load)) = (failed, m.load) {
+                m.no_slip = Some([positive.norm(), least, largest, load.iter().sum()]);
+            }
+            e
+        } else {
+            m.no_voltage = false;
+            m.slip = match m.load {
+                None => m.initial_slip,
+                Some(load) => match m.steady_slip(positive.norm(), load) {
+                    Ok(s) => s,
+                    // The first solution (E = 0) probes at slip 0; later
+                    // ones stay at the largest torque, where the steady
+                    // state ends with E331 when the load still exceeds it.
+                    Err(_) if m.phasor_solutions == 1 => 0.0,
+                    Err((s, [least, largest])) => {
+                        m.no_slip = Some([positive.norm(), least, largest, load.iter().sum()]);
+                        s
+                    }
+                },
+            };
+            positive - branch * positive / m.impedance(m.slip)
+        };
+        let change = (internal - used).norm();
+        if secant && m.last_secant && change > m.last_change {
+            m.plain = true;
+        }
+        m.last_change = change;
+        m.last_secant = secant;
+        self.internal = internal * rms;
+        let tolerance = if m.no_slip.is_some() {
+            NO_SLIP_TOLERANCE
+        } else {
+            PHASOR_TOLERANCE
+        };
+        if change <= tolerance {
+            OperatingPoint::Consistent
+        } else {
+            OperatingPoint::RhsChanged
+        }
+    }
+    fn iterates_slip(&self) -> bool {
+        self.induction.is_some()
+    }
+    fn phasor_failure(&self) -> Option<SimError> {
+        let m = self.induction.as_ref()?;
+        let [voltage, least, largest, load] = m.no_slip?;
+        Some(SimError::NoSlip {
+            component: self.name.clone(),
+            voltage_pu: voltage,
+            least_torque_pu: least,
+            largest_torque_pu: largest,
+            load_torque_pu: load,
+        })
     }
     fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
         let v = self.bus.map(|n| phasor(x, n));
@@ -910,6 +2170,8 @@ impl Element for SynchronousMachine {
                 (-i[p] / i_base - at_point).norm()
             });
             self.departure = Some(departure.fold(0.0, f64::max));
+        } else if self.induction.is_some() {
+            self.initialize_induction(vs[1] / v_base, -is[1] / i_base);
         } else {
             self.initialize(vs[1] / v_base, -is[1] / i_base);
         }
@@ -927,7 +2189,63 @@ impl Element for SynchronousMachine {
     fn operating_point_departure(&self) -> Option<f64> {
         self.departure
     }
+    fn run_warning(&self) -> Option<Diagnostic> {
+        if let Some(m) = &self.induction {
+            let t = m.reversed?;
+            return Some(Diagnostic::warning(
+                "W331",
+                self.name.clone(),
+                format!(
+                    "the speed of \"{}\" fell below -{REVERSED_SPEED} pu at t = {t:e} s: the \
+                     rotor turned backwards",
+                    self.name
+                ),
+                "The load torque exceeded the electrical torque at standstill. A load torque \
+                 that does not depend on the speed (constant_pu) also drives the rotor backwards \
+                 at standstill, which a real load (a lift, a hoist) may do but a fan or a pump \
+                 does not: give the load torque that the load has at each speed (linear_pu, \
+                 quadratic_pu), lower it, or check the voltage at the terminals during the \
+                 start.",
+            ));
+        }
+        let s = self.saturation.as_ref()?;
+        if s.largest <= s.warn_above {
+            return None;
+        }
+        let last = s.voltage[s.voltage.len() - 1];
+        Some(Diagnostic::warning(
+            "W282",
+            self.name.clone(),
+            format!(
+                "the air-gap flux of \"{}\" reached {:.4} per unit, beyond {} times the \
+                 voltage of the last point of its open-circuit curve ({last})",
+                self.name,
+                s.largest,
+                model::SATURATION_EXTENSION_WARNING
+            ),
+            "Beyond the last point of open_circuit_curve the field current beyond the air-gap \
+             line follows a straight line with its slope at that point, which the data do not \
+             support. Add points of the \
+             open-circuit curve up to the highest voltage the run reaches (an overvoltage, a \
+             load rejection), or check the field voltage and the operating point.",
+        ))
+    }
     fn steady_state_warning(&self) -> Option<Diagnostic> {
+        if let Some(m) = self.induction.as_ref().filter(|m| m.no_voltage) {
+            return Some(Diagnostic::warning(
+                "W330",
+                self.name.clone(),
+                format!(
+                    "the steady state has no voltage at the terminals of \"{}\": it starts at \
+                     initial_slip {} without flux",
+                    self.name, m.initial_slip
+                ),
+                "A machine behind an open breaker has no steady state of its own; it starts at \
+                 the speed 1 - initial_slip (1 at standstill) and enters when the breaker \
+                 closes. Set initial_slip to the speed it has then, or close the breaker at \
+                 t = 0 for a start from the steady state.",
+            ));
+        }
         let unbalance = self.unbalance.filter(|u| *u > UNBALANCE_WARNING)?;
         Some(Diagnostic::warning(
             "W280",

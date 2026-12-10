@@ -1,0 +1,407 @@
+{
+  "format": "openkeito-model",
+  "version": "0.20",
+  "name": "Torsional oscillations of a turbine-generator shaft after a line fault",
+  "description": "The generator of the first benchmark model of subsynchronous resonance (IEEE SSR Task Force, 1977: 892.4 MVA, 60 Hz, the reactances and time constants of its Table II; the rated voltage of 26 kV is chosen for the example) with the six-mass shaft of its Table III: HP, IP, LPA, LPB, the generator and the exciter, H in s on the machine rating and stiffness in per unit torque per electrical radian, the mechanical torque shared 0.30, 0.26, 0.22 and 0.22 by the turbine sections. The machine delivers 0.9 + j0.2 per unit at rated voltage through two parallel lines of 0.01 + j0.5 per unit to an infinite bus whose voltage is that of this power flow, so the run starts in a steady state with every mass at rated speed and the shaft twisted by the torques it carries. At 0.1 s a three-phase fault at the machine end of line 2; its breakers open 50 ms later at the current zeros and the machine goes on over line 1 (no series capacitor: no subsynchronous resonance). The fault excites the torsional modes of the shaft (natural frequencies 15.7, 20.2, 25.5, 32.3 and 47.5 Hz), which have no damping here, on top of the swing of the rotor against the infinite bus. The machine saturates (q_axis same) along an open-circuit curve chosen for the example, with the saturation factors S(1.0) = 0.1 and S(1.2) = 0.4 (the points of openkeito.dynamics.saturation_curve(s10=0.1, s12=0.4), rounded to 6 digits), so the field current of the steady state is that of the saturated machine. The torque of each section of the shaft is recorded (t12: HP to IP, ..., t56: generator to exciter). The field current ifd is recorded too.",
+  "simulation": {
+    "time_step_s": 5e-05,
+    "end_time_s": 1.5,
+    "initialization": "steady_state",
+    "output_interval_steps": 4
+  },
+  "components": [
+    {
+      "type": "synchronous_machine",
+      "name": "G1",
+      "bus": "b1",
+      "rated_power_mva": 892.4,
+      "rated_voltage_kv": 26.0,
+      "frequency_hz": 60.0,
+      "xd_pu": 1.79,
+      "xq_pu": 1.71,
+      "xd_transient_pu": 0.169,
+      "xq_transient_pu": 0.228,
+      "xd_subtransient_pu": 0.135,
+      "xq_subtransient_pu": 0.2,
+      "xl_pu": 0.13,
+      "ra_pu": 0.0,
+      "td0_transient_s": 4.3,
+      "td0_subtransient_s": 0.032,
+      "tq0_transient_s": 0.85,
+      "tq0_subtransient_s": 0.05,
+      "inertia_h_s": 0.868495,
+      "damping_pu": 0.0,
+      "operating_point": {
+        "active_power_mw": 803.16,
+        "reactive_power_mvar": 178.48,
+        "voltage_pu": 1.0,
+        "angle_deg": 0.0
+      },
+      "shaft": {
+        "masses": [
+          {
+            "name": "HP",
+            "inertia_h_s": 0.092897,
+            "torque_share": 0.3
+          },
+          {
+            "name": "IP",
+            "inertia_h_s": 0.155589,
+            "torque_share": 0.26
+          },
+          {
+            "name": "LPA",
+            "inertia_h_s": 0.85867,
+            "torque_share": 0.22
+          },
+          {
+            "name": "LPB",
+            "inertia_h_s": 0.884215,
+            "torque_share": 0.22
+          },
+          {
+            "name": "GEN"
+          },
+          {
+            "name": "EXC",
+            "inertia_h_s": 0.0342165
+          }
+        ],
+        "stiffness_pu_per_electrical_rad": [
+          19.303,
+          34.929,
+          52.038,
+          70.858,
+          2.822
+        ]
+      },
+      "saturation": {
+        "open_circuit_curve": [
+          [
+            0.832058,
+            0.832058
+          ],
+          [
+            0.851141,
+            0.85
+          ],
+          [
+            0.916366,
+            0.9
+          ],
+          [
+            0.999319,
+            0.95
+          ],
+          [
+            1.1,
+            1.0
+          ],
+          [
+            1.218408,
+            1.05
+          ],
+          [
+            1.354545,
+            1.1
+          ],
+          [
+            1.508408,
+            1.15
+          ],
+          [
+            1.68,
+            1.2
+          ],
+          [
+            1.869319,
+            1.25
+          ],
+          [
+            2.076366,
+            1.3
+          ],
+          [
+            2.301141,
+            1.35
+          ],
+          [
+            2.543644,
+            1.4
+          ],
+          [
+            2.803874,
+            1.45
+          ],
+          [
+            3.081832,
+            1.5
+          ]
+        ],
+        "q_axis": "same"
+      }
+    },
+    {
+      "type": "coupled_rl",
+      "name": "LINE1",
+      "buses": [
+        "b1",
+        "inf"
+      ],
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.007575,
+        "l1_h": 0.001004676,
+        "r0_ohm": 0.022725,
+        "l0_h": 0.003014028
+      }
+    },
+    {
+      "type": "three_phase_switch",
+      "name": "CB2A",
+      "buses": [
+        "b1",
+        "l2a"
+      ],
+      "initially_closed": true,
+      "open_time_s": 0.15
+    },
+    {
+      "type": "coupled_rl",
+      "name": "LINE2",
+      "buses": [
+        "l2a",
+        "l2b"
+      ],
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.007575,
+        "l1_h": 0.001004676,
+        "r0_ohm": 0.022725,
+        "l0_h": 0.003014028
+      }
+    },
+    {
+      "type": "three_phase_switch",
+      "name": "CB2B",
+      "buses": [
+        "l2b",
+        "inf"
+      ],
+      "initially_closed": true,
+      "open_time_s": 0.15
+    },
+    {
+      "type": "three_phase_source",
+      "name": "INF",
+      "bus": "inf",
+      "line_voltage_rms_v": 25263.469,
+      "frequency_hz": 60.0,
+      "angle_deg": -13.328306
+    },
+    {
+      "type": "fault",
+      "name": "F1",
+      "bus": "l2a",
+      "phases": [
+        "a",
+        "b",
+        "c"
+      ],
+      "ground": true,
+      "fault_resistance_ohm": 0.01,
+      "ground_resistance_ohm": 0.01,
+      "start_time_s": 0.1
+    }
+  ],
+  "controls": [
+    {
+      "type": "measurement",
+      "name": "speed",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "speed_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "te",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "electrical_torque_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "w1",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_speed_1_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "w2",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_speed_2_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "w3",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_speed_3_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "w4",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_speed_4_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "w5",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_speed_5_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "w6",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_speed_6_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "t12",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_torque_1_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "t23",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_torque_2_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "t34",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_torque_3_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "t45",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_torque_4_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "t56",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "shaft_torque_5_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "ifd",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "field_current_pu"
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "type": "branch_current",
+      "component": "G1"
+    },
+    {
+      "type": "signal",
+      "signal": "speed"
+    },
+    {
+      "type": "signal",
+      "signal": "te"
+    },
+    {
+      "type": "signal",
+      "signal": "w1"
+    },
+    {
+      "type": "signal",
+      "signal": "w2"
+    },
+    {
+      "type": "signal",
+      "signal": "w3"
+    },
+    {
+      "type": "signal",
+      "signal": "w4"
+    },
+    {
+      "type": "signal",
+      "signal": "w5"
+    },
+    {
+      "type": "signal",
+      "signal": "w6"
+    },
+    {
+      "type": "signal",
+      "signal": "t12"
+    },
+    {
+      "type": "signal",
+      "signal": "t23"
+    },
+    {
+      "type": "signal",
+      "signal": "t34"
+    },
+    {
+      "type": "signal",
+      "signal": "t45"
+    },
+    {
+      "type": "signal",
+      "signal": "t56"
+    },
+    {
+      "type": "signal",
+      "signal": "ifd"
+    }
+  ]
+}

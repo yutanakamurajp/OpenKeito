@@ -164,16 +164,32 @@ def machine_inputs(machine: dict[str, Any], s_mva: complex | None = None,
     """(field voltage, mechanical torque) in per unit that hold a
     synchronous_machine component in the steady state in which it delivers
     ``s_mva`` at the terminal voltage ``voltage_pu`` (default: its
-    operating_point), at rated speed and without saturation:
-    E_Q = V + (Ra + j Xq) I gives the q axis, Efd = v_q + Ra i_q + Xd i_d and
-    T = P + Ra |I|^2 (Kundur, section 3.6.3)."""
+    operating_point), at rated speed: E_Q = V + (Ra + j Xq) I gives the q
+    axis, Efd = v_q + Ra i_q + Xd i_d and T = P + Ra |I|^2 (Kundur, section
+    3.6.3). With ``saturation`` (format 0.20) as the machine does: Ks of the
+    air-gap flux |V + (Ra + j Xl) I| (``dynamics.saturation_factor``), the
+    q axis along V + (Ra + j (Xl + Ks (Xq - Xl))) I (Ks = 1 there with
+    ``"q_axis": "none"``) and Efd = (Xd - Xl) (psi_ad / (Ks (Xd - Xl)) +
+    i_d) with psi_ad = v_q + Ra i_q + Xl i_d."""
     point = machine.get("operating_point") or {}
     if s_mva is None:
         s_mva = complex(point.get("active_power_mw", 0.0), point.get("reactive_power_mvar", 0.0))
     v = float(point.get("voltage_pu", 1.0) if voltage_pu is None else voltage_pu)
     s = s_mva / machine["rated_power_mva"]
     i = (s / v).conjugate()
-    ra, xd, xq = machine["ra_pu"], machine["xd_pu"], machine["xq_pu"]
+    ra, xd, xq = machine.get("ra_pu", 0.0), machine["xd_pu"], machine["xq_pu"]
+    saturation = machine.get("saturation")
+    if saturation:
+        from .dynamics import saturation_factor
+
+        xl = machine["xl_pu"]
+        ks = saturation_factor(saturation, abs(v + complex(ra, xl) * i))
+        ks_q = ks if saturation.get("q_axis") == "same" else 1.0
+        e_q = v + complex(ra, xl + ks_q * (xq - xl)) * i
+        turn = cmath.exp(-1j * cmath.phase(e_q))
+        v_q, i_q, i_d = (v * turn).real, (i * turn).real, -(i * turn).imag
+        psi_ad = v_q + ra * i_q + xl * i_d
+        return (xd - xl) * (psi_ad / (ks * (xd - xl)) + i_d), s.real + ra * abs(i) ** 2
     e_q = v + complex(ra, xq) * i
     turn = cmath.exp(-1j * cmath.phase(e_q))
     v_q, i_q, i_d = (v * turn).real, (i * turn).real, -(i * turn).imag

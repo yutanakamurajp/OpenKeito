@@ -293,6 +293,8 @@ export const CIRCUIT = {
   },
   // A synchronous machine (GS), three-phase.
   synchronous_machine: { left: 10, right: 34, body: [circle(12), ["t", 22, 1, "GS", 8.5], ["t", 22, 9, "3~", 7]] },
+  // An induction machine (M), three-phase.
+  induction_machine: { left: 10, right: 34, body: [circle(12), ["t", 22, 1, "M", 8.5], ["t", 22, 9, "3~", 7]] },
   // A converter: alternating current towards the bus, direct current behind.
   grid_following_converter: {
     left: 9,

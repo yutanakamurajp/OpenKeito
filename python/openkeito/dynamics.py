@@ -12,6 +12,12 @@ blocks (plain dicts of the model format):
 - the stabilizer :func:`pss1a`; its output ``G_vs`` is an input of the
   excitation systems (``stabilizer=True``).
 
+:func:`saturation_curve` turns the saturation of a machine given by two
+factors or by Kundur's ``Asat``, ``Bsat``, ``psi_T1`` into the points of the
+open-circuit curve of the field ``saturation`` (format 0.20), and
+:func:`saturation_factor` gives the factor Ks of such a curve as the machine
+computes it.
+
 :func:`add_controls` puts the blocks into a model and connects the machine:
 
     from openkeito import dynamics
@@ -47,6 +53,8 @@ __all__ = [
     "hydro",
     "ieeeg1",
     "pss1a",
+    "saturation_curve",
+    "saturation_factor",
     "sexs",
     "st1a",
     "steam_nonreheat",
@@ -552,6 +560,119 @@ def pss1a(machine: str, *, ks: float, t5: float, t1: float = 0.0, t2: float = 0.
     last = _lead_lag(g, "vs_lead1", last, t1, t2, blocks)
     last = _lead_lag(g, "vs_lead2", last, t3, t4, blocks)
     return blocks + [{"type": "limiter", "name": f"{g}_vs", "input": last, "minimum": vstmin, "maximum": vstmax}]
+
+
+# Saturation of the machine ----------------------------------------------------------
+
+
+def _saturation_cubic(voltage: list[float], excess: list[float]) -> tuple[list[float], list[float]]:
+    """r = psi_I / V at the points (0 at the first) and the slopes dr/dV of
+    the monotone cubic through them: the weighted harmonic means of the
+    neighbouring secants (Fritsch and Butland, 1984; 0 where one is 0), 0 at
+    the first point and the last secant at the last (as the machine)."""
+    n = len(voltage)
+    r = [0.0 if k == 0 or voltage[k] <= 0.0 else excess[k] / voltage[k] for k in range(n)]
+    secant = [(r[k + 1] - r[k]) / (voltage[k + 1] - voltage[k]) for k in range(n - 1)]
+    slope = [0.0] * n
+    for k in range(1, n - 1):
+        before, after = voltage[k] - voltage[k - 1], voltage[k + 1] - voltage[k]
+        s0, s1 = secant[k - 1], secant[k]
+        if s0 > 0.0 and s1 > 0.0:
+            w0, w1 = 2.0 * after + before, after + 2.0 * before
+            slope[k] = (w0 + w1) / (w0 / s0 + w1 / s1)
+    slope[n - 1] = secant[n - 2]
+    return r, slope
+
+
+def saturation_factor(saturation: Mapping[str, Any], psi: float) -> float:
+    """Ks = 1 / (1 + r(psi)) of the field ``saturation`` of a
+    synchronous_machine at the air-gap flux ``psi`` (per unit), as the
+    machine computes it: r = psi_I / V joins the points of
+    ``open_circuit_curve`` by a monotone cubic, is 0 below the first point,
+    and beyond the last psi_I is the straight line with its slope there."""
+    curve = saturation["open_circuit_curve"]
+    voltage = [float(p[1]) for p in curve]
+    excess = [float(p[0]) - float(p[1]) for p in curve]
+    if psi <= 1e-12 or psi <= voltage[0]:
+        return 1.0
+    r, slope = _saturation_cubic(voltage, excess)
+    n = len(voltage)
+    if psi >= voltage[-1]:
+        v, rv, dv = voltage[-1], r[-1], slope[-1]
+        return 1.0 / (1.0 + (rv * v + (rv + v * dv) * (psi - v)) / psi)
+    k = next(k for k in range(1, n) if psi <= voltage[k])
+    h = voltage[k] - voltage[k - 1]
+    t = (psi - voltage[k - 1]) / h
+    value = ((2 * t ** 3 - 3 * t ** 2 + 1) * r[k - 1] + (t ** 3 - 2 * t ** 2 + t) * h * slope[k - 1]
+             + (-2 * t ** 3 + 3 * t ** 2) * r[k] + (t ** 3 - t ** 2) * h * slope[k])
+    return 1.0 / (1.0 + value)
+
+
+def saturation_curve(*, asat: float | None = None, bsat: float | None = None, psi_t1: float | None = None,
+                     s10: float | None = None, s12: float | None = None,
+                     voltages: Iterable[float] | None = None) -> list[list[float]]:
+    """The points ``[field current, voltage]`` of an open-circuit curve
+    (the field ``open_circuit_curve`` of ``saturation``, format 0.20) for a
+    saturation given in one of two forms, with psi_I = field current - V:
+
+    - ``asat``, ``bsat``, ``psi_t1``: psi_I = Asat exp(Bsat (V - psi_T1))
+      above psi_T1 and 0 below (Kundur, section 3.8; the book is not
+      checked). The form jumps from 0 to Asat at psi_T1; the points start on
+      the air-gap line at psi_T1 and take the exponential at the voltages
+      after it, so the curve that joins them rises from 0 to the
+      exponential within the first interval and is the exponential at every
+      later point.
+    - ``s10``, ``s12``: the saturation factors S(1.0) and S(1.2), with
+      psi_I = B (V - A)^2 above A and 0 below (the quadratic form that
+      fits both; IEEE Std 1110-2002, the standard is not checked). It
+      requires s12 > 1.2 s10 > 0, which gives 0 < A < 1.
+
+    ``voltages``: those of the points after the first (increasing, above the
+    first). Default: the multiples of 0.05 above the first point up to 1.5.
+
+    The points must keep psi_I / V from decreasing (E284: Ks would increase
+    with the flux), or a ``ValueError`` says where it decreases. The
+    exponential form has a decreasing psi_I / V below V = 1 / Bsat: with a
+    small Bsat (below 1 / psi_T1) its points near psi_T1 are such points.
+    """
+    if asat is not None or bsat is not None or psi_t1 is not None:
+        if s10 is not None or s12 is not None:
+            raise ValueError("give asat, bsat and psi_t1, or s10 and s12, not both")
+        if asat is None or bsat is None or psi_t1 is None:
+            raise ValueError("give asat, bsat and psi_t1 together")
+        _positive(asat=asat, bsat=bsat, psi_t1=psi_t1)
+        start = float(psi_t1)
+
+        def excess(v: float) -> float:
+            return asat * math.exp(bsat * (v - psi_t1))
+    elif s10 is not None and s12 is not None:
+        _positive(s10=s10, s12=s12)
+        k = math.sqrt(1.2 * s12 / s10)
+        if not k > 1.2:
+            raise ValueError("the saturation must grow faster than the voltage: s12 > 1.2 s10")
+        start = (1.2 - k) / (1.0 - k)
+        b = s10 / (1.0 - start) ** 2
+
+        def excess(v: float) -> float:
+            return b * (v - start) ** 2
+    else:
+        raise ValueError("give asat, bsat and psi_t1, or s10 and s12")
+    if voltages is None:
+        points = [round(0.05 * k, 10) for k in range(1, 31) if 0.05 * k > start + 1e-9]
+    else:
+        points = [float(v) for v in voltages]
+    if not points or any(b <= a for a, b in zip([start] + points, points)):
+        raise ValueError(f"voltages must increase from above the first point {start}")
+    curve = [[start, start]] + [[v + excess(v), v] for v in points]
+    # psi_I / V must not decrease from a point to the next (E284; the
+    # tolerance of the validation, 1e-12 relative).
+    ratios = [(curve[0][1], 0.0)] + [(v, (i - v) / v) for i, v in curve[1:]]
+    for (a, ra), (b, rb) in zip(ratios, ratios[1:]):
+        if rb < ra * (1.0 - 1e-12):
+            raise ValueError(f"psi_I / V decreases from {ra:.6g} at V = {a:.6g} to {rb:.6g} at V = {b:.6g}: "
+                             "the machine would reject the curve (E284). Give points where psi_I / V grows "
+                             "(above V = 1 / bsat for the exponential form) or a larger bsat")
+    return curve
 
 
 # In a model -----------------------------------------------------------------------

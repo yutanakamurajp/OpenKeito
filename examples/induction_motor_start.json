@@ -1,0 +1,184 @@
+{
+  "format": "openkeito-model",
+  "version": "0.20",
+  "name": "Direct-on-line start of an induction motor, a load step and a voltage dip",
+  "description": "A squirrel-cage induction motor of 0.5 MVA, 0.4 kV, 50 Hz (rs 0.03, xls 0.1, xm 3.0, rr 0.025, xlr 0.1 per unit, H 0.5 s: values chosen for the example, breakdown torque 2.06 pu at slip 0.126) is switched at standstill onto a 0.4 kV bus fed through 0.005 + j0.05 per unit on the motor rating, which also feeds a load of 0.2 MW and 0.05 Mvar. Everything starts from rest (\"initialization\": \"none\"): the source, the load and the motor without flux at slip 1 (initial_slip). The motor draws about 4 times its rated current (5.8 at the first peak) while it accelerates for 1.9 s and the bus voltage sags to 0.80 pu (it settles at slip 0.014 and 0.972 pu); its load is a fan, T = k speed^2, with k 0.5, stepped to 0.75 at 2.5 s. At 3.2 s a three-phase fault through 0.016 ohm lowers the voltage of the bus to 0.62 to 0.70 pu for 100 ms: the motor slows down from 0.978 to 0.934, and draws up to 3.4 times its rated current when the voltage returns. The load torque is a control signal (load_torque_signal) computed from the speed of the motor, which the machine follows one time step late.",
+  "simulation": {
+    "time_step_s": 0.0001,
+    "end_time_s": 4.0,
+    "initialization": "none",
+    "output_interval_steps": 40
+  },
+  "components": [
+    {
+      "type": "three_phase_source",
+      "name": "S1",
+      "bus": "b1",
+      "line_voltage_rms_v": 400.0,
+      "frequency_hz": 50.0,
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.0016,
+        "l1_h": 5.0929582e-05,
+        "r0_ohm": 0.0016,
+        "l0_h": 5.0929582e-05
+      }
+    },
+    {
+      "type": "three_phase_load",
+      "name": "LOAD",
+      "bus": "b1",
+      "rated_voltage_kv": 0.4,
+      "rated_frequency_hz": 50.0,
+      "active_power_mw": 0.2,
+      "reactive_power_mvar": 0.05
+    },
+    {
+      "type": "induction_machine",
+      "name": "M1",
+      "bus": "b1",
+      "rated_power_mva": 0.5,
+      "rated_voltage_kv": 0.4,
+      "frequency_hz": 50.0,
+      "rs_pu": 0.03,
+      "xls_pu": 0.1,
+      "xm_pu": 3.0,
+      "rr_pu": 0.025,
+      "xlr_pu": 0.1,
+      "inertia_h_s": 0.5,
+      "load_torque_signal": "tl",
+      "initial_slip": 1.0
+    },
+    {
+      "type": "fault",
+      "name": "F1",
+      "bus": "b1",
+      "phases": [
+        "a",
+        "b",
+        "c"
+      ],
+      "ground": true,
+      "fault_resistance_ohm": 0.016,
+      "start_time_s": 3.2,
+      "clear_time_s": 3.3
+    }
+  ],
+  "controls": [
+    {
+      "type": "measurement",
+      "name": "speed",
+      "quantity": {
+        "type": "component_signal",
+        "component": "M1",
+        "signal": "speed_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "te",
+      "quantity": {
+        "type": "component_signal",
+        "component": "M1",
+        "signal": "electrical_torque_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "current",
+      "quantity": {
+        "type": "component_signal",
+        "component": "M1",
+        "signal": "stator_current_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "vt",
+      "quantity": {
+        "type": "component_signal",
+        "component": "M1",
+        "signal": "terminal_voltage_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "p",
+      "quantity": {
+        "type": "component_signal",
+        "component": "M1",
+        "signal": "active_power_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "q",
+      "quantity": {
+        "type": "component_signal",
+        "component": "M1",
+        "signal": "reactive_power_pu"
+      }
+    },
+    {
+      "type": "step",
+      "name": "k",
+      "time_s": 2.5,
+      "before": 0.5,
+      "after": 0.75
+    },
+    {
+      "type": "product",
+      "name": "speed2",
+      "inputs": [
+        "speed",
+        "speed"
+      ]
+    },
+    {
+      "type": "product",
+      "name": "tl",
+      "inputs": [
+        "k",
+        "speed2"
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "type": "bus_voltage",
+      "bus": "b1"
+    },
+    {
+      "type": "branch_current",
+      "component": "M1"
+    },
+    {
+      "type": "signal",
+      "signal": "speed"
+    },
+    {
+      "type": "signal",
+      "signal": "te"
+    },
+    {
+      "type": "signal",
+      "signal": "tl"
+    },
+    {
+      "type": "signal",
+      "signal": "current"
+    },
+    {
+      "type": "signal",
+      "signal": "vt"
+    },
+    {
+      "type": "signal",
+      "signal": "p"
+    },
+    {
+      "type": "signal",
+      "signal": "q"
+    }
+  ]
+}

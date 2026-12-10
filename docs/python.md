@@ -1530,6 +1530,29 @@ power.
 - `openkeito.transition` adds its own typical controls; a machine that already has the signals
   of this module keeps them there.
 
+**Saturation** (format `"0.20"`, [model.md](model.md#magnetic-saturation)): the field
+`saturation` of a machine takes points of its open-circuit curve.
+
+- `saturation_curve(asat=, bsat=, psi_t1=)` gives them for ψ_I = Asat·e^(Bsat(V − ψ_T1)) above
+  ψ_T1 (Kundur's form; the book is not checked): the first point on the air-gap line at ψ_T1,
+  the others on the exponential. `saturation_curve(s10=, s12=)` gives them for the saturation
+  factors S(1.0) and S(1.2), with ψ_I = B(V − A)² above A (it needs S(1.2) > 1.2 S(1.0)). The
+  points after the first are at `voltages`, by default the multiples of 0.05 above the first
+  point up to 1.5; the result is the value of `"open_circuit_curve"`. Points whose ψ_I/V
+  decreases (which the machine refuses with E284) are a `ValueError`: ψ_I/V of the exponential
+  form decreases below V = 1/Bsat, so a small Bsat (below 1/ψ_T1) needs `voltages` above it.
+- `saturation_factor(saturation, psi)` is Ks of the air-gap flux ψ as the machine computes it
+  (the monotone cubic of ψ_I/V between the points), and
+  `openkeito.transition.machine_inputs` gives the field voltage of a saturated machine as it
+  starts with it.
+- Between the points the machine follows the cubic, not the form the points come from: for
+  the points of `saturation_curve(asat=0.031, bsat=6.93, psi_t1=0.8)` ψ_I differs from the
+  exponential by at most 2.8e-4 of it between 0.9 and 1.45, by 2.9e-2 between 0.85 and 0.9
+  (after the jump of that form at ψ_T1) and by 7.2e-3 between 1.45 and 1.5;
+  `saturation_curve(s10=0.1, s12=0.4)` has S(1.0) and S(1.2) within 1e-12.
+  ([test_saturation.py](../python/tests/test_saturation.py), which also checks
+  `machine_inputs` against the run within 1e-9.)
+
 Checked in `test_dynamics.py`: every model keeps the steady state for 3 s at 100 µs without
 W220, on a source that holds the angle (the speed within 5.3e-7, the terminal voltage within
 2.8e-6) and, under the trapezoidal rule, in an island (2.2e-7 and 4.8e-6). In an island nothing

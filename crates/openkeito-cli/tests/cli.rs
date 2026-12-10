@@ -281,7 +281,8 @@ fn schema_and_components_are_machine_readable() {
             "voltage_dependent_load",
             "phase_domain_line",
             "controlled_inductor",
-            "controlled_capacitor"
+            "controlled_capacitor",
+            "induction_machine"
         ]
     );
     assert_eq!(

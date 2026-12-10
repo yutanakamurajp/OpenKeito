@@ -833,6 +833,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
                 sources::three_phase_controlled_current_source(&mut b, c)
             }
             Component::SynchronousMachine(c) => machines::synchronous_machine(&mut b, c),
+            Component::InductionMachine(c) => machines::induction_machine(&mut b, c),
             Component::GridFollowingConverter(_) | Component::GridFormingConverter(_) => {
                 let circuit = model::converter_circuit(c).expect("a converter");
                 converters::converter(&mut b, &circuit)

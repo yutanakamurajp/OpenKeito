@@ -1,4 +1,4 @@
-//! Rotating machines: the synchronous machine.
+//! Rotating machines: the synchronous machine and the induction machine.
 
 use openkeito_model::{self as model, PHASES};
 
@@ -14,6 +14,27 @@ pub(super) fn synchronous_machine(b: &mut Builder, m: &model::SynchronousMachine
     let mut machine = element::SynchronousMachine::new(m, bus, signals);
     machine.from_operating_point =
         m.initialization == model::ComponentInitialization::OperatingPoint;
+    let e = b.push(Box::new(machine));
+    let currents = PHASES
+        .iter()
+        .enumerate()
+        .map(|(p, ph)| Quantity {
+            suffix: format!(".{ph}"),
+            terms: vec![Term::Current(e, p, 1.0)],
+        })
+        .collect();
+    Expansion {
+        currents,
+        voltages: phase_differences(bus, [None; 3]),
+    }
+}
+
+/// One element between the phases of the bus and gnd, as the synchronous
+/// machine: the element of a synchronous machine in the frame of the rotor.
+pub(super) fn induction_machine(b: &mut Builder, m: &model::InductionMachine) -> Expansion {
+    let bus = b.bus(&m.bus);
+    let signal = m.load_torque_signal.as_ref().map(|name| b.signal(name));
+    let machine = element::SynchronousMachine::induction(m, bus, signal);
     let e = b.push(Box::new(machine));
     let currents = PHASES
         .iter()

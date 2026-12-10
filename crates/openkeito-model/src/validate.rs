@@ -388,6 +388,14 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
                 v.push(("0.15", format!("components[{i}].sparkover_voltage_v")));
             }
         }
+        if let Component::SynchronousMachine(m) = c {
+            if m.shaft.is_some() {
+                v.push(("0.20", format!("components[{i}].shaft")));
+            }
+            if m.saturation.is_some() {
+                v.push(("0.20", format!("components[{i}].saturation")));
+            }
+        }
         if let Component::VoltageDependentLoad(l) = c {
             if l.frequency_dependence.is_some() {
                 v.push(("0.19", format!("components[{i}].frequency_dependence")));
@@ -470,7 +478,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 18] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 19] = [
     (
         "0.2",
         &[
@@ -647,6 +655,14 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 18] = [
             "frequency_meter",
             "frequency_dependence on voltage_dependent_load",
             "initialization \"zero_state\" and \"operating_point\" on components",
+        ],
+    ),
+    (
+        "0.20",
+        &[
+            "shaft on synchronous_machine",
+            "saturation on synchronous_machine",
+            "induction_machine",
         ],
     ),
 ];
@@ -1549,6 +1565,7 @@ fn is_series_component(c: &Component) -> bool {
         | Component::ThreePhaseControlledSource(_)
         | Component::ThreePhaseControlledCurrentSource(_)
         | Component::SynchronousMachine(_)
+        | Component::InductionMachine(_)
         | Component::GridFollowingConverter(_)
         | Component::GridFormingConverter(_)
         | Component::Fault(_) => false,
@@ -2292,13 +2309,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.20"));
+        let d = validate(&model("0.21"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.19\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.20\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20"
             ),
             "{}",
             d[0].hint

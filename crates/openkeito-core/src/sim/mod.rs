@@ -2785,6 +2785,11 @@ impl Simulator {
                  <name>.i_d_cmd and <name>.i_q_cmd show the current that the converter asks for.",
             ));
         }
+        for k in 0..self.elements.len() {
+            if let Some(w) = self.elements[self.made(k)].run_warning() {
+                stats.warnings.push(w);
+            }
+        }
         self.warn_of_default_resistances(stats);
         if let Some(s) = steady {
             self.report_steady(s, self.init_frequency.unwrap_or(0.0), stats);

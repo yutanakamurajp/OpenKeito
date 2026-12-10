@@ -28,6 +28,18 @@ pub enum SimError {
         components: Vec<String>,
         iterations: u64,
     },
+    /// No slip of an induction machine balances its electrical torque at
+    /// the voltage of the steady state with its load torque (E331).
+    NoSlip {
+        component: String,
+        voltage_pu: f64,
+        /// The least and the largest electrical torque of the stable part
+        /// of its torque-slip curve at that voltage.
+        least_torque_pu: f64,
+        largest_torque_pu: f64,
+        /// The load torque at synchronous speed.
+        load_torque_pu: f64,
+    },
     /// A solution contains NaN or infinity.
     NonFinite { time_s: f64, unknown: String },
     /// No combination of diode states held at the end of a step.
@@ -175,6 +187,30 @@ impl SimError {
                  rest and see where the voltage settles.",
             )
             .about_components(components.clone()),
+            SimError::NoSlip {
+                component,
+                voltage_pu,
+                least_torque_pu,
+                largest_torque_pu,
+                load_torque_pu,
+            } => Diagnostic::error(
+                "E331",
+                component.clone(),
+                format!(
+                    "the induction machine \"{component}\" has no steady state: at the terminal \
+                     voltage {voltage_pu:.4} pu its electrical torque on the stable part of the \
+                     torque-slip curve lies between {least_torque_pu:.4} and \
+                     {largest_torque_pu:.4} pu, and no slip there meets its load torque \
+                     ({load_torque_pu:.4} pu at synchronous speed)"
+                ),
+                "The load torque exceeds the largest torque of the machine at that voltage (its \
+                 breakdown torque, which falls with the square of the voltage), or a negative \
+                 load torque drives it beyond the largest torque as a generator. Lower the load \
+                 torque, raise the voltage of the sources or lower the impedance between them \
+                 and the machine, check the per-unit values of the equivalent circuit, or set \
+                 \"initialization\": \"none\" with initial_slip to see where the machine settles.",
+            )
+            .about_components([component.clone()]),
             SimError::NonFinite { time_s, unknown } => Diagnostic::error(
                 "E201",
                 unknown.clone(),
@@ -328,6 +364,13 @@ mod tests {
             SimError::NonFinite {
                 time_s: 1e-4,
                 unknown: "V(n1)".to_string(),
+            },
+            SimError::NoSlip {
+                component: "M1".to_string(),
+                voltage_pu: 0.5,
+                least_torque_pu: -1.0,
+                largest_torque_pu: 1.0,
+                load_torque_pu: 1.5,
             },
             SimError::DcOperatingPoint {
                 unknown: None,

@@ -387,8 +387,11 @@ pub fn compare_with_netlist(
             // The phase voltages of a converter with dc nodes are those
             // between its first two terminals (the bus and the star point).
             let (first, second) = match &c.terminals[..] {
-                [first, second] => (first, second),
-                [first, second, ..] if phase.is_some() => (first, second),
+                [first, second] => (first, Some(second)),
+                [first, second, ..] if phase.is_some() => (first, Some(second)),
+                // The phase voltages of a machine with an ungrounded star
+                // point (its only terminal is the bus) are against gnd.
+                [first] if phase.is_some() => (first, None),
                 _ => {
                     found.push(format!(
                         "\"{}\" has a branch voltage in the circuit and {} terminals",
@@ -402,7 +405,7 @@ pub fn compare_with_netlist(
                 (_, 1) | (None, _) => t.nodes.first().cloned(),
                 (Some(p), _) => t.nodes.get(p).cloned(),
             };
-            let mut expected: Vec<(String, f64)> = [(at(first), 1.0), (at(second), -1.0)]
+            let mut expected: Vec<(String, f64)> = [(at(first), 1.0), (second.and_then(at), -1.0)]
                 .into_iter()
                 .filter_map(|(n, c)| n.filter(|n| n != ground).map(|n| (n, c)))
                 .collect();

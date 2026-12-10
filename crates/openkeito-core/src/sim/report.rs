@@ -177,6 +177,10 @@ pub struct SteadyStateReport {
     pub operating_point_machines: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operating_point_current_difference_pu: Option<f64>,
+    /// With an induction machine (format 0.20): the phasor solutions that
+    /// the steady state took to find the slips.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phasor_solutions: Option<u64>,
     /// Phasors of every named node voltage and every recorded quantity.
     #[serde(skip)]
     pub phasors: Vec<PhasorValue>,

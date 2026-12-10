@@ -79,6 +79,8 @@ pub(super) struct Steady {
     checked_until: f64,
     max_dv: f64,
     max_di: f64,
+    /// The phasor solutions the steady state took.
+    solutions: u64,
 }
 
 /// The node voltages of a connected set of the dc part.
@@ -272,6 +274,12 @@ impl Simulator {
                 lu = Some(factors);
             }
         }
+        if let Some(failure) = iterated
+            .iter()
+            .find_map(|&i| self.elements[i].phasor_failure())
+        {
+            return Err(failure);
+        }
         for i in 0..self.elements.len() {
             if !excluded[i] {
                 let e = &mut self.elements[i];
@@ -390,6 +398,7 @@ impl Simulator {
             checked_until: 0.0,
             max_dv: 0.0,
             max_di: 0.0,
+            solutions,
         })
     }
 
@@ -436,6 +445,9 @@ impl Simulator {
             operating_point_current_difference_pu: (self.elements.iter())
                 .filter_map(|e| e.operating_point_departure())
                 .reduce(f64::max),
+            phasor_solutions: (self.elements.iter())
+                .any(|e| e.iterates_slip())
+                .then_some(steady.solutions),
             phasors,
         }
     }

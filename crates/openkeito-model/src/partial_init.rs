@@ -138,6 +138,7 @@ fn step_branches(c: &Component) -> StepBranches {
         Component::Transformer(_)
         | Component::ThreePhaseTransformer(_)
         | Component::SynchronousMachine(_)
+        | Component::InductionMachine(_)
         | Component::CurrentSource(_)
         | Component::ThreePhaseCurrentSource(_)
         | Component::ControlledCurrentSource(_)
