@@ -1,0 +1,653 @@
+//! The partial initialization (format 0.19): components that start from zero
+//! state in a network that starts from its steady state with them, and
+//! synchronous machines that start from their operating point.
+//!
+//! - A series R-L load of zero state on an ideal source: the closed form of
+//!   its energization.
+//! - The circuit of a machine (a source behind the subtransient
+//!   impedance, a nominal pi line with its capacitances, a series R-L load
+//!   of zero state): the stator current at t = 0 is that of the steady
+//!   state, and the peak of the bus voltage does not depend on the time
+//!   step. Without the capacitances of the line the step of the load current
+//!   has no path (W187).
+//! - Machines that start from their operating point: the field voltage and
+//!   the mechanical torque at t = 0 are those of the operating point, also
+//!   beside machines that start from the phasor solution.
+
+mod common;
+
+use std::f64::consts::{PI, SQRT_2};
+
+use common::phasors::{c, Complex64, F, METHODS, W};
+use common::{diagnostics, run_model, Run};
+use serde_json::{json, Value};
+
+const V_LL: f64 = 20e3;
+const S_BASE: f64 = 100e6;
+const Z_BASE: f64 = V_LL * V_LL / S_BASE;
+/// Peak of the rated phase voltage.
+const V_PEAK: f64 = 16329.931618554521; // sqrt(2/3) * 20 kV
+
+fn column(r: &Run, name: &str) -> Vec<f64> {
+    let k = r.col(name);
+    r.rows.iter().map(|row| row[k]).collect()
+}
+
+fn model(h: f64, end: f64, method: &str, components: Vec<Value>, controls: Vec<Value>) -> Value {
+    let mut outputs = vec![
+        json!({"type": "bus_voltage", "bus": "b2"}),
+        json!({"type": "branch_current", "component": "LD"}),
+    ];
+    outputs.extend(
+        (components.iter())
+            .filter(|c| c["type"] == "three_phase_source" || c["type"] == "synchronous_machine")
+            .map(|c| json!({"type": "branch_current", "component": c["name"]})),
+    );
+    outputs.extend(
+        controls
+            .iter()
+            .map(|c| json!({"type": "signal", "signal": c["name"]})),
+    );
+    json!({"format": "openkeito-model", "version": "0.19",
+        "simulation": {"time_step_s": h, "end_time_s": end, "method": method,
+                       "initialization": "steady_state"},
+        "components": components, "controls": controls, "outputs": outputs})
+}
+
+/// A three-phase series R-L branch from `from` to `to` of r + j x ohm at
+/// 50 Hz.
+fn rl(name: &str, from: &str, to: &str, r: f64, x: f64) -> Value {
+    json!({"type": "coupled_rl", "name": name, "buses": [from, to],
+        "impedance": {"type": "sequence", "r1_ohm": r, "l1_h": x / W, "r0_ohm": r, "l0_h": x / W}})
+}
+
+fn codes(r: &Run) -> Vec<&str> {
+    r.stats.warnings.iter().map(|d| d.code).collect()
+}
+
+// ---------------------------------------------------------------------------
+// 119-4: the energization of a series R-L load
+
+#[test]
+fn a_series_rl_load_of_zero_state_is_energized_as_the_closed_form_says() {
+    // tau = L / R = 9.5 ms.
+    let (r, x) = (1.0, 3.0);
+    let (h, end) = (5e-5, 0.1);
+    let z = c(r, x);
+    let (theta, tau) = (z.arg(), x / W / r);
+    let amplitude = V_PEAK / z.norm();
+    let angle = 20.0_f64;
+    for method in METHODS {
+        let mut load = rl("LD", "b2", "gnd", r, x);
+        load["initialization"] = "zero_state".into();
+        let source = json!({"type": "three_phase_source", "name": "E", "bus": "b2",
+            "line_voltage_rms_v": V_LL, "frequency_hz": F, "angle_deg": angle});
+        let run = run_model(&model(h, end, method, vec![source, load], vec![]));
+        assert!(!codes(&run).contains(&"W220"), "{:?}", codes(&run));
+        let init = run.stats.initialization.as_ref().expect("steady state");
+        assert_eq!(init.zero_state_components, ["LD"]);
+        let mut worst = 0.0_f64;
+        for (k, ph) in ["a", "b", "c"].iter().enumerate() {
+            let phi = angle.to_radians() - 2.0 * PI / 3.0 * k as f64;
+            let i = column(&run, &format!("I(LD.{ph})"));
+            for (t, i) in run.t.iter().zip(&i) {
+                let exact = amplitude
+                    * ((W * t + phi - theta).cos() - (phi - theta).cos() * (-t / tau).exp());
+                worst = worst.max((i - exact).abs());
+            }
+        }
+        eprintln!(
+            "119-4 {method}: largest error {:.2e} of the peak",
+            worst / amplitude
+        );
+        assert!(worst < 1e-4 * amplitude, "{method}: {}", worst / amplitude);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 119-5, 119-6: the circuit of a machine
+
+/// Load S = 0.9 + j0.3 per unit at 1 per unit, series R + L; the line
+/// 0.02 + j0.3 with B/2 = 0.1 per unit at both ends; the source behind
+/// ra + j x'' = 0.003 + j0.2. The power flow of the circuit: the internal
+/// voltage, the current of the source and the impedance of the load, per
+/// unit.
+fn power_flow(shunt: bool) -> (Complex64, Complex64, Complex64) {
+    let v = c(1.0, 0.0);
+    let z = v * v.conj() / c(0.9, 0.3).conj();
+    let yc = if shunt { c(0.0, 0.1) } else { c(0.0, 0.0) };
+    let i_line = v / z + yc * v;
+    let v_send = v + c(0.02, 0.3) * i_line;
+    let i_source = i_line + yc * v_send;
+    (v_send + c(0.003, 0.2) * i_source, i_source, z)
+}
+
+fn prototype(h: f64, end: f64, shunt: bool, load_initialization: &str) -> Value {
+    let (e, _, z) = power_flow(shunt);
+    let source = json!({"type": "three_phase_source", "name": "E", "bus": "b1",
+        "line_voltage_rms_v": e.norm() * V_LL, "frequency_hz": F,
+        "angle_deg": e.arg().to_degrees(),
+        "impedance": {"type": "sequence", "r1_ohm": 0.003 * Z_BASE, "l1_h": 0.2 * Z_BASE / W,
+                      "r0_ohm": 0.003 * Z_BASE, "l0_h": 0.2 * Z_BASE / W}});
+    let line = if shunt {
+        let c1 = 0.2 / (W * Z_BASE);
+        json!({"type": "pi_line", "name": "L1", "buses": ["b1", "b2"], "length_km": 1.0,
+            "per_km": {"type": "sequence", "r1_ohm_per_km": 0.02 * Z_BASE,
+                "l1_h_per_km": 0.3 * Z_BASE / W, "c1_f_per_km": c1,
+                "r0_ohm_per_km": 0.02 * Z_BASE, "l0_h_per_km": 0.3 * Z_BASE / W,
+                "c0_f_per_km": c1}})
+    } else {
+        rl("L1", "b1", "b2", 0.02 * Z_BASE, 0.3 * Z_BASE)
+    };
+    let mut load = rl("LD", "b2", "gnd", z.re * Z_BASE, z.im * Z_BASE);
+    load["initialization"] = load_initialization.into();
+    model(h, end, "2s-dirk", vec![source, line, load], vec![])
+}
+
+#[test]
+fn the_network_starts_on_the_steady_state_with_the_load_of_zero_state() {
+    let (_, i_source, _) = power_flow(true);
+    let i_peak = (2.0_f64 / 3.0).sqrt() * S_BASE / V_LL;
+    let mut peaks = Vec::new();
+    for h in [1e-5, 5e-5, 1e-4] {
+        let run = run_model(&prototype(h, 0.02, true, "zero_state"));
+        assert!(!codes(&run).contains(&"W220"));
+        // t = 0: the source current is that of the steady state, the load
+        // takes nothing (the first row is solved over a negligible
+        // interval, `Stages::initial`).
+        for (k, ph) in ["a", "b", "c"].iter().enumerate() {
+            let at = (i_source * Complex64::from_polar(i_peak, -2.0 * PI / 3.0 * k as f64)).re;
+            let first = column(&run, &format!("I(E.{ph})"))[0];
+            // The current of the source flows into it.
+            eprintln!("   {ph}: {:.1e}", (first + at).abs() / i_peak);
+            assert!((first + at).abs() < 1e-7 * i_peak, "{h} {ph}: {first} {at}");
+            let load = column(&run, &format!("I(LD.{ph})"))[0];
+            assert!(load.abs() < 1e-7 * i_peak, "{h} {ph}: {load}");
+        }
+        let peak = ["a", "b", "c"]
+            .iter()
+            .flat_map(|ph| column(&run, &format!("V(b2.{ph})")))
+            .fold(0.0_f64, |a, v| a.max(v.abs()))
+            / V_PEAK;
+        eprintln!("119-5 h = {h:e}: largest bus voltage {peak:.4} per unit");
+        peaks.push(peak);
+    }
+    let (low, high) = (
+        peaks.iter().cloned().fold(f64::INFINITY, f64::min),
+        peaks.iter().cloned().fold(0.0, f64::max),
+    );
+    assert!(high / low - 1.0 < 0.01, "{peaks:?}");
+    // The voltage jumps above the steady state, as measured before the implementation (1.84).
+    assert!(low > 1.5 && high < 2.0, "{peaks:?}");
+}
+
+#[test]
+fn without_the_capacitances_of_the_line_the_step_has_no_path() {
+    let warned = |m: &Value| diagnostics(m).iter().any(|d| d.code == "W187");
+    assert!(warned(&prototype(5e-5, 0.02, false, "zero_state")));
+    assert!(!warned(&prototype(5e-5, 0.02, true, "zero_state")));
+    assert!(!warned(&prototype(5e-5, 0.02, false, "include")));
+    // There it grows as 1/h.
+    let peak = |h: f64| {
+        let run = run_model(&prototype(h, 0.002, false, "zero_state"));
+        column(&run, "V(b2.a)")
+            .iter()
+            .fold(0.0_f64, |a, v| a.max(v.abs()))
+            / V_PEAK
+    };
+    let (coarse, fine) = (peak(5e-5), peak(1e-5));
+    eprintln!("119-6 without C: largest bus voltage {coarse:.1} (50 us), {fine:.1} (10 us)");
+    assert!(fine > 3.0 * coarse && coarse > 10.0, "{coarse} {fine}");
+}
+
+#[test]
+fn a_capacitance_behind_an_open_switch_gives_the_step_no_path() {
+    // Without the capacitances of the line, and a capacitor at the bus
+    // behind a breaker: open at t = 0, its off resistance is no path.
+    let with_breaker = |closed: bool, h: f64, end: f64| {
+        let mut m = prototype(h, end, false, "zero_state");
+        let comps = m["components"].as_array_mut().unwrap();
+        comps.push(
+            json!({"type": "three_phase_switch", "name": "S", "buses": ["b2", "b3"],
+            "initially_closed": closed}),
+        );
+        for ph in ["a", "b", "c"] {
+            comps.push(json!({"type": "capacitor", "name": format!("C{ph}"),
+                "nodes": [format!("b3.{ph}"), "gnd"], "capacitance_f": 2e-6}));
+        }
+        m
+    };
+    let warned = |m: &Value| diagnostics(m).iter().any(|d| d.code == "W187");
+    assert!(warned(&with_breaker(false, 5e-5, 0.002)));
+    assert!(!warned(&with_breaker(true, 5e-5, 0.002)));
+    // Open, the voltage at t = 0+ grows as 1/h; closed, it does not.
+    let peak = |closed: bool, h: f64| {
+        let run = run_model(&with_breaker(closed, h, 0.002));
+        column(&run, "V(b2.a)")
+            .iter()
+            .fold(0.0_f64, |a, v| a.max(v.abs()))
+            / V_PEAK
+    };
+    let (open_coarse, open_fine) = (peak(false, 5e-5), peak(false, 1e-5));
+    let (closed_coarse, closed_fine) = (peak(true, 5e-5), peak(true, 1e-5));
+    eprintln!(
+        "open breaker: {open_coarse:.1e} (50 us), {open_fine:.1e} (10 us); \
+         closed: {closed_coarse:.3} (50 us), {closed_fine:.3} (10 us)"
+    );
+    assert!(open_fine > 3.0 * open_coarse && open_coarse > 10.0);
+    assert!((closed_fine / closed_coarse - 1.0).abs() < 0.02);
+}
+
+#[test]
+fn a_resistance_in_series_does_not_give_the_step_a_path() {
+    // The load as a resistor and an inductor of zero state: the step meets
+    // the resistor, then only the inductances of the line.
+    let mut m = prototype(5e-5, 0.02, false, "include");
+    let (_, _, z) = power_flow(false);
+    let comps = m["components"].as_array_mut().unwrap();
+    comps.pop();
+    for (k, ph) in ["a", "b", "c"].iter().enumerate() {
+        comps.push(json!({"type": "resistor", "name": format!("R{k}"),
+            "nodes": [format!("b2.{ph}"), format!("m.{ph}")], "resistance_ohm": z.re * Z_BASE}));
+        comps.push(json!({"type": "inductor", "name": format!("X{k}"),
+            "nodes": [format!("m.{ph}"), "gnd"], "inductance_h": z.im * Z_BASE / W,
+            "initialization": "zero_state"}));
+    }
+    comps.push(rl("LD", "b2", "gnd", 1e3, 1.0));
+    let d = diagnostics(&m);
+    assert_eq!(d.iter().filter(|d| d.code == "W187").count(), 3, "{d:#?}");
+    // A capacitor at the bus gives it one.
+    let comps = m["components"].as_array_mut().unwrap();
+    for ph in ["a", "b", "c"] {
+        comps.push(json!({"type": "capacitor", "name": format!("C{ph}"),
+            "nodes": [format!("b2.{ph}"), "gnd"], "capacitance_f": 1e-6}));
+    }
+    assert!(!diagnostics(&m).iter().any(|d| d.code == "W187"));
+}
+
+#[test]
+fn a_parallel_load_of_zero_state_needs_no_other_path() {
+    // R in parallel with L: the step of the inductance goes through the
+    // resistance of the same load.
+    let mut m = prototype(5e-5, 0.02, false, "include");
+    let comps = m["components"].as_array_mut().unwrap();
+    comps.pop();
+    comps.push(
+        json!({"type": "three_phase_load", "name": "LD", "bus": "b2",
+        "rated_voltage_kv": 20.0, "rated_frequency_hz": F, "active_power_mw": 90.0,
+        "reactive_power_mvar": 30.0, "initialization": "zero_state"}),
+    );
+    assert!(!diagnostics(&m).iter().any(|d| d.code == "W187"));
+    let run = run_model(&m);
+    for ph in ["a", "b", "c"] {
+        assert!(column(&run, &format!("V(b2.{ph})"))
+            .iter()
+            .all(|v| v.is_finite()));
+    }
+    // Without its resistance it has none.
+    let comps = m["components"].as_array_mut().unwrap();
+    comps.last_mut().unwrap()["active_power_mw"] = 0.0.into();
+    assert!(diagnostics(&m).iter().any(|d| d.code == "W187"));
+}
+
+#[test]
+fn zero_state_and_operating_point_are_errors_on_other_components() {
+    let mut m = prototype(5e-5, 0.02, true, "include");
+    m["components"][0]["initialization"] = "zero_state".into();
+    m["components"][1]["initialization"] = "operating_point".into();
+    let d = diagnostics(&m);
+    let e185: Vec<&str> = (d.iter())
+        .filter(|d| d.code == "E185")
+        .map(|d| d.path.as_str())
+        .collect();
+    assert_eq!(
+        e185,
+        [
+            "components[0].initialization",
+            "components[1].initialization"
+        ]
+    );
+    // Before 0.19: E102 for the version.
+    let mut m = prototype(5e-5, 0.02, true, "zero_state");
+    m["version"] = "0.18".into();
+    assert!(
+        diagnostics(&m).iter().any(|d| d.code == "E102"),
+        "{:#?}",
+        diagnostics(&m)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 119-2, 119-3: machines from their operating point
+
+#[derive(Clone, Copy)]
+struct Machine {
+    xd: f64,
+    xq: f64,
+    xd2: f64,
+    xq2: f64,
+    ra: f64,
+}
+
+/// The generator of Kundur's examples (x''d 0.23, x''q 0.25).
+const KUNDUR: Machine = Machine {
+    xd: 1.81,
+    xq: 1.76,
+    xd2: 0.23,
+    xq2: 0.25,
+    ra: 0.003,
+};
+/// The same with x''q = x''d.
+const ROUND: Machine = Machine {
+    xq2: 0.23,
+    ..KUNDUR
+};
+
+impl Machine {
+    fn component(&self, name: &str, bus: &str, point: [f64; 4], initialization: &str) -> Value {
+        json!({"type": "synchronous_machine", "name": name, "bus": bus,
+            "rated_power_mva": S_BASE / 1e6, "rated_voltage_kv": V_LL / 1e3, "frequency_hz": F,
+            "xd_pu": self.xd, "xq_pu": self.xq, "xd_transient_pu": 0.30,
+            "xq_transient_pu": 0.65, "xd_subtransient_pu": self.xd2,
+            "xq_subtransient_pu": self.xq2, "xl_pu": 0.15, "ra_pu": self.ra,
+            "td0_transient_s": 8.0, "td0_subtransient_s": 0.03, "tq0_transient_s": 1.0,
+            "tq0_subtransient_s": 0.07, "inertia_h_s": 3.5, "damping_pu": 0.0,
+            "operating_point": {"active_power_mw": point[0], "reactive_power_mvar": point[1],
+                                "voltage_pu": point[2], "angle_deg": point[3]},
+            "initialization": initialization})
+    }
+
+    /// The field voltage and the mechanical torque that hold the machine at
+    /// `point` (the expressions of `openkeito.transition.machine_inputs`).
+    fn inputs(&self, point: [f64; 4]) -> (f64, f64) {
+        let s = c(point[0], point[1]) / (S_BASE / 1e6);
+        let v = c(point[2], 0.0);
+        let i = (s / v).conj();
+        let e_q = v + c(self.ra, self.xq) * i;
+        let turn = Complex64::from_polar(1.0, -e_q.arg());
+        let (v_q, i_q, i_d) = ((v * turn).re, (i * turn).re, -(i * turn).im);
+        (
+            v_q + self.ra * i_q + self.xd * i_d,
+            s.re + self.ra * i.norm_sqr(),
+        )
+    }
+}
+
+fn measured(machine: &str) -> Vec<Value> {
+    [
+        "initial_field_voltage_pu",
+        "initial_mechanical_torque_pu",
+        "speed_pu",
+    ]
+    .iter()
+    .map(|s| {
+        json!({"type": "measurement", "name": format!("{machine}_{s}"),
+                "quantity": {"type": "component_signal", "component": machine, "signal": s}})
+    })
+    .collect()
+}
+
+/// Two machines on buses b1 and b3, pi lines to the load bus b2.
+fn two_machines(
+    g1: (Machine, [f64; 4], &str),
+    g2: (Machine, [f64; 4], &str),
+    load_initialization: &str,
+    end: f64,
+) -> Value {
+    let line = |name: &str, from: &str| {
+        let c1 = 0.2 / (W * Z_BASE);
+        json!({"type": "pi_line", "name": name, "buses": [from, "b2"], "length_km": 1.0,
+            "per_km": {"type": "sequence", "r1_ohm_per_km": 0.01 * Z_BASE,
+                "l1_h_per_km": 0.15 * Z_BASE / W, "c1_f_per_km": c1,
+                "r0_ohm_per_km": 0.01 * Z_BASE, "l0_h_per_km": 0.15 * Z_BASE / W,
+                "c0_f_per_km": c1}})
+    };
+    let mut load = rl("LD", "b2", "gnd", 0.8 * Z_BASE, 0.3 * Z_BASE);
+    load["initialization"] = load_initialization.into();
+    let components = vec![
+        g1.0.component("G1", "b1", g1.1, g1.2),
+        g2.0.component("G2", "b3", g2.1, g2.2),
+        line("L1", "b1"),
+        line("L2", "b3"),
+        load,
+    ];
+    let mut controls = measured("G1");
+    controls.extend(measured("G2"));
+    let mut m = model(5e-5, end, "2s-dirk", components, controls);
+    for bus in ["b1", "b3"] {
+        m["outputs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "bus_voltage", "bus": bus}));
+    }
+    m
+}
+
+/// The operating points of the two machines that agree with the phasor
+/// solution of `two_machines` (with every machine "include"), rounded to
+/// three digits as a table of a power flow gives them.
+fn operating_points(g1: Machine, g2: Machine) -> [[f64; 4]; 2] {
+    let mut points = [[120.0, 30.0, 1.0, 10.0], [100.0, 20.0, 1.0, 5.0]];
+    for _ in 0..30 {
+        let m = two_machines(
+            (g1, points[0], "include"),
+            (g2, points[1], "include"),
+            "include",
+            5e-5,
+        );
+        let run = run_model(&m);
+        for (k, (name, bus)) in [("G1", "b1"), ("G2", "b3")].iter().enumerate() {
+            let v = run.steady(&format!("V({bus}.a)"));
+            let i = -run.steady(&format!("I({name}.a)"));
+            let s = 3.0 * v * i.conj() / 1e6;
+            let next = [
+                s.re,
+                s.im,
+                v.norm() / (V_LL / 3.0_f64.sqrt()),
+                v.arg().to_degrees(),
+            ];
+            points[k] = next;
+        }
+    }
+    points.map(|p| p.map(|x| (x * 1e3).round() / 1e3))
+}
+
+fn first(r: &Run, signal: &str) -> f64 {
+    column(r, &format!("S({signal})"))[0]
+}
+
+/// The form of the start of a power system whose loads start from zero
+/// state: at t = 0 the stator currents are those of the steady state (the
+/// machines deliver the power of the operating point), then the terminal
+/// voltages rise within some milliseconds, as the currents of the
+/// loads are taken from the capacitances of the lines.
+fn the_start_is_that_of_a_load_switched_on(run: &Run) {
+    let i_peak = (2.0_f64 / 3.0).sqrt() * S_BASE / V_LL;
+    for (g, bus) in [("G1", "b1"), ("G2", "b3")] {
+        let mut current = 0.0_f64;
+        let mut voltage = (0.0_f64, 0.0);
+        for ph in ["a", "b", "c"] {
+            let name = format!("I({g}.{ph})");
+            let at = SQRT_2 * run.steady(&name).re;
+            current = current.max((column(run, &name)[0] - at).abs() / i_peak);
+            let name = format!("V({bus}.{ph})");
+            let amplitude = SQRT_2 * run.steady(&name).norm();
+            let v = column(run, &name);
+            for (t, v) in run.t.iter().zip(&v).take_while(|(t, _)| **t <= 5e-3) {
+                if v.abs() / amplitude > voltage.0 {
+                    voltage = (v.abs() / amplitude, *t);
+                }
+            }
+        }
+        eprintln!(
+            "   {g}: stator current at t = 0 off the steady state by {current:.1e} per unit, \
+             terminal voltage {:.3} times its amplitude at {:.2} ms",
+            voltage.0,
+            voltage.1 * 1e3
+        );
+        assert!(current < 1e-6, "{g} {current}");
+        assert!(voltage.0 > 1.2 && voltage.1 < 5e-3, "{g} {voltage:?}");
+    }
+}
+
+#[test]
+fn machines_of_operating_point_start_with_its_field_voltage_and_torque() {
+    let points = operating_points(KUNDUR, KUNDUR);
+    for (g2_initialization, load) in [
+        ("operating_point", "zero_state"),
+        ("operating_point", "include"),
+        ("include", "include"),
+    ] {
+        let m = two_machines(
+            (KUNDUR, points[0], "operating_point"),
+            (KUNDUR, points[1], g2_initialization),
+            load,
+            0.5,
+        );
+        let run = run_model(&m);
+        assert!(!codes(&run).contains(&"W220"), "{:?}", codes(&run));
+        let init = run.stats.initialization.as_ref().unwrap();
+        let departure = init.operating_point_current_difference_pu.unwrap();
+        let (efd, tm) = KUNDUR.inputs(points[0]);
+        let (e, t) = (
+            first(&run, "G1_initial_field_voltage_pu"),
+            first(&run, "G1_initial_mechanical_torque_pu"),
+        );
+        eprintln!(
+            "119-2/3 G2 {g2_initialization}, load {load}: Efd {e} ({:.1e}), Tm {t} ({:.1e}), \
+             stator departure {departure:.1e} pu",
+            e - efd,
+            t - tm
+        );
+        assert!((e - efd).abs() < 1e-6 * efd && (t - tm).abs() < 1e-6 * tm);
+        let (efd2, tm2) = KUNDUR.inputs(points[1]);
+        let (e2, t2) = (
+            first(&run, "G2_initial_field_voltage_pu"),
+            first(&run, "G2_initial_mechanical_torque_pu"),
+        );
+        if g2_initialization == "operating_point" {
+            assert!((e2 - efd2).abs() < 1e-6 * efd2 && (t2 - tm2).abs() < 1e-6 * tm2);
+        } else {
+            // From the phasor solution: the rounding of the power flow.
+            eprintln!(
+                "   G2 from the phasor solution: Efd {:.1e}, Tm {:.1e}",
+                e2 - efd2,
+                t2 - tm2
+            );
+            assert!((e2 - efd2).abs() < 1e-2 * efd2 && (e2 - efd2).abs() > 1e-9);
+        }
+        // The rounding of the power flow, not more.
+        assert!(departure > 0.0 && departure < 1e-3, "{departure}");
+        if load == "zero_state" {
+            the_start_is_that_of_a_load_switched_on(&run);
+        }
+        for g in ["G1", "G2"] {
+            let speed = column(&run, &format!("S({g}_speed_pu)"));
+            let off = speed.iter().fold(0.0_f64, |a, w| a.max((w - 1.0).abs()));
+            assert!(off < 2e-2, "{g} {off}");
+        }
+    }
+}
+
+#[test]
+fn the_terminals_start_on_the_phasor_solution_whatever_the_subtransient_reactances() {
+    for g1 in [ROUND, KUNDUR] {
+        terminals_start_on_the_phasor_solution(g1);
+    }
+}
+
+fn terminals_start_on_the_phasor_solution(g1: Machine) {
+    let points = operating_points(g1, KUNDUR);
+    let offset = |initialization: &str| {
+        let m = two_machines(
+            (g1, points[0], initialization),
+            (KUNDUR, points[1], "include"),
+            "include",
+            0.01,
+        );
+        let run = run_model(&m);
+        ["a", "b", "c"].map(|ph| {
+            let name = format!("V(b1.{ph})");
+            (column(&run, &name)[0], SQRT_2 * run.steady(&name).re)
+        })
+    };
+    let (point, steady) = (offset("operating_point"), offset("include"));
+    let largest = |f: &dyn Fn(usize) -> f64| (0..3).map(f).fold(0.0, f64::max) / V_PEAK;
+    // The first row is solved over a negligible interval: both starts leave
+    // the phasor solution by the same small amount there.
+    let (off, off_steady, apart) = (
+        largest(&|k| (point[k].0 - point[k].1).abs()),
+        largest(&|k| (steady[k].0 - steady[k].1).abs()),
+        largest(&|k| (point[k].0 - steady[k].0).abs()),
+    );
+    eprintln!(
+        "119-3 x''q - x''d = {:.2}: terminal voltage at t = 0 off the phasor solution by \
+         {off:.1e} ({off_steady:.1e} from it), {apart:.1e} apart",
+        g1.xq2 - g1.xd2
+    );
+    assert!(apart < 1e-8 && off < 1e-7, "{off} {apart}");
+}
+
+// ---------------------------------------------------------------------------
+// controlled_inductor and controlled_capacitor of zero state
+
+/// A sine source, a resistor and `element` from `b` to gnd, of zero state.
+fn series(element: Value, controls: Vec<Value>) -> Value {
+    json!({"format": "openkeito-model", "version": "0.19",
+        "simulation": {"time_step_s": 5e-5, "end_time_s": 0.04, "initialization": "steady_state"},
+        "components": [
+            {"type": "voltage_source", "name": "E1", "nodes": ["e", "gnd"],
+             "waveform": {"type": "sine", "amplitude": 100.0, "frequency_hz": 50.0, "phase_deg": 30.0}},
+            {"type": "resistor", "name": "R1", "nodes": ["e", "b"], "resistance_ohm": 1.0},
+            element],
+        "controls": controls,
+        "outputs": [{"type": "branch_current", "component": "X"},
+                    {"type": "node_voltage", "node": "b"}]})
+}
+
+#[test]
+fn controlled_inductances_and_capacitances_of_zero_state_are_the_fixed_ones_under_a_constant_signal(
+) {
+    let constant = |v: f64| vec![json!({"type": "constant", "name": "x", "value": v})];
+    let pairs = [
+        (
+            json!({"type": "inductor", "name": "X", "nodes": ["b", "gnd"], "inductance_h": 0.01,
+                   "initialization": "zero_state"}),
+            json!({"type": "controlled_inductor", "name": "X", "nodes": ["b", "gnd"], "signal": "x",
+                   "minimum_inductance_h": 1e-4, "initial_inductance_h": 0.01,
+                   "initialization": "zero_state"}),
+            0.01,
+        ),
+        (
+            json!({"type": "capacitor", "name": "X", "nodes": ["b", "gnd"], "capacitance_f": 1e-4,
+                   "initialization": "zero_state"}),
+            json!({"type": "controlled_capacitor", "name": "X", "nodes": ["b", "gnd"], "signal": "x",
+                   "minimum_capacitance_f": 1e-6, "initial_capacitance_f": 1e-4,
+                   "initialization": "zero_state"}),
+            1e-4,
+        ),
+    ];
+    for (fixed, controlled, value) in pairs {
+        let fixed = run_model(&series(fixed, constant(value)));
+        let controlled = run_model(&series(controlled, constant(value)));
+        assert!(!codes(&controlled).contains(&"W220"));
+        let (a, b) = (column(&fixed, "I(X)"), column(&controlled, "I(X)"));
+        let apart = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max);
+        let peak = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        eprintln!("controlled of zero state: {apart:.1e} apart (peak {peak:.1} A)");
+        assert!(apart <= 1e-12 * peak, "{apart} {peak}");
+    }
+    // An inductance of zero state behind the resistor only: W187 is not
+    // given (the resistor and the source are its path).
+    let m = series(
+        json!({"type": "controlled_inductor", "name": "X", "nodes": ["b", "gnd"], "signal": "x",
+               "minimum_inductance_h": 1e-4, "initial_inductance_h": 0.01,
+               "initialization": "zero_state"}),
+        constant(0.01),
+    );
+    assert!(!diagnostics(&m).iter().any(|d| d.code == "W187"));
+}

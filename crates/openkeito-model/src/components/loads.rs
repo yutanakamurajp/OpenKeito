@@ -195,6 +195,87 @@ pub struct LoadOperatingPoint {
     pub reactive_power_mvar: Option<f64>,
 }
 
+/// How the powers of a voltage-dependent load follow the frequency (format
+/// 0.19): P = P0 p(u) (1 + Kpf df) and Q = Q0 q(u) (1 + Kqf df), with df =
+/// (f - f0) / f0 the deviation of the frequency in per unit of
+/// rated_frequency_hz.
+///
+/// The frequency is that of the positive sequence of the phase voltages: the
+/// mean of their space vector turned back at the rated frequency over the last
+/// period, whose angle advances by 2 pi (f - f0) T0 over a period T0. Its
+/// deviation is held within maximum_deviation_hz and then passes a lag of
+/// time_constant_s. With frequency_signal the frequency is that signal (Hz)
+/// instead, held and lagged in the same way.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrequencyDependence {
+    /// Kpf: change of the active power in per unit of P0 p(u) per unit of
+    /// frequency deviation. Default 0.
+    #[serde(default)]
+    pub active_per_pu_frequency: f64,
+    /// Kqf: the same for the reactive power. Default 0.
+    #[serde(default)]
+    pub reactive_per_pu_frequency: f64,
+    /// Name of a control signal of the frequency in Hz (a pll, a
+    /// frequency_meter, the speed of a machine) that the load takes in place
+    /// of the one it measures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_signal: Option<String>,
+    /// Time constant of a lag on the deviation, in s, >= 0. Default 0 (none).
+    #[serde(default)]
+    pub time_constant_s: f64,
+    /// Largest deviation of the frequency, in Hz: the deviation is held
+    /// within it. Greater than 0 and less than rated_frequency_hz. Default
+    /// 0.1 rated_frequency_hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_deviation_hz: Option<f64>,
+}
+
+impl FrequencyDependence {
+    /// The largest deviation in Hz for the rated frequency `f0`.
+    pub fn maximum_deviation(&self, f0: f64) -> f64 {
+        self.maximum_deviation_hz.unwrap_or(0.1 * f0)
+    }
+}
+
+/// E130 for a time constant and a largest deviation of the frequency out of
+/// range, shared by the load and the block frequency_meter. `prefix` is the
+/// path of the fields within the component, such as "frequency_dependence.".
+pub(crate) fn check_frequency_measurement(
+    d: &mut Vec<Diagnostic>,
+    p: &str,
+    name: &str,
+    prefix: &str,
+    f0: f64,
+    time_constant_s: f64,
+    maximum_deviation_hz: Option<f64>,
+) {
+    if !time_constant_s.is_finite() || time_constant_s < 0.0 {
+        range_error(
+            d,
+            p,
+            name,
+            &format!("{prefix}time_constant_s"),
+            time_constant_s,
+            "The time constant of the lag on the measured frequency is >= 0 s; 0 (the default) \
+             is no lag.",
+        );
+    }
+    if let Some(m) = maximum_deviation_hz {
+        if !(m > 0.0 && (!positive(f0) || m < f0)) {
+            range_error(
+                d,
+                p,
+                name,
+                &format!("{prefix}maximum_deviation_hz"),
+                m,
+                "The largest deviation of the frequency is > 0 Hz and below the rated frequency; \
+                 leave it out for 0.1 times the rated frequency.",
+            );
+        }
+    }
+}
+
 /// Two powers of a load that differ by no more than this many MW or Mvar (1
 /// mW) are the same: a power of 0 that was calculated is often a rounding.
 const SAME_POWER_MW: f64 = 1e-9;
@@ -248,6 +329,11 @@ pub struct VoltageDependentLoad {
     /// number, or 0 for a signal (warning W312).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating_point: Option<LoadOperatingPoint>,
+    /// How the powers follow the frequency (format 0.19). When omitted they
+    /// do not, apart from the reactive power of the inductances and
+    /// capacitances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_dependence: Option<FrequencyDependence>,
     /// Whether this component participates in `simulation.initialization = "steady_state"`.
     #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
     pub initialization: ComponentInitialization,
@@ -256,6 +342,17 @@ pub struct VoltageDependentLoad {
 impl VoltageDependentLoad {
     /// Names of the signals the load offers, in the order of its element.
     pub const SIGNALS: [&'static str; 3] = ["voltage_pu", "active_power_mw", "reactive_power_mvar"];
+    /// The signal a load with `frequency_dependence` offers after them.
+    pub const FREQUENCY_SIGNAL: &'static str = "frequency_hz";
+
+    /// The names of the signals of this load, in the order of its element.
+    pub fn signal_list(&self) -> Vec<&'static str> {
+        let mut v = Self::SIGNALS.to_vec();
+        if self.frequency_dependence.is_some() {
+            v.push(Self::FREQUENCY_SIGNAL);
+        }
+        v
+    }
 
     /// P0 and Q0 with the names of their fields, as the component and as its
     /// operating_point give them.
@@ -467,6 +564,39 @@ impl ComponentSpec for VoltageDependentLoad {
                 }
             }
         }
+        if let Some(fd) = &self.frequency_dependence {
+            let f0 = self.rated_frequency_hz;
+            check_frequency_measurement(
+                d,
+                p,
+                name,
+                "frequency_dependence.",
+                f0,
+                fd.time_constant_s,
+                fd.maximum_deviation_hz,
+            );
+            let largest = fd.maximum_deviation(f0) / f0;
+            for (field, k) in [
+                ("active_per_pu_frequency", fd.active_per_pu_frequency),
+                ("reactive_per_pu_frequency", fd.reactive_per_pu_frequency),
+            ] {
+                // Where the deviation is valid, 1 + K df stays above 0.
+                let valid_largest = largest.is_finite() && largest > 0.0 && largest < 1.0;
+                if !k.is_finite() || (valid_largest && k.abs() * largest >= 1.0) {
+                    range_error(
+                        d,
+                        p,
+                        name,
+                        &format!("frequency_dependence.{field}"),
+                        k,
+                        "The change of the power per unit of frequency deviation is a finite \
+                         number whose size times maximum_deviation_hz / rated_frequency_hz is \
+                         below 1, so that 1 + K df stays > 0: with the default largest \
+                         deviation of 0.1 per unit, |K| < 10. Values of loads are about 0 to 6.",
+                    );
+                }
+            }
+        }
     }
     fn check_simulation(&self, sim: &Simulation, p: &str, d: &mut Vec<Diagnostic>) {
         if positive(self.rated_frequency_hz)
@@ -490,13 +620,19 @@ impl ComponentSpec for VoltageDependentLoad {
         [
             ("active_power_mw", self.active_power_mw.signal()),
             ("reactive_power_mvar", self.reactive_power_mvar.signal()),
+            (
+                "frequency_dependence.frequency_signal",
+                self.frequency_dependence
+                    .as_ref()
+                    .and_then(|f| f.frequency_signal.as_deref()),
+            ),
         ]
         .into_iter()
         .filter_map(|(field, s)| s.map(|s| (field, s)))
         .collect()
     }
     fn signal_names(&self) -> Vec<&'static str> {
-        Self::SIGNALS.to_vec()
+        self.signal_list()
     }
     fn info() -> ComponentInfo {
         ComponentInfo {
@@ -515,6 +651,7 @@ impl ComponentSpec for VoltageDependentLoad {
                 p("voltage_dependence", "", true, "{\"type\":\"exponential\",\"active_exponent\":..,\"reactive_exponent\":..}: P = P0 u^np and Q = Q0 u^nq with u the voltage in per unit (0, the default: constant power; 1: constant current; 2: constant impedance). Or {\"type\":\"zip\",\"active\":{\"impedance\":z,\"current\":i,\"power\":p},\"reactive\":{..}}: P = P0 (z u^2 + i u + p), z + i + p = 1."),
                 p("minimum_voltage_pu", "pu", false, "Voltage below which the load is a constant impedance, the one it has at that voltage, > 0 and <= 1. Default 0.7."),
                 p("operating_point", "MW, Mvar", false, "{\"active_power_mw\":..,\"reactive_power_mvar\":..}: P0 and Q0 in the steady-state initialization and in a frequency scan, for powers that are signals (their values at t = 0). A power without a value here is its number, or 0 for a signal (warning W312); a value that differs from the number is an error (E311)."),
+                p("frequency_dependence", "pu/pu, Hz, s", false, "{\"active_per_pu_frequency\":Kpf,\"reactive_per_pu_frequency\":Kqf} (version 0.19): P = P0 p(u) (1 + Kpf df), Q = Q0 q(u) (1 + Kqf df), df = (f - f0)/f0, and the reactive power holds at f (not only at f0). f is the frequency of the positive sequence of the phase voltages over the last period, its deviation held within maximum_deviation_hz (default 0.1 f0) and lagged by time_constant_s (default 0); with frequency_signal, the signal in Hz in its place. Adds the signal <name>.frequency_hz. |K| * maximum_deviation_hz / f0 < 1 (E130)."),
             ],
             example: json!({"type": "voltage_dependent_load", "name": "LD2", "bus": "b3", "neutral": "gnd", "rated_voltage_kv": 6.6,
                 "rated_frequency_hz": 50.0, "active_power_mw": 5.0, "reactive_power_mvar": 1.5,

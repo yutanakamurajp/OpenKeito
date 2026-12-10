@@ -16,6 +16,7 @@ mod dc;
 mod diagnostic;
 mod matrix;
 mod model;
+mod partial_init;
 mod read;
 mod schedule;
 mod topology;

@@ -160,6 +160,14 @@ export const CIRCUIT = {
   // A resistor with a dashed link to an operating device: its value is a
   // control signal.
   controlled_resistor: { left: 8, right: 36, body: [["r", 8, -5, 28, 10], ["d", W / 2, 5, W / 2, 10], ["r", W / 2 - 3.5, 10, 7, 4]] },
+  // The winding and the plates with the same link: their value is a
+  // control signal.
+  controlled_inductor: { left: 8, right: 36, body: [["h", 8, 0, 4, 3.5], ["d", W / 2, 1, W / 2, 10], ["r", W / 2 - 3.5, 10, 7, 4]] },
+  controlled_capacitor: {
+    left: 19.5,
+    right: 24.5,
+    body: [["l", 19.5, -9, 19.5, 9], ["l", 24.5, -9, 24.5, 9], ["d", W / 2, 2, W / 2, 11], ["r", W / 2 - 3.5, 11, 7, 4]],
+  },
   controlled_switch: {
     left: 12,
     right: 32,
@@ -360,6 +368,7 @@ export const CONTROL = {
   abc_to_dq0: mark("abc/dq0", 8),
   dq0_to_abc: mark("dq0/abc", 8),
   pll: mark("PLL", 9),
+  frequency_meter: mark("f⁺", 11),
   three_phase_measurement: mark("meas 3~", 8),
   dq_limiter: mark("|dq| lim", 8),
   pi_dq: mark("PI dq", 8.5),

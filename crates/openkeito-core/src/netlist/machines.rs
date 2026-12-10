@@ -11,7 +11,10 @@ pub(super) fn synchronous_machine(b: &mut Builder, m: &model::SynchronousMachine
     let bus = b.bus(&m.bus);
     let signals = [&m.field_voltage_signal, &m.mechanical_torque_signal]
         .map(|s| s.as_ref().map(|name| b.signal(name)));
-    let e = b.push(Box::new(element::SynchronousMachine::new(m, bus, signals)));
+    let mut machine = element::SynchronousMachine::new(m, bus, signals);
+    machine.from_operating_point =
+        m.initialization == model::ComponentInitialization::OperatingPoint;
+    let e = b.push(Box::new(machine));
     let currents = PHASES
         .iter()
         .enumerate()

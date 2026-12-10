@@ -63,11 +63,30 @@ pub enum ComponentInitialization {
     /// the phasor solve, starts from zero state (or its own initial fields), and
     /// enters the circuit from the first time step.
     Exclude,
+    /// In the phasor solution as with "include", and its own states (the
+    /// currents of its inductances, the voltages of its capacitances) set to
+    /// 0 at t = 0 (version 0.19): it enters at t = 0 from rest while the rest
+    /// of the network starts from the steady state with it. Inductor,
+    /// capacitor, controlled_inductor, controlled_capacitor, coupled_rl,
+    /// three_phase_load and voltage_dependent_load (E185 on other
+    /// components).
+    ZeroState,
+    /// Of a synchronous_machine (version 0.19, E185 on other components): in
+    /// the phasor solution as with "include", but the rotor (fluxes, angle,
+    /// speed), the field voltage and the mechanical torque start from its
+    /// operating_point; only the stator currents follow the phasor solution.
+    OperatingPoint,
 }
 
 impl ComponentInitialization {
     pub fn is_include(&self) -> bool {
         *self == ComponentInitialization::Include
+    }
+
+    /// True for every value but "exclude": the component is part of the
+    /// steady-state phasor solution.
+    pub fn in_steady_state(&self) -> bool {
+        *self != ComponentInitialization::Exclude
     }
 }
 
@@ -331,7 +350,7 @@ pub enum Component {
                     "initialization",
                     "",
                     false,
-                    "Participation in simulation.initialization=\"steady_state\": \"include\" (default) or \"exclude\" (version 0.7: omitted from phasor solution, starts from rest at t = 0).",
+                    "Participation in simulation.initialization=\"steady_state\": \"include\" (default) or \"exclude\" (version 0.7: omitted from phasor solution, starts from rest at t = 0). Version 0.19: \"zero_state\" (inductor, capacitor, controlled_inductor, controlled_capacitor, coupled_rl, three_phase_load, voltage_dependent_load: in the phasor solution, its own currents of inductances and voltages of capacitances set to 0 at t = 0, the rest of the network on the steady state) and \"operating_point\" (synchronous_machine: rotor, field voltage and mechanical torque from operating_point, the stator currents from the phasor solution).",
                 ));
             }
             entries
@@ -379,6 +398,8 @@ component_types! {
     ElectrolyzerStack,
     VoltageDependentLoad,
     PhaseDomainLine,
+    ControlledInductor,
+    ControlledCapacitor,
 }
 
 impl Component {

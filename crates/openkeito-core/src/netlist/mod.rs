@@ -105,6 +105,9 @@ pub(crate) struct Netlist {
     pub elements: Vec<Box<dyn Element>>,
     /// True for elements whose component has `"initialization": "exclude"`.
     pub excluded_from_steady_state: Vec<bool>,
+    /// True for elements whose component has `"initialization":
+    /// "zero_state"`.
+    pub zero_state: Vec<bool>,
     /// True for the elements of the dc part of the steady state
     /// (`model::dc_part`): the dc side of a converter, and the components on
     /// the sets of nodes that hold a dc source.
@@ -242,6 +245,9 @@ struct Builder<'a> {
     /// Whether each pushed element is excluded from steady-state initialization.
     element_excluded: Vec<bool>,
     current_excluded: bool,
+    /// Whether each pushed element starts from zero state.
+    element_zero_state: Vec<bool>,
+    current_zero_state: bool,
     /// Whether each pushed element is on the dc part of the steady state.
     element_dc: Vec<bool>,
     /// The zones of every element (`Netlist::zones`), and those of the
@@ -366,6 +372,7 @@ impl Builder<'_> {
         }
         self.elements.push(e);
         self.element_excluded.push(self.current_excluded);
+        self.element_zero_state.push(self.current_zero_state);
         self.element_dc.push(self.current_dc);
         self.element_zones.push(self.current_zones);
         index
@@ -727,6 +734,8 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         elements: Vec::with_capacity(m.components.len()),
         element_part: Vec::with_capacity(m.components.len()),
         element_excluded: Vec::with_capacity(m.components.len()),
+        element_zero_state: Vec::with_capacity(m.components.len()),
+        current_zero_state: false,
         current_excluded: false,
         element_dc: Vec::with_capacity(m.components.len()),
         current_dc: false,
@@ -777,6 +786,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             None => [own as u32; 2],
         };
         b.current_excluded = c.initialization() == model::ComponentInitialization::Exclude;
+        b.current_zero_state = c.initialization() == model::ComponentInitialization::ZeroState;
         b.component_dc = dc.component[index];
         b.current_dc = b.component_dc && !model::is_converter(c);
         *b.ports.borrow_mut() = division.joins[index].then(Vec::new);
@@ -786,6 +796,8 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::ControlledResistor(c) => passive::controlled_resistor(&mut b, c),
             Component::Inductor(c) => passive::inductor(&mut b, c),
             Component::Capacitor(c) => passive::capacitor(&mut b, c),
+            Component::ControlledInductor(c) => passive::controlled_inductor(&mut b, c),
+            Component::ControlledCapacitor(c) => passive::controlled_capacitor(&mut b, c),
             Component::VoltageSource(c) => sources::voltage_source(&mut b, c),
             Component::CurrentSource(c) => sources::current_source(&mut b, c),
             Component::Switch(c) => switches::switch(&mut b, c),
@@ -891,6 +903,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         .collect();
     let excluded_from_steady_state: Vec<bool> =
         made.iter().map(|&old| b.element_excluded[old]).collect();
+    let zero_state: Vec<bool> = made.iter().map(|&old| b.element_zero_state[old]).collect();
     let dc_part: Vec<bool> = made.iter().map(|&old| b.element_dc[old]).collect();
     let zones: Vec<[u32; 2]> = made.iter().map(|&old| b.element_zones[old]).collect();
     let dc_at_rest = (dc.at_rest.iter())
@@ -943,6 +956,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
         roles: Roles::of(&elements),
         elements,
         excluded_from_steady_state,
+        zero_state,
         dc_part,
         dc_at_rest,
         parts,

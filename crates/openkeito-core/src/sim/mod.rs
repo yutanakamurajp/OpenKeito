@@ -218,6 +218,13 @@ struct GridPoint {
 pub struct Simulator {
     elements: Vec<Box<dyn Element>>,
     steady_state_excluded: Vec<bool>,
+    /// True for the elements that start from zero state.
+    zero_state: Vec<bool>,
+    /// The components that start from zero state, and the synchronous
+    /// machines that start from their operating point (format 0.19): the run
+    /// is asked to leave the steady state at t = 0, so W220 does not come.
+    zero_state_components: Vec<String>,
+    operating_point_machines: Vec<String>,
     /// True for the elements of the dc part of the steady state.
     dc_part: Vec<bool>,
     /// The nodes that the dc part reads and that are at 0 V dc.
@@ -651,6 +658,12 @@ impl Simulator {
             damp_capped: Vec::new(),
             elements: net.elements,
             steady_state_excluded: net.excluded_from_steady_state,
+            zero_state: net.zero_state,
+            zero_state_components: partial_start(m, model::ComponentInitialization::ZeroState),
+            operating_point_machines: partial_start(
+                m,
+                model::ComponentInitialization::OperatingPoint,
+            ),
             dc_part: net.dc_part,
             dc_at_rest: net.dc_at_rest,
             labels: net.labels,
@@ -2671,16 +2684,25 @@ impl Simulator {
                 "W272",
                 names.join(", "),
                 format!(
-                    "the signal of a controlled resistor was outside its limits, and the \
-                     resistance was held at the limit: {}",
+                    "the signal of a controlled resistor, inductor or capacitor was outside its \
+                     limits, and the value was held at the limit: {}",
                     list.join("; ")
                 ),
-                "Check the unit of the signal (ohm) and the range the controls give it. Widen \
-                 minimum_resistance_ohm or maximum_resistance_ohm if the resistance should go \
-                 further, or limit the signal in the controls (a limiter) to make the bound \
-                 part of the model.",
+                "Check the unit of the signal (ohm, henry or farad) and the range the controls \
+                 give it. Widen the minimum or maximum (minimum_resistance_ohm, \
+                 maximum_inductance_h, ...) if the value should go further, or limit the signal \
+                 in the controls (a limiter) to make the bound part of the model.",
             ));
         }
+        stats.load_frequency_limits = self
+            .signal_readers
+            .iter()
+            .filter_map(|&i| {
+                let e = &self.elements[i];
+                e.frequency_limited_points()
+                    .map(|n| (e.name().to_string(), n))
+            })
+            .collect();
         let negative: Vec<(&str, u64)> = self
             .signal_readers
             .iter()
@@ -2768,6 +2790,14 @@ impl Simulator {
             self.report_steady(s, self.init_frequency.unwrap_or(0.0), stats);
         }
     }
+}
+
+/// The names of the components whose `initialization` is `value`.
+fn partial_start(m: &model::Model, value: model::ComponentInitialization) -> Vec<String> {
+    (m.components.iter())
+        .filter(|c| c.initialization() == value)
+        .map(|c| c.name().to_string())
+        .collect()
 }
 
 /// The terms of the current (`letter` "I") or voltage ("U") of `component`

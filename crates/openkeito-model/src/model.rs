@@ -8,12 +8,12 @@ pub use crate::controls::*;
 pub const FORMAT: &str = "openkeito-model";
 /// Current value of the `version` field. What a model of this version may
 /// use beyond the previous one is listed in `VERSION_ADDITIONS` (validation).
-pub const VERSION: &str = "0.18";
+pub const VERSION: &str = "0.19";
 /// Every `version` this crate reads. A model of an older version is also a
 /// valid model of every newer one.
-pub const SUPPORTED_VERSIONS: [&str; 18] = [
+pub const SUPPORTED_VERSIONS: [&str; 19] = [
     "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13",
-    "0.14", "0.15", "0.16", "0.17", "0.18",
+    "0.14", "0.15", "0.16", "0.17", "0.18", "0.19",
 ];
 /// The first version whose models have "switching": "interpolated" when
 /// `simulation.switching` is not given.
@@ -38,7 +38,11 @@ pub const GROUND: &str = "gnd";
 pub struct Model {
     /// Must be "openkeito-model".
     pub format: String,
-    /// Format version: "0.18"; "0.17" for a model without the additions of
+    /// Format version: "0.19"; "0.18" for a model without the additions of
+    /// 0.19 (controlled_inductor, controlled_capacitor, frequency_meter,
+    /// frequency_dependence of voltage_dependent_load, initialization
+    /// "zero_state" and "operating_point" on components); "0.17" for a model
+    /// without the additions of
     /// 0.18 (phase_domain_line); "0.16" for a model without the additions of
     /// 0.17 (voltage_dependent_load, the waveforms table, ramp,
     /// double_exponential and heidler); "0.15" for a model without the additions of

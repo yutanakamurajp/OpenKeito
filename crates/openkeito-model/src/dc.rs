@@ -91,6 +91,8 @@ pub(crate) fn has_dc_model(c: &Component) -> bool {
         Component::Resistor(_)
             | Component::Inductor(_)
             | Component::Capacitor(_)
+            | Component::ControlledInductor(_)
+            | Component::ControlledCapacitor(_)
             | Component::VoltageSource(_)
             | Component::CurrentSource(_)
             | Component::Switch(_)

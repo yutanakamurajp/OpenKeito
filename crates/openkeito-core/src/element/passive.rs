@@ -1,10 +1,10 @@
-//! Passive elements: resistor, inductor, capacitor, coupled RL branches and
-//! the capacitance matrix.
+//! Passive elements: resistor, inductor, capacitor, those whose value a
+//! control signal gives, coupled RL branches and the capacitance matrix.
 
 use super::{
     branch_voltages, inject, instant, matrix_currents, phasor, stamp_branch_current,
-    stamp_conductance, stamp_conductance_matrix, volt, DcBranch, Element, LimitedSignal, Node,
-    SignalResponse, Stage, SwitchAction,
+    stamp_conductance, stamp_conductance_matrix, volt, DcBranch, Element, Followed, LimitedSignal,
+    Node, OperatingPoint, SignalResponse, Stage, SwitchAction,
 };
 use crate::linalg::{Complex64, Scalar, Stamp};
 use crate::sim::Stages;
@@ -186,6 +186,9 @@ impl Element for Inductor {
     fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
         self.i_start = instant(self.current_phasor(0, omega, x));
     }
+    fn zero_state(&mut self) {
+        (self.i_start, self.f_prev) = (0.0, 0.0);
+    }
     // In the dc solution the inductor is a short circuit whose current is an
     // unknown of that solution (`sim/dc.rs`).
     fn stamp_dc(&self, _m: &mut dyn Stamp) {}
@@ -269,6 +272,9 @@ impl Element for Capacitor {
     fn init_from_phasor(&mut self, _omega: f64, x: &[Complex64]) {
         self.v_start = instant(phasor(x, self.a) - phasor(x, self.b));
     }
+    fn zero_state(&mut self) {
+        (self.v_start, self.f_prev) = (0.0, 0.0);
+    }
     fn stamp_dc(&self, _m: &mut dyn Stamp) {
         // Open: no direct current.
     }
@@ -277,6 +283,472 @@ impl Element for Capacitor {
     }
     fn init_from_dc(&mut self, x: &[f64]) {
         self.v_start += volt(x, self.a) - volt(x, self.b);
+    }
+}
+
+/// Relative change of the value of a controlled inductor or capacitor
+/// against the one in the matrix above which the matrix takes it.
+const VALUE_RESTAMP: f64 = 1e-3;
+/// Change of the current by a better guess of the voltage, relative to the
+/// current of the element, below which a stage counts as solved.
+const VALUE_TOLERANCE: f64 = 1e-10;
+
+/// The value of a controlled inductor or capacitor: the signal at the grid
+/// points, limited, and joined by straight lines one step late
+/// (`Followed`).
+struct SignalValue {
+    signal: usize,
+    min: f64,
+    max: f64,
+    /// The value before the controls and in the phasor solutions.
+    initial: f64,
+    value: Followed,
+    /// The value in the matrix.
+    stamped: f64,
+    /// The branch voltage at which the difference of the present value to
+    /// `stamped` is a current.
+    guess: f64,
+    /// The time of the last stage, for `advance`.
+    t: f64,
+    limited: LimitedSignal,
+}
+
+impl SignalValue {
+    fn new(signal: usize, min: f64, max: f64, initial: f64) -> Self {
+        SignalValue {
+            signal,
+            min,
+            max,
+            initial,
+            value: Followed::value(initial),
+            stamped: initial,
+            guess: 0.0,
+            t: 0.0,
+            limited: LimitedSignal::default(),
+        }
+    }
+
+    fn read(&mut self, signals: &[f64]) -> SignalResponse {
+        let v = signals[self.signal];
+        let v = if v < self.min {
+            self.limited.below += 1;
+            self.min
+        } else if v > self.max {
+            self.limited.above += 1;
+            self.max
+        } else {
+            v
+        };
+        if self.value.take(v) {
+            SignalResponse::ValueChanged
+        } else {
+            SignalResponse::Unchanged
+        }
+    }
+
+    /// The steady state the run starts from has the initial value.
+    fn preset(&mut self) {
+        self.value.set(self.initial);
+        self.stamped = self.initial;
+    }
+
+    /// Compares the value at `t` and the conductances `of` it (in the stage)
+    /// with those in the matrix, for the branch voltage `v` of the solution
+    /// and a current of the size `current`. At t = 0+ the matrix always takes
+    /// the present value: the equations with the currents of the
+    /// capacitances as unknowns (`sim/start.rs`) hold it in their matrix.
+    fn update(
+        &mut self,
+        t: f64,
+        stage: &Stage,
+        v: f64,
+        current: f64,
+        of: impl Fn(f64) -> f64,
+    ) -> OperatingPoint {
+        self.t = t;
+        let now = self.value.at(t);
+        if now == self.stamped {
+            return OperatingPoint::Consistent;
+        }
+        if stage.is_initial() || (now - self.stamped).abs() > VALUE_RESTAMP * self.stamped {
+            self.stamped = now;
+            self.guess = v;
+            return OperatingPoint::MatrixChanged;
+        }
+        let difference = (of(now) - of(self.stamped)).abs();
+        let scale = (of(self.stamped) * v).abs().max(current.abs());
+        if difference * (v - self.guess).abs() <= VALUE_TOLERANCE * scale {
+            return OperatingPoint::Consistent;
+        }
+        self.guess = v;
+        OperatingPoint::RhsChanged
+    }
+}
+
+/// Inductor whose inductance a control signal gives (`SignalValue`). With
+/// `keep_flux` false the state is the current and v = L(t) di/dt; with it,
+/// the state is the flux linkage psi, v = d psi/dt and i = psi / L(t).
+///
+/// In a stage, with l = L(t) and the derivative f of the state:
+/// current: i = v / (alpha l) + i_start + (c / alpha) f_prev;
+/// flux: i = v / (alpha l) + (psi_start + (c / alpha) f_prev) / l.
+/// The matrix holds 1 / (alpha L) at the value `stamped`; the difference to
+/// the present one is a current at a guess of the voltage, which the
+/// operating point iterates. While the value is that of the matrix, the
+/// current mode computes what `Inductor` computes, in the same order.
+pub(crate) struct ControlledInductor {
+    pub name: String,
+    pub a: Node,
+    pub b: Node,
+    value: SignalValue,
+    keep_flux: bool,
+    /// Current or flux at the start of the step.
+    state: f64,
+    /// Its derivative in the previous stage.
+    f_prev: f64,
+    saved: (f64, f64),
+}
+
+impl ControlledInductor {
+    pub fn new(
+        name: String,
+        (a, b): (Node, Node),
+        signal: usize,
+        (min, max, initial): (f64, f64, f64),
+        keep_flux: bool,
+    ) -> Self {
+        ControlledInductor {
+            name,
+            a,
+            b,
+            value: SignalValue::new(signal, min, max, initial),
+            keep_flux,
+            state: 0.0,
+            f_prev: 0.0,
+            saved: (0.0, 0.0),
+        }
+    }
+
+    /// The current that does not depend on the voltage of the stage, with
+    /// the inductance `l`: what the state brings and the difference to the
+    /// matrix at the guess.
+    #[inline]
+    fn known(&self, l: f64, stage: &Stage) -> f64 {
+        let mut known = if self.keep_flux {
+            (self.state + stage.c / stage.alpha * self.f_prev) / l
+        } else {
+            self.state + stage.c / stage.alpha * self.f_prev
+        };
+        let stamped = self.value.stamped;
+        if l != stamped {
+            known += (1.0 / (stage.alpha * l) - 1.0 / (stage.alpha * stamped)) * self.value.guess;
+        }
+        known
+    }
+
+    #[inline]
+    fn voltage(&self, x: &[f64]) -> f64 {
+        volt(x, self.a) - volt(x, self.b)
+    }
+
+    fn phasor_current(&self, omega: f64, x: &[Complex64]) -> Complex64 {
+        (phasor(x, self.a) - phasor(x, self.b)) / Complex64::new(0.0, omega * self.value.initial)
+    }
+}
+
+impl Element for ControlledInductor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn prepare(&mut self, stages: &Stages) -> Result<(), String> {
+        self.value.value.prepare(stages);
+        Ok(())
+    }
+    fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
+        stamp_conductance(m, self.a, self.b, 1.0 / (alpha * self.value.stamped));
+    }
+    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
+        inject(b, self.a, self.b, self.known(self.value.value.at(t), stage));
+    }
+    fn current(&self, _k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
+        self.voltage(x) / (stage.alpha * self.value.stamped)
+            + self.known(self.value.value.at(t), stage)
+    }
+    fn has_operating_point(&self) -> bool {
+        true
+    }
+    fn update_operating_point(&mut self, t: f64, stage: &Stage, x: &[f64]) -> OperatingPoint {
+        let v = self.voltage(x);
+        let i = self.current(0, t, stage, x);
+        self.value
+            .update(t, stage, v, i, |l| 1.0 / (stage.alpha * l))
+    }
+    fn advance(&mut self, stage: &Stage, x: &[f64]) {
+        let v = self.voltage(x);
+        if self.keep_flux {
+            let flux = self.state + (v + stage.c * self.f_prev) / stage.alpha;
+            self.f_prev = v;
+            if stage.commit {
+                self.state = flux;
+            }
+        } else {
+            let i = self.current(0, self.value.t, stage, x);
+            self.f_prev = v / self.value.value.at(self.value.t);
+            if stage.commit {
+                self.state = i;
+            }
+        }
+        self.value.guess = v;
+    }
+    fn save(&mut self) {
+        self.saved = (self.state, self.f_prev);
+    }
+    fn restore(&mut self) {
+        (self.state, self.f_prev) = self.saved;
+    }
+    fn reads_signals(&self) -> bool {
+        true
+    }
+    fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
+        self.value.read(signals)
+    }
+    fn limited_signal(&self) -> Option<LimitedSignal> {
+        Some(self.value.limited)
+    }
+    fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
+        stamp_conductance(
+            m,
+            self.a,
+            self.b,
+            1.0 / Complex64::new(0.0, omega * self.value.initial),
+        );
+    }
+    fn current_phasor(&self, _k: usize, omega: f64, x: &[Complex64]) -> Complex64 {
+        self.phasor_current(omega, x)
+    }
+    fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
+        self.value.preset();
+        let i = instant(self.phasor_current(omega, x));
+        self.state = if self.keep_flux {
+            self.value.initial * i
+        } else {
+            i
+        };
+    }
+    // In the dc solution the inductor is a short circuit whose current is an
+    // unknown of that solution (`sim/dc.rs`).
+    fn stamp_dc(&self, _m: &mut dyn Stamp) {}
+    fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
+        Some((self.a, self.b, DcBranch::Inductance(self.value.initial)))
+    }
+    fn add_dc_current(&mut self, i: f64) {
+        self.state += if self.keep_flux {
+            self.value.initial * i
+        } else {
+            i
+        };
+    }
+    fn zero_state(&mut self) {
+        // The current (or the flux) and its derivative; the value stays
+        // that of the signal at t = 0.
+        (self.state, self.f_prev) = (0.0, 0.0);
+    }
+}
+
+/// Capacitor whose capacitance a control signal gives (`SignalValue`). With
+/// `keep_charge` false the state is the voltage and i = C(t) dv/dt; with it,
+/// the state is the charge q, i = dq/dt and v = q / C(t).
+///
+/// In a stage, with k = C(t) and the derivative f of the state:
+/// voltage: i = alpha k v - k (alpha v_start + c f_prev);
+/// charge: i = alpha k v - (alpha q_start + c f_prev).
+/// The matrix holds alpha C at the value `stamped`, as `ControlledInductor`
+/// does; while the value is that of the matrix, the voltage mode computes
+/// what `Capacitor` computes, in the same order.
+pub(crate) struct ControlledCapacitor {
+    pub name: String,
+    pub a: Node,
+    pub b: Node,
+    value: SignalValue,
+    keep_charge: bool,
+    /// Voltage or charge at the start of the step.
+    state: f64,
+    /// Its derivative in the previous stage.
+    f_prev: f64,
+    saved: (f64, f64),
+    /// The current at t = 0+ where it is an unknown of the solution.
+    i_start: Option<f64>,
+}
+
+impl ControlledCapacitor {
+    pub fn new(
+        name: String,
+        (a, b): (Node, Node),
+        signal: usize,
+        (min, max, initial): (f64, f64, f64),
+        keep_charge: bool,
+    ) -> Self {
+        ControlledCapacitor {
+            name,
+            a,
+            b,
+            value: SignalValue::new(signal, min, max, initial),
+            keep_charge,
+            state: 0.0,
+            f_prev: 0.0,
+            saved: (0.0, 0.0),
+            i_start: None,
+        }
+    }
+
+    /// The current that does not depend on the voltage of the stage, with
+    /// the capacitance `k` (the current is alpha C v minus it).
+    #[inline]
+    fn equivalent(&self, k: f64, stage: &Stage) -> f64 {
+        let mut equivalent = if self.keep_charge {
+            stage.alpha * self.state + stage.c * self.f_prev
+        } else {
+            k * (stage.alpha * self.state + stage.c * self.f_prev)
+        };
+        let stamped = self.value.stamped;
+        if k != stamped {
+            equivalent -= stage.alpha * (k - stamped) * self.value.guess;
+        }
+        equivalent
+    }
+
+    #[inline]
+    fn voltage(&self, x: &[f64]) -> f64 {
+        volt(x, self.a) - volt(x, self.b)
+    }
+
+    /// The voltage that the state gives at the capacitance `k`.
+    fn state_voltage(&self, k: f64) -> f64 {
+        if self.keep_charge {
+            self.state / k
+        } else {
+            self.state
+        }
+    }
+
+    fn admittance(&self, omega: f64) -> Complex64 {
+        Complex64::new(0.0, omega * self.value.initial)
+    }
+}
+
+impl Element for ControlledCapacitor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn prepare(&mut self, stages: &Stages) -> Result<(), String> {
+        self.value.value.prepare(stages);
+        Ok(())
+    }
+    fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
+        stamp_conductance(m, self.a, self.b, alpha * self.value.stamped);
+    }
+    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
+        inject(
+            b,
+            self.a,
+            self.b,
+            -self.equivalent(self.value.value.at(t), stage),
+        );
+    }
+    fn current(&self, _k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
+        if let Some(i) = self.i_start.filter(|_| stage.is_initial()) {
+            return i;
+        }
+        stage.alpha * self.value.stamped * self.voltage(x)
+            - self.equivalent(self.value.value.at(t), stage)
+    }
+    fn capacitances(&self) -> usize {
+        1
+    }
+    // The stage at t = 0+ has the present value in the matrix
+    // (`SignalValue::update`).
+    fn stamp_start(&self, _t: f64, stage: &Stage, first: usize, m: &mut dyn Stamp, b: &mut [f64]) {
+        let k = self.value.stamped;
+        stamp_branch_current(m, self.a, self.b, first, true);
+        m.add(first, first, -1.0 / (stage.alpha * k));
+        b[first] = self.state_voltage(k);
+    }
+    fn set_start_currents(&mut self, i: Option<&[f64]>) {
+        self.i_start = i.map(|i| i[0]);
+    }
+    fn has_operating_point(&self) -> bool {
+        true
+    }
+    fn update_operating_point(&mut self, t: f64, stage: &Stage, x: &[f64]) -> OperatingPoint {
+        let v = self.voltage(x);
+        let i =
+            stage.alpha * self.value.stamped * v - self.equivalent(self.value.value.at(t), stage);
+        self.value.update(t, stage, v, i, |k| stage.alpha * k)
+    }
+    fn advance(&mut self, stage: &Stage, x: &[f64]) {
+        let i = self.current(0, self.value.t, stage, x);
+        let v = self.voltage(x);
+        if self.keep_charge {
+            let charge = self.state + (i + stage.c * self.f_prev) / stage.alpha;
+            self.f_prev = i;
+            if stage.commit {
+                self.state = charge;
+            }
+        } else {
+            self.f_prev = i / self.value.value.at(self.value.t);
+            if stage.commit {
+                self.state = v;
+            }
+        }
+        self.value.guess = v;
+    }
+    fn save(&mut self) {
+        self.saved = (self.state, self.f_prev);
+    }
+    fn restore(&mut self) {
+        (self.state, self.f_prev) = self.saved;
+    }
+    fn reads_signals(&self) -> bool {
+        true
+    }
+    fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
+        self.value.read(signals)
+    }
+    fn limited_signal(&self) -> Option<LimitedSignal> {
+        Some(self.value.limited)
+    }
+    fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
+        stamp_conductance(m, self.a, self.b, self.admittance(omega));
+    }
+    fn current_phasor(&self, _k: usize, omega: f64, x: &[Complex64]) -> Complex64 {
+        self.admittance(omega) * (phasor(x, self.a) - phasor(x, self.b))
+    }
+    fn init_from_phasor(&mut self, _omega: f64, x: &[Complex64]) {
+        self.value.preset();
+        let v = instant(phasor(x, self.a) - phasor(x, self.b));
+        self.state = if self.keep_charge {
+            self.value.initial * v
+        } else {
+            v
+        };
+    }
+    fn zero_state(&mut self) {
+        // The voltage (or the charge) and its derivative.
+        (self.state, self.f_prev) = (0.0, 0.0);
+    }
+    fn stamp_dc(&self, _m: &mut dyn Stamp) {
+        // Open: no direct current.
+    }
+    fn dc_open(&self) -> Option<(Node, Node)> {
+        Some((self.a, self.b))
+    }
+    fn init_from_dc(&mut self, x: &[f64]) {
+        let v = volt(x, self.a) - volt(x, self.b);
+        self.state += if self.keep_charge {
+            self.value.initial * v
+        } else {
+            v
+        };
     }
 }
 
@@ -631,6 +1103,9 @@ impl<const M: usize> Element for CoupledRl<M> {
             self.i_start[k] = instant(i[k]);
         }
     }
+    fn zero_state(&mut self) {
+        (self.i_start, self.f_prev) = ([0.0; M], [0.0; M]);
+    }
 }
 
 /// n coupled capacitances (n <= M): i = C dv/dt with a nodal capacitance
@@ -791,6 +1266,71 @@ mod tests {
             invert(&[[4.0, 0.0, 0.0], [0.0; 3], [0.0; 3]], 1).unwrap()[0][0],
             0.25
         );
+    }
+
+    /// The same for a controlled capacitor with either kept quantity, also
+    /// where the value at the time of the stage differs from the one in the
+    /// matrix: the stage at t = 0+ takes the present value first.
+    #[test]
+    fn the_start_equations_of_a_controlled_capacitor_are_those_of_the_stage() {
+        use crate::sparse::Triplets;
+        for keep_charge in [false, true] {
+            let mut e = ControlledCapacitor::new(
+                "C".into(),
+                (Some(0), Some(1)),
+                0,
+                (1e-7, f64::INFINITY, 2e-6),
+                keep_charge,
+            );
+            e.state = if keep_charge { 2e-6 * 5.0 } else { 5.0 };
+            assert_eq!(e.read(&[3e-6]), SignalResponse::ValueChanged);
+            let stage = Stage {
+                alpha: 1e9,
+                c: 0.0,
+                time_fraction: 1.0,
+                commit: false,
+            };
+            assert!(stage.is_initial());
+            let mut x = vec![11.0, 3.0];
+            assert_eq!(
+                e.update_operating_point(0.0, &stage, &x),
+                OperatingPoint::MatrixChanged
+            );
+            assert_eq!(e.value.stamped, 3e-6);
+            assert_eq!(
+                e.update_operating_point(0.0, &stage, &x),
+                OperatingPoint::Consistent
+            );
+            let i = e.current(0, 0.0, &stage, &x);
+            x.push(e.capacitance_current(0, 0.0, &stage, &x));
+            let mut m = Triplets {
+                entries: Vec::new(),
+            };
+            let mut b = vec![0.0; 3];
+            e.stamp_start(0.0, &stage, 2, &mut m, &mut b);
+            let mut sum = vec![0.0; 3];
+            for (row, col, value) in m.entries {
+                sum[row] += value * x[col];
+            }
+            let expected = [x[2], -x[2], b[2]];
+            for (a, e) in sum.iter().zip(expected) {
+                assert!(
+                    (a - e).abs() < 1e-9 * e.abs().max(1.0),
+                    "{sum:?} {expected:?}"
+                );
+            }
+            assert!((x[2] - i).abs() < 1e-12 * i.abs(), "{} {i}", x[2]);
+            // The voltage the state gives: 5 V kept, or the charge of 5 V
+            // at 2 uF in 3 uF.
+            let v = if keep_charge { 5.0 * 2.0 / 3.0 } else { 5.0 };
+            assert!((b[2] - v).abs() < 1e-12, "{} {v}", b[2]);
+        }
+    }
+
+    impl ControlledCapacitor {
+        fn read(&mut self, signals: &[f64]) -> SignalResponse {
+            self.read_signals(signals)
+        }
     }
 
     /// The equations with the currents of the capacitances as unknowns hold

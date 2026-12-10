@@ -1,0 +1,308 @@
+{
+  "format": "openkeito-model",
+  "version": "0.19",
+  "name": "Partial initialization: a load enters at t = 0 into a network on its power flow",
+  "description": "Two 555 MVA, 24 kV, 60 Hz generators (the machine of Kundur's examples) feed a load bus through nominal pi lines of 0.01 + j0.15 per unit with B/2 = 0.1 per unit on 555 MVA. Their operating_point is a power flow of this network rounded as a table gives it. The load, a series R-L that takes 581 MW and 218 Mvar at 23.5 kV, has \"initialization\": \"zero_state\" (format 0.19): it is part of the steady state, so the machines and the lines start on the power flow, and its own current starts from 0 at t = 0. The machines have \"initialization\": \"operating_point\": their field voltage and mechanical torque at t = 0 are those of the operating point. At t = 0 the stator currents are those of the steady state; the current of the load is then taken from the capacitances of the lines, and the terminal voltages rise to 1.4 times their amplitude within 1 ms, as when a load is switched on. Without the capacitances of the lines the step of the load current would have no path (W187).",
+  "simulation": {
+    "time_step_s": 5e-05,
+    "end_time_s": 0.1,
+    "initialization": "steady_state",
+    "output_interval_steps": 2
+  },
+  "components": [
+    {
+      "type": "synchronous_machine",
+      "name": "G1",
+      "bus": "b1",
+      "rated_power_mva": 555.0,
+      "rated_voltage_kv": 24.0,
+      "frequency_hz": 60.0,
+      "xd_pu": 1.81,
+      "xq_pu": 1.76,
+      "xd_transient_pu": 0.3,
+      "xq_transient_pu": 0.65,
+      "xd_subtransient_pu": 0.23,
+      "xq_subtransient_pu": 0.25,
+      "xl_pu": 0.15,
+      "ra_pu": 0.003,
+      "td0_transient_s": 8.0,
+      "td0_subtransient_s": 0.03,
+      "tq0_transient_s": 1.0,
+      "tq0_subtransient_s": 0.07,
+      "inertia_h_s": 3.5,
+      "damping_pu": 0.0,
+      "operating_point": {
+        "active_power_mw": 369.6,
+        "reactive_power_mvar": 25.1,
+        "voltage_pu": 1.001,
+        "angle_deg": 5.878
+      },
+      "initialization": "operating_point"
+    },
+    {
+      "type": "synchronous_machine",
+      "name": "G2",
+      "bus": "b3",
+      "rated_power_mva": 555.0,
+      "rated_voltage_kv": 24.0,
+      "frequency_hz": 60.0,
+      "xd_pu": 1.81,
+      "xq_pu": 1.76,
+      "xd_transient_pu": 0.3,
+      "xq_transient_pu": 0.65,
+      "xd_subtransient_pu": 0.23,
+      "xq_subtransient_pu": 0.25,
+      "xl_pu": 0.15,
+      "ra_pu": 0.003,
+      "td0_transient_s": 8.0,
+      "td0_subtransient_s": 0.03,
+      "tq0_transient_s": 1.0,
+      "tq0_subtransient_s": 0.07,
+      "inertia_h_s": 3.5,
+      "damping_pu": 0.0,
+      "operating_point": {
+        "active_power_mw": 215.3,
+        "reactive_power_mvar": 28.5,
+        "voltage_pu": 1.0025,
+        "angle_deg": 3.419
+      },
+      "initialization": "operating_point"
+    },
+    {
+      "type": "pi_line",
+      "name": "L1",
+      "buses": [
+        "b1",
+        "b2"
+      ],
+      "length_km": 10.0,
+      "per_km": {
+        "type": "sequence",
+        "r1_ohm_per_km": 0.0010378,
+        "l1_h_per_km": 4.1294e-05,
+        "c1_f_per_km": 5.1117e-05,
+        "r0_ohm_per_km": 0.0031135,
+        "l0_h_per_km": 0.00012388,
+        "c0_f_per_km": 3.067e-05
+      }
+    },
+    {
+      "type": "pi_line",
+      "name": "L2",
+      "buses": [
+        "b3",
+        "b2"
+      ],
+      "length_km": 10.0,
+      "per_km": {
+        "type": "sequence",
+        "r1_ohm_per_km": 0.0010378,
+        "l1_h_per_km": 4.1294e-05,
+        "c1_f_per_km": 5.1117e-05,
+        "r0_ohm_per_km": 0.0031135,
+        "l0_h_per_km": 0.00012388,
+        "c0_f_per_km": 3.067e-05
+      }
+    },
+    {
+      "type": "coupled_rl",
+      "name": "LD",
+      "buses": [
+        "b2",
+        "gnd"
+      ],
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.83,
+        "l1_h": 0.000826,
+        "r0_ohm": 0.83,
+        "l0_h": 0.000826
+      },
+      "initialization": "zero_state"
+    }
+  ],
+  "controls": [
+    {
+      "type": "measurement",
+      "name": "G1_p",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "active_power_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G1_q",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "reactive_power_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G1_speed",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "speed_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G1_vt",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "terminal_voltage_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G1_efd0",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "initial_field_voltage_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G1_tm0",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G1",
+        "signal": "initial_mechanical_torque_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G2_p",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G2",
+        "signal": "active_power_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G2_q",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G2",
+        "signal": "reactive_power_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G2_speed",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G2",
+        "signal": "speed_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G2_vt",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G2",
+        "signal": "terminal_voltage_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G2_efd0",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G2",
+        "signal": "initial_field_voltage_pu"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "G2_tm0",
+      "quantity": {
+        "type": "component_signal",
+        "component": "G2",
+        "signal": "initial_mechanical_torque_pu"
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "type": "bus_voltage",
+      "bus": "b1"
+    },
+    {
+      "type": "bus_voltage",
+      "bus": "b2"
+    },
+    {
+      "type": "bus_voltage",
+      "bus": "b3"
+    },
+    {
+      "type": "branch_current",
+      "component": "G1"
+    },
+    {
+      "type": "branch_current",
+      "component": "G2"
+    },
+    {
+      "type": "branch_current",
+      "component": "LD"
+    },
+    {
+      "type": "signal",
+      "signal": "G1_p"
+    },
+    {
+      "type": "signal",
+      "signal": "G1_q"
+    },
+    {
+      "type": "signal",
+      "signal": "G1_speed"
+    },
+    {
+      "type": "signal",
+      "signal": "G1_vt"
+    },
+    {
+      "type": "signal",
+      "signal": "G1_efd0"
+    },
+    {
+      "type": "signal",
+      "signal": "G1_tm0"
+    },
+    {
+      "type": "signal",
+      "signal": "G2_p"
+    },
+    {
+      "type": "signal",
+      "signal": "G2_q"
+    },
+    {
+      "type": "signal",
+      "signal": "G2_speed"
+    },
+    {
+      "type": "signal",
+      "signal": "G2_vt"
+    },
+    {
+      "type": "signal",
+      "signal": "G2_efd0"
+    },
+    {
+      "type": "signal",
+      "signal": "G2_tm0"
+    }
+  ]
+}

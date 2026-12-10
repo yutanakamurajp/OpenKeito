@@ -282,6 +282,7 @@ control_types! {
     Derivative,
     #[serde(rename = "table_2d")]
     Table2d,
+    FrequencyMeter,
 }
 
 impl Control {

@@ -7,6 +7,7 @@ use openkeito_model as model;
 
 use super::dynamic::wrapped;
 use super::{Block, Build, Context};
+use crate::frequency::{Lag, PositiveSequenceFrequency};
 
 /// 120 degrees.
 const SHIFT: f64 = 2.0 * PI / 3.0;
@@ -107,6 +108,69 @@ impl Block for Dq0ToAbc {
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }
+}
+
+/// The frequency of the positive sequence of three phase quantities
+/// (`crate::frequency`), as a voltage_dependent_load measures it at its
+/// terminals: the same numbers for the same phases at the grid points. At t
+/// = 0 the inputs are taken to have been balanced at the rated frequency over
+/// the last periods (the space vector turned back is constant), so that the
+/// deviation starts at 0.
+pub(super) struct FrequencyMeter {
+    inputs: [usize; 3],
+    f0: f64,
+    meter: PositiveSequenceFrequency,
+    lag: Lag,
+    /// The input of the lag and the output at the grid point being
+    /// evaluated.
+    next: (f64, f64),
+}
+
+impl FrequencyMeter {
+    pub fn new(m: &model::FrequencyMeter, b: &Build) -> Self {
+        FrequencyMeter {
+            inputs: b.three(&m.inputs),
+            f0: m.rated_frequency_hz,
+            meter: PositiveSequenceFrequency::new(
+                m.rated_frequency_hz,
+                b.h,
+                m.maximum_deviation(),
+                m.rated_amplitude,
+            ),
+            lag: Lag::new(m.time_constant_s, b.h),
+            next: (0.0, 0.0),
+        }
+    }
+}
+
+impl Block for FrequencyMeter {
+    fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
+        let x = self.inputs.map(|k| signals[k]);
+        let raw = self.meter.peek(x).deviation;
+        let y = self.lag.peek(raw);
+        self.next = (raw, y);
+        out[0] = self.f0 + y;
+    }
+    fn has_state(&self) -> bool {
+        true
+    }
+    fn commit(&mut self, _ctx: &Context, signals: &[f64]) {
+        let x = self.inputs.map(|k| signals[k]);
+        let r = self.meter.peek(x);
+        self.meter.take(&r);
+        self.lag.take(self.next.0, self.next.1);
+    }
+}
+
+/// The space vector of balanced phases is their phasor (a check of the
+/// convention that `frequency_meter` shares with `abc_to_dq0`).
+#[cfg(test)]
+#[test]
+fn the_space_vector_is_the_dq_frame_at_angle_0() {
+    let x = [311.0, -47.5, 12.25];
+    let [d, q, _] = to_dq0(x, 0.0);
+    let s = crate::frequency::space_vector(x);
+    assert!((s.re - d).abs() < 1e-12 && (s.im - q).abs() < 1e-12);
 }
 
 /// Phase-locked loop in the synchronous reference frame [Kaura, Blasko;

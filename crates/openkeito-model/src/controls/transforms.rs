@@ -130,6 +130,123 @@ impl ControlSpec for Dq0ToAbc {
     }
 }
 
+/// The frequency of the positive sequence of three phase quantities, as a
+/// voltage_dependent_load measures it (format 0.19). Over the last period T0
+/// of rated_frequency_hz, the mean of the space vector of the inputs turned
+/// back at the rated frequency is the phasor of the positive sequence:
+///
+/// ```text
+/// V+(t) = 1/T0 integral over [t - T0, t] of 2/3 (a + b e^{j 2pi/3} + c e^{-j 2pi/3}) e^{-j w0 tau} dtau,
+/// f(t)  = f0 + (angle(V+(t)) - angle(V+(t - T0))) / (2 pi T0)
+/// ```
+///
+/// with the values at the grid points joined by straight lines. The
+/// deviation f - f0 is held within maximum_deviation_hz and then passes a lag
+/// of time_constant_s. While |V+| is below 5 % of rated_amplitude, its angle
+/// advances at the last deviation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrequencyMeter {
+    pub name: String,
+    /// The signals of the phases [a, b, c].
+    pub inputs: [String; 3],
+    /// f0, in Hz: its period is the window of the measurement. Must be > 0.
+    pub rated_frequency_hz: f64,
+    /// Peak value of the phase quantities at their rated value; below 5 %
+    /// of it the angle is not measured. Must be > 0.
+    pub rated_amplitude: f64,
+    /// Time constant of a lag on the deviation, in s, >= 0. Default 0.
+    #[serde(default)]
+    pub time_constant_s: f64,
+    /// Largest deviation, in Hz, > 0 and below rated_frequency_hz. Default
+    /// 0.1 rated_frequency_hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_deviation_hz: Option<f64>,
+}
+
+impl FrequencyMeter {
+    /// The largest deviation in Hz.
+    pub fn maximum_deviation(&self) -> f64 {
+        self.maximum_deviation_hz
+            .unwrap_or(0.1 * self.rated_frequency_hz)
+    }
+}
+
+impl ControlSpec for FrequencyMeter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn type_name(&self) -> &'static str {
+        "frequency_meter"
+    }
+    fn since(&self) -> &'static str {
+        "0.19"
+    }
+    fn inputs(&self) -> Vec<(String, &str)> {
+        input_list(&self.inputs)
+    }
+    fn check(&self, p: &str, scope: &Scope, d: &mut Vec<Diagnostic>) {
+        let name = self.name.as_str();
+        let f0 = self.rated_frequency_hz;
+        if !positive(f0) {
+            range_error(
+                d,
+                p,
+                name,
+                "rated_frequency_hz",
+                f0,
+                "Frequency must be > 0 Hz, for example 50 or 60.",
+            );
+        } else if positive(scope.time_step_s) && scope.time_step_s * f0 > 0.05 * (1.0 + 1e-9) {
+            range_error(
+                d,
+                p,
+                name,
+                "rated_frequency_hz",
+                f0,
+                "The block measures over one period, which must hold at least 20 time steps. \
+                 Reduce time_step_s, and check the unit of the frequency (Hz).",
+            );
+        }
+        if !positive(self.rated_amplitude) {
+            range_error(
+                d,
+                p,
+                name,
+                "rated_amplitude",
+                self.rated_amplitude,
+                "Use the peak value of the phase quantities, > 0: sqrt(2/3) times the \
+                 line-to-line rms voltage, or 1 for inputs in per unit.",
+            );
+        }
+        crate::components::check_frequency_measurement(
+            d,
+            p,
+            name,
+            "",
+            f0,
+            self.time_constant_s,
+            self.maximum_deviation_hz,
+        );
+    }
+    fn info() -> ComponentInfo {
+        ComponentInfo {
+            type_name: "frequency_meter",
+            category: "control",
+            summary: "Frequency of the positive sequence of three phase quantities, in Hz, as a voltage_dependent_load with frequency_dependence measures it: the angle of the mean over the last period of the space vector turned back at rated_frequency_hz, its change over a period, held within maximum_deviation_hz (default 0.1 f0) and lagged by time_constant_s (default 0). Exact for balanced inputs; at the rated frequency harmonics and a negative sequence leave no error.",
+            sign_convention: "The output is the frequency in Hz (f0 + the deviation). The inputs are phase quantities [a, b, c] against a common point, for example node voltages from measurement blocks. At t = 0 the inputs are taken to have been balanced at the rated frequency over the last periods.",
+            parameters: control(vec![
+                p("inputs", "", true, "Three signal names [a, b, c]."),
+                p("rated_frequency_hz", "Hz", true, "f0, > 0; its period is the window and holds at least 20 time steps."),
+                p("rated_amplitude", "", true, "Peak value of the phase quantities at their rated value, > 0; below 5 % of it the angle is not measured and advances at the last deviation."),
+                p("time_constant_s", "s", false, "Time constant of a lag on the deviation, >= 0. Default 0 (none)."),
+                p("maximum_deviation_hz", "Hz", false, "Largest deviation, > 0 and below rated_frequency_hz. Default 0.1 rated_frequency_hz."),
+            ]),
+            example: json!({"type": "frequency_meter", "name": "f_load", "inputs": ["v.a", "v.b", "v.c"], "rated_frequency_hz": 50.0, "rated_amplitude": 5389.0, "time_constant_s": 0.0, "maximum_deviation_hz": 5.0}),
+        }
+    }
+}
+
 /// Phase-locked loop in the synchronous reference frame. The inputs are
 /// transformed with the loop's own angle theta; a PI controller turns
 /// q / rated_amplitude into a frequency deviation, which is integrated to

@@ -291,6 +291,11 @@ impl Simulator {
         } else {
             (None, vec![false; n], Vec::new())
         };
+        // The components of zero state were part of the steady state of the
+        // rest; their own states start from 0.
+        for (e, _) in (self.elements.iter_mut().zip(&self.zero_state)).filter(|(_, &z)| z) {
+            e.zero_state();
+        }
         let excluded = &excluded;
         let probe_phasor = |p: &Probe| match p {
             Probe::Terms(terms) => Some(terms.iter().fold(Complex64::ZERO, |acc, term| {
@@ -426,6 +431,11 @@ impl Simulator {
             max_current_deviation_a: has_currents.then_some(steady.max_di),
             relative_current_deviation: has_currents
                 .then(|| relative(steady.max_di, steady.current_amplitude)),
+            zero_state_components: self.zero_state_components.clone(),
+            operating_point_machines: self.operating_point_machines.clone(),
+            operating_point_current_difference_pu: (self.elements.iter())
+                .filter_map(|e| e.operating_point_departure())
+                .reduce(f64::max),
             phasors,
         }
     }
@@ -439,7 +449,11 @@ impl Simulator {
             .relative_voltage_deviation
             .max(report.relative_current_deviation.unwrap_or(0.0))
             .max(report.relative_dc_voltage_deviation.unwrap_or(0.0));
-        if worst > DEVIATION_WARNING {
+        // A start from zero state or from the operating point asks for the
+        // departure.
+        let asked =
+            !self.zero_state_components.is_empty() || !self.operating_point_machines.is_empty();
+        if worst > DEVIATION_WARNING && !asked {
             stats.warnings.push(Diagnostic::warning(
                 "W220",
                 "simulation.initialization",

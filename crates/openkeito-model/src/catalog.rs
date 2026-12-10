@@ -191,6 +191,9 @@ mod tests {
                     // The turn-off time of a thyristor needs format 0.14,
                     // as the example does not.
                     || (info.type_name == "thyristor" && k == "turn_off_time_s")
+                    // The frequency dependence of a load needs format
+                    // 0.19, as the example does not.
+                    || (info.type_name == "voltage_dependent_load" && k == "frequency_dependence")
                     // The series gap of an arrester needs format 0.15, as
                     // the example does not.
                     || (info.type_name == "nonlinear_resistor" && k == "sparkover_voltage_v")

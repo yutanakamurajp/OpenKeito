@@ -95,6 +95,13 @@
       "columns": ["I(G1.a)", "I(G1.b)", "I(G1.c)", "S(speed)", "S(vt)", "S(p)"]
     },
     {
+      "file": "partial_initialization.json",
+      "group": "machines",
+      "title": "Partial initialization: a load from zero state",
+      "description": "Two generators start on the power flow from their operating points (\"initialization\": \"operating_point\"), while the load at the middle bus, part of the steady state, starts with no current (\"zero_state\"). The stator currents at t = 0 are those of the steady state; the bus voltages then rise to 1.4 times their amplitude within 1 ms.",
+      "columns": ["V(b2.a)", "I(LD.a)", "I(G1.a)", "S(G1_p)", "S(G2_p)", "V(b1.a)"]
+    },
+    {
       "file": "machine_avr_governor.json",
       "group": "machines",
       "title": "Islanded generator with excitation system and governor",
@@ -163,6 +170,13 @@
       "title": "Load step: constant power and constant impedance",
       "description": "Two islands with the governor TGOV1 and the excitation system SEXS that differ only in the exponents of their load. +55.5 MW and +40 Mvar at 1 s by control signals: the frequency falls by 0.802 Hz with the constant power and by 0.550 Hz with the constant impedance, which takes less as the voltage falls.",
       "columns": ["S(G1_speed)", "S(G2_speed)", "S(LD1_p)", "S(LD2_p)", "S(LD1_v)", "S(LD2_v)"]
+    },
+    {
+      "file": "load_frequency.json",
+      "group": "machines",
+      "title": "Load step: a load whose power follows the frequency",
+      "description": "The two islands of the load step, both of constant power, which measure the frequency of their voltages. The load of island 2 takes 2 % less power per 1 % less frequency (Kpf = 2.0): after +55.5 MW at 1 s it takes 347.3 MW at the lowest frequency, which falls by 0.699 Hz against 0.802 Hz in island 1.",
+      "columns": ["S(G1_speed)", "S(G2_speed)", "S(LD1_p)", "S(LD2_p)", "S(LD1_f)", "S(LD2_f)"]
     },
     {
       "file": "data_center.json",
@@ -240,6 +254,13 @@
       "title": "Half-wave rectifier with a saturable reactor",
       "description": "A reactor with a three-segment flux–current curve in series with a diode; the current peaks in the saturated segment.",
       "columns": ["V(n3)", "U(L1)", "I(L1)"]
+    },
+    {
+      "file": "current_dependent_reactor.json",
+      "group": "nonlinear",
+      "title": "Reactor whose inductance falls with its current",
+      "description": "A controlled_inductor whose value a characteristic of its measured current gives: switched at the voltage zero, the current reaches 6.8 A while the inductance falls from 20 to 12 mH, then settles to 3.9 A.",
+      "columns": ["I(L1)", "S(l)"]
     },
     {
       "file": "arrester.json",

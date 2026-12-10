@@ -1158,6 +1158,16 @@ where
         // The DLLs of the dll blocks: what they are, their calls and messages.
         object.insert("control_dlls".into(), json!(stats.dlls));
     }
+    if !stats.load_frequency_limits.is_empty() {
+        // The loads that measure their frequency: the grid points at which
+        // the deviation was held at maximum_deviation_hz.
+        let loads: Vec<Value> = stats
+            .load_frequency_limits
+            .iter()
+            .map(|(name, n)| json!({"name": name, "limited_points": n}))
+            .collect();
+        object.insert("load_frequencies".into(), json!(loads));
+    }
     let lines = frequency_dependent_lines(model);
     if !lines.is_empty() {
         object.insert("frequency_dependent_lines".into(), json!(lines));

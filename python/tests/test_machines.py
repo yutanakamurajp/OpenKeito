@@ -232,3 +232,58 @@ def test_powsybl_machine_parameters_and_short_circuit_data():
     assert conv.compare(result)["max_abs_dv_pu"] < 1e-9
     with pytest.raises(ValueError, match="generators is"):
         from_powsybl(pn.create_ieee9(), generators="vbr")
+
+
+# The start from the operating point (format 0.19) ---------------------------------
+
+
+def _machine_behind_a_line(machine_initialization: str, load_initialization: str = "include") -> dict:
+    """A 555 MVA machine whose operating_point is 400 MW and 100 Mvar at
+    1 per unit, with the load at the far end of a pi line: the losses and
+    the charging of the line make the phasor solution differ from the
+    operating point, as a power flow of nominal pi lines differs from one of
+    exact ones."""
+    machine, _ = synchronous_machine("G1", "b1", frequency_hz=60.0, rated_power_mva=555.0, rated_voltage_kv=24.0,
+                                     s_mva=complex(400.0, 100.0), voltage_pu=1.0, angle_deg=0.0)
+    machine["initialization"] = machine_initialization
+    w = 2 * math.pi * 60.0
+    line = {"type": "pi_line", "name": "L1", "buses": ["b1", "b2"], "length_km": 1.0,
+            "per_km": {"type": "sequence", "r1_ohm_per_km": 0.003, "l1_h_per_km": 0.03 / w, "c1_f_per_km": 0.02 / w,
+                       "r0_ohm_per_km": 0.01, "l0_h_per_km": 0.09 / w, "c0_f_per_km": 0.01 / w}}
+    load = {"type": "three_phase_load", "name": "LOAD", "bus": "b2", "rated_voltage_kv": 24.0,
+            "rated_frequency_hz": 60.0, "active_power_mw": 400.0, "reactive_power_mvar": 100.0,
+            "initialization": load_initialization}
+    signals = ("initial_field_voltage_pu", "initial_mechanical_torque_pu")
+    return {
+        "format": "openkeito-model", "version": "0.19", "name": "machine behind a line",
+        "simulation": {"time_step_s": 5e-5, "end_time_s": 0.02, "initialization": "steady_state"},
+        "components": [machine, line, load],
+        "controls": [{"type": "measurement", "name": s, "quantity": {"type": "component_signal", "component": "G1",
+                                                                      "signal": s}} for s in signals],
+        "outputs": [{"type": "signal", "signal": s} for s in signals],
+    }
+
+
+def test_a_machine_of_operating_point_starts_with_the_inputs_of_its_operating_point():
+    """With "initialization": "operating_point" the field voltage and the
+    torque at t = 0 are those that ``transition.machine_inputs`` gives for the
+    operating_point, to rounding (119-2); from the phasor solution they
+    differ by the difference of the network to the operating point."""
+    from openkeito.transition import machine_inputs
+
+    model = _machine_behind_a_line("operating_point")
+    efd, tm = machine_inputs(model["components"][0])
+    result = openkeito.run(model)
+    assert result.status == "completed"
+    assert result["S(initial_field_voltage_pu)"][0] == pytest.approx(efd, rel=1e-9)
+    assert result["S(initial_mechanical_torque_pu)"][0] == pytest.approx(tm, rel=1e-9)
+    init = result.summary["initialization"]
+    assert init["operating_point_machines"] == ["G1"]
+    assert 0 < init["operating_point_current_difference_pu"] < 0.1
+    steady = openkeito.run(_machine_behind_a_line("include"))
+    assert abs(steady["S(initial_field_voltage_pu)"][0] - efd) > 1e-4
+    # With the load of zero state: the same inputs, and no W220.
+    result = openkeito.run(_machine_behind_a_line("operating_point", "zero_state"))
+    assert result["S(initial_field_voltage_pu)"][0] == pytest.approx(efd, rel=1e-9)
+    assert result.summary["initialization"]["zero_state_components"] == ["LOAD"]
+    assert "W220" not in [w["code"] for w in result.warnings]

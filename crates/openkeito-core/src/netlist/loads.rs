@@ -80,8 +80,16 @@ pub(super) fn voltage_dependent_load(
         model::Setpoint::Value(v) => element::LoadPower::Constant(1e6 * v),
         model::Setpoint::Signal(s) => element::LoadPower::Signal(b.signal(s)),
     });
+    let source = match l
+        .frequency_dependence
+        .as_ref()
+        .and_then(|f| f.frequency_signal.as_deref())
+    {
+        Some(s) => element::FrequencySource::Signal(b.signal(s)),
+        None => element::FrequencySource::Measured,
+    };
     let e = b.push(Box::new(element::VoltageDependentLoad::new(
-        l, bus, neutral, powers,
+        l, bus, neutral, powers, source,
     )));
     Expansion {
         currents: phase_quantities(e, "", 1.0).collect(),

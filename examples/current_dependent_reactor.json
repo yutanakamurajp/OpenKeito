@@ -1,0 +1,27 @@
+{
+  "format": "openkeito-model",
+  "version": "0.19",
+  "name": "reactor whose inductance falls with its current",
+  "description": "A 50 Hz source of 25 V (peak) switched at its voltage zero onto 1 ohm and a controlled_inductor whose inductance a characteristic of the measured current gives: 20 mH up to 4.5 A, falling to 4 mH at 9 A and held there. The offset of the switching drives the current to 6.8 A in the first cycle, where the inductance falls to 12 mH, and it settles to 3.9 A at 20 mH; the value follows the current one step late and in a straight line within the step, with the current kept where it changes (keep: current).",
+  "simulation": {
+    "time_step_s": 5e-5,
+    "end_time_s": 0.2,
+    "method": "2s-dirk"
+  },
+  "components": [
+    {"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"], "waveform": {"type": "sine", "amplitude": 25.0, "frequency_hz": 50.0, "phase_deg": 0.0}},
+    {"type": "resistor", "name": "R1", "nodes": ["a", "b"], "resistance_ohm": 1.0},
+    {"type": "controlled_inductor", "name": "L1", "nodes": ["b", "gnd"], "signal": "l",
+     "minimum_inductance_h": 0.004, "maximum_inductance_h": 0.02, "initial_inductance_h": 0.02, "keep": "current"}
+  ],
+  "controls": [
+    {"type": "measurement", "name": "i", "quantity": {"type": "branch_current", "component": "L1"}},
+    {"type": "function", "name": "i_abs", "function": "abs", "inputs": ["i"]},
+    {"type": "piecewise_linear", "name": "l", "input": "i_abs", "x": [0.0, 4.5, 9.0], "y": [0.02, 0.02, 0.004]}
+  ],
+  "outputs": [
+    {"type": "branch_current", "component": "L1"},
+    {"type": "node_voltage", "node": "b"},
+    {"type": "signal", "signal": "l"}
+  ]
+}

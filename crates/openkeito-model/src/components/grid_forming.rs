@@ -737,7 +737,7 @@ impl GridFormingConverter {
 
     /// Whether the run starts from the phasor solution.
     fn starts_steady(&self, sim: &Simulation) -> bool {
-        sim.initialization == Initialization::SteadyState && self.initialization.is_include()
+        sim.initialization == Initialization::SteadyState && self.initialization.in_steady_state()
     }
 
     /// Name of the signal of the current drawn from the dc side, in ampere.

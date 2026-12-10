@@ -10,6 +10,7 @@ pub mod clock;
 mod control;
 pub mod dll;
 mod element;
+mod frequency;
 mod linalg;
 mod netlist;
 mod phasor;

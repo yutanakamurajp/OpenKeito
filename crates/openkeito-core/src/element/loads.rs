@@ -27,6 +27,13 @@
 //! the voltages that `update_operating_point` iterates (it shrinks by at
 //! least that factor per solution); beyond it the matrix takes the present
 //! values.
+//!
+//! With `frequency_dependence`, g and b take the factors 1 + Kpf df and
+//! 1 + Kqf df of the deviation df of the frequency in per unit, measured
+//! (`crate::frequency`) or a signal, held and lagged, at every grid point;
+//! they follow it as they follow u. The reactive power then holds at the
+//! frequency f: the inductance is 1/(w0 r b) and the capacitance |b|/(w0 r)
+//! with r = f/f0, which also follows one time step late.
 
 use std::f64::consts::{PI, SQRT_2};
 
@@ -36,6 +43,7 @@ use super::{
     inject, instant, phasor, stamp_branch_current, stamp_conductance, volt, Element, Followed,
     Node, OperatingPoint, SignalResponse, Stage,
 };
+use crate::frequency::{held, Lag, PositiveSequenceFrequency, Window};
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
 
@@ -50,89 +58,6 @@ const PHASOR_TOLERANCE: f64 = 1e-11;
 /// Change of the admittance in the phasor matrix, relative to that of the
 /// load, above which the matrix takes it.
 const PHASOR_RESTAMP: f64 = 0.1;
-
-/// The mean of a quantity over the last `length` time steps (not a whole
-/// number), from its values at the grid points joined by straight lines.
-struct Window {
-    /// Whole steps in the window and the rest.
-    whole: usize,
-    rest: f64,
-    /// The last `whole + 1` values given to `push`, as a ring; `next` is
-    /// the place of the next one (the oldest value).
-    values: Vec<f64>,
-    next: usize,
-    /// Sum of the last `whole - 1` values.
-    inner: f64,
-}
-
-impl Window {
-    fn new(length: f64) -> Window {
-        let whole = (length + 1e-9).floor().max(2.0);
-        let rest = (length - whole).max(0.0);
-        Window {
-            whole: whole as usize,
-            rest: if rest < 1e-9 { 0.0 } else { rest },
-            values: Vec::new(),
-            next: 0,
-            inner: 0.0,
-        }
-    }
-
-    /// Number of values that are kept.
-    fn len(&self) -> usize {
-        self.whole + 1
-    }
-
-    /// Fills the window; `values` gives the value `k` steps before the next
-    /// one, k >= 1.
-    fn fill(&mut self, value: impl Fn(usize) -> f64) {
-        let n = self.len();
-        self.values = (0..n).map(|i| value(n - i)).collect();
-        self.next = 0;
-        self.sum();
-    }
-
-    /// The value `k` places before the next one, 1 <= k <= len.
-    #[inline]
-    fn before(&self, k: usize) -> f64 {
-        let n = self.len();
-        self.values[(self.next + n - k) % n]
-    }
-
-    fn sum(&mut self) {
-        self.inner = (1..self.whole).map(|k| self.before(k)).sum();
-    }
-
-    /// The mean over the window that ends at the value `new`, which follows
-    /// the last one pushed. Before the first value, the quantity is taken to
-    /// have had the value `new`.
-    fn mean(&self, new: f64) -> f64 {
-        if self.values.is_empty() {
-            return new;
-        }
-        let (oldest, f) = (self.before(self.whole), self.rest);
-        let mut total = 0.5 * new + self.inner + 0.5 * oldest;
-        if f > 0.0 {
-            let beyond = self.before(self.whole + 1);
-            total += f * (oldest + 0.5 * f * (beyond - oldest));
-        }
-        total / (self.whole as f64 + f)
-    }
-
-    fn push(&mut self, new: f64) {
-        if self.values.is_empty() {
-            self.fill(|_| new);
-        }
-        self.inner += new - self.before(self.whole - 1);
-        self.values[self.next] = new;
-        self.next += 1;
-        if self.next == self.len() {
-            self.next = 0;
-            // The rounding of the running sum does not grow.
-            self.sum();
-        }
-    }
-}
 
 /// P0 or Q0.
 #[derive(Debug, Clone, Copy)]
@@ -170,6 +95,23 @@ impl Branches {
         }
     }
 
+    /// The same at the frequency `ratio` f0, where the reactive power holds
+    /// at that frequency.
+    #[inline]
+    fn at_ratio(g: f64, b: f64, omega0: f64, ratio: Option<f64>) -> Branches {
+        match ratio {
+            None => Branches::of(g, b, omega0),
+            Some(r) => {
+                let omega = omega0 * r;
+                Branches {
+                    g,
+                    gamma: omega * b.max(0.0),
+                    c: (-b).max(0.0) / omega,
+                }
+            }
+        }
+    }
+
     /// The conductance in a stage with the coefficient `alpha`.
     #[inline]
     fn conductance(&self, alpha: f64) -> f64 {
@@ -200,6 +142,43 @@ struct States {
     /// Their derivatives in the previous stage.
     flux_rate: [f64; 3],
     v_rate: [f64; 3],
+}
+
+/// Where the frequency of a load comes from.
+pub(crate) enum FrequencySource {
+    /// Measured at its terminals.
+    Measured,
+    /// Index of the signal, in Hz.
+    Signal(usize),
+}
+
+/// The dependence of a load on the frequency.
+struct Frequency {
+    /// Kpf and Kqf, per unit of the frequency.
+    active: f64,
+    reactive: f64,
+    f0: f64,
+    /// Largest deviation (Hz).
+    largest: f64,
+    time_constant: f64,
+    source: FrequencySource,
+    meter: Option<PositiveSequenceFrequency>,
+    lag: Lag,
+    /// The deviation of the last grid point, after the lag (Hz).
+    deviation: f64,
+    /// f / f0, followed as g and b.
+    ratio: Followed,
+    /// Grid points at which the deviation was held at the largest one.
+    limited: u64,
+}
+
+impl Frequency {
+    /// The factors of g and b, and f/f0, for the deviation `df` in Hz.
+    #[inline]
+    fn factors(&self, df: f64) -> (f64, f64, f64) {
+        let x = df / self.f0;
+        (1.0 + self.active * x, 1.0 + self.reactive * x, 1.0 + x)
+    }
 }
 
 pub(crate) struct VoltageDependentLoad {
@@ -237,6 +216,8 @@ pub(crate) struct VoltageDependentLoad {
     phasor_rest: [Complex64; 3],
     /// Voltage of the steady state, per unit.
     steady_voltage: Option<f64>,
+    frequency: Option<Frequency>,
+    signal_names: Vec<String>,
 }
 
 impl VoltageDependentLoad {
@@ -245,6 +226,7 @@ impl VoltageDependentLoad {
         bus: [Node; 3],
         neutral: Node,
         powers: [LoadPower; 2],
+        source: FrequencySource,
     ) -> Self {
         let (p, q) = l.initial_powers();
         let omega0 = 2.0 * PI * l.rated_frequency_hz;
@@ -273,6 +255,20 @@ impl VoltageDependentLoad {
             phasor_stamped: Branches::default(),
             phasor_rest: [Complex64::ZERO; 3],
             steady_voltage: None,
+            frequency: l.frequency_dependence.as_ref().map(|f| Frequency {
+                active: f.active_per_pu_frequency,
+                reactive: f.reactive_per_pu_frequency,
+                f0: l.rated_frequency_hz,
+                largest: f.maximum_deviation(l.rated_frequency_hz),
+                time_constant: f.time_constant_s,
+                source,
+                meter: None,
+                lag: Lag::new(f.time_constant_s, 1.0),
+                deviation: 0.0,
+                ratio: Followed::value(1.0),
+                limited: 0,
+            }),
+            signal_names: l.signal_list().into_iter().map(String::from).collect(),
         };
         // Until a voltage is known, the load is the impedance that takes its
         // powers at the rated voltage.
@@ -332,7 +328,22 @@ impl VoltageDependentLoad {
 
     #[inline]
     fn branches_at(&self, t: f64) -> Branches {
-        Branches::of(self.g.at(t), self.b.at(t), self.omega0)
+        let ratio = self.frequency.as_ref().map(|f| f.ratio.at(t));
+        Branches::at_ratio(self.g.at(t), self.b.at(t), self.omega0, ratio)
+    }
+
+    /// g, b and f/f0 of the steady state at `omega` for the powers of the
+    /// steady state at the voltage u.
+    fn steady_values(&self, u: f64, omega: f64) -> (f64, f64, Option<f64>) {
+        let (g, b) = self.values(self.initial.0, self.initial.1, u);
+        match &self.frequency {
+            None => (g, b, None),
+            Some(f) => {
+                let (df, _) = held(omega / (2.0 * PI) - f.f0, f.largest);
+                let (fp, fq, r) = f.factors(df);
+                (g * fp, b * fq, Some(r))
+            }
+        }
     }
 
     #[inline]
@@ -378,6 +389,16 @@ impl Element for VoltageDependentLoad {
         self.g.prepare(stages);
         self.b.prepare(stages);
         self.window = Window::new(2.0 * PI / (self.omega0 * self.h));
+        let (h, amplitude) = (self.h, (2.0 / 3.0 * self.v2).sqrt());
+        if let Some(f) = self.frequency.as_mut() {
+            f.ratio.prepare(stages);
+            f.lag = Lag::new(f.time_constant, h);
+            if matches!(f.source, FrequencySource::Measured) {
+                f.meter = Some(PositiveSequenceFrequency::new(
+                    f.f0, h, f.largest, amplitude,
+                ));
+            }
+        }
         Ok(())
     }
     fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
@@ -513,8 +534,28 @@ impl Element for VoltageDependentLoad {
             self.negative += 1;
             p0 = 0.0;
         }
-        let (g, b) = self.values(p0, self.powers[1].read(signals), u);
-        let changed = [self.g.take(g), self.b.take(b)];
+        let (mut g, mut b) = self.values(p0, self.powers[1].read(signals), u);
+        let mut ratio_changed = false;
+        if let Some(f) = self.frequency.as_mut() {
+            let (raw, limited) = match (&f.source, f.meter.as_mut()) {
+                (_, Some(m)) => {
+                    let r = m.peek(self.seen);
+                    m.take(&r);
+                    (r.deviation, r.limited)
+                }
+                (FrequencySource::Signal(k), None) => held(signals[*k] - f.f0, f.largest),
+                (FrequencySource::Measured, None) => unreachable!("prepared"),
+            };
+            f.limited += limited as u64;
+            let df = f.lag.peek(raw);
+            f.lag.take(raw, df);
+            f.deviation = df;
+            let (fp, fq, r) = f.factors(df);
+            g *= fp;
+            b *= fq;
+            ratio_changed = f.ratio.take(r);
+        }
+        let changed = [self.g.take(g), self.b.take(b), ratio_changed];
         if changed.contains(&true) {
             SignalResponse::ValueChanged
         } else {
@@ -525,9 +566,13 @@ impl Element for VoltageDependentLoad {
         self.negative
     }
     fn signal_names(&self) -> Vec<String> {
-        model::VoltageDependentLoad::SIGNALS
-            .map(String::from)
-            .to_vec()
+        self.signal_names.clone()
+    }
+    fn frequency_limited_points(&self) -> Option<u64> {
+        self.frequency
+            .as_ref()
+            .filter(|f| matches!(f.source, FrequencySource::Measured))
+            .map(|f| f.limited)
     }
     fn signal(&self, k: usize) -> f64 {
         let u = self.voltage_pu();
@@ -535,7 +580,8 @@ impl Element for VoltageDependentLoad {
         match k {
             0 => u,
             1 => power(&self.g),
-            _ => power(&self.b),
+            2 => power(&self.b),
+            _ => self.frequency.as_ref().map_or(0.0, |f| f.f0 + f.deviation),
         }
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
@@ -566,8 +612,8 @@ impl Element for VoltageDependentLoad {
     fn update_phasor(&mut self, omega: f64, x: &[Complex64]) -> OperatingPoint {
         let v = self.phasor_voltages(x);
         let u = (v.iter().map(|v| v.norm_sqr()).sum::<f64>() / self.v2).sqrt();
-        let (g, b) = self.values(self.initial.0, self.initial.1, u);
-        let y = Branches::of(g, b, self.omega0).admittance(omega);
+        let (g, b, ratio) = self.steady_values(u, omega);
+        let y = Branches::at_ratio(g, b, self.omega0, ratio).admittance(omega);
         let largest = v.iter().fold(0.0_f64, |a, v| a.max(v.norm()));
         let error = (0..3).fold(0.0_f64, |a, k| {
             a.max((y * v[k] - self.current_phasor(k, omega, x)).norm())
@@ -577,7 +623,7 @@ impl Element for VoltageDependentLoad {
         }
         let (np, nq) = self.local_exponents(u);
         let (gs, bs) = (0.5 * np * g, 0.5 * nq * b);
-        let wanted = Branches::of(gs, bs, self.omega0);
+        let wanted = Branches::at_ratio(gs, bs, self.omega0, ratio);
         let change = (wanted.admittance(omega) - self.phasor_stamped.admittance(omega)).norm();
         let restamp = change > PHASOR_RESTAMP * y.norm();
         if restamp {
@@ -595,10 +641,10 @@ impl Element for VoltageDependentLoad {
         let v = self.phasor_voltages(x);
         let u = (v.iter().map(|v| v.norm_sqr()).sum::<f64>() / self.v2).sqrt();
         self.steady_voltage = Some(u);
-        let (g, b) = self.values(self.initial.0, self.initial.1, u);
+        let (g, b, ratio) = self.steady_values(u, omega);
         self.g.set(g);
         self.b.set(b);
-        self.stamped = Branches::of(g, b, self.omega0);
+        self.stamped = Branches::at_ratio(g, b, self.omega0, ratio);
         self.y = States {
             flux: v.map(|v| instant(v / Complex64::new(0.0, omega))),
             v: v.map(instant),
@@ -611,6 +657,21 @@ impl Element for VoltageDependentLoad {
             let turn = Complex64::from_polar(SQRT_2, -omega * k as f64 * h);
             square_sum(v.map(|v| (v * turn).re))
         });
+        if let Some(f) = self.frequency.as_mut() {
+            f.ratio.set(ratio.expect("with a frequency dependence"));
+            f.deviation = held(omega / (2.0 * PI) - f.f0, f.largest).0;
+            if let Some(m) = f.meter.as_mut() {
+                m.fill(|k| {
+                    let turn = Complex64::from_polar(SQRT_2, -omega * k as f64 * h);
+                    v.map(|v| (v * turn).re)
+                });
+            }
+        }
+    }
+    // The fluxes and the voltages of the capacitances; the window of the
+    // voltage keeps the steady state of the terminals.
+    fn zero_state(&mut self) {
+        self.y = States::default();
     }
     fn steady_state_warning(&self) -> Option<Diagnostic> {
         let u = self.steady_voltage?;
@@ -654,7 +715,8 @@ mod tests {
         .unwrap();
         let powers = [LoadPower::Constant(1e6), LoadPower::Constant(-5e6)];
         let bus = [Some(0), Some(1), Some(2)];
-        let mut e = VoltageDependentLoad::new(&model, bus, Some(3), powers);
+        let mut e =
+            VoltageDependentLoad::new(&model, bus, Some(3), powers, FrequencySource::Measured);
         e.y.v = [5.0, -7.0, 2.0];
         e.guess = [1.0, 2.0, 3.0];
         e.stamped.g *= 1.0005;
@@ -699,47 +761,5 @@ mod tests {
                 "{i} {total:?}"
             );
         }
-    }
-
-    /// The mean of the values joined by straight lines, over a window of
-    /// `length` steps that ends at value n.
-    fn mean(values: &dyn Fn(f64) -> f64, n: usize, length: f64) -> f64 {
-        // Every straight piece by its ends, from the newest back.
-        let (mut total, mut from) = (0.0, n as f64);
-        let end = n as f64 - length;
-        while from > end + 1e-12 {
-            let to = (from - 1.0).max(end);
-            total += 0.5 * (from - to) * (values(from) + values(to));
-            from = to;
-        }
-        total / length
-    }
-
-    #[test]
-    fn the_window_is_the_mean_of_the_joined_values() {
-        let at_grid = |k: i64| (0.37 * k as f64).sin() + 2.0;
-        let joined = |x: f64| {
-            let k = x.floor();
-            let f = x - k;
-            (1.0 - f) * at_grid(k as i64) + f * at_grid(k as i64 + 1)
-        };
-        for length in [20.0, 20.25, 33.333, 400.0] {
-            let mut w = Window::new(length);
-            w.fill(|k| at_grid(-(k as i64)));
-            for n in 0..3000usize {
-                let new = at_grid(n as i64);
-                let exact = mean(&joined, n, length);
-                assert!((w.mean(new) - exact).abs() < 1e-12, "{length} {n}");
-                w.push(new);
-            }
-        }
-    }
-
-    #[test]
-    fn a_window_without_values_takes_the_first_one_for_the_past() {
-        let mut w = Window::new(20.5);
-        assert_eq!(w.mean(3.0), 3.0);
-        w.push(3.0);
-        assert!((w.mean(3.0) - 3.0).abs() < 1e-14);
     }
 }

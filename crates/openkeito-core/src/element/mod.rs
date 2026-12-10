@@ -147,7 +147,7 @@ pub enum SignalResponse {
 }
 
 /// How often the signal of an element that limits it (a controlled
-/// resistor) was outside its limits, in grid points (for warning W272).
+/// resistor, inductor or capacitor) was outside its limits, in grid points (for warning W272).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LimitedSignal {
     pub below: u64,
@@ -429,7 +429,7 @@ pub trait Element: Send {
         None
     }
     /// For an element that limits the value of its signal (a controlled
-    /// resistor): how often the signal was outside the limits (warning W272).
+    /// resistor, inductor or capacitor): how often the signal was outside the limits (warning W272).
     fn limited_signal(&self) -> Option<LimitedSignal> {
         None
     }
@@ -438,6 +438,11 @@ pub trait Element: Send {
     /// W310).
     fn negative_power_points(&self) -> u64 {
         0
+    }
+    /// For a load that measures its frequency: the number of grid points at
+    /// which the deviation was held at the largest one (in the summary).
+    fn frequency_limited_points(&self) -> Option<u64> {
+        None
     }
     /// True for an element that needs the present time before its states
     /// change at a grid point or an instant within a step (`set_time`). Fixed
@@ -514,6 +519,19 @@ pub trait Element: Send {
     /// Sets the state at t = 0 to the steady state of the phasor solution
     /// `x`: x(0) = sqrt(2) Re(X).
     fn init_from_phasor(&mut self, _omega: f64, _x: &[Complex64]) {}
+    /// Sets the states of the element to 0 after the steady state
+    /// (`"initialization": "zero_state"`, format 0.19): the currents of its
+    /// inductances and the voltages of its capacitances, with their
+    /// derivatives of the previous stage. What it measures (the voltage of
+    /// its terminals) stays on the steady state.
+    fn zero_state(&mut self) {}
+    /// Of a synchronous machine that starts from its operating point
+    /// (`"initialization": "operating_point"`): the largest difference of a
+    /// stator current of the phasor solution to that of the operating point,
+    /// per unit of the rated current.
+    fn operating_point_departure(&self) -> Option<f64> {
+        None
+    }
     /// A warning when the steady state that `init_from_phasor` received is
     /// not one the element's phasor stamp describes: a nonlinear element
     /// whose steady state leaves the segment through the origin. Asked once,

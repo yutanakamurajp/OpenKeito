@@ -266,6 +266,7 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
             }
         }
     }
+    crate::partial_init::check(model, &mut d);
     check_initialization(model, &mut d);
     check_load_operating_points(model, &mut d);
     if let Some(scan) = &model.frequency_scan {
@@ -338,8 +339,14 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
         if version != SUPPORTED_VERSIONS[0] {
             v.push((version, format!("components[{i}] ({})", c.type_name())));
         }
-        if c.initialization() == ComponentInitialization::Exclude {
-            v.push(("0.7", format!("components[{i}].initialization")));
+        match c.initialization() {
+            ComponentInitialization::Include => {}
+            ComponentInitialization::Exclude => {
+                v.push(("0.7", format!("components[{i}].initialization")));
+            }
+            ComponentInitialization::ZeroState | ComponentInitialization::OperatingPoint => {
+                v.push(("0.19", format!("components[{i}].initialization")));
+            }
         }
         if let Component::GridFormingConverter(g) = c {
             if g.filter.is_some() {
@@ -379,6 +386,11 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
         if let Component::NonlinearResistor(r) = c {
             if r.sparkover_voltage_v.is_some() {
                 v.push(("0.15", format!("components[{i}].sparkover_voltage_v")));
+            }
+        }
+        if let Component::VoltageDependentLoad(l) = c {
+            if l.frequency_dependence.is_some() {
+                v.push(("0.19", format!("components[{i}].frequency_dependence")));
             }
         }
         if let Component::Switch(s) = c {
@@ -458,7 +470,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 17] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 18] = [
     (
         "0.2",
         &[
@@ -625,6 +637,16 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 17] = [
         &[
             "phase_domain_line",
             "limit_gain_scaling on grid_forming_converter",
+        ],
+    ),
+    (
+        "0.19",
+        &[
+            "controlled_inductor",
+            "controlled_capacitor",
+            "frequency_meter",
+            "frequency_dependence on voltage_dependent_load",
+            "initialization \"zero_state\" and \"operating_point\" on components",
         ],
     ),
 ];
@@ -1480,7 +1502,7 @@ pub fn source_frequency(model: &Model) -> Option<f64> {
     model
         .components
         .iter()
-        .filter(|c| c.initialization() == ComponentInitialization::Include)
+        .filter(|c| c.initialization().in_steady_state())
         .find_map(|c| c.spec().sine_frequency())
 }
 
@@ -1505,6 +1527,8 @@ fn is_series_component(c: &Component) -> bool {
         | Component::ControlledResistor(_)
         | Component::Inductor(_)
         | Component::Capacitor(_)
+        | Component::ControlledInductor(_)
+        | Component::ControlledCapacitor(_)
         | Component::VoltageSource(_)
         | Component::CurrentSource(_)
         | Component::Switch(_)
@@ -1739,7 +1763,7 @@ fn check_load_operating_points(model: &Model, d: &mut Vec<Diagnostic>) {
             continue;
         };
         let mut solutions = Vec::new();
-        if steady_state && l.initialization == ComponentInitialization::Include {
+        if steady_state && l.initialization.in_steady_state() {
             solutions.push("in the phasor solution of the steady state");
         }
         if model.frequency_scan.is_some() {
@@ -1792,7 +1816,7 @@ fn check_converter_dc_sides(model: &Model, d: &mut Vec<Diagnostic>) {
             .enumerate()
             .filter(|(k, o)| {
                 *k != i
-                    && o.initialization() == ComponentInitialization::Include
+                    && o.initialization().in_steady_state()
                     && phasor_node_names(o)
                         .iter()
                         .any(|n| n != GROUND && dc.contains(n))
@@ -1857,7 +1881,7 @@ fn check_included_subcircuit(model: &Model, d: &mut Vec<Diagnostic>) {
         .components
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.initialization() == ComponentInitialization::Include)
+        .filter(|(_, c)| c.initialization().in_steady_state())
         .collect();
     if included.is_empty() {
         d.push(Diagnostic::error(
@@ -2268,13 +2292,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.19"));
+        let d = validate(&model("0.20"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.18\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.19\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19"
             ),
             "{}",
             d[0].hint

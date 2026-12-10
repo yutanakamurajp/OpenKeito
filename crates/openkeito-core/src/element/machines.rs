@@ -356,6 +356,17 @@ pub(crate) struct SynchronousMachine {
     out: [f64; SIGNALS],
     /// Unbalance of the phasor solution the run started from.
     unbalance: Option<f64>,
+    /// `"initialization": "operating_point"` (format 0.19): the rotor, the
+    /// field voltage and the mechanical torque start from the operating
+    /// point, the stator currents from the phasor solution.
+    pub from_operating_point: bool,
+    /// The current of phase a out of the machine at the operating point, per
+    /// unit (rms).
+    operating_current: Complex64,
+    /// With `from_operating_point`: the largest difference of a stator
+    /// current of the phasor solution to that of the operating point, per
+    /// unit.
+    departure: Option<f64>,
     reduced: Cell<Option<Reduced>>,
     eval: Cell<Option<Eval>>,
 }
@@ -414,6 +425,9 @@ impl SynchronousMachine {
             h: 1.0,
             out: [0.0; SIGNALS],
             unbalance: None,
+            from_operating_point: false,
+            operating_current: Complex64::ZERO,
+            departure: None,
             reduced: Cell::new(None),
             eval: Cell::new(None),
         };
@@ -426,6 +440,7 @@ impl SynchronousMachine {
         let i = (power / v).conj();
         machine.internal =
             (v + machine.subtransient_impedance(omega0) * i) * (v_ll / 3.0_f64.sqrt());
+        machine.operating_current = i;
         machine.initialize(v, i);
         machine
     }
@@ -880,7 +895,24 @@ impl Element for SynchronousMachine {
             self.i_base / std::f64::consts::SQRT_2,
         );
         let (vs, is) = (sequences(&v), sequences(&i));
-        self.initialize(vs[1] / v_base, -is[1] / i_base);
+        if self.from_operating_point {
+            // The rotor, Efd and Tm stay those of the operating point
+            // (`new`); the guess of the dq currents follows the stator.
+            let frame = Complex64::from_polar(1.0, PI / 2.0 - self.y[DELTA]);
+            let idq = -is[1] / i_base * frame;
+            self.guess = [idq.re, idq.im];
+            self.found = self.guess;
+            self.pinned = (f64::NAN, 0.0, 0.0);
+            self.memory = [Memory::default(); 2];
+            self.eval.set(None);
+            let departure = (0..3).map(|p| {
+                let at_point = self.operating_current * Complex64::from_polar(1.0, SHIFT[p]);
+                (-i[p] / i_base - at_point).norm()
+            });
+            self.departure = Some(departure.fold(0.0, f64::max));
+        } else {
+            self.initialize(vs[1] / v_base, -is[1] / i_base);
+        }
         // The branch ra, x is linear: its currents start on their phasors,
         // whatever their sequences.
         for p in 0..3 {
@@ -891,6 +923,9 @@ impl Element for SynchronousMachine {
         self.unbalance = Some(
             ((vs[0].norm() + vs[2].norm()) / v_base).max((is[0].norm() + is[2].norm()) / i_base),
         );
+    }
+    fn operating_point_departure(&self) -> Option<f64> {
+        self.departure
     }
     fn steady_state_warning(&self) -> Option<Diagnostic> {
         let unbalance = self.unbalance.filter(|u| *u > UNBALANCE_WARNING)?;

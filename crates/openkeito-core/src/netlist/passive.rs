@@ -37,6 +37,44 @@ pub(super) fn controlled_resistor(b: &mut Builder, r: &model::ControlledResistor
     Expansion::two_terminal(e, a, bb)
 }
 
+pub(super) fn controlled_inductor(b: &mut Builder, l: &model::ControlledInductor) -> Expansion {
+    let nodes = b.two_nodes(&l.nodes);
+    let signal = b.signal(&l.signal);
+    let limits = (
+        l.minimum_inductance_h,
+        l.maximum_inductance_h.unwrap_or(f64::INFINITY),
+        l.initial_inductance(),
+    );
+    let keep_flux = l.keep == model::InductorKeeps::Flux;
+    let e = b.push(Box::new(element::ControlledInductor::new(
+        l.name.clone(),
+        nodes,
+        signal,
+        limits,
+        keep_flux,
+    )));
+    Expansion::two_terminal(e, nodes.0, nodes.1)
+}
+
+pub(super) fn controlled_capacitor(b: &mut Builder, k: &model::ControlledCapacitor) -> Expansion {
+    let nodes = b.two_nodes(&k.nodes);
+    let signal = b.signal(&k.signal);
+    let limits = (
+        k.minimum_capacitance_f,
+        k.maximum_capacitance_f.unwrap_or(f64::INFINITY),
+        k.initial_capacitance(),
+    );
+    let keep_charge = k.keep == model::CapacitorKeeps::Charge;
+    let e = b.push(Box::new(element::ControlledCapacitor::new(
+        k.name.clone(),
+        nodes,
+        signal,
+        limits,
+        keep_charge,
+    )));
+    Expansion::two_terminal(e, nodes.0, nodes.1)
+}
+
 pub(super) fn inductor(b: &mut Builder, l: &model::Inductor) -> Expansion {
     let (a, bb) = b.two_nodes(&l.nodes);
     let e = b.push(Box::new(element::Inductor {

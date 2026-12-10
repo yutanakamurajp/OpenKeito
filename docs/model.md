@@ -37,7 +37,7 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.18"` is the current version;
+The top level has `format` (`"openkeito-model"`), `version` (`"0.19"` is the current version;
 `"0.1"` to `"0.16"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
@@ -52,6 +52,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.18"` is the cur
 | `three_phase_switch` | three-phase switch between two buses: a `switch` per phase, each opening and closing at its own zero ([below](#breakers), `"0.16"`) |
 | `diode`, `controlled_switch`, `thyristor` | resistors with two values; the diode by its voltage and current, the switch by a gate signal, the thyristor as a diode that a gate signal must fire to turn on (with an optional turn-off time from `"0.14"`) |
 | `controlled_resistor` | a resistor whose value is a control signal, held over each time step ([below](#controlled-resistor), `"0.14"`) |
+| `controlled_inductor`, `controlled_capacitor` | an inductance or a capacitance whose value is a control signal, in a straight line within each step, one step late, keeping the current or the flux, the voltage or the charge ([below](#controlled-inductor-and-capacitor), `"0.19"`) |
 | `nonlinear_resistor`, `nonlinear_inductor` | piecewise-linear characteristics: surge arresters (with a series gap: [`sparkover_voltage_v`](#nonlinear-elements), `"0.15"`), saturation |
 | `transformer` | single-phase two-winding transformer, with optional saturation |
 | `controlled_voltage_source`, `controlled_current_source` | sources whose value is a control signal (one time step late) |
@@ -75,7 +76,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.18"` is the cur
 | `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (39 components and 40 control blocks in format version `"0.18"`).
+complete list (41 components and 41 control blocks in format version `"0.19"`).
 
 ## Results of a run
 
@@ -102,7 +103,9 @@ complete list (39 components and 40 control blocks in format version `"0.18"`).
   [`phase_domain_line`](#phase-domain-line) adds `phase_domain_lines`: its `name`, the delays
   `travel_times_s` of its groups, the numbers of poles `characteristic_admittance_poles`,
   `propagation_poles` (per group) and `correction_poles` (null without a correction), and its
-  `fit`.
+  `fit`. A [`voltage_dependent_load`](#voltage-dependent-load) with `frequency_dependence` adds
+  `load_frequencies`: for each its `name` and `limited_points`, the number of grid points at
+  which the deviation of the frequency it measured was held at `maximum_deviation_hz`.
 - Exit codes: 0 success, 1 the simulation failed, 2 the model or the request is invalid.
   Exit code 0 is necessary but not sufficient: read `status`, then the events and the
   warnings, before the CSV.
@@ -395,12 +398,17 @@ only, and has neither a path nor a time in it.
   [dc part](#steady-state-initialization) of a model of this version or a later one; `"0.17"`
   adds the [`voltage_dependent_load`](#voltage-dependent-load) and the
   waveforms `table`, `ramp`, `double_exponential` and `heidler` of the
-  [sources](#source-waveforms); `"0.18"` (the current version) adds the
+  [sources](#source-waveforms); `"0.18"` adds the
   [`phase_domain_line`](#phase-domain-line) and `limit_gain_scaling` of the
   `grid_forming_converter`, and from it on the default `threshold_pu` of the virtual impedance
   of a `grid_forming_converter` follows its operating point (1 in older versions: raising the
   version of a model that omits it changes the run of a converter above 1 per unit, unless
-  `"threshold_pu": 1` is written). Models of an older
+  `"threshold_pu": 1` is written); `"0.19"` (the current version) adds the
+  [`controlled_inductor` and `controlled_capacitor`](#controlled-inductor-and-capacitor),
+  `frequency_dependence` of the [`voltage_dependent_load`](#voltage-dependent-load), the
+  block [`frequency_meter`](#frequency-meter), and the values `"zero_state"` and
+  `"operating_point"` of the `initialization` of a component
+  ([partial initialization](#partial-initialization)). Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
@@ -976,9 +984,70 @@ signals in MW and Mvar: a load step or a ramp is written as a signal.
   capacitance (Q0 < 0) from the bus to `neutral`, as in a `three_phase_load`, whose values
   follow u. With the exponents 2 the values are constant and the load is that
   `three_phase_load` (1e-13 of the rated values through a fault, under both methods; 2e-9 for
-  the current of the capacitance at t = 0). The reactive power holds at `rated_frequency_hz`
-  and changes with the frequency as that of an inductance or a capacitance; a dependence of the
-  powers on the frequency is not modelled.
+  the current of the capacitance at t = 0). Without `frequency_dependence` the reactive power
+  holds at `rated_frequency_hz` and changes with the frequency as that of an inductance or a
+  capacitance.
+- **Frequency** (format `"0.19"`). With
+  `"frequency_dependence": {"active_per_pu_frequency": Kpf, "reactive_per_pu_frequency": Kqf}`
+  the load takes P = P0·p(u)·(1 + Kpf·Δf) and Q = Q0·q(u)·(1 + Kqf·Δf), with Δf = (f − f0)/f0
+  in per unit of `rated_frequency_hz` (both default 0). The factor multiplies the whole p(u)
+  and q(u), also of a ZIP: the form of IEEE Task Force 1993 (p. 474 and its equation for the
+  exponential load, p. 480); the standard model of 1995 (equations (1) to (5)) puts it on its
+  exponential terms only. Kpf and Kqf are per unit of power per unit of frequency, as in
+  Table I of 1993 (Kpf 0.7 to 5.6, Kqf −2.3 to 4.2): a value in percent per Hz times f0/100
+  (3.33 %/Hz is 1.67 at 50 Hz). The inductance or the capacitance of the reactive power
+  follows f, so that Q holds at it. f is the frequency of the positive sequence of the
+  voltages of the phases against the neutral: the angle of their phasor over the last period
+  of f0 (a discrete Fourier transform of one period), less its angle one period before, over
+  2π times the period; its deviation is held within ±`maximum_deviation_hz` (default 0.1·f0,
+  greater than 0 and below f0) and passes a lag of `time_constant_s` (default 0, none).
+  `frequency_signal` names a control signal in Hz (a `pll`, a [`frequency_meter`](#frequency-meter)
+  on another bus, the speed of a machine times its frequency) that the load takes in place of
+  the one it measures, held and lagged in the same way. The signal `LD1.frequency_hz` is
+  f0 + Δf·f0, the value in force: like the other signals of the load it is the one measured at
+  the grid point before. |K|·`maximum_deviation_hz`/f0 must be below 1, so that the factors stay
+  above 0 (|K| < 10 with the default; E130), as must a time constant below 0 and a largest
+  deviation out of its range.
+  - The measurement needs a period: from rest the load takes the voltages before t = 0 as those
+    of t = 0 (Δf = 0 at the start); from a steady state it takes the past of the solved phasors
+    and starts at their frequency (the frequency of the sources, also off f0). The mean over a
+    period of f0 removes the negative sequence and the harmonics of whole orders at f0 only: a
+    balanced voltage with 5 % of the 5th and 3 % of the 7th harmonic or 30 % of negative sequence
+    gives 2.0e-11 Hz at 50 Hz, and at 49.5 Hz 2.0e-4 Hz and 1.5e-3 Hz (a ripple of twice the
+    frequency, as Phadke and Thorp 2008 show for the negative sequence). A ramp of the frequency
+    is measured one period late (the mean over the period of the angle of the phasor, itself a
+    mean over a period: twice half a period), within 8.4e-9 Hz.
+  - Faults. A jump of the angle of the positive sequence by α gives a deviation of α/(360°·T0)
+    for one period: 30° are 4.17 Hz at 50 Hz, and only a jump above 36° is held at the default
+    5 Hz. While the positive sequence is below 5 % of the rated amplitude (a three-phase fault
+    to 0 V) its angle advances at the last deviation. In the tests at the bus of the load (100 ms,
+    50 Hz) a three-phase fault to 0 V gives no deviation, one to 0.3 pu with −30° 4.17 Hz, one
+    line to ground 0.56 Hz and two lines 1.0 and 1.2 Hz (the positive sequence 0.5 and 0.45),
+    and the measured frequency returns within 0.01 Hz 0.04 s after the clearing. The count of
+    the held grid points is in the summary (`load_frequencies`).
+  - The loop through the network. The load changes its power with the frequency it measures,
+    and the power moves the angle of its voltage, which is that frequency: behind a reactance X
+    from a stiff source a deviation of 1 Hz changes P by Kpf·P0/f0, and this the angle of the
+    bus by X/V² times as much (rad, V the rated line-to-line voltage, that of the source).
+    Their product
+    g = Kpf·P0·X/(f0·V²), with f0 in Hz, is the gain of the loop. Since the frequency is
+    measured over a period, the loop is late by about a period, and a large g makes it swing:
+    with P0·X/V² = 0.25 and P0 stepped by 2 or 5 %, from the steady state and without the lag,
+    g = 0.12 and 0.15 decay, 0.17 keeps its amplitude and from 0.2 on the deviation swings at
+    34 Hz until it is held at the largest deviation. The swing does not depend on the time
+    step (25, 50 and 100 µs alike; it is no alternation from step to step): it is the delay of
+    the window of one period. A lag of 20 ms moves the limit (0.2 decays, from 0.3 on it swings,
+    at 24 Hz); with P0·X/V² = 0.1, g = 0.17 decays. With the default largest deviation of
+    0.1·f0, |K| < 10 (E130), and P0·X/V² is at most 0.5 (V²/(2X) is the largest power that a
+    reactance carries from a source of V to a load of unity power factor), so that
+    g ≤ 10 × 0.5/50 = 0.1 at 50 Hz: the loop stays stable (also P0·X/V² =
+    0.45 with Kpf 9.9, g = 0.089). It can reach the limit only with a smaller
+    `maximum_deviation_hz`, which allows a larger |K| (below 100 for 0.5 Hz). The run is then
+    still `completed`: a load whose frequency swings on its limit shows it in
+    `limited_points` of `load_frequencies`, which stays 0 where it does not (these numbers
+    were measured separately, not by a test of the repository).
+  - With Kpf = Kqf = 0 and the frequency f0 the rows are those of the load without the field,
+    to the last bit.
 - **The measured voltage.** u² is the mean of va² + vb² + vc² (the phases against the neutral)
   over the last period of `rated_frequency_hz`, over the square of the rated line-to-line
   voltage: the root of the mean of the squares of the three rms voltages. Nothing else is
@@ -1013,7 +1082,8 @@ signals in MW and Mvar: a load step or a ramp is written as a signal.
   `operating_point`, also without a steady state; a signal without a value there is 0 (W312), so
   that this part of the load is missing in the scanned impedance.
 - The currents `I(LD1.a)` etc. flow from the bus into the load. The signals `LD1.voltage_pu`
-  (u), `LD1.active_power_mw` and `LD1.reactive_power_mvar` (what it takes at u) are read by a
+  (u), `LD1.active_power_mw` and `LD1.reactive_power_mvar` (what it takes at u and, with
+  `frequency_dependence`, at f) and with `frequency_dependence` `LD1.frequency_hz` are read by a
   `measurement` of a `component_signal`. The load delivers no active power: where the signal of
   P0 is below 0 it takes none (W310).
 - A change of P0 or Q0 by a signal is not a switching action. A run that starts in the steady
@@ -1028,14 +1098,35 @@ behind 0.2 per unit falls by 0.464 Hz after +55.5 MW and +40 Mvar of constant po
 0.337 Hz with a constant impedance, which takes 327 MW in place of 355.5 MW
 (`crates/openkeito-core/tests/voltage_dependent_load.rs`).
 
+With Kpf 2.0 and Kqf −1.0 behind sources whose frequency moves from 50 to 50.5 Hz, the load
+takes P0·1.02 and Q0·0.99 within 2.4e-7 and 2.1e-5 (inductive), and behind a source of
+50.5 Hz from the steady state on within 1.4e-5 and 2.1e-5 (inductive and capacitive), under
+both methods. The same machine as above without losses, with a governor of 5 % droop and a
+lag of 0.5 s, after +55.5 MW of constant power settles at the deviation of the closed form
+−20x² + (T0 − 20 − a·Kpf)x + T0 − a = 0, that is (T0 − 20x)(1 + x) = a·(1 + Kpf·x), with
+a = P1/S the whole load after the step over the rating of the machine (P1 = 300 + 55.5 MW,
+S = 555 MVA; T0 = 300/555), within 4.7e-4, 0.310 Hz below 60 with
+Kpf = 0 and 0.291 Hz with Kpf = 2.0, whose lowest frequency is 0.426 Hz below 60 in place of
+0.461 Hz. A [`frequency_meter`](#frequency-meter) on the bus gives what the load measures and a
+second load that takes it as its `frequency_signal` the same currents, within 1.4e-14 Hz and
+4.5e-16 of the current, through a fault of two lines (from rest at once; from a steady state
+after two periods, before which they differ by 2.5e-7 Hz)
+(`crates/openkeito-core/tests/load_frequency.rs`).
+
 Examples: `examples/load_step.json` (two islands, constant power and constant impedance),
+`examples/load_frequency.json` (the same islands, both of constant power, one with Kpf 2.0),
 `examples/data_center.json` (a pulsed power that leaves the grid at a voltage dip).
 
 IEEE Task Force on Load Representation for Dynamic Performance, "Load representation for
 dynamic performance analysis," *IEEE Trans. Power Systems* 8(2), 472–482, 1993,
 doi:10.1109/59.260837, and "Standard load models for power flow and dynamic performance
 simulation," 10(3), 1302–1313, 1995, doi:10.1109/59.466523 (the exponential and the polynomial
-model). How the values follow the voltage is described in
+model; the frequency dependence: 1993, p. 474, p. 480 and Table I; 1995, equations (1) to (5)).
+A. G. Phadke and J. S. Thorp, *Synchronized Phasor Measurements and Their Applications*,
+Springer, 2008, section 4.2 (the frequency from the angle of the phasor of one period). The
+definition of the frequency of IEEE Std C37.118.1-2011 and section 7.2 of P. Kundur, *Power
+System Stability and Control*, McGraw-Hill, 1994, are cited by these; their text is not
+checked here. How the values follow the voltage and the frequency is described in
 [numerical-method.md](numerical-method.md#voltage-dependent-loads).
 
 ## Steady-state initialization
@@ -1220,6 +1311,87 @@ inductors hold a whole set at 0 V dc without a sine, relative to 1e-3 of the vol
 largest current of an inductor gives across the smallest resistance of a node), and the currents
 of its components are left out of the comparison of the currents; W220 looks at both.
 
+### Partial initialization
+
+Format `"0.19"` adds two values of the `initialization` of a component, for a run that is to
+start from the power flow of a network without starting every part of it in its steady state:
+
+- `"zero_state"` (`inductor`, `capacitor`, `controlled_inductor`, `controlled_capacitor`,
+  `coupled_rl`, `three_phase_load` and `voltage_dependent_load`): the component is in the phasor solution (and the dc part) as with
+  `"include"`, so the rest of the network starts on the steady state with it. Then its own
+  states are set to 0 at t = 0: the currents of its inductances, the voltages of its
+  capacitances and their derivatives. A `voltage_dependent_load` keeps the voltage it has
+  measured over the last period, and so the admittance of its operating point. At t = 0 the
+  currents of all other inductances, and so the stator currents of the machines, are those of
+  the steady state; the current that the component no longer takes flows into the
+  capacitances, resistances and sources around it, and the voltages there jump, as when the
+  load is switched on at t = 0. Unlike `"exclude"`, the network does not start from a steady
+  state without the component. A load whose inductance is in parallel with its resistance
+  (`three_phase_load`, `voltage_dependent_load`) takes its inductive current from 0 with a dc
+  component that only the L/R of the network damps: it can last seconds (a time constant of
+  0.66 s in a network of several machines), while a load with its resistance in series loses
+  it within milliseconds.
+- `"operating_point"` (`synchronous_machine`): the machine is in the phasor solution as with
+  `"include"`, but its rotor (fluxes and angle, at rated speed), its field voltage and its
+  mechanical torque start from `operating_point`, as with `"initialization": "none"`; only its
+  stator currents start on the phasor solution. `initial_field_voltage_pu` and
+  `initial_mechanical_torque_pu` are then those of the operating point
+  (`openkeito.transition.machine_inputs`), also where the network differs from that of the
+  power flow (nominal pi lines in place of exact ones, rounded values). The stator currents are
+  states, and the first row is solved over a negligible interval, so the terminal voltage at
+  t = 0 is that of the phasor solution, as with `"include"`, whatever x″d and x″q (in the test
+  0 apart from `"include"`, with x″d = x″q and with x″d 0.23, x″q 0.25). The subtransient
+  internal voltage E″ of the rotor fluxes is that of `operating_point`: where the stator
+  currents of the phasor solution differ from those of the operating point, it differs from
+  the E″ of `"include"` (by (x″d − x″q)/2 times that difference of the currents), and the
+  waveforms of the two starts part from the first step on.
+
+Other components with these values are E185. Without `"initialization": "steady_state"` in
+`simulation` they change nothing (everything starts from rest, and a machine from its operating
+point anyway), and a model without them runs as before.
+
+The current that a component of zero state no longer takes must find a path at t = 0: through
+resistances, capacitances, voltage sources and the ends of lines (the shunt capacitances of a
+`pi_line`, the characteristic impedance of a travelling-wave line). Where it finds only
+inductances (a load at the end of a `coupled_rl` line, or a resistor in series with an inductor
+of zero state behind such a line), the voltage at t = 0+ grows as 1/time_step_s: W187 names the
+nodes. Behind a `coupled_rl` line in place of a pi line (the test below) the bus reached 1.1e7
+times its amplitude at 50 µs and 5.7e7 times at 10 µs, and as much with a capacitor behind a
+`three_phase_switch` that is open at t = 0 (closed, 8.50 and 8.59 times). Give the bus a
+capacitance to gnd (the shunt capacitances of a `pi_line`, a `capacitor`) or a resistance, or
+use `"exclude"`. The check takes a `switch` or `three_phase_switch` as a path only when it is
+closed at t = 0 (`initially_closed`; its off resistance is no path), diodes, controlled switches
+and thyristors as open, converters as paths and faults as open, so it does not see a missing
+path through a converter. It reads only `initially_closed`: a switch that changes its state at
+the first grid point (`close_time_s` 0, or a `command` that is a constant) is taken as it is
+before that, so the warning can be missing or wrong there (issue #179). Nor does it look for the dual: a capacitor of zero state that only
+voltage sources and switches join to gnd takes a step of its voltage, and the current of the
+source at t = 0+ grows as 1/time_step_s.
+
+The `initialization` block of `summary.json` lists the components of zero state
+(`zero_state_components`), the machines that start from their operating point
+(`operating_point_machines`) and the largest difference of a stator current of the phasor
+solution to that of the operating point, per unit of the rated current
+(`operating_point_current_difference_pu`). Such a run leaves the steady state on purpose, so it
+gives no W220; the departure is still written.
+
+Measured in [partial_init.rs](../crates/openkeito-core/tests/partial_init.rs):
+
+- A series R-L load of zero state (τ = 9.5 ms) on an ideal source follows the closed form of its
+  energization, i = (V_m/|Z|)[cos(ωt + φ − θ) − cos(φ − θ) e^(−t/τ)], within 4.9e-6 (2S-DIRK)
+  and 2.8e-5 (trapezoidal rule) of its peak at 50 µs.
+- A source behind 0.003 + j0.2 per unit, a nominal pi line of 0.02 + j0.3 with B/2 = 0.1, and a
+  series R-L load of 0.9 + j0.3 at 1 per unit of zero state: the current of the source at t = 0
+  is that of the steady state within 2.5e-8 of the rated peak (the first row is solved over a
+  negligible interval), and the largest voltage of the load bus within 20 ms is 1.839, 1.839 and
+  1.835 times its amplitude at 10, 50 and 100 µs.
+- Two machines (x″d 0.23, x″q 0.25) whose operating points are a power flow rounded to three
+  digits, with a load of zero state: the field voltage and the torque at t = 0 are those of the
+  operating point within 2.2e-16 (the stator currents of the phasor solution differ from it by
+  3.5e-4 per unit), the stator currents at t = 0 are those of the steady state within 1.1e-8 per
+  unit, and the terminal voltages rise to 1.34 and 1.37 times their amplitude within 1 ms.
+  `examples/partial_initialization.json` is such a network.
+
 ## Controls
 
 ```json
@@ -1235,15 +1407,15 @@ of its components are left out of the comparison of the currents; W220 looks at 
 
 `openkeito components` lists every block with its parameters and an example (format
 version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0.8"` for
-`expression`, `"0.14"` for the six blocks with a discrete state and `"0.16"` for
-`table_2d`).
+`expression`, `"0.14"` for the six blocks with a discrete state, `"0.16"` for
+`table_2d` and `"0.19"` for `frequency_meter`).
 
 | Blocks | |
 |---|---|
 | `constant`, `gain`, `sum`, `product`, `quotient`, `function`, `limiter`, `dead_band`, `comparator`, `selector`, `piecewise_linear`, `expression` | without a state (direct feedthrough). `function` is sin, cos, tan, atan, atan2, abs, sqrt, exp, ln, sign, min, max or hypot (angles in radians); `selector` gives `inputs[0]` while `condition` >= 0.5, otherwise `inputs[1]`; `piecewise_linear` (`"0.7"`) takes `x` (strictly ascending finite breakpoints, at least one point) and `y` (finite values of the same length, E242 otherwise), interpolating linearly between adjacent `(x[k], y[k])` and holding `y[0]` for `input <= x[0]` and `y[last]` for `input >= x[last]` (a single-point table holds `y[0]` everywhere); `table_2d` (`"0.16"`) is the table of two inputs `input_x` and `input_y` over the grids `x` and `y` (strictly ascending, at least one point each) with the values `z`, one row per point of `y` (`z[j][i]` at `x[i]`, `y[j]`; E242 otherwise), interpolating bilinearly and holding each input at the edge of its grid outside it (with one point of `y` it is the `piecewise_linear` of its row, to the last bit); `expression` (`"0.8"`) evaluates an algebraic expression string over its input signals (see below) |
 | `step`, `ramp`, `sine_wave`, `triangle_wave`, `time_series` | functions of time. `time_series` holds each value until the next time (`"interpolation": "step"`, default) or joins them by straight lines (`"linear"`) |
 | `integrator`, `lag`, `lead_lag`, `transfer_function`, `pi`, `delay`, `rate_limiter`, `initial_value` | with a state, integrated with the trapezoidal rule. `transfer_function` has `numerator` and `denominator` in descending powers of s (`[1, 2]` over `[1, 3, 2]` is (s + 2)/(s² + 3s + 2)) |
-| `abc_to_dq0`, `dq0_to_abc`, `pll` | the rotating frame and the phase-locked loop |
+| `abc_to_dq0`, `dq0_to_abc`, `pll`, `frequency_meter` | the rotating frame, the phase-locked loop and the frequency of the positive sequence ([below](#frequency-meter), `"0.19"`) |
 | `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude (a number, or from `"0.16"` the name of a signal; below 0 it acts as 0) with a priority (`"d"`, `"q"` or `"proportional"`, or from `"0.16"` a `priority_signal`: `"q"` while it is >= 0.5, `"d"` below), and two PI controllers with feedforward and a common limit of their output (a number, or from `"0.11"` the name of a signal; below 0 it acts as 0), which holds the integrals at the limit and, from `"0.16"`, while its `hold` signal is >= 0.5 |
 | `timer`, `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative` | with a discrete state (`"0.14"`), evaluated at the grid points; a logical input is true while it is >= 0.5 and a logical output is 0 or 1. `timer`: `"on_delay"` (default) gives 1 once the `input` has been true at every grid point for at least `delay_s`, 0 as soon as it is false; `"off_delay"` gives 1 while the input is true and until `delay_s` after the first grid point at which it is false; `count_from` (`"0.16"`) `"grid"` (default) counts the delay from that grid point, `"instant"` with `"switching": "interpolated"` from the instant within the step at which the solver switched an element on a gate signal and the input changed with it (a dead time between two gates; a model with such a timer solves its switching steps over the whole circuit, as with a latch). `flip_flop`: `set` alone gives 1, `reset` alone 0, neither keeps the output, both give the `dominant` one (`"reset"` by default); without `reset` a latch; `initial_output` (0 or 1) is the output before t = 0. `hysteresis`: 1 when the input is above `upper`, 0 when it is below `lower`, unchanged between (`initial_output` before t = 0). `sample_hold`: the input while `hold` is false; at the first grid point at which `hold` is true it takes the input there and keeps it. `sampler`: the input at the instants `offset_s` + n `period_s` (taken in a straight line between the grid points around an instant), held to the next one (`initial_output` before the first). `derivative`: (u − u at the grid point before) / `time_step_s`, `initial_output` at t = 0. With `"switching": "interpolated"` a `timer` whose delay runs out within a step, and a `flip_flop`, `hysteresis` or `sample_hold` whose inputs change within it, drive a gate at that instant, as a `comparator` does |
 | `measurement`, `three_phase_measurement` | circuit quantities |
@@ -1417,6 +1589,31 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0
   `{"type": "branch_current", "component": "LINE1", "terminal": 1}`. A choice that names no
   column is an error that lists the columns of the component (E173).
 
+### Frequency meter
+
+```json
+{"type": "frequency_meter", "name": "f_bus", "inputs": ["v.a", "v.b", "v.c"],
+ "rated_frequency_hz": 50.0, "rated_amplitude": 5388.9}
+```
+
+Format version `"0.19"`. The frequency in Hz of the positive sequence of three phase
+quantities, measured as a [`voltage_dependent_load`](#voltage-dependent-load) with
+`frequency_dependence` measures its own (the same code): over the last period of
+`rated_frequency_hz` the mean of their space vector turned back at that frequency, whose angle
+advances by 2π·(f − f0)·T0 over a period. The deviation is held within
+±`maximum_deviation_hz` (default 0.1·f0) and passes a lag of `time_constant_s` (default 0).
+`rated_amplitude` is the peak value of the phases at their rated value (√(2/3) times the
+line-to-line rms voltage, or 1 in per unit): while the positive sequence is below 5 % of it,
+its angle advances at the last deviation. A period must hold at least 20 time steps (E130).
+
+The block has no state that a loop can pass through: its output at a grid point follows its
+inputs there. It takes its inputs before t = 0 as balanced at f0, so that it starts at f0; it
+does not take the past of a steady state, and a load on the same bus that does differs from it
+by up to 2.5e-7 Hz for two periods. The signal `<load>.frequency_hz` is in force one grid point
+later, so that the block at one grid point and the load at the next agree (within 1.4e-14 Hz in
+the test). Unlike a `pll` it has no loop to tune and measures the frequency of the positive
+sequence over one period; a `pll` follows its angle within a step.
+
 ### Control DLLs
 
 ```json
@@ -1527,6 +1724,46 @@ build with the feature `dll` (off by default; `cargo build --release -p openkeit
   `initial_resistance_ohm` (default `minimum_resistance_ohm`). For the run to start in the
   steady state the signal must give the same value at t = 0.
 - Currents: `I(<name>)` from `nodes[0]` to `nodes[1]`, as for a `resistor`.
+
+### Controlled inductor and capacitor
+
+```json
+{"type": "controlled_inductor", "name": "Lx", "nodes": ["n1", "n2"], "signal": "l_set",
+ "minimum_inductance_h": 1e-4, "maximum_inductance_h": 1.0, "initial_inductance_h": 0.05, "keep": "current"}
+{"type": "controlled_capacitor", "name": "Cx", "nodes": ["n2", "gnd"], "signal": "c_set",
+ "minimum_capacitance_f": 1e-7, "initial_capacitance_f": 1e-6, "keep": "voltage"}
+```
+
+- The inductance in henry (the capacitance in farad) is the control signal `signal` at the
+  grid points, limited to [`minimum_…`, `maximum_…`] (no upper limit when the maximum is
+  omitted), and in the circuit it moves in a straight line between them one step late, as the
+  [controlled sources](#controlled-sources) do: within the step from t to t + h it goes from
+  the signal at t − h to the signal at t. A jump of the signal is a ramp over one step. Unlike
+  a `controlled_resistor` the value is not held: a change of it is not a switching action, and
+  the step keeps its stages.
+- `keep` says which quantity is continuous when the value changes: `"current"` (default) or
+  `"flux"` for the inductor, `"voltage"` (default) or `"charge"` for the capacitor. With the
+  current kept, v = L(t) di/dt; with the flux kept, v = dψ/dt and i = ψ/L(t), so a step of the
+  inductance changes the current by the inverse ratio. In the same way i = C(t) dv/dt, or
+  i = dq/dt with v = q/C(t). The two forms exchange energy with the controls in opposite
+  directions: the power taken from the circuit minus the change of ½Li² is −½∫i² dL with the
+  current kept and +½∫i² dL with the flux kept (−½∫v² dC and +½∫v² dC for the capacitor).
+  Choose the quantity that the device keeps: a reactor whose turns or gap a controller sets
+  with its current continuous, a variable capacitance that holds its charge.
+- A signal outside the limits is held at the limit, and warning W272 counts the grid points
+  at which it was below and above, as for the `controlled_resistor`. The minimum must be
+  positive and the maximum above it (E130, E132); the conductance of a stage, 1/(αL) or αC,
+  must be finite at both limits (E130).
+- Before the controls are first evaluated at t = 0, in the phasor solutions of the
+  steady-state initialization and of the frequency scan, and on the
+  [dc part](#steady-state-initialization) (where the inductor is a short circuit and the
+  capacitor is open), the value is `initial_inductance_h` or `initial_capacitance_f` (default
+  the minimum). For the run to start in the steady state the signal must give the same value
+  at t = 0. A constant signal equal to it gives the bits of an `inductor` or a `capacitor`
+  with the current or the voltage kept.
+- Currents: `I(<name>)` from `nodes[0]` to `nodes[1]`, as for an `inductor` or a `capacitor`.
+- `examples/current_dependent_reactor.json` sets the inductance from the measured current
+  through a `piecewise_linear` block.
 
 ### Grid-following converter
 
@@ -2125,7 +2362,10 @@ machine), with the swing equation 2H dω/dt = T_m − T_e − D(ω − 1).
   voltage and the torque then follow from the solved terminal voltage and current, so the
   run starts in a steady state even when the circuit is not exactly that of the power flow.
   An unbalanced phasor solution at the terminals is a warning (W280). With `"none"` the
-  machine starts with the fluxes and currents of `operating_point` at rated speed.
+  machine starts with the fluxes and currents of `operating_point` at rated speed. With
+  `"initialization": "operating_point"` on the machine (format `"0.19"`) the rotor, the field
+  voltage and the torque start from `operating_point` and only the stator currents from the
+  phasor solution ([partial initialization](#partial-initialization)).
 - Currents `I(G1.a)` etc. flow from the bus into the machine, as those of a
   `three_phase_source`. The signals `G1.<signal>`, read by a `measurement` of a
   `component_signal`, use the generator convention: `speed_pu`, `angle_rad` (the q axis
@@ -2168,7 +2408,7 @@ errors, with W warnings.
 | E150–E155 | validation | outputs: nodes, components and buses that do not exist, quantities that are not defined, an output listed twice |
 | E160 | validation | a model without components |
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
-| E180–E184, W183–W186 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186) |
+| E180–E185, W183–W187 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`) |
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular |
 | E200–E207 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207) |
 | E210 | run | writing the result failed |
@@ -2181,7 +2421,7 @@ errors, with W warnings.
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
-| W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor` outside its limits (W272) |
+| W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor` outside its limits (W272) |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
 | E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |

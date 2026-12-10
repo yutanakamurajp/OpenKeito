@@ -386,6 +386,331 @@ impl ComponentSpec for Capacitor {
     }
 }
 
+/// What a `controlled_inductor` keeps when its inductance changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InductorKeeps {
+    /// The current: v = L(t) di/dt. A change of L changes di/dt, not i.
+    #[default]
+    Current,
+    /// The flux linkage: v = d(L(t) i)/dt. A change of L changes i = flux / L.
+    Flux,
+}
+
+impl InductorKeeps {
+    pub fn is_default(&self) -> bool {
+        *self == InductorKeeps::Current
+    }
+}
+
+/// What a `controlled_capacitor` keeps when its capacitance changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacitorKeeps {
+    /// The voltage: i = C(t) dv/dt. A change of C changes dv/dt, not v.
+    #[default]
+    Voltage,
+    /// The charge: i = d(C(t) v)/dt. A change of C changes v = charge / C.
+    Charge,
+}
+
+impl CapacitorKeeps {
+    pub fn is_default(&self) -> bool {
+        *self == CapacitorKeeps::Voltage
+    }
+}
+
+/// E130 and the order of the limits of a component whose value a control
+/// signal gives: `quantity` is "inductance" or "capacitance", `unit` the
+/// suffix of the fields ("h", "f").
+fn check_value_limits(
+    d: &mut Vec<Diagnostic>,
+    p: &str,
+    name: &str,
+    (quantity, unit): (&str, &str),
+    low: f64,
+    high: Option<f64>,
+    initial: Option<f64>,
+) {
+    let field = |kind: &str| format!("{kind}_{quantity}_{unit}");
+    let low_ok = positive(low);
+    if !low_ok {
+        range_error(
+            d,
+            p,
+            name,
+            &field("minimum"),
+            low,
+            "The lower limit must be > 0 and finite: the value is divided by it in every step.",
+        );
+    }
+    if let Some(high) = high {
+        if !positive(high) {
+            range_error(
+                d,
+                p,
+                name,
+                &field("maximum"),
+                high,
+                "The upper limit must be > 0 and finite, or omitted for none.",
+            );
+        } else if low_ok && high <= low {
+            let (max, min) = (field("maximum"), field("minimum"));
+            order_error(
+                d,
+                format!("{p}.{max}"),
+                format!("{max} ({high}) of \"{name}\" is not greater than {min} ({low})"),
+                &format!("Use {max} > {min}, or omit it."),
+            );
+        }
+    }
+    if let Some(v) = initial {
+        let top = high.unwrap_or(f64::INFINITY);
+        if !v.is_finite() || (low_ok && v < low) || v > top {
+            range_error(
+                d,
+                p,
+                name,
+                &field("initial"),
+                v,
+                &format!(
+                    "The initial {quantity} must be finite and within {} and {}.",
+                    field("minimum"),
+                    field("maximum")
+                ),
+            );
+        }
+    }
+}
+
+/// Inductor whose value in henry is a control signal (format "0.19"): a
+/// reactor whose inductance the controls compute (a load that keeps its
+/// reactive power, a saturation that a table gives).
+///
+/// The value is the signal at a grid point, limited to
+/// [minimum_inductance_h, maximum_inductance_h]. Like the value of a
+/// controlled source it reaches the circuit one time step late and moves in
+/// a straight line within the step, from the value of the grid point before
+/// to this one, so that both methods keep their order. `keep` chooses what a
+/// change of the inductance leaves unchanged: the current (v = L(t) di/dt,
+/// the default) or the flux linkage (v = d(L(t) i)/dt). Before the controls
+/// are first evaluated at t = 0, and in the steady-state initialization and
+/// the frequency scan, the inductance is initial_inductance_h.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControlledInductor {
+    pub name: String,
+    pub nodes: [String; 2],
+    /// Name of the control signal, in henry.
+    pub signal: String,
+    /// Lower limit of the inductance in henry. Must be > 0.
+    pub minimum_inductance_h: f64,
+    /// Upper limit of the inductance in henry. Must be greater than
+    /// minimum_inductance_h. No upper limit when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_inductance_h: Option<f64>,
+    /// Inductance before the controls are evaluated at t = 0 and in the
+    /// phasor solutions, within the limits. Default minimum_inductance_h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_inductance_h: Option<f64>,
+    /// What a change of the inductance keeps: "current" (default) or "flux".
+    #[serde(default, skip_serializing_if = "InductorKeeps::is_default")]
+    pub keep: InductorKeeps,
+    /// Whether this component participates in `simulation.initialization = "steady_state"`.
+    #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
+    pub initialization: ComponentInitialization,
+}
+
+impl ControlledInductor {
+    /// The inductance before the controls and in the phasor solutions.
+    pub fn initial_inductance(&self) -> f64 {
+        self.initial_inductance_h
+            .unwrap_or(self.minimum_inductance_h)
+    }
+}
+
+impl ComponentSpec for ControlledInductor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn type_name(&self) -> &'static str {
+        "controlled_inductor"
+    }
+    fn since(&self) -> &'static str {
+        "0.19"
+    }
+    fn two_nodes(&self) -> Option<&[String; 2]> {
+        Some(&self.nodes)
+    }
+    fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
+        check_value_limits(
+            d,
+            p,
+            &self.name,
+            ("inductance", "h"),
+            self.minimum_inductance_h,
+            self.maximum_inductance_h,
+            self.initial_inductance_h,
+        );
+    }
+    fn check_simulation(&self, sim: &Simulation, p: &str, d: &mut Vec<Diagnostic>) {
+        let limits = [
+            ("minimum_inductance_h", Some(self.minimum_inductance_h)),
+            ("maximum_inductance_h", self.maximum_inductance_h),
+        ];
+        for (field, value) in limits {
+            let Some(l) = value.filter(|l| positive(*l)) else {
+                continue;
+            };
+            if sim
+                .stage_coefficients()
+                .into_iter()
+                .any(|alpha| !positive(1.0 / (alpha * l)))
+            {
+                range_error(
+                    d,
+                    p,
+                    &self.name,
+                    field,
+                    l,
+                    "Its step conductance (1 / (alpha * inductance)) is zero or not finite in \
+                     double precision for this time_step_s. Use a limit within the solvable \
+                     range or adjust time_step_s.",
+                );
+            }
+        }
+    }
+    fn signals(&self) -> Vec<(&'static str, &str)> {
+        vec![("signal", self.signal.as_str())]
+    }
+    fn info() -> ComponentInfo {
+        ComponentInfo {
+            type_name: "controlled_inductor",
+            category: "circuit",
+            summary: "Inductor whose value in henry is a control signal, limited to [minimum_inductance_h, maximum_inductance_h]. The value reaches the circuit one time step late and moves in a straight line within the step (as a controlled source). keep: \"current\" (default, v = L(t) di/dt) or \"flux\" (v = d(L(t) i)/dt). Before the controls at t = 0 and in phasor solutions the inductance is initial_inductance_h.",
+            sign_convention: COMMON_SIGN,
+            parameters: with(vec![
+                p("signal", "H", true, "Name of the control signal that gives the inductance."),
+                p("minimum_inductance_h", "H", true, "Lower limit of the inductance, > 0."),
+                p("maximum_inductance_h", "H", false, "Upper limit, > minimum_inductance_h. None when omitted."),
+                p("initial_inductance_h", "H", false, "Inductance before the controls are evaluated at t = 0 and in the phasor solutions (steady-state initialization, frequency scan), within the limits. Default minimum_inductance_h."),
+                p("keep", "", false, "What a change of the inductance keeps: \"current\" (default; v = L(t) di/dt) or \"flux\" (the flux linkage L i; v = d(L(t) i)/dt)."),
+            ]),
+            example: json!({"type": "controlled_inductor", "name": "Lx", "nodes": ["n1", "n2"], "signal": "l_set", "minimum_inductance_h": 1e-4, "maximum_inductance_h": 1.0, "initial_inductance_h": 0.05, "keep": "flux"}),
+        }
+    }
+}
+
+/// Capacitor whose value in farad is a control signal (format "0.19"): the
+/// counterpart of `controlled_inductor`. `keep` chooses what a change of the
+/// capacitance leaves unchanged: the voltage (i = C(t) dv/dt, the default)
+/// or the charge (i = d(C(t) v)/dt).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControlledCapacitor {
+    pub name: String,
+    pub nodes: [String; 2],
+    /// Name of the control signal, in farad.
+    pub signal: String,
+    /// Lower limit of the capacitance in farad. Must be > 0.
+    pub minimum_capacitance_f: f64,
+    /// Upper limit of the capacitance in farad. Must be greater than
+    /// minimum_capacitance_f. No upper limit when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_capacitance_f: Option<f64>,
+    /// Capacitance before the controls are evaluated at t = 0 and in the
+    /// phasor solutions, within the limits. Default minimum_capacitance_f.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_capacitance_f: Option<f64>,
+    /// What a change of the capacitance keeps: "voltage" (default) or
+    /// "charge".
+    #[serde(default, skip_serializing_if = "CapacitorKeeps::is_default")]
+    pub keep: CapacitorKeeps,
+    /// Whether this component participates in `simulation.initialization = "steady_state"`.
+    #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
+    pub initialization: ComponentInitialization,
+}
+
+impl ControlledCapacitor {
+    /// The capacitance before the controls and in the phasor solutions.
+    pub fn initial_capacitance(&self) -> f64 {
+        self.initial_capacitance_f
+            .unwrap_or(self.minimum_capacitance_f)
+    }
+}
+
+impl ComponentSpec for ControlledCapacitor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn type_name(&self) -> &'static str {
+        "controlled_capacitor"
+    }
+    fn since(&self) -> &'static str {
+        "0.19"
+    }
+    fn two_nodes(&self) -> Option<&[String; 2]> {
+        Some(&self.nodes)
+    }
+    fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
+        check_value_limits(
+            d,
+            p,
+            &self.name,
+            ("capacitance", "f"),
+            self.minimum_capacitance_f,
+            self.maximum_capacitance_f,
+            self.initial_capacitance_f,
+        );
+    }
+    fn check_simulation(&self, sim: &Simulation, p: &str, d: &mut Vec<Diagnostic>) {
+        let limits = [
+            ("minimum_capacitance_f", Some(self.minimum_capacitance_f)),
+            ("maximum_capacitance_f", self.maximum_capacitance_f),
+        ];
+        for (field, value) in limits {
+            let Some(c) = value.filter(|c| positive(*c)) else {
+                continue;
+            };
+            if sim
+                .stage_coefficients()
+                .into_iter()
+                .any(|alpha| !positive(alpha * c))
+            {
+                range_error(
+                    d,
+                    p,
+                    &self.name,
+                    field,
+                    c,
+                    "Its step admittance (alpha * capacitance) is zero or not finite in double \
+                     precision for this time_step_s. Use a limit within the solvable range or \
+                     adjust time_step_s.",
+                );
+            }
+        }
+    }
+    fn signals(&self) -> Vec<(&'static str, &str)> {
+        vec![("signal", self.signal.as_str())]
+    }
+    fn info() -> ComponentInfo {
+        ComponentInfo {
+            type_name: "controlled_capacitor",
+            category: "circuit",
+            summary: "Capacitor whose value in farad is a control signal, limited to [minimum_capacitance_f, maximum_capacitance_f]. The value reaches the circuit one time step late and moves in a straight line within the step (as a controlled source). keep: \"voltage\" (default, i = C(t) dv/dt) or \"charge\" (i = d(C(t) v)/dt). Before the controls at t = 0 and in phasor solutions the capacitance is initial_capacitance_f.",
+            sign_convention: COMMON_SIGN,
+            parameters: with(vec![
+                p("signal", "F", true, "Name of the control signal that gives the capacitance."),
+                p("minimum_capacitance_f", "F", true, "Lower limit of the capacitance, > 0."),
+                p("maximum_capacitance_f", "F", false, "Upper limit, > minimum_capacitance_f. None when omitted."),
+                p("initial_capacitance_f", "F", false, "Capacitance before the controls are evaluated at t = 0 and in the phasor solutions (steady-state initialization, frequency scan), within the limits. Default minimum_capacitance_f."),
+                p("keep", "", false, "What a change of the capacitance keeps: \"voltage\" (default; i = C(t) dv/dt) or \"charge\" (C v; i = d(C(t) v)/dt)."),
+            ]),
+            example: json!({"type": "controlled_capacitor", "name": "Cx", "nodes": ["n1", "gnd"], "signal": "c_set", "minimum_capacitance_f": 1e-9, "maximum_capacitance_f": 1e-3, "initial_capacitance_f": 1e-5, "keep": "charge"}),
+        }
+    }
+}
+
 /// A scheduled change of the impedance of a `coupled_rl` branch (format 0.6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -388,6 +388,75 @@ kind of step (their coefficients and their times as fractions of a step). An ele
 delay, such as a travelling-wave line, sizes its history and its interpolation between grid
 points from them.
 
+## Controlled inductors and capacitors
+
+A `controlled_inductor` or `controlled_capacitor` (format `"0.19"`) takes its value from a
+control signal at the grid points and moves in a straight line between them one step late,
+as a controlled source does: within the step from t to t + h the value at the time t + θh of
+a stage is L(θ) = L(t − h) + θ (L(t) − L(t − h)). The derivative that the stage formula
+integrates is that of the kept quantity: di/dt = v/L(t) with the current kept, dψ/dt = v
+with i = ψ/L(t) with the flux kept (dv/dt = i/C(t), or dq/dt = i with v = q/C(t)). The
+stage of the inductor with the current kept is therefore
+
+i = i_s + c/α f_prev + v/(α L(θ)),
+
+the stage of the fixed inductor with L at the time of the stage. The element stamps the
+conductance 1/(α L) of the value it last put into the matrix and the difference of the two
+conductances times its last guess of the voltage as a source, and takes part in the
+[iteration of operating points](#operating-points-within-a-stage): it asks for the source again
+until the voltage moves less than 1e-10 of the current, and for a new factorization when the
+value moved more than 1e-3 from the one in the matrix (and always in the solution at
+t = 0+). A slow change of the value therefore costs one more solution per stage and a
+factorization at every 0.1 % of change; a value that does not change costs nothing, and a
+constant signal equal to the initial value gives the bits of the fixed element (16 cases:
+both methods, grid and interpolated switching, with and without the steady state, divided
+and not). With the flux or the charge kept the same arithmetic in another order rounds
+differently (to 1e-9).
+
+The straight line is what the circuit sees; against it the run is of second order. 100 V
+switched at t = 0 behind 10 Ω onto an inductance that doubles from 10 mH over the first
+5 ms is within 4.13e-5, 1.03e-5 and 2.57e-6 of the closed form at 50, 25 and 12.5 µs
+(2S-DIRK, the current kept; the flux kept 2.98e-5) and 1.07e-4 under the trapezoidal rule
+(the flux kept 7.67e-5). Most of it is the error of the method on the exponential of the
+start (time constant 1 ms, largest at 1 ms), which the fixed inductance has as well:
+3.74e-5 and 7.67e-5; with the current kept the ramp makes it 1.11 and 1.39 times as large.
+The same ramp from 10 to 15 ms, after the start has died away, moves only the current of
+the flux kept (with the current kept the dc steady state stays), and from 10 ms on that is
+within 5.94e-6, 1.48e-6 and 3.71e-7 (2S-DIRK) and 1.56e-5 (trapezoidal). A capacitance
+behind 100 Ω gives the same numbers. A source of 1 per unit behind 0.01 + j0.1 per unit and
+0.8 per unit across a controlled reactance that grows smoothly (a half cosine) from 0.6 to
+1.2 per unit over 20 ms, from its steady state, is within 2.44e-5, 6.09e-6 and 1.52e-6 of a
+Runge–Kutta reference at 100, 50 and 25 µs (2S-DIRK) and 5.39e-5, 1.35e-5 and 3.37e-6
+(trapezoidal), with either quantity kept. A step from 10 to 15 mH at 10 µs keeps the
+current, or the flux, as the closed form does (1.5e-6 and 8.0e-6 of the current under
+2S-DIRK, 3.1e-6 and 1.5e-4 under the trapezoidal rule, which takes the corner of the flux
+less well), and the other quantity jumps by 1.50008 or 0.66796 (closed form 1.50008 and
+0.66797). The energy exchanged with the controls over the ramp is that of the closed form:
+−0.4220026 J against −½∫i² dL = −0.4219917 J with the current kept, +0.3170893 against
++0.3170989 with the flux kept (h = 10 µs).
+
+A value that falls a thousandfold in a step (10 mH to 10 µH behind 10 Ω at 50 µs, so that
+hR/L goes from 0.05 to 50) and rises back stays bounded under both methods. With the current
+kept the current follows the closed form within 4.4e-3 (2S-DIRK) and 4.5e-3 (trapezoidal)
+of its peak. With the flux kept the current would be about 740 times larger within the step of
+the fall and decays in 1 µs, which a step of 50 µs cannot show: it reaches 635 A (2S-DIRK)
+and 392 A (trapezoidal) instead of a peak of about 7400 A, and after the rise it is within
+4.6e-4 (2S-DIRK) and 9.7e-3 (trapezoidal) of a run at 1 µs.
+
+A switching instant within a step splits the step; the parts take the value at their own
+times, so the run stays of second order: the circuit above with 10 Ω switched across the
+inductance at 2.537 ms, while it grows, is within 2.43e-4, 6.10e-5 and 1.53e-5 of the
+reference at 40, 20 and 10 µs. In a circuit divided at a line into two parts, with ramps of three
+values, the run on one thread and on two gives the same bits (both methods, both kinds of
+switching, either quantity kept); under 2S-DIRK with switching on the grid the divided run
+equals the undivided one to rounding.
+
+In the phasor solutions of the steady state and of the frequency scan, and on the dc part,
+the value is the initial one: a series R, controlled L and controlled C from their steady
+state give I = V/(R + jωL0 + 1/(jωC0)) to 1e-9 and stay there, and a scan sees L0 and C0.
+At t = 0+ the [second solution](#start-of-the-run) takes a controlled capacitance as a
+capacitance whose current is an unknown, with the value of the signal at t = 0.
+
 ## Piecewise-linear elements
 
 `nonlinear_resistor` and `nonlinear_inductor` (and the magnetizing branch of a transformer
@@ -2234,6 +2303,36 @@ below 1 for every voltage above that of the largest power. At 98 % of the larges
 reactance the voltage agrees with the closed form within 1e-9. The matrix is factorized again
 when (n/2)·Y has moved by more than a tenth of Y.
 
+**The frequency** (`frequency_dependence`, and the block `frequency_meter`, which uses the same
+code). With the space vector z = (2/3)(va − vb/2 − vc/2) + j(vb − vc)/√3 at the grid point n
+turned back at the rated frequency, z·e^{−j2π f0 n h} (the angle taken from the fraction of
+n·f0·h, so that it does not grow), the mean V⁺ over the last period T0 of the values joined by
+straight lines (as for u; a period need not be a whole number of steps) is the phasor of the
+positive sequence: for balanced voltages z = √2·V·e^{jθ}, and the mean over a period of f0
+removes the negative sequence and every whole harmonic of f0 (Phadke and Thorp 2008, section
+4.2, where the angle of a phasor of one period advances by (ω − ω0)·h per sample, their
+equation 4.1). Its angle φ is followed through its turns, and the deviation is
+Δf = (φ(t) − φ(t − T0))/(2π·T0), with φ(t − T0) from the stored angles joined by a straight
+line; Phadke and Thorp fit the derivative over 3 to 6 periods by least squares, this is the
+difference over one. Δf is held within the largest deviation and then passes the lag
+y' = (Δf − y)/T of the block `lag` (trapezoidal rule). While |V⁺| is below 5 % of the rated
+amplitude, φ advances at the last deviation, so that a voltage of 0 V does not give an angle of
+noise. In the load the measurement is taken at the grid point and, like u, acts one step late:
+the powers are those of Δf at the grid point before (P = P0·p(u)·(1 + Kpf·Δf)), and so is the
+ratio r = f/f0 (1 + Δf/f0), by which the inductance and the capacitance of the reactive power
+follow f, i = g·v + ω0·r·max(b, 0)·ψ + (max(−b, 0)/(ω0·r))·dv/dt. With Kpf = Kqf = 0 at f0 the
+factors are exactly 1 and r is 1, and the rows are those of the load without the field.
+
+From a steady state the windows are filled with the phasors of the solution turned back over
+the period before t = 0 (and one more, for the angle a period earlier), so that the load starts
+at the frequency of the sources, also off f0, and its r at it: behind a source of 50.5 Hz the
+measured frequency stays within 5.4e-7 Hz of 50.5 Hz. Without a steady state, and in the block
+always, the values before t = 0 are those of t = 0. The phasor solution takes the factors and r
+at the frequency of the solution (held within the largest deviation), so that the load starts
+at the powers of that frequency. The frequency scan does not use the frequency dependence: in
+it the load is the impedance of its P0 and Q0 at the rated voltage and frequency, as without
+the field.
+
 ### Ideal transformers and phase shifters
 
 `three_phase_ideal_transformer` is one element with three current unknowns j (the currents
@@ -2455,7 +2554,10 @@ the phasors only by the integration error of the branch and the circuit, of the 
 (ω0 h)². A phasor solution with a negative or zero sequence at the terminals (above 1e-4 pu)
 is reported with W280: the rotor's response to it is not part of the phasor solution.
 Without steady-state initialization the machine starts with the fluxes and currents of
-`operating_point` at rated speed, while the circuit starts from its own initial values.
+`operating_point` at rated speed, while the circuit starts from its own initial values. With
+`"initialization": "operating_point"` (format `"0.19"`) the rotor, Efd and T_m start that way
+also in the steady-state initialization, and only the stator currents start on the phasor
+solution ([Steady-state initialization](#steady-state-initialization)).
 
 ## Steady-state initialization
 
@@ -2630,6 +2732,42 @@ nodes connected only to excluded elements—receive unit diagonals (`X = 0`), wh
 remaining included subcircuit is solved as usual. At t = 0, excluded elements start with zero
 state (or their own `initial_*` parameters) and enter the time-domain circuit from the first
 time step (t = 0+).
+
+In format `"0.19"` a component with `"initialization": "zero_state"` is solved with the rest
+(`init_from_phasor`, and `init_from_dc` on the dc part), and then `Element::zero_state` sets its
+states to 0: the current at the start of the step and its derivative of the previous stage of
+an inductor and of the branches of a `coupled_rl`, the voltage and its derivative of a
+capacitor, the same states (current or flux, voltage or charge, as `keep` says) of a
+`controlled_inductor` and a `controlled_capacitor`, whose values stay those of their signals
+(under a constant signal they give the fixed components to the bit in the test), the fluxes and the voltages of the capacitances of a `voltage_dependent_load`
+(whose window of the voltage keeps the steady state of its terminals). Nothing else changes:
+the solution at t = 0+ (`sim/start.rs`) takes the step of the current as it takes any initial
+state that does not agree with the circuit, and under the trapezoidal rule the run starts with
+its usual small steps of the backward Euler method. A node at which that step finds only
+inductances has no solution in the limit h → 0: the voltage there is L Δi / h. The validation
+looks for it (W187) on a graph of the circuit at t = 0+ in which resistances, capacitances,
+voltage sources, switches closed at t = 0 and converters join their nodes, the ends of lines
+are joined to gnd, and inductances, transformers, machines, current sources, faults, open
+switches (whatever their off resistance), diodes, controlled switches and thyristors join
+nothing (a switch by its `initially_closed` alone, also where it changes its state at the
+first grid point, issue #179): the two
+ends of every inductance of the component must be in one connected set, or both in the set of
+gnd (a star point that only the component reaches counts with its other ends).
+
+A synchronous machine with `"initialization": "operating_point"` keeps, in `init_from_phasor`,
+the rotor, the field voltage and the torque it was given from `operating_point` when it was
+built (the start of `"initialization": "none"`, the expressions of [Start](#start) with the
+terminal values of `operating_point`), and takes from the phasor solution only the phase
+currents of its branch Ra, X and their derivatives, and the guess of its dq currents (the
+positive sequence of the solved currents in the frame of the rotor angle of the operating
+point). The phasor solution itself is that of `"include"`: the machine is the source behind
+Ra + jX with the internal voltage E of `operating_point`. The phase currents are states and
+the first row is solved over a negligible interval ([Start of the run](#start-of-the-run)), so the terminal voltage
+at t = 0 is that of the phasor solution whatever x″d and x″q: in the test it is that of
+`"include"` to the bit, with x″d = x″q and with x″d 0.23, x″q 0.25. What differs is the
+subtransient internal voltage E″ of the rotor fluxes: with x″d ≠ x″q it differs from that of
+`"include"` by (x″d − x″q)/2 times the difference of the stator currents to those of the
+operating point, and the two starts part from the first step on.
 
 ### From a power flow
 

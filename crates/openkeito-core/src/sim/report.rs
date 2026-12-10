@@ -128,6 +128,9 @@ pub struct RunStats {
     pub warnings: Vec<Diagnostic>,
     /// The control DLLs of the dll blocks.
     pub dlls: Vec<crate::dll::DllReport>,
+    /// The loads that measure their frequency, each with the number of grid
+    /// points at which the deviation was held at the largest one.
+    pub load_frequency_limits: Vec<(String, u64)>,
 }
 
 /// The phasor of a recorded quantity.
@@ -163,6 +166,17 @@ pub struct SteadyStateReport {
     /// The same, divided by the largest dc value of a node of the dc part.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_dc_voltage_deviation: Option<f64>,
+    /// The components that started from zero state (format 0.19): the
+    /// departure includes their entry, and it gives no W220.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub zero_state_components: Vec<String>,
+    /// The synchronous machines that started from their operating point
+    /// (format 0.19), and the largest difference of their stator currents of
+    /// the phasor solution to those of the operating point, per unit.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operating_point_machines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operating_point_current_difference_pu: Option<f64>,
     /// Phasors of every named node voltage and every recorded quantity.
     #[serde(skip)]
     pub phasors: Vec<PhasorValue>,

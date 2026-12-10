@@ -247,6 +247,7 @@ fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
         model::Control::AbcToDq0(c) => Box::new(transforms::AbcToDq0::new(c, b)),
         model::Control::Dq0ToAbc(c) => Box::new(transforms::Dq0ToAbc::new(c, b)),
         model::Control::Pll(c) => Box::new(transforms::Pll::new(c, b)),
+        model::Control::FrequencyMeter(c) => Box::new(transforms::FrequencyMeter::new(c, b)),
         model::Control::ThreePhaseMeasurement(_) => {
             Box::new(blocks::ThreePhaseMeasurement::new(b.slot))
         }
