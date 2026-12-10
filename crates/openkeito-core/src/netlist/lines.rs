@@ -7,7 +7,10 @@ use super::{
     by_conductors, conductor_differences, conductor_quantities, fixed, scaled, Builder, Expansion,
     Quantity, Term,
 };
-use crate::element::{BergeronLine, CapacitanceMatrix, CoupledRl, FdEnd, FdLink, Rational};
+use crate::element::{
+    BergeronLine, CapacitanceMatrix, CoupledRl, FdEnd, FdLink, MatrixRational, PdEnd, PdLink,
+    Rational,
+};
 
 pub(super) fn pi_line(b: &mut Builder, l: &model::PiLine) -> Expansion {
     by_conductors!(l.ends().count(), pi_line_of(b, l))
@@ -170,6 +173,59 @@ fn frequency_dependent_line_of<const M: usize>(
         to,
         w,
         yc,
+        propagation,
+        taus,
+    )));
+    let mut currents = conductor_quantities(link, ".0", 0, 1.0, &labels);
+    currents.extend(conductor_quantities(link, ".1", n, 1.0, &labels));
+    Expansion {
+        currents,
+        voltages: conductor_differences(&from, &to, &labels),
+    }
+}
+
+/// Three elements, as the `frequency_dependent_line`: a `PdEnd` at each end,
+/// in the part of its nodes, and the `PdLink` between them, which gives the
+/// currents into the line (it solves the states of the ends too).
+pub(super) fn phase_domain_line(b: &mut Builder, l: &model::PhaseDomainLine) -> Expansion {
+    by_conductors!(l.ends().count(), phase_domain_line_of(b, l))
+}
+
+fn phase_domain_line_of<const M: usize>(b: &mut Builder, l: &model::PhaseDomainLine) -> Expansion {
+    let ends = l.ends();
+    let labels = ends.labels();
+    let n = labels.len();
+    let [from_names, to_names] = ends.node_lists();
+    let admittance = |a: &model::AdmittanceMatrix| {
+        MatrixRational::new(n, Some(&a.constant_s), &a.poles_per_s, &a.residues_s_per_s)
+    };
+    let yc = admittance(&l.characteristic_admittance);
+    let yp = l.passivity_correction.as_ref().map(admittance);
+    let propagation: Vec<MatrixRational> = l
+        .propagation
+        .iter()
+        .map(|g| MatrixRational::new(n, g.constant.as_deref(), &g.poles_per_s, &g.residues_per_s))
+        .collect();
+    let taus: Vec<f64> = l.propagation.iter().map(|g| g.travel_time_s).collect();
+    for (k, names) in [&from_names, &to_names].into_iter().enumerate() {
+        b.within_part_of(names, |b| {
+            let nodes: [_; M] = b.conductor_nodes(names);
+            b.push(Box::new(PdEnd::<M>::new(
+                format!("{}:end{k}", l.name),
+                nodes,
+                yc.clone(),
+                yp.clone(),
+            )))
+        });
+    }
+    let from: [_; M] = b.conductor_nodes(&from_names);
+    let to: [_; M] = b.conductor_nodes(&to_names);
+    let link = b.push(Box::new(PdLink::<M>::new(
+        l.name.clone(),
+        from,
+        to,
+        yc,
+        yp,
         propagation,
         taus,
     )));

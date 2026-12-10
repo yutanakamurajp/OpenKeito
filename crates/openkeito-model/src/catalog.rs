@@ -183,10 +183,11 @@ mod tests {
                     || (matches!(info.type_name, "switch" | "three_phase_switch") && k == "command")
                     || (info.type_name == "switch" && k == "close_at_voltage_zero")
                     // The LC filter and the limit by a virtual impedance
-                    // of a grid-forming converter need format 0.13, as the
-                    // example does not.
+                    // of a grid-forming converter need format 0.13, and the
+                    // scaling of the gain by the voltage of that impedance
+                    // format 0.18, as the example does not.
                     || (info.type_name == "grid_forming_converter"
-                        && matches!(k, "filter" | "current_limit_method"))
+                        && matches!(k, "filter" | "current_limit_method" | "limit_gain_scaling"))
                     // The turn-off time of a thyristor needs format 0.14,
                     // as the example does not.
                     || (info.type_name == "thyristor" && k == "turn_off_time_s")
@@ -200,6 +201,9 @@ mod tests {
                     // The example of the frequency-dependent line has
                     // nodes, which replace buses.
                     || (info.type_name == "frequency_dependent_line" && k == "buses")
+                    // That of the phase-domain line has buses, which
+                    // replace nodes.
+                    || (info.type_name == "phase_domain_line" && k == "nodes")
                     // The defaults of the timer and the flip-flop are
                     // not written back.
                     || (info.type_name == "timer" && matches!(k, "mode" | "count_from"))

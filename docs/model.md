@@ -37,7 +37,7 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.17"` is the current version;
+The top level has `format` (`"openkeito-model"`), `version` (`"0.18"` is the current version;
 `"0.1"` to `"0.16"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
@@ -64,6 +64,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.17"` is the cur
 | `pi_line` | line as cascaded pi sections, of three phases or N conductors |
 | `bergeron_line` | line with distributed constant parameters (travelling waves), of three phases or N conductors |
 | `frequency_dependent_line` | line whose parameters depend on the frequency: modes of a constant transformation, each with fitted rational functions ([below](#frequency-dependent-line), `"0.15"`) |
+| `phase_domain_line` | line whose parameters depend on the frequency, in the phase domain: matrices of fitted rational functions, no transformation ([below](#phase-domain-line), `"0.18"`) |
 | `three_phase_transformer` | bank of three single-phase units with a vector group, with optional saturation |
 | `three_phase_ideal_transformer` | ideal ratio and symmetric phase shift |
 | `fault` | fault between phases and to ground, cleared at current zeros |
@@ -74,7 +75,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.17"` is the cur
 | `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (38 components and 40 control blocks in format version `"0.17"`).
+complete list (39 components and 40 control blocks in format version `"0.18"`).
 
 ## Results of a run
 
@@ -97,7 +98,11 @@ complete list (38 components and 40 control blocks in format version `"0.17"`).
   iterations) and the time spent per part (`timing`). A model with a
   [`frequency_dependent_line`](#frequency-dependent-line) adds `frequency_dependent_lines`:
   for each line its `name`, the delays `travel_times_s` and the numbers of poles
-  `characteristic_admittance_poles` and `propagation_poles` of its modes, and its `fit`.
+  `characteristic_admittance_poles` and `propagation_poles` of its modes, and its `fit`; a
+  [`phase_domain_line`](#phase-domain-line) adds `phase_domain_lines`: its `name`, the delays
+  `travel_times_s` of its groups, the numbers of poles `characteristic_admittance_poles`,
+  `propagation_poles` (per group) and `correction_poles` (null without a correction), and its
+  `fit`.
 - Exit codes: 0 success, 1 the simulation failed, 2 the model or the request is invalid.
   Exit code 0 is necessary but not sufficient: read `status`, then the events and the
   warnings, before the CSV.
@@ -298,7 +303,7 @@ only, and has neither a path nor a time in it.
   there on), `dense` or `sparse`. The summary reports the solver used and the largest
   condition estimate of its factorizations.
 - `simulation.partitioning` and `simulation.threads` (format version `"0.5"`): a
-  `bergeron_line` (and a `frequency_dependent_line`) has no matrix entry between its two ends,
+  `bergeron_line` (and a `frequency_dependent_line` or `phase_domain_line`) has no matrix entry between its two ends,
   so a circuit whose areas only such lines join is solved area by area, each part with its
   own matrix.
   `partitioning` is `auto` (default: divided at these lines, where parts that a line joins
@@ -310,7 +315,8 @@ only, and has neither a path nor a time in it.
   rows, events and counts do not depend on the number of threads (to the last bit). Every
   part takes its own switching actions and instants within a step, and a part in which
   nothing happens takes a regular step (`solver.switching_by_parts`; not when a line
-  between parts has a travel time of one step or is a `frequency_dependent_line`, or with
+  between parts has a travel time of one step or is a `frequency_dependent_line` or a
+  `phase_domain_line`, or with
   a `flip_flop` or `hysteresis` block, or with `interpolated` a `timer` with `count_from`
   `"instant"` such as the dead time of a `two_level_bridge`): divided and undivided runs then differ by the
   error of the method of the order of a step (1e-13 to 5e-2 of the largest values in the
@@ -387,9 +393,14 @@ only, and has neither a path nor a time in it.
   `current_limit_pu`) with `priority_signal` and a signal as `maximum` of `dq_limiter` and
   `hold` of `pi_dq` and `pll`, and the steady-state initialization solves the
   [dc part](#steady-state-initialization) of a model of this version or a later one; `"0.17"`
-  (the current version) adds the [`voltage_dependent_load`](#voltage-dependent-load) and the
+  adds the [`voltage_dependent_load`](#voltage-dependent-load) and the
   waveforms `table`, `ramp`, `double_exponential` and `heidler` of the
-  [sources](#source-waveforms). Models of an older
+  [sources](#source-waveforms); `"0.18"` (the current version) adds the
+  [`phase_domain_line`](#phase-domain-line) and `limit_gain_scaling` of the
+  `grid_forming_converter`, and from it on the default `threshold_pu` of the virtual impedance
+  of a `grid_forming_converter` follows its operating point (1 in older versions: raising the
+  version of a model that omits it changes the run of a converter above 1 per unit, unless
+  `"threshold_pu": 1` is written). Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
@@ -759,6 +770,85 @@ frequencies ([Python](python.md#frequency-dependent-line)):
   rounding (`crates/openkeito-core/tests/fd_line.rs`).
 - `examples/frequency_dependent_line.json` puts a steep front on such a line and on the same
   line with its constant parameters at 50 Hz.
+
+## Phase-domain line
+
+`phase_domain_line` (format `"0.18"`) is a line whose parameters depend on the frequency,
+written in the quantities of the conductors: no transformation to modes, so it holds a line
+whose modes change with the frequency (an untransposed line of two circuits, a line with
+ground wires over earth of high resistivity), which a constant transformation of a
+`frequency_dependent_line` leaves out. The characteristic admittance is a symmetric N×N matrix
+of rational functions, and the propagation function of the current waves is a sum of groups,
+each a delay and an N×N matrix of rational functions, all with common poles within a matrix
+([Morched, Gustavsen and Tartibi 1999; Gustavsen and Nordstrom
+2008](numerical-method.md#phase-domain-line)). The ends are those of a `bergeron_line`
+(`buses` for three phases, or `nodes` for 1 to 12 conductors):
+
+```json
+{"type": "phase_domain_line", "name": "L1", "buses": ["b1", "b2"],
+ "characteristic_admittance": {"constant_s": [[...3 x 3...]], "poles_per_s": [-12.0, [-2.0e4, 5.0e3]],
+                               "residues_s_per_s": [[[...3 x 3 numbers...]], [[...3 x 3 [re, im]...]]]},
+ "propagation": [
+   {"travel_time_s": 1.69e-4, "poles_per_s": [...], "residues_per_s": [[[...3 x 3...]], ...]},
+   {"travel_time_s": 1.71e-4, "constant": [[...3 x 3...]], "poles_per_s": [...], "residues_per_s": [...]}],
+ "passivity_correction": {"poles_per_s": [...], "residues_s_per_s": [...]},
+ "fit": {"length_km": 50.0, "frequency_range_hz": [0.0, 1.0e6], "propagation_error": 2.1e-4, ...}}
+```
+
+- `characteristic_admittance` is Yc(s) = `constant_s` + Σ R/(s − p) in S: `constant_s` N×N
+  and symmetric, one symmetric N×N residue matrix per pole. A pole is a number, or `[re, im]`
+  for one member of a conjugate pair (im > 0); the entries of its residue matrix are numbers
+  for a real pole and `[re, im]` for a pair.
+- `propagation` has at least one group: the delay `travel_time_s` (τ_g, at least
+  `time_step_s`, E230) and P_g(s) = `constant` (N×N, 0 when omitted) + Σ R/(s − p) with N×N
+  residue matrices that need not be symmetric. H(s) = Σ_g P_g(s) e^{−sτ_g} acts on the
+  current waves: with the currents into the line, end k whose other end is m receives
+  i_k = Yc·v_k + Yp·v_k − Σ_g g_{m,g}(t − τ_g), where f_m = Yc·v_m + (i_m − Yp·v_m) is the
+  wave that enters the line at m and g_{m,g} = P_g·f_m (products in s, convolutions in t).
+  This is the transpose of the H of the voltage waves.
+- `passivity_correction` (optional) is a symmetric shunt admittance Yp(s) at each end,
+  written as `characteristic_admittance` (`constant_s` optional): it adds to the conductance
+  and the currents of each end and not to the waves, so the delays carry the same Yc as the
+  fit. The fitting program sets it so that the two-port of the fitted functions is passive
+  ([`openkeito.line_constants.fit_phase_domain_line`](python.md#line-in-the-phase-domain)).
+- Every pole is in the left half plane; matrices of the wrong size, not finite, or not
+  symmetric where they must be, residues that do not fit their poles and a line without a
+  group are E234. So is a conductance Yc(α) + Yp(α) that is not positive definite at a stage
+  coefficient α of the run or, with `"switching": "interpolated"`, at 20 values per decade
+  between them.
+- The validation checks the passivity of the two-port of the fitted functions: the
+  Hermitian parts of its two halves, (I + H)⁻¹(I − H)·Yc + Yp (both ends at the same
+  voltages) and (I − H)⁻¹(I + H)·Yc + Yp (opposite voltages), must have no eigenvalue below
+  −1e-9 times the largest diagonal entry of `constant_s`, at s = 0, at 20 frequencies per
+  decade from 1e-2 times the slowest to 1e2 times the fastest pole (and over the band of the
+  fit), and at 16 frequencies across each of the first 20 resonances of the longest delay
+  (W237, with the least eigenvalue and its frequency). A line that is not passive can grow
+  without bound in a run.
+- `fit` is a record of how the line was fitted (`fit_phase_domain_line` writes it). The
+  solver does not use it; it goes to the summary (`phase_domain_lines`). A recorded error of Yc (relative) or of H (absolute) above
+  1e-3, of the two-port at dc and at the fundamental above 3e-3, a correction above 1e-5 of
+  the norm of `constant_s`, or a departure of the trapped charge above 1e-2 is W236. Under the
+  trapezoidal rule a pole of Yc or of the correction faster than 2/`time_step_s` is W238 (its
+  state would oscillate from step to step after a jump). A residue of a group above 10 times
+  its pole is W239 (groups that cancel each other with large residues magnify the error of
+  reading their delays). A travel time below two time steps is W235, as for a
+  `bergeron_line`.
+- Columns: those of a `bergeron_line` (`I(L1.0.a)` … or `I(L1.0.1)` …, `U(L1.a)` …); the
+  currents include the correction.
+- The circuit is divided at the line like at a `bergeron_line`; with `"switching":
+  "interpolated"` the steps with an action are solved over the whole circuit, as with a
+  `frequency_dependent_line` (`solver.switching_by_parts` is false). The steady state
+  (phasors, frequency scan) is the two-port of the fitted functions, with the correction.
+  The line has no dc model (E184 on the dc part of the steady state).
+- Without losses (Yc and every P_g constant: the modes of a `bergeron_line` without
+  resistance written as matrices, one group per mode) it is that `bergeron_line` to 2e-14 of
+  the largest values; with the modes of a `frequency_dependent_line` written as matrices it
+  is that line to 2e-14; two conductors whose propagation function no constant
+  transformation makes diagonal follow the frequency-domain solution of the same functions
+  with an error of the second order in the step; and a fit of a flat line of three
+  conductors, 50 km, follows the exact solution of its line constants (numerical Laplace
+  inversion) to an rms of 0.08 % (step 0.2 µs) and 0.70 % (1 µs) of the largest value of
+  each column (`crates/openkeito-core/tests/pd_line.rs`).
 
 ## Two-level bridge
 
@@ -1722,8 +1812,11 @@ literature they come from are in [numerical-method.md](numerical-method.md#grid-
 - **Current limit by a virtual impedance** (format `"0.13"`, needs `filter`).
   `current_limit_method`: `{"type": "saturation"}` (default) or `{"type": "virtual_impedance",
   "threshold_pu": I_th, "resistance_gain_pu": k, "x_over_r": σ, "filter_time_constant_s": T}`
-  (defaults 1, the gain with which a fault at the terminals settles at `current_limit_pu` for
-  E = 1, 5 and 20 ms). Above the threshold the virtual impedance R = k max(0, |i|_f − I_th),
+  (defaults: I_th = max(1, the current of `operating_point`, |S|/V in per unit; 1e-6 of it
+  above when it is above 1) from format
+  `"0.18"` on, and 1 without an operating point, when that current is at or above
+  `current_limit_pu`, and in a model of an older version; the gain with which a fault at the
+  terminals settles at `current_limit_pu` for E = 1; 5 and 20 ms). Above the threshold the virtual impedance R = k max(0, |i|_f − I_th),
   X = σ R (|i|_f the magnitude of the grid-side current behind a lag of T) is subtracted from the
   reference of the capacitor voltage, so the converter stays a voltage source behind a larger
   impedance; the saturation at `current_limit_pu` stays behind it. Signals `G1.vi_resistance`,
@@ -1751,6 +1844,42 @@ literature they come from are in [numerical-method.md](numerical-method.md#grid-
   of the current of a fault. Started above the threshold, the virtual circuit follows the limit
   down but not up: a step of the reference from 1.05 to 0.95 per unit settles at 0.95, one to
   1.08 at 1.055 (gain 0.15, T = 50 ms), since the virtual circuit keeps R(0) while R grows.
+- **The default threshold** (format `"0.18"`). Without `threshold_pu` the threshold is the
+  current of the operating point when that is above 1 per unit (times 1 + 1e-6, so that the
+  current of the steady state, which rounding can put 1e-16 above |S|/V, does not make the
+  virtual impedance act in the first row), so the converter starts below it and stays at its
+  operating point. That is all the default is for: it does not promise
+  that the converter comes back after a fault, which depends on the fault and the grid.
+  Behind short-circuit ratios of 10 and 3, with a droop and a machine (H = 2 s, D = 20), at
+  (p, `current_limit_pu`) = (1.05, 1.1), (1.05, 1.2), (1.1, 1.2) and (1.15, 1.5), all 16 stay
+  within 3e-5 per unit of their powers for 5 s without a warning; with the threshold of 1 of
+  format `"0.17"` (W297) 4 of the 16 do and 12 leave the operating point
+  (`from_format_0_18_the_default_threshold_keeps_an_operating_point_above_1`). Since the
+  default gain is that with which a fault at the terminals settles at the limit, it grows as
+  1/(`current_limit_pu` − I_th): with an operating point close to the limit it is steep. The
+  default follows the operating point of each run, so in a batch or a sweep that varies the
+  operating point the threshold (and the default gain) varies with it; write `threshold_pu`
+  to keep it fixed. An operating point at or below 1 per unit has the threshold 1 as before
+  (the same run bit for bit). **Raising `version` changes it**: a model of format `"0.17"` or
+  older that omits `threshold_pu` has the threshold 1, and the same model set to `"0.18"` (for
+  example to use a `phase_domain_line`) has the new default, so a converter whose operating
+  point is above 1 per unit then runs differently (no longer W297); write `"threshold_pu": 1`
+  to keep the run of the older version.
+- **Scaling of the gain of the frequency loop at the limit** (format `"0.18"`).
+  `limit_gain_scaling`: `"current_share"` (default) scales the gain of the frequency loop by
+  ρ = min(1, `current_limit_pu`/|i_v|), the share of the virtual current that the converter can
+  give (`G1.limit_ratio`); `"voltage_reference"` by ρ = min(1, |1 − z_l i|), the magnitude of
+  the reference of the capacitor voltage that the virtual impedance of the limit z_l leaves of
+  1 per unit at the grid-side current i (`G1.limit_gain`; eq. (25) of [Qoria et al. 2020b],
+  the min added so that a leading current does not raise the gain). It needs the virtual
+  impedance of `current_limit_method` (E293 with saturation, where ρ would always be 1), acts
+  only while that impedance does, and ρ of the last grid point multiplies p_ref − p_v as
+  before. The frequency loop still takes the virtual power p_v, the power of the current
+  before the limit, where that paper takes the measured power, so the field gives the gain
+  of eq. (25) but not the control of that paper. In a fault at the terminals ρ is near
+  |z_g + r_f| I: within 3.1e-4 and 4.7e-3 of eq. (25) at the algebraic current behind
+  short-circuit ratios of 10 and 1.2 (0.157 and 0.107, where the share of the current is
+  0.166 and 0.157; `scaled_by_the_voltage_reference_the_gain_in_a_fault_is_that_of_eq_25`).
 - **Damping against the frequency of the grid** (format `"0.13"`). On
   `{"type": "virtual_synchronous_machine", ...}`: `"damping_reference": "pll"` (default
   `"reference"`) damps the frequency against that of the bus voltage from a phase-locked loop
@@ -1766,7 +1895,7 @@ literature they come from are in [numerical-method.md](numerical-method.md#grid-
   `G1.q_filtered`, `G1.v_droop`, `G1.emf` (E), `G1.i_d_steady`, `G1.i_q_steady` (the
   current of E in the steady state), `G1.i_d_cmd`, `G1.i_q_cmd` (the reference before the
   limit), `G1.limited`, `G1.limit_ratio`, `G1.p_virtual`, `G1.i_ref.d`, `G1.i_ref.q`
-  (after the limit),
+  (after the limit), `G1.limit_gain` (with `"limit_gain_scaling": "voltage_reference"`),
   `G1.e.d`, `G1.e.q` (the voltage of the source); `G1.theta` (rad), `G1.frequency_hz`, and
   in volt and ampere `G1.v_a` ..., `G1.i_abc.a` ..., `G1.e_abc.a` .... With `dc_nodes`
   also `G1.v_dc`, `G1.e_max`, `G1.p_dc`, `G1.i_dc`. A block of the model must not have a
@@ -1782,7 +1911,9 @@ literature they come from are in [numerical-method.md](numerical-method.md#grid-
   carries the current of the capacitor). With the current limited by a virtual impedance, a
   current of the operating point above its threshold is W297: the converter starts in a steady
   state with the virtual impedance acting (E e^{jθ} = v_c + (z_v + z_l) i), which is unstable
-  when the virtual impedance is steep, as with its default gain (above).
+  when the virtual impedance is steep, as with its default gain (above). From format `"0.18"`
+  on the default threshold is at least that current, so only a threshold written below it
+  gives W297.
   Without the steady-state initialization (or with `"initialization": "exclude"`) the
   converter starts from rest with E = v_ref at the angle of `operating_point.angle_deg`
   (0 without one), a black start.
@@ -2042,16 +2173,17 @@ errors, with W warnings.
 | E200–E207 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207) |
 | E210 | run | writing the result failed |
 | W220–W223 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes) |
-| E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line`; a travel time below two time steps, read by a straight line (W235, both lines) |
+| E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` and a group of a `phase_domain_line`; a travel time below two time steps, read by a straight line (W235, all three lines) |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
+| E234, W236–W239 | validation | `phase_domain_line`: matrices of the wrong size, not finite or not symmetric, poles and residues that do not fit together, a pole outside the left half plane, no group, a conductance that is not positive definite at a stage coefficient of the run or between them (E234); a recorded fit outside the rule of the fit (W236); fitted functions whose two-port is not passive (W237); poles of Yc or of the correction faster than 2/`time_step_s` under the trapezoidal rule (W238); a residue of the propagation function above 10 times its pole (W239) |
 | E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, `table` waveforms, lookup tables (`piecewise_linear`, `table_2d`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
 | W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor` outside its limits (W272) |
 | E280–E282, W280 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings; an unbalanced start |
-| E290–E292, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
+| E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E310, E311, W310–W312 | validation; run (W310, W311) | `voltage_dependent_load`: shares that do not add up to 1 or give a negative active power (E310); a power that is a number with another value in `operating_point` (E311: more than 1e-6 of it and 1e-9 MW apart); a signal of the active power below 0 (W310), a steady state below `minimum_voltage_pu` (W311), a power given by a signal without a value in `operating_point`, in a steady state or a frequency scan (W312) |

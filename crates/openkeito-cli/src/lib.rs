@@ -582,6 +582,32 @@ fn frequency_dependent_lines(model: &openkeito_model::Model) -> Vec<Value> {
         .collect()
 }
 
+/// The phase-domain lines of a model for its summary: the number of groups,
+/// their travel times, the number of poles (a pair counts two) of Yc, of
+/// every group and of the correction, and the record of the fit as the model
+/// gives it (W236 says when it misses the rule of the fit).
+fn phase_domain_lines(model: &openkeito_model::Model) -> Vec<Value> {
+    let order = |poles: &[openkeito_model::PoleValue]| -> usize {
+        poles.iter().map(|p| if p.is_pair() { 2 } else { 1 }).sum()
+    };
+    model
+        .components
+        .iter()
+        .filter_map(|c| match c {
+            openkeito_model::Component::PhaseDomainLine(l) => Some(json!({
+                "name": l.name,
+                "travel_times_s": l.propagation.iter().map(|g| g.travel_time_s).collect::<Vec<_>>(),
+                "characteristic_admittance_poles": order(&l.characteristic_admittance.poles_per_s),
+                "propagation_poles": l.propagation.iter()
+                    .map(|g| order(&g.poles_per_s)).collect::<Vec<_>>(),
+                "correction_poles": l.passivity_correction.as_ref().map(|c| order(&c.poles_per_s)),
+                "fit": l.fit,
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The summary of a run, its exit code and, if asked for, its rows.
 #[derive(Debug, Clone)]
 pub struct RunOutput {
@@ -1135,6 +1161,10 @@ where
     let lines = frequency_dependent_lines(model);
     if !lines.is_empty() {
         object.insert("frequency_dependent_lines".into(), json!(lines));
+    }
+    let lines = phase_domain_lines(model);
+    if !lines.is_empty() {
+        object.insert("phase_domain_lines".into(), json!(lines));
     }
     let code = match &result {
         Ok(()) => {

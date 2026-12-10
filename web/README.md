@@ -255,6 +255,7 @@ database line by line.
 | `pi_line` | rectangle with a capacitor to earth at each end | composed |
 | `bergeron_line` | rectangle with a bar at each end and `τ` | composed |
 | `frequency_dependent_line` | rectangle with a bar at each end and `τ(ω)` | composed |
+| `phase_domain_line` | rectangle with a bar at each end and `H(ω)` | composed |
 | `three_phase_load` | filled arrow away from the bus | composed |
 | `voltage_dependent_load` | the filled arrow of the load, crossed by the line of a non-linear characteristic | composed |
 | `fault` | flash with an arrowhead | IEC (flashover) |
@@ -413,7 +414,7 @@ configuration, build image, headers, serving, limits; Wrangler: `pages`; compres
 of this has been run: deploying is done by the maintainer.
 
 What the page needs from a host is little: static files, `text/javascript` for `.js`, ideally
-`application/wasm` for `.wasm`. `web/dist` is 68 files and 6.54 MB (41 examples; limits of
+`application/wasm` for `.wasm`. `web/dist` is 69 files and 7.09 MB (42 examples; limits of
 Pages: 20 000 files, 25 MiB per file).
 
 ### Direct upload (recommended)

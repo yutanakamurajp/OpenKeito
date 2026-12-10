@@ -1144,6 +1144,190 @@ given in the frequency domain:
   systems. System-model and wave-propagation characteristics," Proceedings of the IEE,
   vol. 120, no. 2, pp. 253–260, 1973, doi:10.1049/piee.1973.0056.
 
+## Line in the phase domain
+
+`openkeito.line_constants.fit_phase_domain_line` fits a
+[`phase_domain_line`](model.md#phase-domain-line) (format `"0.18"`) to the series impedance
+and the shunt admittance per km: no constant transformation, so it holds lines whose modes
+change with the frequency (an untransposed double circuit, ground wires over earth of high
+resistivity), which `fit_line` leaves out (`transform_error`).
+
+```python
+from openkeito.line_constants import fit_frequencies, fit_phase_domain_line, frequency_table
+
+f = fit_frequencies(per_decade=20, include=(50.0,), dc=True)  # 0 Hz, 0.1 Hz to 1 MHz (20 per decade), 50 Hz
+table = frequency_table(conductors, f)                        # or (f_hz, z, y), arrays F x N x N
+line = fit_phase_domain_line(table, length_km=100.0)
+line.within_rule                                              # every condition of the rule below
+line.groups, line.poles_per_group, line.travel_times_s        # the modes of each group, its poles, its delay
+line.trapped_charge                                           # what an open line keeps of a charge (below)
+component = line.component("L", nodes=[[...N nodes...], [...N nodes...]])
+```
+
+- **Functions.** At every point of the table Yc = √(Y·Z)·Z⁻¹ and the propagation function of
+  the current waves H = exp(−√(Y·Z)·ℓ) (the transpose of that of the voltage waves of
+  [Gustavsen, Nordstrom 2008]), from the eigenvectors of Y·Z; the modes are tracked from the
+  highest frequency down by the overlap of the vectors of neighbouring points. Y has the
+  leakage G = C/T (`leakage_time_constant_s`, default 30 s) [Gustavsen 2008, (14), (17)], with C
+  from the first point above 0 Hz, so that the line is defined at dc: every charge on the
+  open line leaks away as e^{−t/T}, 2.96 % from 0.1 s to 1 s.
+- **The point at 0 Hz.** `line_constants` at 0 Hz gives the dc resistances (no earth
+  return, no reactance), and `fit_frequencies(dc=True)` puts 0 Hz first. That point has the
+  weight 100 and the fundamental 10 in the fits, and the dc resistance of the fitted line is
+  then within 1.3e-6 of the true one, relative to the largest entry (3 phases of 1 and
+  50 km, the double circuit of 1 km). Without it, a band from 0.1 Hz gave 2 to 4 times the
+  dc resistance in our tests. A table without 0 Hz gets the point by a straight line
+  through its two lowest points (`dc_extrapolated`; within 1e-3 for 3 phases of 1 km).
+- **Yc.** Poles common to all entries of the upper triangle, relocated by vector fitting
+  with the rows of the weighting function of every entry from a QR factorization of its own
+  columns [Deschrijver et al. 2008] (`openkeito.rational.common_poles`), entries weighted by
+  1/√|Yc_ii·Yc_jj|; the fewest of 8 to 24 poles within 5e-4. This differs from the source:
+  [Gustavsen, Nordstrom 2008] identify the poles of Yc from its trace or column by column;
+  there is no support in the literature for taking them from all entries at once, so the
+  fit records its error instead (`characteristic_admittance_error`, relative to
+  √|Yc_ii·Yc_jj|, at most 4.9e-4 in the 60 random lines below).
+- **H.** The modes whose delays at the highest frequency differ by less than 0.5 µs (or,
+  in the second grouping tried, 0.1 µs) from the next form a group (the idea of [Morched,
+  Gustavsen, Tartibi 1999], whose criterion is a phase angle at the top of the band). The
+  poles of a group come from its modal functions e^{−γ_k ℓ}·e^{sτ}, and its delay τ is the
+  one below the least phase delay of its modes at the highest frequency that gives the least
+  error (a logarithmic grid of shortfalls from 1e-5 to 0.05, then golden sections). The
+  residues of all groups are then solved together in the phase domain [Gustavsen, Nordstrom
+  2008, (8)], dropping the singular values below 1e-6 of the largest. [Gustavsen, Nordstrom
+  2008, IV-C] drop small singular values to reduce the number of poles; here they keep the
+  residues small, which is our choice: in the double circuit of 200 km over 1000 Ω·m with
+  12 poles per group, |R/p| is 0.77 with the cut and 200 without it, and 9e4 with every mode
+  in a group of its own (residues that cancel between groups magnify the error of reading
+  their delays [Gustavsen 2013]).
+- **Passivity.** The Hermitian parts of the two halves of the two-port, (I + H)⁻¹(I − H)·Yc
+  and (I − H)⁻¹(I + H)·Yc, are checked on a grid of 60 points per decade from 1e-5 Hz to 100·f_top and 24
+  points per resonance of the longest delay τ up to f_top = min(1 MHz, 400/τ); where an
+  eigenvalue is negative, a real symmetric conductance shaped by a band-pass filter around
+  the violations is added at each end [Gustavsen 2008, V, (24)–(26)], on the diagonal blocks
+  only, so that the line still splits the circuit [Deschrijver, Gustavsen, Dhaene 2009]
+  (`passivity_correction`, two real poles; outside the travelling waves). A finer grid (60
+  points per resonance up to min(10 MHz, 3333/τ), which is 400,000 points at most, so 5 MHz
+  at 200 km; 200 per decade from 1e-5 Hz to 1 GHz) is checked afterwards, and the
+  correction is made again with the points it finds. Between the points of that grid small
+  violations can remain: a separate check of the fit found −5e-14 to −3e-13 S (below 1e-10 of
+  Yc(∞)) on 3 of 90 random lines within the rule (6 conductors, 1.2 to 4.2 km), none of
+  which grew in 96 runs of 1e5 steps. The correction is a conductance: it adds a loss to
+  the charging current of an open line, which is small on a short line, so its error there
+  comes from the correction and not from the fit (below). [Gustavsen 2008] also bounds the band
+  from below (20), fixes Yc at infinite frequency (21)–(22) and passes H through a low-pass
+  filter (23); the fit here does none of these.
+- **The rule.** Candidates (the two groupings × 8 to `max_poles` (default 30) poles per
+  group × equal weights or weights 1/√min_k|1 − e^{−γ_k ℓ}|) are tried in the order of the
+  number of poles, and the first that meets all of these is taken: H within 1e-3
+  (absolute), |R/p| ≤ 10, the open and shorted halves at 0 Hz and at the fundamental within
+  3e-3 (2-norm, relative), the correction at most 1e-5 of ‖Yc(∞)‖, and the trapped charge
+  within 1 % of the leakage. Every number of the rule, and of the grouping (0.5 and 0.1 µs)
+  and of the cut of the singular values (1e-6), was set by measurement on lines of our own
+  while the fit was developed, not taken from the literature. The keywords
+  `grouping_us`, `singular_value_cutoff` and `enforce_passivity` are there to show what each
+  part does; the defaults are the rule.
+- **Trapped charge.** A line open at both ends after being charged keeps its charge except
+  for the leakage. The fit takes the inverse Laplace transform (fixed Talbot contour) of
+  the voltages of the open line, V(s) = [2(I + H)⁻¹(I − H)·Yc + 2·Yp]⁻¹·C·ℓ·v, at 0.1 s and
+  1 s; `trapped_charge.departure` is ‖M(1 s)·M(0.1 s)⁻¹ − e^{−0.9/T}·I‖₂, the largest
+  departure over all directions of the charge from the leakage, and the losses in the
+  three-phase direction, with all conductors at one voltage and the least and most over
+  all directions are given in %. Without this condition the rule took fits that lost 35 to
+  92 % of a charge on 3 phases of 1 to 5 km in a second (found while the rule was set).
+- **Outside the rule.** When no candidate meets the rule, the closest is returned (the
+  least of the worst ratio to its limit) with a warning that gives the errors, the
+  correction and the losses of a trapped charge; `within_rule` is false, and the validation
+  of the component gives W236 from the record in `fit`.
+- `component(name, nodes=..., buses=...)` writes the JSON with `fit` (the record that W236
+  reads). The numbers are written in full, the shortest text that reads back to the same
+  double. **Keep ten significant digits or more** when the JSON is written by other means:
+  the dc resistance of a fitted line moves with the digits of its poles and residues (3
+  phases of 1 km: 1.3e-5 with ten digits, 7.2e-4 with eight, 0.12 with six; the double
+  circuit of 1 km: 1.9e-4, 1.8e-2 and 1.8, relative to the largest entry).
+- One fit takes a few seconds to about 20 s (median 2 s and at most 7.7 s in the random
+  lines below; 19 s for a long line of 6 conductors in a separate check, under load), most of it
+  the fine grid of the passivity of long lines.
+- `examples/double_circuit_line.json` energizes one circuit of the untransposed double
+  circuit of the tests (100 km, Carson's integral, 100 Ω·m) and shows the voltage induced on
+  the other, open one: Yc 18 poles, 3 groups of 12 poles, passive without a correction.
+
+**Checks** (`python/tests/test_pd_line.py`; the exact solutions of the line constants at
+complex s and the numerical Laplace inversion with cT = 16 are in
+`python/tests/exact_lines.py`; the lines are ours: 3 phases in flat formation with a ground
+wire eliminated, and an untransposed double circuit with four-conductor bundles and two
+ground wires eliminated, over 100 Ω·m):
+
+- Common poles find the two real poles and the pair of a 2×2 matrix of rational functions
+  to 1e-10.
+- The fits of 3 phases (1, 2, 5, 50 km) and the double circuit (1, 2, 5, 200 km) meet the
+  rule, are passive on the fine grid and give no W236, W237 or W239; between the points of
+  the table (37 points per decade) Yc and H are within 2e-3.
+- In the solver, against the exact solution (rms in % of the largest value of each column,
+  both ends, 1 V behind 300 Ω on one conductor, the rest open): the double circuit of 200 km
+  0.027 at 0.2 µs (condition 0.2); 3 phases of 50 km 0.172 at 0.2 µs and 0.700 at 1 µs
+  (conditions 0.5 and 1.5), where the `frequency_dependent_line` of `fit_line` on the same
+  table gives 0.220 and 0.662.
+- A trapped charge (the line charged through 300 Ω and opened at 5 ms, 1 s at
+  min(20 µs, τ/1.3)): lost from 0.105 to 0.995 s in the three-phase direction and with all
+  conductors at one voltage 2.727 and 2.873 % on 3 phases of 50 km (the fitted functions
+  2.757 and 2.909 %), 2.926 and 3.061 % on the double circuit of 200 km (2.965 and 3.098 %);
+  the condition is 0.5 point from the functions and from 2.96 %.
+- Two-ports of the lines of 5 km and less (5 Hz to 1 kHz, 300 points, three-phase voltages
+  at one end): the currents with the far end shorted within 0.066 % and with it open
+  (charging) within 0.52 % of the exact ones (conditions 0.2 and 1 %).
+- Each part of the rule: the dc resistance within 1e-3 with the point at 0 Hz; ten digits
+  hold it, six do not; without the correction 3 phases of 50 km are not passive (W237);
+  without the cut of the singular values or with every mode in its own group the double
+  circuit of 200 km over 1000 Ω·m meets the rule with no candidate of up to 12 poles.
+- A line outside the rule (3 phases of 3.8 km over 3000 Ω·m, losing 1.59 % more of a
+  trapped charge than the leakage): the warning and W236. Eight random lines of a fixed seed
+  meet the rule or say how far they are.
+
+On 60 random lines of seeds not used to set the rule (one or two circuits, 1 to 385 km,
+10 to 3000 Ω·m, 0 to 2 ground wires): 59 meet the rule; the one that does not is the line
+above. Of the 59: H within 8.9e-4, |R/p| at most 4.2, the correction at most 6.3e-6 of Yc,
+the departure of a trapped charge at most 0.98 % (median 0.13 %), passive on the fine grid
+of the fit, and the energization from three phases bounded over 20,000 steps. The step of 1 V at
+min(1 µs, τ/4) is within 1 % of the exact solution on 21 of the 60 (median 1.35 %, largest
+6.5 %, all above 1 % at 79 km or less); at a tenth of that step 37 of these 39 are within 1 %
+(median 0.42 %; 1.07 and 1.17 % on lines of 1.5 and 1.2 km). **Short lines need short
+steps**: below about 30 km take 0.1 µs or less for fronts. The short-circuit currents of
+the lines of 5 km and less (22 lines, three-phase voltages, 5 Hz to 1 kHz) are within
+0.1 %, and their charging currents within 1 % except on three (2.33, 1.24 and 1.21 % on
+1.4, 3.8 and 1.0 km, the largest at 5 Hz). The cause is the passivity correction: without
+it the charging currents of these 22 lines and of the six of the tests are within 0.09 to
+0.19 % (a separate check), and with the exact Yc and the fitted H, or the fitted Yc and
+the exact H, within 0.14 and 0.056 %. The correction is a conductance (band-pass from 12 to
+144 Hz up to 0.7 to 9 kHz, with gain left at 5 Hz) against the small susceptance ωCℓ of a
+short line: 2.3 % at 5 Hz and 0.37 % at 50 Hz on the line of 1.4 km. The rule does not see
+this: its check of the two-port at 0 Hz and the fundamental is made before the correction
+(records of 6e-6 to 9e-6; with the correction the open half at 50 Hz is off by 3.1e-3 to
+3.6e-3 on the lines of 1.0 and 1.4 km and on the 3 phases of 1 km of the tests, against the
+3e-3 of the rule).
+
+**Limit: the charging current of short lines.** On 210 random lines (the 60 above and 150 of
+other seeds, 90 of 1 to 385 km and 60 of 0.5 to 5 km), 198 meet the rule; of
+the 111 lines of 5 km and less, the charging current (three-phase direction, 5 Hz to 1 kHz)
+is more than 1 % off on 12, 10 of them within the rule, up to 2.51 % (3 phases of 2.3 km
+over 100 Ω·m), the largest near 5 Hz; the short-circuit currents are within 0.104 %. The
+cause is the passivity correction, as above. A rule that checks the two-port with the
+correction was tried and not taken: 189 of the 210 meet it and 7 of the 111 are more than
+1 % off (5 within the rule, still up to 2.51 %); the 9 lines it puts outside the rule (0.5
+to 1.3 km) had charging currents within 0.24 to 0.79 %, and it does not see 5 Hz. Where the
+charging current of a line below about 5 km matters, compare `admittance(s)` with the line
+constants at the frequencies of interest.
+
+References: [Morched, Gustavsen, Tartibi 1999], [Gustavsen, Nordstrom 2008],
+[Gustavsen 2008], [Deschrijver, Gustavsen, Dhaene 2009] and [Gustavsen 2013] as in
+[numerical-method.md](numerical-method.md#references), and
+
+- D. Deschrijver, M. Mrozowski, T. Dhaene, D. De Zutter, "Macromodeling of multiport systems
+  using a fast implementation of the vector fitting method," IEEE Microwave and Wireless
+  Components Letters, vol. 18, no. 6, pp. 383–385, 2008, doi:10.1109/LMWC.2008.922585.
+- The fixed Talbot contour: J. Abate, W. Whitt, "A unified framework for numerically
+  inverting Laplace transforms," INFORMS Journal on Computing, vol. 18, no. 4, pp. 408–421,
+  2006, doi:10.1287/ijoc.1050.0137.
+
 ## RL ladders
 
 `openkeito.ladder` writes an impedance that depends on the frequency, such as the internal

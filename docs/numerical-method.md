@@ -1521,10 +1521,26 @@ below it settles at its reference (R_v follows R down to 0) and a step up does n
 per unit (k = 0.15 per unit, T = 50 ms) to 0.95 settles at p 0.94999 (p_v 0.95000), to 1.08 at
 1.055 with R from 0.0077 to 0.0086 per unit
 (`from_above_the_threshold_the_virtual_circuit_follows_the_limit_down_only`). The frequency loop
-takes the virtual current and ρ as with saturation; the cut of the droop gain during an
-overcurrent of [Qoria et al. 2020b], which
-that paper used with the virtual impedance, and their gain that varies with the magnitude of the
-voltage reference (their eqs. (24) and (25)) are not fields (`docs/capabilities.md`).
+takes the virtual current and ρ as with saturation. With `"limit_gain_scaling":
+"voltage_reference"` (format `"0.18"`) ρ is instead the gain of eq. (25) of [Qoria et al.
+2020b] (read in the authors' version; the numbers of the equations in the published version
+are not checked), the magnitude of the voltage reference that the virtual impedance of the
+limit leaves of 1 per unit, with a min added:
+
+```
+ρ = min(1, |1 − z_l i|) = min(1, √((1 − δe_d)² + δe_q²)),   δe = z_l i
+```
+
+It is 1 while z_l = 0, so it acts only while the virtual impedance does, unlike the share of
+the current, which also acts at the saturation. In a fault at the terminals v_c = (z_g + r_f) i
+and v_c = E − z_l i give 1 − z_l i = 1 − E + (z_g + r_f) i: ρ is near |z_g + r_f| I, the small
+gain that paper finds for a bolted fault. The rest of the loop is not that of the paper: their
+droop takes the measured power, the loop here the virtual power p_v (the power of the current
+before the limit, above), so the field gives the gain of eq. (25) in a different loop, and
+results of the paper (critical clearing times) are not expected to carry over. The cut of the
+droop gain to a tenth during an overcurrent (their eqs. (22) and (23)) and the gain from the
+voltage reference without the virtual impedance (eq. (24)) are not fields
+(`docs/capabilities.md`).
 
 **Damping against the frequency of the grid.** With `"damping_reference": "pll"` the virtual
 synchronous machine damps its frequency against that of the bus from a phase-locked loop, and a
@@ -1970,7 +1986,7 @@ against the exact solution in the phase domain (the modes of Z·Y at every frequ
 of the source voltage for the untransposed three phases (`transform_error` 0.049), the same
 with the ground wire eliminated (0.048), and 12.6 % with the ground wire kept as a fourth
 conductor (`transform_error` 0.58). A model in the phase domain [Morched, Gustavsen, Tartibi
-1999] would remove it (not done).
+1999] removes it ([below](#phase-domain-lines)).
 
 **Steep fronts.** The delay is read by the cubic through four steps, as for a
 `bergeron_line`: when τ is not a whole number of steps, a reading is off by the error of the
@@ -1982,6 +1998,119 @@ alone, whose front at the far end rises in well below a microsecond, differs fro
 solution at the first arrival by 21 % of the source voltage for the untransposed three
 phases at h = 1 µs and 5.4 % at 0.25 µs (1.0e-2 for one conductor at 1 µs; the taper of the
 reference, up to 5 MHz, rounds such a front too).
+
+### Phase-domain lines
+
+`phase_domain_line` (format `"0.18"`) is the universal line model of [Morched, Gustavsen,
+Tartibi 1999] in the form of [Gustavsen, Nordstrom 2008]: travelling waves in the quantities of
+the conductors, with no transformation, so the modes may change with the frequency.
+
+**Functions.** Yc(s) = Z⁻¹·sqrt(Z·Y) per unit length and the propagation function of the
+current waves H(s) = exp(−sqrt(Y·Z)·l), which is the transpose of that of the voltage waves
+exp(−sqrt(Z·Y)·l) of [Gustavsen, Nordstrom 2008] (H·Yc = Yc·Hᵀ). Yc is fitted as
+D + Σ R/(s − p) with symmetric N×N residue matrices and common poles; H as a sum of groups
+H(s) = Σ_g P_g(s)·e^{−sτ_g}, each P_g with its own common poles and N×N residue matrices (and,
+optionally, a constant). The fit is not part of this component; the model gives the
+functions, and `openkeito.line_constants.fit_phase_domain_line` fits them to the line
+constants ([python.md](python.md#line-in-the-phase-domain): the groups, the passivity
+correction [Gustavsen 2008; Deschrijver, Gustavsen, Dhaene 2009] and the rule that
+chooses the number of poles).
+
+**Time domain.** With currents into the line, at end k whose other end is m,
+
+```
+i_k(t) = (yc * v_k)(t) + (yp * v_k)(t) − Σ_g g_{m,g}(t − τ_g)
+f_m(t) = (yc * v_m)(t) + i_m(t) − (yp * v_m)(t)      the wave that enters at m
+g_{m,g} = p_g * f_m                                  that wave in group g on its way to k
+```
+
+Yp is the passivity correction, a shunt admittance at each end: it adds to the conductance
+and the currents of the end and not to f, so the delays carry the waves of the fitted Yc.
+Everything else is the [frequency-dependent line](#frequency-dependent-lines) with vectors in
+place of the numbers of a mode:
+
+- **Yc and Yp** are states x′ = p x + v per pole and conductor (v the voltages of the
+  conductors), i = D·v + Σ Re(R·x), solved with the stage formula of the method: at a stage
+  with coefficient α the end is the conductance matrix D + Σ Re(R/(α − p)) (with that of Yp),
+  which validation requires to be positive definite (E234), and a known current from the
+  states at the start of the step.
+- **P_g** is applied by recursive convolution per stage, as P of the frequency-dependent
+  line: states z′ = q z + f per pole and conductor, f the straight line between the values
+  of the same stage one step apart, g = C_g·f + Σ Re(R·z). The bound that the straight line
+  gives (the convolution passes f with a weight of at least 0 and sum 1 over the aliases)
+  holds per pole and per entry; for the matrix there is no such bound in general, and the
+  stability is a matter of the passivity of the fit (W237) and of the measurements below.
+- **Delays.** Every group has its own history of g of both ends, one channel per
+  conductor, read as `a` of a `bergeron_line` (the cubic through four steps at the same
+  place, the marks of actions, the same reading at both ends, the steady state before t = 0,
+  the parts of a split step). The histories of all groups take the same actions.
+- **Switching actions** are handled as for the frequency-dependent line, group by group:
+  the value of f just after the action comes from the two solutions after it, the states of
+  every P_g are integrated again from it, and g just after the action is C_g·f + Σ Re(R·z)
+  with the states at the action.
+- **Elements.** Each end (Yc and Yp from its nodes to gnd, in the part of its nodes) and a
+  link that injects Σ_g g(t − τ_g) of the other end and solves the states of Yc and Yp of
+  both ends again to know f and the currents of the columns. The link has no matrix entry,
+  so the circuit is divided at the line; as for the frequency-dependent line, the steps with
+  an action are solved over the whole circuit.
+
+**Phasors.** With H = Σ_g P_g(jω)·e^{−jωτ_g}, an end takes own·V_k + transfer·V_m with
+own = (I − H²)⁻¹(I + H²)·Yc + Yp and transfer = −2(I − H²)⁻¹·H·Yc (singular where I − H² is,
+a lossless resonance). The halves of this two-port, (I + H)⁻¹(I − H)·Yc + Yp and
+(I − H)⁻¹(I + H)·Yc + Yp, are those whose Hermitian parts validation checks (W237). A run
+from the steady state starts with every state at its value of the steady state and the
+history of every group before t = 0 as √2·Re(G_g·e^{jωt}).
+
+**Accuracy.** (`crates/openkeito-core/tests/pd_line.rs`.) Without losses, the modes of a
+`bergeron_line` without resistance written as matrices (one group per mode, P_g the
+projector of the mode) give the rows of that line to 2.1e-14 (1, 3 and 4 conductors, both
+methods, with and without the steady state, whole and broken numbers of steps, a switch
+closing within a step). The modes of a frequency-dependent line written as matrices (two
+conductors, a transformation that is not orthogonal, so P_g is not symmetric) give the rows
+of that line to 1.6e-14 and its steady state to 1e-12. Two conductors whose P_g no constant
+transformation makes diagonal (two groups, residue matrices that are not symmetric and do not
+commute, a constant term) follow the frequency-domain solution of the same functions with
+2.0e-3, 6.9e-4 and 1.4e-4 of the source voltage at h = 1, 0.5 and 0.25 µs off the fronts
+(2S-DIRK; 3.4e-3, 1.3e-3 and 2.3e-4 with the trapezoidal rule), and stay within 1e-8 of the
+steady state. Against the exact solution of the line constants (numerical Laplace
+inversion, cT = 16, with the fits of a prototype of the line, rms in % of the largest value of
+each column, both ends; the condition set in advance for each):
+
+| Circuit | Method, step | rms % (condition) |
+|---|---|---|
+| 6 conductors (two circuits), 200 km, 1 V behind 300 Ω on one, the rest open | 2S-DIRK 0.2 µs / 10 µs | 0.030 (0.2) / 0.608 (1) |
+| the same, three phases energized through 1 Ω and 50 mH, 40 ms | 2S-DIRK 2 µs / 10 µs | 0.059 (0.2) / 0.267 (0.5) |
+| 3 conductors, 50 km, the step | 2S-DIRK 0.2 µs / 1 µs | 0.171 (0.5) / 0.700 (1.5) |
+| 6 and 3 conductors, 2 km, the step | 2S-DIRK 0.1 µs | 0.475 / 0.631 (1) |
+| 6 conductors, 20 km, the step | 2S-DIRK 0.1 µs | 0.274 |
+| 3 conductors, 2 km, three phases energized | 2S-DIRK 0.5 µs | 0.248 (1) |
+| 6 conductors, 200 km, the step | trapezoidal 0.2 µs | 0.459 (1.5) |
+| 3 conductors, 50 km, the step | trapezoidal 0.2 µs / 1 µs | 0.209 (0.5) / 1.441 (2.5) |
+| three phases energized, 6 conductors 200 km and 3 conductors 50 km | trapezoidal 10 µs | 0.284 and 0.287 (0.5) |
+| a fault of one phase at the far end through 0.1 Ω (6 conductors, 20 km, circuit 2 floating, sources 0.5 Ω and 40 mH, 500 Ω at the far end, from the steady state, at a zero of the voltage, 100 ms) | 2S-DIRK 5 µs | 0.168 (0.5; floating circuit), fault current 0.003 |
+| the step closed at (3 + θ)·h, θ = 0.1 … 0.9, mean (largest) | 2S-DIRK: 6 cond. 10 µs, 1 µs; 3 cond. 1 µs | 0.804 (3.892) (2); 0.157 (0.295) (0.5); 0.696 (0.755) (1.5) |
+
+**Limit: a floating circuit after a fault at the peak of the voltage.** The same fault at the
+peak of the voltage of the phase (sources 1 Ω and 20 mH, 60 ms) leaves on the floating circuit
+of the 20 km line at 5 µs an error of 1.31 % (rms of the largest column, measured separately):
+a direct part of −1.3e-3 to −1.8e-3 of the voltage of the circuit in service enters with the
+first fronts and stays. It is a property of the method and not of this implementation: the
+fitted functions themselves give 1.314 % against their own exact solution (their error at
+50 Hz is below 0.02 %), and the time stepping of the prototype gives 1.333 % (the convolution
+per stage) and 1.383 % (P over the whole step). At 1 µs it is 0.21 %. The induced voltage of a
+floating circuit after a fault can be off by more than 1 %, depending on the phase of the
+fault and on τ/h; take a smaller step where it matters.
+
+**Stability.** A frequency-dependent Yc is outside the proof that the same-place reading and
+the straight line per stage cannot amplify (see the [lines](#travelling-wave-lines)); the
+stability is measured. A fit of the prototype under its rule of that time (6 conductors,
+2.9 km, groups of 10.67 and 9.585 µs) between 0.55 mH and 22.3 nF at h = 2.398 µs, with every
+P_g convolved over the whole step from the last solution, reached values that are not finite
+under 2S-DIRK (E201); with the convolution per stage it stays bounded under both methods
+(`line_stability.rs`), and so do 300 circuits around it in which the convolution over the
+whole step grew in 30. In the divergence sets of the prototype (its fits of 2 to 200 km between L and C: 450, 440 and 9 circuits, 1e5 steps, both methods, 1,798 runs) none grows by more than 3 (the criterion of [the lines](#travelling-wave-lines)); none does with the convolution over the whole step either, so these sets do not tell the two forms apart.
+
+**Cost.** Per stage and end, the line takes the conductance of Yc and Yp (kept for each coefficient of a stage), the known currents of their states, the states of every P_g and g = C_g·f + Σ Re(R·z) (an N×N product per pole), and the link solves the states of Yc and Yp of both ends again. A 6-conductor line of 200 km (Yc of 18 poles, 4 groups of 10 poles, a correction of 2 poles) takes 9.2 µs per step under 2S-DIRK and 4.6 µs under the trapezoidal rule (11.1 and 6.6 µs with its 12 currents as outputs: a column computes its row of the end alone, and what the end receives once per stage), against 0.60 and 0.32 µs with a `bergeron_line` of 6 conductors in the same circuit ([performance](performance.md#phase-domain-line-m13-stage-7)).
 
 ### Transformers
 
@@ -3845,8 +3974,24 @@ Harnefors and Francis et al.
   doi:10.1109/T-PAS.1975.31884.
 - A. Morched, B. Gustavsen, M. Tartibi, "A universal model for accurate calculation of
   electromagnetic transients on overhead lines and underground cables," IEEE Trans. Power
-  Delivery, vol. 14, no. 3, pp. 1032–1038, 1999 (the phase-domain line; not implemented;
-  its data were not checked with the publisher, unlike the other references).
+  Delivery, vol. 14, no. 3, pp. 1032–1038, 1999 (the phase-domain line; its data were not
+  checked with the publisher, unlike the other references).
+- B. Gustavsen, J. Nordstrom, "Pole identification for the universal line model based on
+  trace fitting," IEEE Trans. Power Delivery, vol. 23, no. 1, p. 472 ff., 2008,
+  doi:10.1109/TPWRD.2007.911186 ([Gustavsen, Nordstrom 2008]: the equations of the line in the
+  phase domain, eqs. (1) to (4)).
+- B. Gustavsen, "Passivity enforcement for transmission line models based on the method of
+  characteristics," IEEE Trans. Power Delivery, vol. 23, no. 4, pp. 2286–2293, 2008,
+  doi:10.1109/TPWRD.2008.919034 ([Gustavsen 2008]: the leakage G = C/T and the correction
+  of the passivity by a band-pass conductance, used by `fit_phase_domain_line`).
+- D. Deschrijver, B. Gustavsen, T. Dhaene, "Causality preserving passivity enforcement for
+  traveling-wave-type transmission-line models," IEEE Trans. Power Delivery, vol. 24, no. 4,
+  pp. 2461–2462, 2009, doi:10.1109/TPWRD.2009.2021026 ([Deschrijver, Gustavsen, Dhaene
+  2009]: the correction on the diagonal blocks only).
+- B. Gustavsen, "Avoiding numerical instabilities in the universal line model by a
+  two-segment interpolation scheme," IEEE Trans. Power Delivery, vol. 28, no. 3,
+  pp. 1643–1651, 2013, doi:10.1109/TPWRD.2013.2257878 ([Gustavsen 2013]: large ratios of
+  residue to pole make the line model sensitive to the interpolation of its delays).
 - R. Alexander, "Diagonally implicit Runge-Kutta methods for stiff O.D.E.'s," SIAM
   J. Numerical Analysis, vol. 14, no. 6, pp. 1006–1021, 1977, doi:10.1137/0714068.
 - T. Noda, K. Takenaka, T. Inoue, "Numerical integration by the 2-stage diagonally

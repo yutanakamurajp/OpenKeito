@@ -2028,3 +2028,451 @@ fn the_fields_of_the_lc_filter_and_the_limit_are_checked() {
         assert_eq!(codes(fields.clone(), "0.13"), ["E130"], "{fields}");
     }
 }
+
+// ---------------------------------------------------------------------
+// The scaling of the gain of the frequency loop by the voltage of the
+// virtual impedance, and the default threshold from the operating point
+// (#123, format 0.18).
+
+/// The model at the format `version`.
+fn at_version(mut model: Value, version: &str) -> Value {
+    model["version"] = json!(version);
+    model
+}
+
+/// The operating point of p per unit at `v` per unit of voltage behind a
+/// grid of `scr` from a source of 1 per unit at the angle 0, and its
+/// reactive power: the angle by bisection on p = Re(v conj((v - 1) / z)).
+fn voltage_point_at(scr: f64, p: f64, v: f64) -> (Value, f64) {
+    let z = grid_z(1.0 / scr);
+    let power = |delta: f64| {
+        let u = (v * delta.cos(), v * delta.sin());
+        mul(u, conj(cdiv(add(u, (-1.0, 0.0)), z)))
+    };
+    let (mut lo, mut hi) = (0.0, PI / 2.0);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if power(mid).0 < p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let q = power(lo).1;
+    (
+        json!({"active_power_mw": p * S_MVA, "reactive_power_mvar": q * S_MVA,
+            "voltage_kv": v * V_KV, "angle_deg": lo.to_degrees()}),
+        q,
+    )
+}
+
+/// `lc_fault` at format 0.18, through `r_f` per unit.
+fn lc_fault_018(scr: f64, r_f: f64, length: f64, end: f64, fields: Value, outputs: &[&str]) -> Run {
+    let (op, _) = voltage_point(scr, 0.8);
+    let mut fields = fields;
+    fields["operating_point"] = op;
+    fields["filter"] = lc(json!({}));
+    run(&at_version(
+        behind_grid(
+            json!({"time_step_s": 5e-5, "end_time_s": end, "initialization": "steady_state"}),
+            scr,
+            fields,
+            json!([{"type": "fault", "name": "F1", "bus": "b1", "phases": ["a", "b", "c"], "ground": true,
+                "fault_resistance_ohm": r_f * z_base(), "start_time_s": 0.2, "clear_time_s": 0.2 + length}]),
+            json!([]),
+            outputs,
+        ),
+        "0.18",
+    ))
+}
+
+#[test]
+fn scaled_by_the_voltage_reference_the_gain_in_a_fault_is_that_of_eq_25() {
+    // A fault at the terminals for 0.5 s behind short-circuit ratios of 10
+    // and 1.2, with a virtual impedance whose quasi-steady current is below
+    // the limit (as in the test of its algebraic solution). The capacitor
+    // voltage is held at E - z_l i and v_c = (z_g + r_f) i, so i = E / (z_g +
+    // r_f + z_l(I)) in the frame of theta with I from E = |z_g + r_f +
+    // z_l(I)| I, and the gain is scaled by rho = min(1, |1 - z_l i|) (eq.
+    // (25) of Qoria et al. 2020b). The frequency loop then takes rho (p_ref -
+    // p_v). The fault resistance is small enough that the voltage the
+    // current of the grid leaves on it can be neglected (through 1e-3 per
+    // unit behind a ratio of 10 that voltage, about 0.01 per unit beating
+    // against the frequency of the converter, puts rho 5 % below its closed
+    // form). In a fault at the terminals rho is near |z_g + r_f| I, close
+    // to the share of the virtual current that the converter can give
+    // ("current_share", the default).
+    let (threshold, gain, sigma) = (0.95, 1.5, 5.0);
+    let method = json!({"type": "virtual_impedance", "threshold_pu": threshold,
+        "resistance_gain_pu": gain, "x_over_r": sigma});
+    let outputs = [
+        "p",
+        "i_d",
+        "i_q",
+        "emf",
+        "limit_gain",
+        "limit_ratio",
+        "p_error",
+        "p_error_used",
+        "limit_gain_last",
+        "vi_resistance",
+    ];
+    for (scr, r_f) in [(10.0, 1e-4), (1.2, 1e-3)] {
+        let r = lc_fault_018(
+            scr,
+            r_f,
+            0.5,
+            1.0,
+            json!({"active_power_control": droop(), "current_limit_method": method,
+                "limit_gain_scaling": "voltage_reference"}),
+            &outputs,
+        );
+        let window = (0.6, 0.7);
+        let e = r.mean("emf", window);
+        let current = virtual_impedance_current(e, (0.005, 0.15), r_f, (threshold, gain, sigma));
+        let added = gain * (current - threshold);
+        let z_l = (added, sigma * added);
+        let z = add(add((0.005, 0.15), (r_f, 0.0)), z_l);
+        let i = cdiv((e, 0.0), z);
+        let closed = abs(add((1.0, 0.0), scale(mul(z_l, i), -1.0))).min(1.0);
+        let measured = r.mean("limit_gain", window);
+        // Row by row from the signals of the same row.
+        let rows = r.t.iter().enumerate().filter(|(_, t)| **t > 0.0);
+        let (dr, id, iq, g) = (
+            r.column("vi_resistance"),
+            r.column("i_d"),
+            r.column("i_q"),
+            r.column("limit_gain"),
+        );
+        let worst = rows
+            .map(|(k, _)| {
+                let (a, b) = (dr[k], sigma * dr[k]);
+                let rho = (1.0 - (a * id[k] - b * iq[k]))
+                    .hypot(a * iq[k] + b * id[k])
+                    .min(1.0);
+                (g[k] - rho).abs()
+            })
+            .fold(0.0, f64::max);
+        // p_error_used is p_error times rho of the last grid point.
+        let (pe, pu, last) = (
+            r.column("p_error"),
+            r.column("p_error_used"),
+            r.column("limit_gain_last"),
+        );
+        let product = (0..r.t.len())
+            .map(|k| (pu[k] - pe[k] * last[k]).abs())
+            .fold(0.0, f64::max);
+        let share = r.mean("limit_ratio", window);
+        println!(
+            "scr {scr} r_f {r_f}: rho {measured:.5}, eq. (25) at the algebraic current {closed:.5} \
+             ({:+.2e}); |i| {current:.4}, E {e:.4}; rows within {worst:.1e}; product within \
+             {product:.1e}; current share {share:.4}; {:?}",
+            measured / closed - 1.0,
+            r.warning_codes()
+        );
+        assert!(
+            (measured / closed - 1.0).abs() < 1e-2,
+            "{measured} {closed}"
+        );
+        assert!(measured < 0.2 && share < 0.2, "{measured} {share}");
+        assert!(worst < 1e-12, "{worst}");
+        assert!(product < 1e-12, "{product}");
+        // Before the fault and long after it, the virtual impedance does not
+        // act and rho is 1.
+        assert_eq!(r.at("limit_gain", 0.15), 1.0);
+    }
+}
+
+#[test]
+fn the_scaling_of_the_current_share_is_the_default_bit_for_bit() {
+    // "current_share" written out runs as the field left out, row for row,
+    // with saturation and with a virtual impedance.
+    let outputs = [
+        "p",
+        "q",
+        "frequency_hz",
+        "theta",
+        "i_d",
+        "i_q",
+        "il_d",
+        "il_q",
+        "limit_ratio",
+    ];
+    for method in [
+        json!({"type": "saturation"}),
+        json!({"type": "virtual_impedance", "threshold_pu": 1.0}),
+    ] {
+        let case = |scaling: Option<&str>| {
+            let mut fields =
+                json!({"active_power_control": droop(), "current_limit_method": method});
+            if let Some(s) = scaling {
+                fields["limit_gain_scaling"] = json!(s);
+            }
+            lc_fault_018(10.0, 1e-3, 0.15, 0.6, fields, &outputs)
+        };
+        let (a, b) = (case(None), case(Some("current_share")));
+        for name in outputs {
+            assert_eq!(a.column(name), b.column(name), "{name}");
+        }
+        assert!(a.column("limit_ratio").iter().any(|v| *v < 0.5));
+    }
+}
+
+#[test]
+fn the_scaling_by_the_voltage_reference_needs_a_virtual_impedance_and_format_0_18() {
+    let model = |fields: Value, version: &str| {
+        let (op, _) = voltage_point(10.0, 0.8);
+        let mut fields = fields;
+        fields["operating_point"] = op;
+        fields["active_power_control"] = droop();
+        at_version(
+            behind_grid(
+                json!({"time_step_s": 5e-5, "end_time_s": 0.1, "initialization": "steady_state"}),
+                10.0,
+                fields,
+                json!([]),
+                json!([]),
+                &["p"],
+            ),
+            version,
+        )
+    };
+    let codes = |fields: Value, version: &str| -> Vec<&'static str> {
+        diagnostics(&model(fields, version))
+            .iter()
+            .map(|d| d.code)
+            .collect()
+    };
+    let vi = json!({"filter": lc(json!({})), "current_limit_method": {"type": "virtual_impedance"},
+        "limit_gain_scaling": "voltage_reference"});
+    assert!(codes(vi.clone(), "0.18").is_empty());
+    assert_eq!(codes(vi, "0.17"), ["E102"]);
+    let d = diagnostics(&model(
+        json!({"filter": lc(json!({})), "limit_gain_scaling": "voltage_reference"}),
+        "0.18",
+    ));
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].code, "E293");
+    assert_eq!(d[0].path, "components[2].limit_gain_scaling");
+    assert!(d[0].hint.contains("virtual_impedance"), "{}", d[0].hint);
+    assert_eq!(
+        codes(json!({"limit_gain_scaling": "voltage_reference"}), "0.18"),
+        ["E293"]
+    );
+    assert!(codes(json!({"limit_gain_scaling": "current_share"}), "0.18").is_empty());
+}
+
+/// The converter at (p, its limit) behind `scr` with the current limited
+/// by a virtual impedance of the defaults at the format `version`, for `end`
+/// s, and the codes of its validation and the reactive power of the
+/// operating point.
+fn default_threshold_case(
+    control: Value,
+    scr: f64,
+    (p, limit): (f64, f64),
+    version: &str,
+    end: f64,
+) -> (Vec<&'static str>, Run, f64) {
+    default_threshold_case_at(control, scr, (p, 1.0, limit), version, end)
+}
+
+/// `default_threshold_case` at `v` per unit of voltage.
+fn default_threshold_case_at(
+    control: Value,
+    scr: f64,
+    (p, v, limit): (f64, f64, f64),
+    version: &str,
+    end: f64,
+) -> (Vec<&'static str>, Run, f64) {
+    let (op, q) = voltage_point_at(scr, p, v);
+    let model = at_version(
+        behind_grid(
+            json!({"time_step_s": 5e-5, "end_time_s": end, "initialization": "steady_state"}),
+            scr,
+            json!({"active_power_control": control, "operating_point": op, "filter": lc(json!({})),
+                "current_limit_pu": limit, "current_limit_method": {"type": "virtual_impedance"}}),
+            json!([]),
+            json!([]),
+            &["p", "q", "i_magnitude", "vi_resistance", "limit_active"],
+        ),
+        version,
+    );
+    let codes: Vec<_> = diagnostics(&model).iter().map(|d| d.code).collect();
+    (codes, run(&model), q)
+}
+
+#[test]
+fn from_format_0_18_the_default_threshold_keeps_an_operating_point_above_1() {
+    // Operating points above 1 per unit with the defaults of the virtual
+    // impedance, behind short-circuit ratios of 10 and 3, with a droop and
+    // a machine, at (p, current_limit_pu) = (1.05, 1.1), (1.05, 1.2), (1.1,
+    // 1.2) and (1.15, 1.5): 16 cases. Before format 0.18 the threshold is 1
+    // and the converter starts with the virtual impedance acting (W297),
+    // with the default gain a steady state that is unstable in most of
+    // them; from 0.18 on the threshold is the current of the operating
+    // point, the converter starts below it, nothing is reported and all 16
+    // stay at the operating point for 5 s. Whether the converter comes back
+    // after a fault is not part of the default (it depends on the fault and
+    // the grid) and is not tested.
+    let (mut stayed_before, mut stayed) = (0, 0);
+    for (name, control) in [("droop", droop()), ("machine", machine(2.0, 20.0))] {
+        for scr in [10.0, 3.0] {
+            for point in [(1.05, 1.1), (1.05, 1.2), (1.1, 1.2), (1.15, 1.5)] {
+                let (codes, r, q) =
+                    default_threshold_case(control.clone(), scr, point, "0.18", 5.0);
+                let (dp, dq) = (
+                    r.departure("p", (0.0, 5.0), point.0),
+                    r.departure("q", (0.0, 5.0), q),
+                );
+                let (before, r_before, _) =
+                    default_threshold_case(control.clone(), scr, point, "0.17", 5.0);
+                let dp_before = r_before.departure("p", (0.0, 5.0), point.0);
+                println!(
+                    "{name} scr {scr} {point:?}: 0.18 {codes:?} p within {dp:.2e}, q within \
+                     {dq:.2e}, R at most {:.1e}, {:?}; 0.17 {before:?} p within {dp_before:.2e}",
+                    r.column("vi_resistance")
+                        .iter()
+                        .cloned()
+                        .fold(0.0, f64::max),
+                    r.warning_codes()
+                );
+                assert!(codes.is_empty(), "{codes:?}");
+                assert_eq!(before, ["W297"]);
+                assert!(r.warning_codes().is_empty(), "{:?}", r.stats.warnings);
+                assert_eq!(window_sum(&r, "limit_active", (0.0, 5.0)), 0.0);
+                if dp < 1e-3 && dq < 1e-3 {
+                    stayed += 1;
+                }
+                if dp_before < 1e-3 {
+                    stayed_before += 1;
+                }
+            }
+        }
+    }
+    println!("at the operating point for 5 s: {stayed_before} of 16 before 0.18, {stayed} from it");
+    assert_eq!(stayed, 16);
+    assert!(stayed_before < 16);
+}
+
+#[test]
+fn the_default_threshold_keeps_the_virtual_impedance_off_at_t_0() {
+    // At 1.02 per unit and 0.95 per unit of voltage behind a short-circuit
+    // ratio of 2 (a current of 1.078), the current of the steady state came
+    // out 1e-16 above |S| / V, and with the threshold at |S| / V itself the
+    // virtual impedance acted in the first row (R = 2.4e-16, limit_active
+    // 1). The default threshold lies 1e-6 of the current above it: R is 0
+    // in every row. A threshold written below the current is still W297,
+    // whose hint says to omit it.
+    // The circuit in which that came out: 2 MVA at 6.6 kV behind 1.0836 ohm
+    // and 34.49 mH (X/R 10, short-circuit ratio 2) from a source at -31.96
+    // degrees, the bus at 0.95 per unit and the angle 0.
+    for control in [droop(), machine(2.0, 20.0)] {
+        let model = json!({"format": "openkeito-model", "version": "0.18",
+            "simulation": {"time_step_s": 5e-5, "end_time_s": 1.0, "initialization": "steady_state"},
+            "components": [
+                {"type": "three_phase_source", "name": "S1", "bus": "b0", "line_voltage_rms_v": 6600.0,
+                 "frequency_hz": 50.0, "angle_deg": -31.962182707340087},
+                {"type": "coupled_rl", "name": "Z1", "buses": ["b0", "b1"],
+                 "impedance": {"type": "sequence", "r1_ohm": 1.0835955001386781,
+                    "l1_h": 0.034491916031841034, "r0_ohm": 1.0835955001386781,
+                    "l0_h": 0.034491916031841034}},
+                {"type": "grid_forming_converter", "name": "G1", "bus": "b1", "rated_power_mva": 2.0,
+                 "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0, "active_power_control": control,
+                 "operating_point": {"active_power_mw": 2.04, "reactive_power_mvar": 0.184014468105135,
+                    "voltage_kv": 6.27, "angle_deg": 0.0},
+                 "filter": {"type": "lc"}, "current_limit_method": {"type": "virtual_impedance"},
+                 "current_limit_pu": 1.2}],
+            "outputs": signals(&["p", "q", "i_magnitude", "vi_resistance", "limit_active"])});
+        let codes: Vec<_> = diagnostics(&model).iter().map(|d| d.code).collect();
+        let r = run(&model);
+        let (dp, dq) = (
+            r.departure("p", (0.0, 1.0), 1.02),
+            r.departure("q", (0.0, 1.0), 0.184014468105135 / 2.0),
+        );
+        let largest = r
+            .column("vi_resistance")
+            .iter()
+            .cloned()
+            .fold(0.0, f64::max);
+        println!(
+            "1.02 at 0.95: |i| {:.6}, R at most {largest:e}, limit_active in the first row {}; \
+             p within {dp:.2e}, q within {dq:.2e}; {:?}",
+            r.column("i_magnitude")[0],
+            r.column("limit_active")[0],
+            r.warning_codes()
+        );
+        assert!(codes.is_empty(), "{codes:?}");
+        assert_eq!(largest, 0.0);
+        assert_eq!(window_sum(&r, "limit_active", (0.0, 1.0)), 0.0);
+        assert!(dp < 5e-5 && dq < 5e-5, "{dp} {dq}");
+    }
+    let (op, _) = voltage_point(10.0, 1.05);
+    let model = at_version(
+        behind_grid(
+            json!({"time_step_s": 5e-5, "end_time_s": 0.1, "initialization": "steady_state"}),
+            10.0,
+            json!({"active_power_control": droop(), "operating_point": op, "filter": lc(json!({})),
+                "current_limit_method": {"type": "virtual_impedance", "threshold_pu": 1.0}}),
+            json!([]),
+            json!([]),
+            &["p"],
+        ),
+        "0.18",
+    );
+    let d = diagnostics(&model);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].code, "W297");
+    assert!(
+        d[0].hint
+            .starts_with("Omit current_limit_method.threshold_pu"),
+        "{}",
+        d[0].hint
+    );
+}
+
+#[test]
+fn below_1_per_unit_the_default_threshold_is_1_bit_for_bit() {
+    // At 0.8 per unit the default threshold of 0.18 is 1, as before: a
+    // fault runs as with "threshold_pu": 1 at 0.17, row for row.
+    let outputs = [
+        "p",
+        "q",
+        "frequency_hz",
+        "i_d",
+        "i_q",
+        "il_d",
+        "il_q",
+        "vi_resistance",
+    ];
+    let model = |version: &str, threshold: Option<f64>| {
+        let (op, _) = voltage_point(10.0, 0.8);
+        let mut method = json!({"type": "virtual_impedance"});
+        if let Some(t) = threshold {
+            method["threshold_pu"] = json!(t);
+        }
+        at_version(
+            behind_grid(
+                json!({"time_step_s": 5e-5, "end_time_s": 0.6, "initialization": "steady_state"}),
+                10.0,
+                json!({"active_power_control": droop(), "operating_point": op,
+                    "filter": lc(json!({})), "current_limit_method": method}),
+                json!([{"type": "fault", "name": "F1", "bus": "b1", "phases": ["a", "b", "c"],
+                    "ground": true, "fault_resistance_ohm": 1e-3 * z_base(), "start_time_s": 0.2,
+                    "clear_time_s": 0.35}]),
+                json!([]),
+                &outputs,
+            ),
+            version,
+        )
+    };
+    let (a, b, c) = (
+        run(&model("0.18", None)),
+        run(&model("0.17", None)),
+        run(&model("0.18", Some(1.0))),
+    );
+    assert!(a.column("vi_resistance").iter().any(|r| *r > 0.1));
+    for name in outputs {
+        assert_eq!(a.column(name), b.column(name), "{name}");
+        assert_eq!(a.column(name), c.column(name), "{name}");
+    }
+}

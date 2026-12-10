@@ -13,7 +13,7 @@ use crate::controls::Control;
 use crate::diagnostic::{self, unknown_name, Diagnostic, DocumentKind};
 use crate::model::{
     version_at_least, FrequencyScan, Initialization, LinearSolver, Method, Model, Output,
-    Partitioning, Simulation, Switching, INTERPOLATED_BY_DEFAULT,
+    Partitioning, Simulation, Switching, INTERPOLATED_BY_DEFAULT, THRESHOLD_FROM_OPERATING_POINT,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -773,13 +773,23 @@ pub(crate) fn read_model(text: &str) -> Result<Model, Vec<Diagnostic>> {
     if simulation.switching.is_none() && version_at_least(&version, INTERPOLATED_BY_DEFAULT) {
         simulation.switching = Some(Switching::Interpolated);
     }
+    let mut components = components.expect("checked");
+    if !version_at_least(&version, THRESHOLD_FROM_OPERATING_POINT) {
+        // Before 0.18 an omitted threshold of the virtual impedance is 1;
+        // from 0.18 on it is left out and follows the operating point.
+        for c in &mut components {
+            if let Component::GridFormingConverter(g) = c {
+                g.current_limit_method.fill_threshold();
+            }
+        }
+    }
     Ok(Model {
         format: format.expect("checked"),
         version,
         name: name.expect("checked"),
         description: description.expect("checked"),
         simulation,
-        components: components.expect("checked"),
+        components,
         controls: controls.expect("checked"),
         outputs: outputs.expect("checked"),
         frequency_scan: frequency_scan.expect("checked"),

@@ -627,6 +627,7 @@ fn line_ends(c: &Component) -> Option<[Vec<String>; 2]> {
     match c {
         Component::BergeronLine(l) => Some(l.ends().node_lists()),
         Component::FrequencyDependentLine(l) => Some(l.ends().node_lists()),
+        Component::PhaseDomainLine(l) => Some(l.ends().node_lists()),
         _ => None,
     }
 }
@@ -810,6 +811,7 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::ElectrolyzerStack(c) => nonlinear::electrolyzer_stack(&mut b, c),
             Component::BergeronLine(c) => lines::bergeron_line(&mut b, c),
             Component::FrequencyDependentLine(c) => lines::frequency_dependent_line(&mut b, c),
+            Component::PhaseDomainLine(c) => lines::phase_domain_line(&mut b, c),
             Component::ControlledVoltageSource(c) => sources::controlled_voltage_source(&mut b, c),
             Component::ControlledCurrentSource(c) => sources::controlled_current_source(&mut b, c),
             Component::ThreePhaseControlledSource(c) => {

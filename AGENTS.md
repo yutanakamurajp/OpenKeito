@@ -39,7 +39,8 @@ contributors.
   tests `gridtest`, `metrics` and `requirements` (requirement files run and judged as a batch),
   the impedance of a device with its controls by perturbation in the time domain `impedance`,
   the line constants from the arrangement of the conductors and the fit of
-  frequency-dependent lines `line_constants` (with vector fitting in `rational`), the RL
+  frequency-dependent lines, in modes and in the phase domain, `line_constants` (with vector
+  fitting in `rational`), the RL
   ladders of impedances that depend on the frequency `ladder`, the governors, excitation
   systems and stabilizers of machines as control blocks `dynamics`
   and the MCP server `mcp_server` (command `openkeito-mcp`).
@@ -98,7 +99,7 @@ contributors.
 - The software follows SemVer 2.0.0. The single source of the version is `version` in
   `[workspace.package]` of `Cargo.toml`; every crate inherits it, and `openkeito --version`
   and `summary.json` report it.
-- The `version` field of the model format (now `"0.17"`) is separate from the software
+- The `version` field of the model format (now `"0.18"`) is separate from the software
   version. Change it only when the format changes, and say so in the CHANGELOG.
 - To release: take the commits since the last tag and choose the next version (while
   0.y.z, a breaking change or `feat` raises y, `fix` or `perf` raises z). Update `version`

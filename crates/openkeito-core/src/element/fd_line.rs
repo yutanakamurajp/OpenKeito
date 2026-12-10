@@ -89,7 +89,7 @@ impl Rational {
 /// The value at t = 0 of the state x' = q x + u in the steady state of the
 /// real input u with rms phasor `u` at `omega`: the sum of the responses to
 /// the two exponentials of u.
-fn steady_state(q: Complex64, u: Complex64, omega: f64) -> Complex64 {
+pub(super) fn steady_state(q: Complex64, u: Complex64, omega: f64) -> Complex64 {
     let s = Complex64::new(0.0, omega);
     (u / (s - q) + u.conj() / (-s - q)) * std::f64::consts::FRAC_1_SQRT_2
 }
@@ -334,7 +334,7 @@ fn modal_phasors<const M: usize>(
 /// an interval dt over which the input is a straight line:
 /// z(dt) = e z(0) + a0 u(0) + a1 u(dt) for z' = q z + u.
 #[inline]
-fn convolution(q: Complex64, dt: f64) -> [Complex64; 3] {
+pub(super) fn convolution(q: Complex64, dt: f64) -> [Complex64; 3] {
     let x = q * dt;
     let e = x.exp();
     let (i0, i1) = if x.norm() < 1e-3 {

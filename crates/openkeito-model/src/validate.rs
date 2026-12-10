@@ -10,7 +10,8 @@ use crate::check::{
 };
 use crate::components::{
     expanded, owner_of_block, ActivePowerControl, Branch, BusRef, Component,
-    ComponentInitialization, ConverterCircuit, CurrentLimitMethod, DampingReference, SteadyState,
+    ComponentInitialization, ConverterCircuit, CurrentLimitMethod, DampingReference,
+    LimitGainScaling, SteadyState,
 };
 use crate::controls::{evaluation_plan, signal_names, Scope};
 use crate::diagnostic::{Diagnostic, Severity};
@@ -347,6 +348,9 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
             if g.current_limit_method != CurrentLimitMethod::Saturation {
                 v.push(("0.13", format!("components[{i}].current_limit_method")));
             }
+            if g.limit_gain_scaling != LimitGainScaling::CurrentShare {
+                v.push(("0.18", format!("components[{i}].limit_gain_scaling")));
+            }
             if let ActivePowerControl::VirtualSynchronousMachine {
                 damping_reference,
                 droop_gain_pu,
@@ -454,7 +458,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 16] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 17] = [
     (
         "0.2",
         &[
@@ -614,6 +618,13 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 16] = [
         &[
             "voltage_dependent_load",
             "the waveforms table, ramp, double_exponential and heidler",
+        ],
+    ),
+    (
+        "0.18",
+        &[
+            "phase_domain_line",
+            "limit_gain_scaling on grid_forming_converter",
         ],
     ),
 ];
@@ -1483,7 +1494,8 @@ fn is_series_component(c: &Component) -> bool {
         | Component::ThreePhaseIdealTransformer(_)
         | Component::PiLine(_)
         | Component::BergeronLine(_)
-        | Component::FrequencyDependentLine(_) => true,
+        | Component::FrequencyDependentLine(_)
+        | Component::PhaseDomainLine(_) => true,
         Component::CoupledRl(r) => !r
             .ends()
             .node_lists()
@@ -2256,13 +2268,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.18"));
+        let d = validate(&model("0.19"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.17\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.18\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18"
             ),
             "{}",
             d[0].hint

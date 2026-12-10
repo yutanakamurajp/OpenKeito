@@ -14,6 +14,14 @@ number of poles until the fit is within a tolerance.
 
 The frequency-dependent line (``openkeito.line_constants.fit_line``) fits
 its characteristic admittances and propagation functions with these.
+
+:class:`RationalMatrix` is an N x N matrix of rational functions with common
+poles, and :func:`common_poles` relocates the poles that many responses
+share: the rows of the weighting function of every response come from a QR
+factorization of its own columns [Deschrijver et al. 2008], so that the
+problem grows with the number of responses, not with its square. The line in
+the phase domain (``openkeito.line_constants.fit_phase_domain_line``) fits
+its characteristic admittance and its propagation function with these.
 """
 
 from __future__ import annotations
@@ -23,7 +31,7 @@ from typing import Callable, Sequence
 
 import numpy as np
 
-__all__ = ["RationalFunction", "vector_fit", "fit_order"]
+__all__ = ["RationalFunction", "RationalMatrix", "vector_fit", "fit_order", "common_poles"]
 
 #: A complex pole whose imaginary part is below this fraction of its
 #: magnitude is taken as real.
@@ -234,3 +242,145 @@ def fit_order(
             return fit, e, True
     assert best is not None
     return best[0], best[1], False
+
+
+# ------------------------------------------------- matrices with common poles
+
+
+@dataclass
+class RationalMatrix:
+    """constant + sum_n R_n / (s - p_n), N x N, with poles common to all
+    entries. A complex pole stands for a conjugate pair as in
+    :class:`RationalFunction`: stored once (imaginary part > 0) with its
+    residue matrix, the other member having the conjugates."""
+
+    constant: np.ndarray
+    poles: np.ndarray = field(default_factory=lambda: np.zeros(0, complex))
+    #: One N x N matrix per pole (P x N x N).
+    residues: np.ndarray | None = None
+
+    def __post_init__(self):
+        self.constant = np.asarray(self.constant, float)
+        self.poles = np.asarray(self.poles, complex)
+        n = self.constant.shape[0]
+        if self.residues is None:
+            self.residues = np.zeros((0, n, n), complex)
+        self.residues = np.asarray(self.residues, complex).reshape(len(self.poles), n, n)
+
+    @property
+    def order(self) -> int:
+        """Number of poles, a complex pair counting two."""
+        return int(sum(2 if p.imag > 0 else 1 for p in self.poles))
+
+    def __call__(self, s) -> np.ndarray:
+        """The values at the points `s`, an array len(s) x N x N."""
+        s = np.atleast_1d(np.asarray(s, complex))
+        value = np.broadcast_to(self.constant.astype(complex), (len(s),) + self.constant.shape).copy()
+        for p, r in zip(self.poles, self.residues):
+            if p.imag > 0:
+                value += (1.0 / (s - p))[:, None, None] * r + (1.0 / (s - np.conj(p)))[:, None, None] * np.conj(r)
+            else:
+                value += (1.0 / (s - p.real))[:, None, None] * r.real
+        return value
+
+    def to_json(self, pole_key: str, residue_key: str, constant_key: str | None) -> dict:
+        """The form of a ``phase_domain_line``: a real pole as a number and
+        its residue as a matrix of numbers, a pair as [real, imaginary] of its
+        member with the positive imaginary part and its residue as a matrix
+        of [real, imaginary]. The numbers are written in full (the shortest
+        text that reads back to the same double), not rounded. Without
+        `constant_key` the constant is left out."""
+        out: dict = {}
+        if constant_key is not None:
+            out[constant_key] = [[float(v) for v in row] for row in self.constant]
+        pairs = [p.imag > 0 for p in self.poles]
+        out[pole_key] = [[float(p.real), float(p.imag)] if q else float(p.real) for p, q in zip(self.poles, pairs)]
+        out[residue_key] = [
+            [[[float(v.real), float(v.imag)] if q else float(v.real) for v in row] for row in r]
+            for r, q in zip(self.residues, pairs)
+        ]
+        return out
+
+
+def _scaled_lstsq(a: np.ndarray, b: np.ndarray, rcond: float | None = None) -> np.ndarray:
+    """Least squares with the columns scaled to length 1; singular values
+    below `rcond` times the largest are dropped (None: rounding only)."""
+    scale = np.linalg.norm(a, axis=0)
+    scale[scale == 0.0] = 1.0
+    x, *_ = np.linalg.lstsq(a / scale, b, rcond=rcond)
+    return (x.T / scale).T
+
+
+def _stack(a: np.ndarray) -> np.ndarray:
+    return np.concatenate([a.real, a.imag], axis=0)
+
+
+def common_poles(
+    s: Sequence[complex],
+    f: np.ndarray,
+    weight: np.ndarray,
+    poles: Sequence[complex],
+    iterations: int,
+    constant: bool = False,
+) -> np.ndarray:
+    """Relocates `poles` common to the responses `f` (F x M, the columns at
+    the points `s`) `iterations` times, minimizing sum |weight (fit - f)|^2
+    (`weight` F x M). Every response has its own residues (and constant,
+    with `constant`), which a QR factorization of its columns eliminates
+    from the problem of the weighting function sigma [Deschrijver et al.
+    2008]; the new poles are the zeros of sigma, made stable and sorted by
+    magnitude. Returns the poles, pairs once (imaginary part > 0)."""
+    s = np.asarray(s, complex)
+    f = np.asarray(f, complex)
+    w = np.asarray(weight, float)
+    poles = np.asarray(poles, complex)
+    for _ in range(iterations):
+        phi = _basis(s, poles)
+        m = phi.shape[1]
+        base = np.hstack([phi, np.ones((len(s), 1))]) if constant else phi
+        k = base.shape[1]
+        rows, rhs = [], []
+        for j in range(f.shape[1]):
+            a = _stack(np.hstack([base, -f[:, j : j + 1] * phi]) * w[:, j : j + 1])
+            b = _stack((f[:, j] * w[:, j])[:, None])[:, 0]
+            scale = np.linalg.norm(a, axis=0)
+            scale[scale == 0.0] = 1.0
+            q, r = np.linalg.qr(a / np.concatenate([scale[:k], np.ones(m)]))
+            rows.append(r[k:, k:])
+            rhs.append(q[:, k:].T @ b)
+        c_sigma = _scaled_lstsq(np.vstack(rows), np.concatenate(rhs))
+        big_a = np.zeros((m, m))
+        big_b = np.zeros(m)
+        i = 0
+        for p in poles:
+            if p.imag > 0:
+                big_a[i : i + 2, i : i + 2] = [[p.real, p.imag], [-p.imag, p.real]]
+                big_b[i] = 2.0
+                i += 2
+            else:
+                big_a[i, i] = p.real
+                big_b[i] = 1.0
+                i += 1
+        moved = []
+        for z in np.linalg.eigvals(big_a - np.outer(big_b, c_sigma)):
+            if abs(z.imag) <= _REAL * abs(z):
+                z = complex(-abs(z.real), 0.0)
+            elif z.imag < 0:
+                continue
+            moved.append(complex(-abs(z.real), z.imag))
+        poles = np.array(sorted(moved, key=abs), complex)
+    return poles
+
+
+def _unpack(x: np.ndarray, poles: np.ndarray) -> np.ndarray:
+    """Complex residues (P x ...) from the real coefficients of `_basis`
+    (rows of `x`)."""
+    out, k = [], 0
+    for p in poles:
+        if p.imag > 0:
+            out.append(x[k] + 1j * x[k + 1])
+            k += 2
+        else:
+            out.append(x[k].astype(complex))
+            k += 1
+    return np.array(out)

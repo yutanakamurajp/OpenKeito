@@ -420,6 +420,28 @@ the spread of 1.2 to 2.9 ms), 0.5 and 1.6 % longer than with 0.24.1; the change 
 code, and the cause (perhaps where the code lies in the executable) is not known. The dc link,
 `two_level_bridge` and `machine_avr_governor` showed no difference there.
 
+## Phase-domain line (issue #117)
+
+Time per step of a `phase_domain_line` of 6 conductors (an untransposed double circuit of
+200 km fitted by a prototype of the line: Yc of 18 poles, 4 groups of 10 poles, a passivity
+correction of 2 poles), 1 V behind 300 Ω at one conductor, 1 kΩ at every far end, h = 1 µs,
+200 000 steps, a row every 100 steps; the same circuit with a `bergeron_line` of 6 conductors
+for comparison. Measured on an AMD Ryzen 9 9900X under WSL (Ubuntu), not pinned to a core,
+median of 5 runs of `openkeito run` (`timing.run_s` of the summary over the steps), 2026-12-10.
+"With currents": the 12 currents of the line are outputs as well.
+
+| Line | 2S-DIRK (µs per step) | Trapezoidal (µs per step) |
+|---|---|---|
+| `phase_domain_line`, 6 conductors | 9.22 | 4.64 |
+| the same, with currents | 11.1 | 6.56 |
+| `bergeron_line`, 6 conductors | 0.595 | 0.322 |
+
+An earlier version of the line took 9.75 and 4.94 µs, and 17.8 and 12.9 µs with
+currents: each column of the currents computed the whole end again (the conductance matrices
+from every pole, all rows, and what the end receives through every group). Now the
+conductance matrices are kept for each coefficient of a stage, a column computes its own row,
+and what the end receives is computed once per stage; the rows are the same to the bit.
+
 ## WebAssembly (M5)
 
 `openkeito-wasm` (wasm32-unknown-unknown, one thread) under Node 24 against the native

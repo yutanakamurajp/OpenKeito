@@ -74,6 +74,13 @@
       "columns": ["V(f2.a)", "V(c2.a)", "V(f2.b)", "V(c2.b)"]
     },
     {
+      "file": "double_circuit_line.json",
+      "group": "network",
+      "title": "Double-circuit line in the phase domain",
+      "description": "One circuit of an untransposed 100 km double-circuit line (six phases, fitted in the phase domain by openkeito.line_constants.fit_phase_domain_line) switched on at the voltage of a 275 kV source: the open far end of the energized circuit reaches 2.36 pu, and the other circuit, open at both ends, carries an induced voltage of up to 0.24 pu.",
+      "columns": ["V(r1.a)", "V(r1.b)", "V(r1.c)", "V(r2.a)", "V(r2.b)", "V(r2.c)"]
+    },
+    {
       "file": "line_areas.json",
       "group": "network",
       "title": "Three areas joined by two travelling-wave lines",

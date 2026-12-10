@@ -12,6 +12,9 @@
 //! - A `frequency_dependent_line` whose P is an all-pass (|P| = 1, residues
 //!   of both signs) stays bounded between inductors and when open.
 //! - A circuit that grows by itself completes with W223.
+//! - A `phase_domain_line` of 6 conductors, 2.9 km, whose P_g convolved
+//!   over the whole step grew without bound under 2S-DIRK, stays bounded
+//!   with the convolution per stage.
 //!
 //! The criterion of growth: the rows are split into 20 windows; the largest
 //! |value| of the last two windows is at most 3 times that of the windows 4
@@ -24,6 +27,7 @@ use openkeito_core::Simulator;
 use serde_json::{json, Value};
 
 const FD_LINE_2KM: &str = include_str!("data/fd_line_2km.json");
+const PD_LINE_2_9KM: &str = include_str!("data/pd_line_6_2_9km.json");
 
 fn run(model: &Value) -> Run {
     let loaded = openkeito_model::load_str(&model.to_string())
@@ -444,4 +448,28 @@ fn a_circuit_that_grows_by_itself_completes_with_w223() {
     assert!(w223[0].message.contains("V(n) ("), "{}", w223[0].message);
     // The source voltage does not grow and is not named.
     assert!(!w223[0].message.contains("V(e)"), "{}", w223[0].message);
+}
+
+#[test]
+fn a_phase_domain_line_that_grew_without_the_convolution_per_stage_stays_bounded() {
+    // A fit of a prototype of the line (6 conductors, 2.9 km, rho 3000 ohm m,
+    // groups of 10.67 and 9.585 us, under its rule of that time) between
+    // 0.55 mH and 22.3 nF, h = 2.398 us (tau / h = 4.0). With every P_g
+    // convolved over the whole step from f of the last sample, 2S-DIRK grew
+    // to values that are not finite (E201 before 1e5 steps; measured with a
+    // build of that form). With the convolution per stage both methods stay
+    // bounded (measured: 0.99986 and 0.99984).
+    let mut line: Value = serde_json::from_str(PD_LINE_2_9KM).unwrap();
+    line["nodes"] = json!([
+        (0..6).map(|k| format!("s{k}")).collect::<Vec<_>>(),
+        (0..6).map(|k| format!("r{k}")).collect::<Vec<_>>()
+    ]);
+    for method in ["2s-dirk", "trapezoidal"] {
+        let mut m = lc_circuit(line.clone(), 6, 0.55e-3, 22.3e-9, 2.398e-6, method, 100_000);
+        m["version"] = json!("0.18");
+        let r = run(&m);
+        let g = growth(&r);
+        eprintln!("phase_domain_line 2.9 km {method}: growth {g:.5}");
+        assert!(g <= 1.001, "{method}: {g}");
+    }
 }

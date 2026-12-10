@@ -19,6 +19,7 @@ mod loads;
 mod machines;
 mod nonlinear;
 mod passive;
+mod phase_domain;
 mod sources;
 mod switches;
 mod three_phase;
@@ -39,6 +40,7 @@ pub use loads::*;
 pub use machines::*;
 pub use nonlinear::*;
 pub use passive::*;
+pub use phase_domain::*;
 pub use sources::*;
 pub use switches::*;
 pub use three_phase::*;
@@ -376,6 +378,7 @@ component_types! {
     ThreePhaseSwitch,
     ElectrolyzerStack,
     VoltageDependentLoad,
+    PhaseDomainLine,
 }
 
 impl Component {

@@ -309,9 +309,13 @@ pub enum CurrentLimitMethod {
     /// X = x_over_r R. The saturation at current_limit_pu stays behind it.
     VirtualImpedance {
         /// Current above which the virtual impedance acts, in per unit.
-        /// Must be > 0 and below current_limit_pu. Default 1.
-        #[serde(default = "default_threshold")]
-        threshold_pu: f64,
+        /// Must be > 0 and below current_limit_pu. Default (format 0.18 on):
+        /// max(1, the current of the operating point, |S| / V; 1e-6 of it
+        /// above), so that the converter starts below it; 1 without an operating point or when
+        /// that current is at or above current_limit_pu. Before format
+        /// 0.18 the default is 1 (reading fills it in).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        threshold_pu: Option<f64>,
         /// k: virtual resistance in per unit per per unit of current above
         /// the threshold, >= 0. Default: the gain with which a fault at the
         /// terminals settles at current_limit_pu for an internal voltage of
@@ -333,11 +337,40 @@ impl CurrentLimitMethod {
     fn is_saturation(&self) -> bool {
         *self == CurrentLimitMethod::Saturation
     }
+
+    /// Gives an omitted `threshold_pu` the value 1, the default before
+    /// format 0.18 (reading does this for a model of an older version).
+    pub fn fill_threshold(&mut self) {
+        if let CurrentLimitMethod::VirtualImpedance { threshold_pu, .. } = self {
+            threshold_pu.get_or_insert(1.0);
+        }
+    }
 }
 
-fn default_threshold() -> f64 {
-    1.0
+/// How the gain of the frequency loop is scaled while the current is
+/// limited (format 0.18).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitGainScaling {
+    /// The share of the current that the converter can give,
+    /// min(1, current_limit_pu / |i|) of the current before the limit.
+    #[default]
+    CurrentShare,
+    /// From the voltage of the virtual impedance of the current limit,
+    /// min(1, |1 - z_l i|) (eq. (25) of Qoria et al. 2020b, with the min
+    /// added); needs current_limit_method virtual_impedance.
+    VoltageReference,
 }
+
+impl LimitGainScaling {
+    fn is_current_share(&self) -> bool {
+        *self == LimitGainScaling::CurrentShare
+    }
+}
+/// The relative margin of the default threshold above the current of the
+/// operating point (`GridFormingConverter::default_threshold`).
+pub const THRESHOLD_MARGIN: f64 = 1e-6;
+
 fn default_x_over_r() -> f64 {
     5.0
 }
@@ -454,6 +487,11 @@ pub struct GridFormingConverter {
     /// {"type": "virtual_impedance", ...} (needs an LC filter).
     #[serde(default, skip_serializing_if = "CurrentLimitMethod::is_saturation")]
     pub current_limit_method: CurrentLimitMethod,
+    /// How the gain of the frequency loop is scaled while the current is
+    /// limited: "current_share" (default) or "voltage_reference" (needs
+    /// the virtual impedance of current_limit_method). Format 0.18.
+    #[serde(default, skip_serializing_if = "LimitGainScaling::is_current_share")]
+    pub limit_gain_scaling: LimitGainScaling,
     /// The set points; each defaults to the value of operating_point.
     #[serde(default, skip_serializing_if = "GridFormingReference::is_empty")]
     pub reference: GridFormingReference,
@@ -539,6 +577,35 @@ impl GridFormingConverter {
         })
     }
 
+    /// The current of the operating point, |S| / V in per unit of the
+    /// ratings; `None` without an operating point.
+    pub fn operating_point_current(&self) -> Option<f64> {
+        let op = self.operating_point.as_ref()?;
+        let v_kv = op.voltage_kv.unwrap_or(self.rated_voltage_kv);
+        Some(
+            op.active_power_mw.hypot(op.reactive_power_mvar) / self.rated_power_mva
+                * self.rated_voltage_kv
+                / v_kv,
+        )
+    }
+
+    /// The threshold of the virtual impedance of the current limit when
+    /// `threshold_pu` is omitted (format 0.18 on): max(1, the current of the
+    /// operating point), so that the converter stays at its operating point;
+    /// 1 without one or when that current is at or above current_limit_pu.
+    /// Above 1 it is the current times 1 + `THRESHOLD_MARGIN` (at most
+    /// current_limit_pu), so that the current of the steady state, which
+    /// rounding can put 1e-16 above |S| / V, does not make the virtual
+    /// impedance act (R of about 1e-16) at t = 0.
+    pub fn default_threshold(&self) -> f64 {
+        match self.operating_point_current() {
+            Some(i) if i.is_finite() && i < self.current_limit_pu && i > 1.0 => {
+                (i * (1.0 + THRESHOLD_MARGIN)).min(0.5 * (i + self.current_limit_pu))
+            }
+            _ => 1.0,
+        }
+    }
+
     /// The threshold, the gain k of the virtual impedance of the current
     /// limit (in per unit resistance per per unit current above the
     /// threshold), its X / R and the lag of the current magnitude; `None`
@@ -556,6 +623,7 @@ impl GridFormingConverter {
         else {
             return None;
         };
+        let threshold_pu = threshold_pu.unwrap_or_else(|| self.default_threshold());
         let gain = resistance_gain_pu.unwrap_or_else(|| {
             let lc = self.lc().map_or((0.0, 0.0), |lc| (lc.r_g, lc.x_g));
             let (r0, x0) = (
@@ -909,7 +977,36 @@ impl GridFormingConverter {
         // filter, or the swing equation with damping), starting at 0, and
         // the angle.
         c.push(sum("p_error", &["p_ref", "p_virtual_last"], &[1.0, -1.0]));
-        c.push(product("p_error_used", ["p_error", "limit_ratio_last"]));
+        // With "voltage_reference" the gain is scaled instead by the
+        // magnitude of the reference of the capacitor voltage that the
+        // virtual impedance of the limit leaves of 1 per unit, min(1, |1 -
+        // z_l i|) of the last grid point (eq. (25) of [Qoria et al. 2020b];
+        // the min keeps a leading current from raising the gain), so it acts
+        // only while that virtual impedance does.
+        let scale = if self.limit_gain_scaling == LimitGainScaling::VoltageReference
+            && self.virtual_impedance().is_some()
+        {
+            c.push(expression(
+                "limit_gain",
+                &[
+                    ("dr", "vi_resistance"),
+                    ("dx", "vi_reactance"),
+                    ("id", "i_d"),
+                    ("iq", "i_q"),
+                ],
+                "min(1, hypot(1 - (dr*id - dx*iq), dr*iq + dx*id))".to_string(),
+            ));
+            c.push(Control::Delay(Delay {
+                name: n("limit_gain_last"),
+                input: n("limit_gain"),
+                delay_s: time_step_s,
+                initial_output: Some(1.0),
+            }));
+            "limit_gain_last"
+        } else {
+            "limit_ratio_last"
+        };
+        c.push(product("p_error_used", ["p_error", scale]));
         // A machine damped against the frequency of the bus: 2H dw/dt =
         // e - D (w - w_pll) - k (w - w_ref) is the lag of D + k on the error
         // and D (w_pll - w_ref).
@@ -1959,6 +2056,7 @@ impl ComponentSpec for GridFormingConverter {
                      {\"type\": \"saturation\"}.",
                 ));
             }
+            let threshold_pu = threshold_pu.unwrap_or_else(|| self.default_threshold());
             if !positive(threshold_pu) || threshold_pu >= self.current_limit_pu {
                 range_error(
                     d,
@@ -1985,6 +2083,23 @@ impl ComponentSpec for GridFormingConverter {
                 x_over_r,
                 "X / R of the virtual impedance must be >= 0, for example 5.",
             );
+        }
+        if self.limit_gain_scaling == LimitGainScaling::VoltageReference
+            && self.current_limit_method.is_saturation()
+        {
+            d.push(Diagnostic::error(
+                "E293",
+                format!("{p}.limit_gain_scaling"),
+                format!(
+                    "\"{name}\" scales the gain of its frequency loop by the voltage of the \
+                     virtual impedance of its current limit, but limits its current by \
+                     saturation: the gain would never be scaled"
+                ),
+                "Give the converter \"current_limit_method\": {\"type\": \
+                 \"virtual_impedance\"} (with \"filter\": {\"type\": \"lc\"}), or omit \
+                 limit_gain_scaling (\"current_share\": the share of the current that the \
+                 converter can give).",
+            ));
         }
         not_negative(
             d,
@@ -2120,10 +2235,7 @@ impl ComponentSpec for GridFormingConverter {
                 ));
             }
             // A current above the limit at the start.
-            let v_kv = op.voltage_kv.unwrap_or(self.rated_voltage_kv);
-            let current = op.active_power_mw.hypot(op.reactive_power_mvar) / self.rated_power_mva
-                * self.rated_voltage_kv
-                / v_kv;
+            let current = self.operating_point_current().unwrap_or(0.0);
             if current > self.current_limit_pu {
                 d.push(Diagnostic::warning(
                     "W295",
@@ -2160,9 +2272,12 @@ impl ComponentSpec for GridFormingConverter {
                              with filter_time_constant_s = 0.02 s, and its reactive power drifts \
                              away with 0.05 to 0.2 s)"
                         ),
-                        "Raise current_limit_method.threshold_pu above the current of the \
-                         operating point (|S| / V in per unit) and current_limit_pu above the \
-                         threshold (without resistance_gain_pu the default gain grows as 1 / \
+                        "Omit current_limit_method.threshold_pu: from format \"0.18\" on its \
+                         default is just above the current of the operating point (in a model of \
+                         an older version also set \"version\" to \"0.18\", which changes that \
+                         default for every grid-forming converter of the model). Or raise \
+                         threshold_pu above the current of the operating point (|S| / V in per \
+                         unit) and current_limit_pu above the threshold (without resistance_gain_pu the default gain grows as 1 / \
                          (current_limit_pu - threshold_pu)), or give an operating point below \
                          the threshold. A smaller resistance_gain_pu (0.1 per unit stayed at the \
                          operating point behind short-circuit ratios of 10 and 3) also keeps the \
@@ -2288,7 +2403,7 @@ impl ComponentSpec for GridFormingConverter {
         ComponentInfo {
             type_name: "grid_forming_converter",
             category: "circuit",
-            summary: "Averaged grid-forming converter (version 0.12; inverter of a battery, a converter of a microgrid): a three-phase voltage source behind its reactor that sets its own frequency and voltage. The internal voltage E at the angle theta follows the active power through a frequency droop with a lag of the measured power or a virtual synchronous machine (the same first-order lag: H = T/(2 m), D = 1/m), and the reactive power through a voltage droop with an optional integral of the terminal voltage. The current reference is the current of E behind the reactor and a virtual impedance (that circuit solved within the controls), limited to current_limit_pu with priority (current saturation), and a PI current control in the frame of theta follows it; the frequency loop takes the power of the reference before the limit (the virtual power) with its gain scaled by limit/|i_cmd|, and while the limit acts the voltage integral is held. Version 0.13 adds an LC filter with a PI control of its capacitor voltage (filter), a current limit by a virtual impedance (current_limit_method) and the damping of the machine against the frequency of a phase-locked loop (damping_reference). No switching; the dc side is constant, or two nodes of the circuit (as for the grid-following converter). In the steady-state initialization it starts from the operating point of a power flow. Its control blocks are the signals <name>.<...>: theta, frequency_hz, omega, delta_omega, p, q, v_d, v_q, i_d, i_q, emf, v_droop, i_d_cmd, i_q_cmd, limited, limit_ratio, p_virtual, i_ref.d, i_ref.q, e.d, e.q (per unit of the ratings) and more.",
+            summary: "Averaged grid-forming converter (version 0.12; inverter of a battery, a converter of a microgrid): a three-phase voltage source behind its reactor that sets its own frequency and voltage. The internal voltage E at the angle theta follows the active power through a frequency droop with a lag of the measured power or a virtual synchronous machine (the same first-order lag: H = T/(2 m), D = 1/m), and the reactive power through a voltage droop with an optional integral of the terminal voltage. The current reference is the current of E behind the reactor and a virtual impedance (that circuit solved within the controls), limited to current_limit_pu with priority (current saturation), and a PI current control in the frame of theta follows it; the frequency loop takes the power of the reference before the limit (the virtual power) with its gain scaled by limit/|i_cmd| (version 0.18: or by eq. (25) of Qoria et al. 2020b, limit_gain_scaling), and while the limit acts the voltage integral is held. Version 0.13 adds an LC filter with a PI control of its capacitor voltage (filter), a current limit by a virtual impedance (current_limit_method) and the damping of the machine against the frequency of a phase-locked loop (damping_reference). No switching; the dc side is constant, or two nodes of the circuit (as for the grid-following converter). In the steady-state initialization it starts from the operating point of a power flow. Its control blocks are the signals <name>.<...>: theta, frequency_hz, omega, delta_omega, p, q, v_d, v_q, i_d, i_q, emf, v_droop, i_d_cmd, i_q_cmd, limited, limit_ratio, p_virtual, i_ref.d, i_ref.q, e.d, e.q (per unit of the ratings) and more.",
             sign_convention: "Phase currents I(<name>.a) etc. flow from the converter into the bus; branch voltages U(<name>.a) are V(bus.p) - V(neutral). Powers are injected into the bus; positive reactive power is that of a capacitor. Per unit: voltages on the peak phase voltage sqrt(2/3) rated_voltage_kv, currents on the peak rated current. The d axis is the internal voltage (angle theta, cosine of phase a), the q axis 90 degrees ahead; a positive i_q absorbs reactive power.",
             parameters: vec![
                 p("name", "", true, "Unique name: letters, digits, '_', '-', '.'. Also the prefix of the names of its control signals."),
@@ -2306,7 +2421,8 @@ impl ComponentSpec for GridFormingConverter {
                 p("virtual_resistance_pu", "pu", false, "Resistance of the virtual impedance in series with the reactor, >= 0. Default 0."),
                 p("virtual_reactance_pu", "pu", false, "Reactance of the virtual impedance in series with the reactor, >= 0. Default 0."),
                 p("filter", "pu, 1/s", false, "Version 0.13. {\"type\":\"lc\",\"capacitor_susceptance_pu\":..,\"damping_resistance_pu\":..,\"grid_side_resistance_pu\":..,\"grid_side_reactance_pu\":..,\"voltage_control_proportional_gain_pu\":..,\"voltage_control_integral_gain_per_s\":..,\"current_feedforward_gain\":..}: an LC filter (the reactor, a capacitor to the star point behind its damping resistance, a grid-side reactor to the bus; defaults 0.05, 0.5, 0.005, 0.15, 3, 200 and 0.75) whose capacitor voltage v_c a PI control holds at E - z_v i (i the grid-side current): i_ref = k_p (v* - v_c) + k_i integral + F i + j b_c v_c, followed by the current control of the sources. Omitted: the reactor alone, the current reference the current of E behind it. Signals vc_d, vc_q, il_d, il_q, il_magnitude (the magnitude of the current of the sources, which the saturation limits; i_magnitude is the grid-side current), v_d_ref, v_q_ref, v_control_d, v_control_q, i_d_virtual, i_q_virtual; columns I(<name>.source.a) and U(<name>.filter.a)."),
-                p("current_limit_method", "pu, s", false, "Version 0.13. {\"type\":\"saturation\"} (default) | {\"type\":\"virtual_impedance\",\"threshold_pu\":..,\"resistance_gain_pu\":..,\"x_over_r\":..,\"filter_time_constant_s\":..} (needs filter): R = k max(0, |i|_f - threshold), X = x_over_r R subtracted from the reference of the capacitor voltage, |i|_f the grid-side current behind a lag; defaults 1, the gain with which a fault at the terminals settles at current_limit_pu for E = 1, 5 and 0.02 s. The saturation at current_limit_pu stays behind it (signals vi_resistance, vi_reactance, limit_active)."),
+                p("current_limit_method", "pu, s", false, "Version 0.13. {\"type\":\"saturation\"} (default) | {\"type\":\"virtual_impedance\",\"threshold_pu\":..,\"resistance_gain_pu\":..,\"x_over_r\":..,\"filter_time_constant_s\":..} (needs filter): R = k max(0, |i|_f - threshold), X = x_over_r R subtracted from the reference of the capacitor voltage, |i|_f the grid-side current behind a lag; defaults: threshold_pu max(1, the current |S|/V of operating_point, times 1 + 1e-6) from version 0.18 (1 without an operating point, when that current is at or above current_limit_pu, and before version 0.18), the gain with which a fault at the terminals settles at current_limit_pu for E = 1, 5 and 0.02 s. The saturation at current_limit_pu stays behind it (signals vi_resistance, vi_reactance, limit_active)."),
+                p("limit_gain_scaling", "", false, "Version 0.18. How the gain of the frequency loop is scaled while the current is limited: current_share (default): min(1, current_limit_pu / |i|) of the current before the limit (signal limit_ratio); voltage_reference: min(1, |1 - z_l i|), z_l the virtual impedance of current_limit_method (needs it, else E293; eq. (25) of Qoria et al. 2020b, signal limit_gain)."),
                 p("reference", "MW, Mvar, kV, Hz", false, "{\"active_power_mw\":..,\"reactive_power_mvar\":..,\"voltage_kv\":..,\"frequency_hz\":..}: each a number or the name of a control signal. Omitted ones are those of operating_point (else 0 MW, 0 Mvar, rated_voltage_kv), and rated_frequency_hz."),
                 p("current_limit_pu", "pu", false, "Largest magnitude of the current reference, > 0. Default 1.1."),
                 p("priority", "", false, "active | reactive: the current (along the internal voltage, or 90 degrees ahead) that keeps its value at the limit. Default reactive."),
@@ -2343,6 +2459,68 @@ mod tests {
             v[k] = x.clone();
         }
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn the_default_threshold_follows_the_operating_point_and_the_version() {
+        // 2 MVA at 6.6 kV; (P, Q) in MW and Mvar at 6.5 kV: |S| / V in per
+        // unit of the ratings.
+        let at = |p: f64, q: f64, limit: f64| {
+            let mut g = converter(json!({"current_limit_pu": limit,
+                "current_limit_method": {"type": "virtual_impedance"}}));
+            g.operating_point = Some(
+                serde_json::from_value(json!({"active_power_mw": p, "reactive_power_mvar": q,
+                    "voltage_kv": 6.5, "angle_deg": 5.0}))
+                .unwrap(),
+            );
+            g
+        };
+        let current = |p: f64, q: f64| p.hypot(q) / 2.0 * 6.6 / 6.5;
+        assert_eq!(at(1.6, 0.2, 1.1).default_threshold(), 1.0);
+        let i = current(2.1, 0.3);
+        assert!(i > 1.0 && i < 1.1);
+        let th = i * (1.0 + THRESHOLD_MARGIN);
+        assert_eq!(at(2.1, 0.3, 1.1).default_threshold(), th);
+        assert_eq!(at(2.1, 0.3, 1.1).virtual_impedance().unwrap().0, th);
+        // At or above the limit (W295), and without an operating point: 1.
+        assert_eq!(at(2.3, 0.0, 1.1).default_threshold(), 1.0);
+        let mut g = at(2.1, 0.3, 1.1);
+        g.operating_point = None;
+        assert_eq!(g.default_threshold(), 1.0);
+        // A threshold written out is kept.
+        let mut g = at(2.1, 0.3, 1.1);
+        g.current_limit_method =
+            serde_json::from_value(json!({"type": "virtual_impedance", "threshold_pu": 0.9}))
+                .unwrap();
+        assert_eq!(g.virtual_impedance().unwrap().0, 0.9);
+
+        // Reading fills in 1 before format 0.18 and leaves it out from it on.
+        let model = |version: &str| {
+            json!({"format": "openkeito-model", "version": version,
+                "simulation": {"time_step_s": 5e-5, "end_time_s": 0.1},
+                "components": [{"type": "grid_forming_converter", "name": "G1", "bus": "b1",
+                    "rated_power_mva": 2.0, "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0,
+                    "active_power_control": {"type": "droop"}, "filter": {"type": "lc"},
+                    "current_limit_method": {"type": "virtual_impedance"},
+                    "operating_point": {"active_power_mw": 2.1, "reactive_power_mvar": 0.3,
+                        "voltage_kv": 6.5}}]})
+            .to_string()
+        };
+        let threshold = |version: &str| {
+            let m = crate::read::read_model(&model(version)).unwrap();
+            let crate::components::Component::GridFormingConverter(g) = &m.components[0] else {
+                unreachable!()
+            };
+            match g.current_limit_method {
+                CurrentLimitMethod::VirtualImpedance { threshold_pu, .. } => {
+                    (threshold_pu, g.virtual_impedance().unwrap().0)
+                }
+                CurrentLimitMethod::Saturation => unreachable!(),
+            }
+        };
+        assert_eq!(threshold("0.13"), (Some(1.0), 1.0));
+        assert_eq!(threshold("0.17"), (Some(1.0), 1.0));
+        assert_eq!(threshold("0.18"), (None, th));
     }
 
     fn simulation(steady: bool) -> Simulation {
