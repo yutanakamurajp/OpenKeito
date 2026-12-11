@@ -27,3 +27,6 @@ openkeito-test-dll = { path = "../openkeito-test-dll" }
 # Windows x64, with the Win32 functions LoadLibraryExW and GetProcAddress;
 # no dependency. Off by default: a DLL runs as code of the program.
 dll = []
+
+[lints]
+workspace = true

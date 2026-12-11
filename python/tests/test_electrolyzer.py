@@ -115,3 +115,60 @@ def test_the_simulator_draws_the_current_of_the_voltage():
     assert result["S(EL1.h2_mol_per_s)"][-1] == pytest.approx(
         electrolyzer.hydrogen_mol_per_s(STACK, i), rel=1e-10
     )
+
+
+# Pfennig et al. (2025), Table 6: a PEM cell at 60 degC.
+PEM_60C = dict(
+    temperature_c=60.0,
+    reversible_voltage_v=1.229 - 8.5e-4 * (333.15 - 298.0),
+    area_resistance_ohm_cm2=0.1,
+    exchange_current_density_a_per_cm2=(1.0000001e-5, 0.278),
+    charge_transfer_coefficients=(0.5, 0.5),
+)
+
+
+def tafel_cell(j_a_per_cm2, *, temperature_c, reversible_voltage_v, area_resistance_ohm_cm2,
+               exchange_current_density_a_per_cm2, charge_transfer_coefficients, electrons=2.0):
+    """The Tafel form written out term by term."""
+    rt_nf = electrolyzer.GAS_J_PER_MOL_K * (temperature_c + 273.15) / (
+        electrons * electrolyzer.FARADAY_C_PER_MOL)
+    act = sum(math.log(j_a_per_cm2 / i0) / a for i0, a in
+              zip(exchange_current_density_a_per_cm2, charge_transfer_coefficients))
+    return reversible_voltage_v + area_resistance_ohm_cm2 * j_a_per_cm2 + rt_nf * act
+
+
+@pytest.mark.parametrize("case", [
+    PEM_60C,
+    dict(PEM_60C, temperature_c=80.0, charge_transfer_coefficients=(0.7, 0.4)),
+    dict(PEM_60C, temperature_c=30.0, exchange_current_density_a_per_cm2=(0.0042, 0.382)),
+])
+def test_the_tafel_form_maps_to_the_component_but_for_the_plus_one(case):
+    coeffs = electrolyzer.tafel_coefficients(**case)
+    unit = dict(STACK, cells_in_series=1, electrode_area_m2=1.0, **coeffs)
+    s = coeffs["overvoltage_coefficients"][0]
+    i0_eff = 1e-4 / coeffs["current_density_coefficients"][0]  # A/cm2
+    for j in [0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 3.0]:
+        component = electrolyzer.stack_voltage(unit, j * 1e4)
+        gap = s * math.log10(1.0 + i0_eff / j)
+        assert component - tafel_cell(j, **case) == pytest.approx(gap, rel=1e-9, abs=1e-13)
+
+
+def test_the_effective_exchange_current_density():
+    coeffs = electrolyzer.tafel_coefficients(**dict(PEM_60C, charge_transfer_coefficients=(0.7, 0.4)))
+    w = (1 / 0.7, 1 / 0.4)
+    i0_eff = math.exp((w[0] * math.log(1.0000001e-5) + w[1] * math.log(0.278)) / sum(w))
+    assert coeffs["current_density_coefficients"] == pytest.approx([1e-4 / i0_eff, 0.0, 0.0], rel=1e-12)
+    # Equal coefficients: the geometric mean, and s = 4 ln(10) R T / (2 F).
+    coeffs = electrolyzer.tafel_coefficients(**PEM_60C)
+    assert 1e-4 / coeffs["current_density_coefficients"][0] == pytest.approx(
+        math.sqrt(1.0000001e-5 * 0.278), rel=1e-12)
+    assert coeffs["overvoltage_coefficients"] == pytest.approx([0.132208, 0.0, 0.0], abs=1e-6)
+    assert coeffs["ohmic_coefficients"] == [pytest.approx(1e-5), 0.0]
+
+
+def test_the_tafel_coefficients_refuse_wrong_values():
+    for bad in [dict(area_resistance_ohm_cm2=0.0), dict(exchange_current_density_a_per_cm2=(0.0, 0.278)),
+                dict(charge_transfer_coefficients=(0.5, -0.5)), dict(temperature_c=0.0),
+                dict(exchange_current_density_a_per_cm2=(1e-5,))]:
+        with pytest.raises(ValueError):
+            electrolyzer.tafel_coefficients(**dict(PEM_60C, **bad))

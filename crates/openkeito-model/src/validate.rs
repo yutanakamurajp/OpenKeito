@@ -131,13 +131,14 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
             ));
         }
     }
-    if sim.threads == Some(0) {
+    if sim.threads == Some(Threads::Count(0)) {
         d.push(Diagnostic::error(
             "E301",
             "simulation.threads",
             "threads is 0",
-            "Use a whole number >= 1: 1 (the default) solves the parts of the circuit one after \
-             the other, n lets up to n threads solve them side by side.",
+            "Use a whole number >= 1 or \"auto\": 1 (the default) solves the parts of the \
+             circuit one after the other, n lets up to n threads solve them side by side, \
+             \"auto\" as many as the machine offers.",
         ));
     }
     if sim.output_interval_steps == Some(0) {
@@ -465,8 +466,10 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
     if model.simulation.partitioning.is_some() {
         v.push(("0.5", "simulation.partitioning".to_string()));
     }
-    if model.simulation.threads.is_some() {
-        v.push(("0.5", "simulation.threads".to_string()));
+    match model.simulation.threads {
+        Some(Threads::Word(_)) => v.push(("0.21", "simulation.threads".to_string())),
+        Some(Threads::Count(_)) => v.push(("0.5", "simulation.threads".to_string())),
+        None => {}
     }
     v
 }
@@ -478,7 +481,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 19] = [
+const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
     (
         "0.2",
         &[
@@ -665,6 +668,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 19] = [
             "induction_machine",
         ],
     ),
+    ("0.21", &["\"auto\" as simulation.threads"]),
 ];
 
 /// "a", "a and b" or "a, b and c".
@@ -2309,13 +2313,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.21"));
+        let d = validate(&model("0.22"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.20\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.21\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20, 0.21"
             ),
             "{}",
             d[0].hint

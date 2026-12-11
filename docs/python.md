@@ -20,8 +20,9 @@ start from their power flow, and runs schedules as time slices and transitions. 
 - the fit of a [frequency-dependent line](#frequency-dependent-line);
 - [RL ladders](#rl-ladders) of impedances that depend on the frequency, such as the skin
   effect of a conductor;
-- the steady state of an [electrolyzer stack](#electrolyzer-stacks), its size for a power and
-  the table that turns its power into a dc voltage;
+- the steady state of an [electrolyzer stack](#electrolyzer-stacks), its size for a power,
+  the table that turns its power into a dc voltage and the coefficients of a PEM cell given
+  in the Tafel form;
 - the [operating point of a converter](#operating-points-of-converters) from the Thevenin
   equivalent of the network at its bus;
 - the [controls of synchronous machines](#machine-controls): standard governors, excitation
@@ -58,7 +59,8 @@ batch = openkeito.run_batch({"a": model_a, "b": model_b}, jobs=8)
 ```
 
 `run` and `scan` write the files of the command too when given `out` (`run(..., threads=N)`
-overrides `simulation.threads`, as `openkeito run --threads N`). Invalid models and
+overrides `simulation.threads`, as `openkeito run --threads N`; it takes a number, and
+`"auto"` is written in the model). Invalid models and
 failed runs raise `openkeito.OpenKeitoError`, whose `diagnostics` are the errors of the
 summary (code, path, message, hint); the warnings found beside them are in its `warnings`,
 and `summary` is the whole document. With `check=False`, `run` and `scan` return the failed
@@ -1532,8 +1534,22 @@ model["controls"].append({"type": "piecewise_linear", "name": "vdc_ref",
   at the power within 1e-12). The example's stack (600 cells, 0.68 m²) is 1.5 MW at
   0.2007 A/cm². The ratings of the converter and the transformer are not checked: nothing
   warns of an overload, so size them by hand.
+- `tafel_coefficients(temperature_c=..., reversible_voltage_v=..., area_resistance_ohm_cm2=...,
+  exchange_current_density_a_per_cm2=(i0_a, i0_c), charge_transfer_coefficients=(0.5, 0.5),
+  electrons=2.0)`: the fields `temperature_c`, `reversible_voltage_v`, `ohmic_coefficients`,
+  `overvoltage_coefficients` and `current_density_coefficients` of a cell whose overvoltage
+  is (RT/(nF))·[ln(j/i0,a)/α_a + ln(j/i0,c)/α_c], at that temperature, to use as
+  `dict(stack, **coefficients)`. The voltage, the resistance and the exchange current
+  densities are numbers at that temperature, from whatever expressions a paper gives. The
+  component's cell voltage is higher than the Tafel form by s·log10(1 + i0,eff/j)
+  (`test_electrolyzer.py`: that difference within 1e-9 for three sets, 0.01 to 3 A/cm²,
+  also with α_a ≠ α_c). Every coefficient is a constant, so the set holds at its
+  temperature only: call the function again for another one
+  ([model.md](model.md#electrolyzer-stack)).
 
-[Tutorial 1](tutorial/01-electrolyzer.md) uses these functions on the example step by step.
+[Tutorial 1](tutorial/01-electrolyzer.md) uses these functions on the example step by step;
+[tutorial 2](tutorial/02-electrolyzer-plant.md) maps a published PEM cell and sizes a plant
+of 10 MW with it and with the alkaline stack.
 
 ## Operating points of converters
 

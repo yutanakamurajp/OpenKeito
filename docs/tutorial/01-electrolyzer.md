@@ -212,8 +212,8 @@ purity and ageing are not modelled; the rectifier is averaged (no switching harm
   verified, and the coefficients and the base of their logarithm.
 - [python.md, Electrolyzer stacks](../python.md#electrolyzer-stacks) and
   [Operating points of converters](../python.md#operating-points-of-converters).
-- Planned: a plant of 10 MW on a 6.6 kV bus with alkaline and PEM stacks, and a fault on
-  the grid.
+- [Tutorial 2](02-electrolyzer-plant.md): a plant of 10 MW on a 6.6 kV bus with alkaline
+  and PEM stacks.
 
 Ulleberg, Ø. (2003). Modeling of advanced alkaline electrolyzers: a system simulation
 approach. *Int. J. Hydrogen Energy* 28(1), 21–33.

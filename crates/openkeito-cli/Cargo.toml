@@ -49,3 +49,6 @@ rayon = { workspace = true, optional = true }
 [dev-dependencies]
 # The control DLL of the tests of the feature dll (not published).
 openkeito-test-dll = { path = "../openkeito-test-dll" }
+
+[lints]
+workspace = true

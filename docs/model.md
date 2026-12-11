@@ -37,8 +37,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.20"` is the current version;
-`"0.1"` to `"0.19"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.21"` is the current version;
+`"0.1"` to `"0.20"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -77,7 +77,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.20"` is the cur
 | `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (42 components and 41 control blocks in format version `"0.20"`).
+complete list (42 components and 41 control blocks in format version `"0.21"`).
 
 ## Results of a run
 
@@ -313,10 +313,18 @@ only, and has neither a path nor a time in it.
   `partitioning` is `auto` (default: divided at these lines, where parts that a line joins
   stay together up to 48 named nodes, 16 three-phase buses), `every_line` (divided at
   every such line) or `off` (one matrix). A line whose buses another component also joins
-  (a `pi_line` beside it, a transformer) does not divide. `threads` (default 1) is the
-  largest number of threads that solve the parts side by side; the solver uses fewer when
-  the parts are few or small, and `openkeito run --threads N` overrides the model. The
-  rows, events and counts do not depend on the number of threads (to the last bit). Every
+  (a `pi_line` beside it, a transformer) does not divide. With `auto` the lines at which
+  the parts that stay together are cut can depend on the order of the components: in
+  random rings of PWM inverters, reordering the components cut other lines and changed the
+  results by 19 to 24 % of the largest values (the same number of parts); `every_line`
+  does not depend on it. `threads` (default 1) is the
+  largest number of threads that solve the parts side by side, or `"auto"` (format
+  `"0.21"`) for as many as the machine offers; the solver uses fewer when the parts are few
+  or small, and measures during the run whether the threads gain in the steps with
+  switching actions (they do when the parts have much to do in a step, such as converters
+  with many switching instants, and not when they have little). `openkeito run --threads N`
+  (or `--threads auto`) overrides the model. The rows, events and counts do not depend on
+  the number of threads (to the last bit). Every
   part takes its own switching actions and instants within a step, and a part in which
   nothing happens takes a regular step (`solver.switching_by_parts`; not when a line
   between parts has a travel time of one step or is a `frequency_dependent_line` or a
@@ -328,12 +336,15 @@ only, and has neither a path nor a time in it.
   set, which solves the steps with actions over the whole circuit, they agree to rounding.
   A switching action factorizes only the matrix of its part. The summary reports
   `solver.parts`, `solver.largest_part_unknowns`, `solver.links` (lines between parts),
-  `solver.threads` (the number used), `solver.switching_by_parts` with
+  `solver.threads` (the most threads that solved a step; it depends on the machine and
+  on what the run measured, so it can differ between runs), `solver.switching_by_parts` with
   `solver.switching_whole_reason` (why not), and `solver.steps_with_actions` with
   `timing.action_steps_s` (the steps not solved as steps without an action, and their
   time); W301 says
   when `threads` asks for more than one thread in a circuit that is one part. In
-  `openkeito batch`, cases that run at the same time use one thread each. See
+  `openkeito batch`, cases that run at the same time use one thread each (also with
+  `"auto"`). `simulation.threads` in the summary is what was asked for (a number or
+  `"auto"`), `solver.threads` what the run used. See
   [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)
   and the times in [performance.md](performance.md); `examples/line_areas.json`
   is three areas joined by two lines.
@@ -409,9 +420,10 @@ only, and has neither a path nor a time in it.
   `frequency_dependence` of the [`voltage_dependent_load`](#voltage-dependent-load), the
   block [`frequency_meter`](#frequency-meter), and the values `"zero_state"` and
   `"operating_point"` of the `initialization` of a component
-  ([partial initialization](#partial-initialization)); `"0.20"` (the current version) adds the
+  ([partial initialization](#partial-initialization)); `"0.20"` adds the
   [`shaft`](#shaft-of-several-masses) and the [`saturation`](#magnetic-saturation) of a
-`synchronous_machine` and the [`induction_machine`](#induction-machines). Models of an older
+`synchronous_machine` and the [`induction_machine`](#induction-machines); `"0.21"` (the
+  current version) adds `"auto"` as `simulation.threads`. Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
@@ -1275,11 +1287,21 @@ Dependent sources on the dc part:
   dense solver. The interval is now widened until the solution without the rounding of the
   capacitances can be found, and all 24 orders have 0 A with both solvers. A circuit with a `ccvs`
   and 4.4 mF that had 7.1e6 A up to v0.24.0 has 0 A in all 24 orders. Under the trapezoidal rule,
-  with a sine in such a circuit, the current of that capacitor stays wrong by orders of magnitude
-  over the whole run (1 to 7e5 times the largest current of the circuit, also with a step 50 times
-  shorter, since the rule does not damp what the widened interval leaves), and with the interval
-  widened further W220 no longer comes in 46 of 232 such random circuits, so that only W222 tells
-  of it (#194).
+  with a sine in such a circuit, the current of that capacitor stayed wrong by orders of magnitude
+  over the whole run up to v0.28.0. It was 1 to 7e5 times the largest current of the circuit, also
+  with a step 50 times shorter, since the rule does not damp what the widened interval leaves.
+  The step after t = 0 now takes two half steps of backward Euler
+  ([numerical-method.md](numerical-method.md#the-step-after-an-action)), which removes that error
+  of the start: in one circuit it fell from 1.9e6 A to 2.8 A over 100 steps of 10 µs, against at
+  most 10.6 A of 2S-DIRK. Where the control of the `vcvs` reads the node of its own output, the
+  error of the trapezoidal rule can still grow from step to step afterwards. In one circuit, run
+  at 1 µs, the alternation reaches 390 A after 5 ms, where 2S-DIRK carries at most 0.44 A
+  (#212). Where the start nearly fitted, the half steps can instead seed such a growing
+  alternation (11 of 132 random circuits, 1 to 143 times the largest value of the column after
+  0.1 s). With the interval widened further, W220 no longer comes in 46 of 232 such random
+  circuits, so that only W222 tells of it (#194). With the half steps, W220 comes in 18 more of
+  596 random circuits of this kind, all with an error above 0.01. Use `"2s-dirk"` in such
+  circuits.
 - A diode that conducts is E206 as soon as a sine reaches it through a dependent source, also
   with a sine of 1 mV. The rounding of the current in the neutral of a balanced three-phase circuit
   can count as such a sine: 10 of 600 circuits with currents of the size of a fault, read by a `ccvs`
@@ -1325,6 +1347,9 @@ cases gave wrong waveforms without a warning up to v0.27.0; 2S-DIRK, the default
   source at steps of 1 µs (#156). Where the first stage at t = 0+ takes up a jump, it is now solved
   without that rounding ([numerical-method.md](numerical-method.md#start-of-the-run)); a start that
   fits the sources is solved as before.
+- A component of zero state beside a mode far faster than the step (#195, up to v0.28.0): the
+  current of the load swung from row to row, for example 8132, 259, 7656 and 168 A for 4217,
+  4076 and 3935 A. See [Partial initialization](#partial-initialization).
 
 Control blocks are not part of
 the phasor solution: they start from their own initial values on the circuit's steady state
@@ -1441,6 +1466,13 @@ at 10 µs in that row (7.8e2 A without the 0.1 µF), and at most 5.4e3 A in the 
 takes up the step and the row at t = 0 is the solution after it (7.8e2 A), so W188 is not
 given. Capacitances that also start from zero state, ideal transformers, converters and
 machines are not taken to hold a voltage.
+
+Under the trapezoidal rule, the step after t = 0 of a run with a component of zero state is
+taken as two half steps of backward Euler
+([numerical-method.md](numerical-method.md#the-step-after-an-action)). Otherwise a mode
+faster than the step, which the jump sets off, swings from row to row to the end of the run
+(#195). For the −30 Mvar load of zero state at a 20 kV bus with a shunt R-L of 3e-7 s at
+50 µs, the current was off by up to 3812 A of 4649 A; it is now off by 1 A.
 
 The `initialization` block of `summary.json` lists the components of zero state
 (`zero_state_components`), the machines that start from their operating point
@@ -2339,7 +2371,11 @@ surge sparks over and that clears the follow current at its zero),
 
 Integration methods (`simulation.method`): `2s-dirk` (default; two-stage diagonally
 implicit Runge-Kutta, second order, L-stable) and `trapezoidal`. See
-[numerical-method.md](numerical-method.md#integration-as-one-stage-formula).
+[numerical-method.md](numerical-method.md#integration-as-one-stage-formula). Under
+`trapezoidal`, the step after t = 0 is taken as two half steps of backward Euler when a
+component starts from zero state or t = 0+ needed a widened interval (W222)
+([numerical-method.md](numerical-method.md#the-step-after-an-action)). Every other start runs
+as before, to the last bit.
 
 ## Electrolyzer stack
 
@@ -2366,18 +2402,19 @@ overvoltage is solved within every stage as a branch whose current is the unknow
 through the operating point that Newton's method moves until it agrees with the curve to
 1e-10 of N s (no table; a step that would change the sign of the current stops at zero
 first), so the current at a voltage agrees with the equation solved by bisection within
-2.9e-11 (two sets of coefficients, two temperatures each, 0.01 to 2 A/cm²). Steps of the
+2.9e-11 (three sets of coefficients, two temperatures each, 0.01 to 3 A/cm²). Steps of the
 voltage of −15 % and to below N u_rev, with and without the capacitance, and a three-phase
 fault on the ac side of a rectifier that pulls the dc voltage from 1098 V to 866 V, take at
 most 6 iterations in a stage. Below zero current the overvoltage continues as an odd
 function; put a diode in front of a stack whose voltage can fall below N u_rev. In the steady-state initialization the stack is on the dc part: its operating point
 is solved (at the power of the operating point of a converter on its nodes). A step of 1 %
-of the current jumps the voltage by R_ohm ΔI (2.8e-14 of the closed form; the capacitance
-holds the overvoltage) and the rest rises with the time constant R_act C_dl (9.93 ms
+of the current jumps the voltage by R_ohm ΔI (2.8e-14 and 3.2e-14 of the closed form for
+the alkaline set at 0.3 A/cm² and the PEM set at 2 A/cm²; the capacitance holds the
+overvoltage) and the rest rises with the time constant R_act C_dl (9.93 ms for both
 against the 10 ms of the linearized circuit, the difference being the curvature of the
-overvoltage) to the voltage of the equation at the new current (4.1e-12). The same stack
-written as a resistor, a `nonlinear_resistor` of 2000 points, a capacitor and a dc source
-gives the same voltage within 5.4e-8 through a step of 30 % of the load
+overvoltage) to the voltage of the equation at the new current (4.1e-12 and 1.8e-12). The
+same stack written as a resistor, a `nonlinear_resistor` of 2000 points, a capacitor and a
+dc source gives the same voltage within 5.4e-8 and 6.2e-8 through a step of 30 % of the load
 (`crates/openkeito-core/tests/electrolyzer.rs`).
 
 - The signals `<name>.i` (A), `<name>.v` (V), `<name>.p` (W) and `<name>.h2_mol_per_s`
@@ -2388,6 +2425,31 @@ gives the same voltage within 5.4e-8 through a step of 30 % of the load
   example uses the values tabulated by Cantisani et al. (arXiv:2311.09882, Table I, from
   Rizwan et al. 2021), which do not state the base of their logarithm: check the base of a
   set of coefficients before use (for a natural logarithm, multiply s1, s2 and s3 by ln 10).
+- **PEM cells in the Tafel form.** Papers on PEM cells give the activation overvoltage as
+  (RT/(nF))·[ln(j/i0,a)/α_a + ln(j/i0,c)/α_c] with a resistance per area r. At one
+  temperature this is the form above, exactly for any α_a and α_c: s =
+  ln 10·(RT/(nF))·(1/α_a + 1/α_c), t = 1/i0,eff with ln i0,eff = (ln i0,a/α_a +
+  ln i0,c/α_c)/(1/α_a + 1/α_c), r1 = r. The only difference is the "+1" inside the
+  logarithm: the component's cell voltage is higher by s·log10(1 + i0,eff/j), which grows
+  with i0,eff and falls with j. `openkeito.electrolyzer.tafel_coefficients` returns the
+  fields ([python.md](python.md#electrolyzer-stacks)). Every coefficient it returns is a
+  constant, so the set holds at its temperature only: changing `temperature_c` then changes
+  nothing, and another temperature needs u_rev, r and the exchange current densities
+  evaluated there and the function called again. The test set of a PEM stack is the cell of
+  Pfennig et al. (2025, Tables 2 and 6: 25 cells of 6000 cm² at 60 °C, i0,a = 1.0000001e-5
+  and i0,c = 0.278 A/cm², α = 0.5 for both): u_rev = 1.19912 V, r1 = 1.2313e-5 Ω·m²,
+  s1 = 0.13221 V, t1 = 0.05998 m²/A, 1.91770 V a cell at 2.4374 A/cm² where the paper's
+  stack has 1.91830 V ([tutorial 2](tutorial/02-electrolyzer-plant.md) derives it).
+- **The double-layer capacitance** sets only how fast the overvoltage follows the current;
+  the steady state does not depend on it. The time constant is c·s/(ln 10·(j + 1/t)), the
+  same for any N and A and inversely proportional to j + 1/t. The examples use 2 F/m², with
+  which it is a few to a hundred microseconds (5.7 µs for the PEM set at 2 A/cm², 113 µs at
+  0.1 A/cm²). The dynamic model of
+  a PEM stack of 3 cells of 50 cm² of Guilbert and Vitale (2019), identified between 0.04
+  and 0.16 A/cm², gives 3 × 37.26 F / 50 cm² = 22 356 F/m² (64 ms for the PEM set at
+  2 A/cm²); it includes effects slower than the double layer and is an upper end, not a
+  value of the double layer itself. Either is an assumption: where a result depends on it,
+  show both.
 - `openkeito.electrolyzer` (Python) gives the voltage, the current and the power of the
   stack in the steady state, and the dc voltages at given powers as the points of a
   `piecewise_linear` block that turns a power reference into a dc voltage reference
@@ -2395,6 +2457,13 @@ gives the same voltage within 5.4e-8 through a step of 30 % of the load
 
 Example: `examples/electrolyzer.json` (a stack behind a rectifier, started in its steady
 state without excluded components).
+
+Guilbert, D., Vitale, G. (2019). Dynamic emulation of a PEM electrolyzer by time constant
+based exponential model. *Energies* 12(4), 750.
+
+Pfennig, M., Schiffer, B., Clees, T. (2025). Thermodynamical and electrochemical model of a
+PEM electrolyzer plant in the megawatt range with a literature analysis of the fitting
+parameters. *Int. J. Hydrogen Energy* 104, 567–583.
 
 Ulleberg, Ø. (2003). Modeling of advanced alkaline electrolyzers: a system simulation
 approach. *Int. J. Hydrogen Energy* 28(1), 21–33.
@@ -2662,7 +2731,7 @@ errors, with W warnings.
 
 | Codes | Found by | About |
 |---|---|---|
-| E001 | reading | the text is not a model: JSON syntax, duplicate keys, an unknown field or value, a missing field, a number without its exponent letter. The hint is made from the text itself: `Write "capacitance_f" in place of "capacitance"`, `Write 4.7e-9, not 4.7-9`; `path` points at `"line X column Y"`, and `json_path` (when valid JSON syntax) at the JSON path such as `components[1]`. Syntax errors stop at the first error; duplicate keys and per-section / per-component schema errors are reported together. A misspelled field whose hint names the field meant is one error: that field is not also reported missing (`"resistance"` for `"resistance_ohm"` gives the unknown field alone; an unknown field like no field of the object, such as `"zzz"`, leaves a required field missing, and both are reported) |
+| E001 | reading | the text is not a model: JSON syntax, duplicate keys, an unknown field or value, a missing field, a number without its exponent letter. The hint is made from the text itself: `Write "capacitance_f" in place of "capacitance"`, `Write 4.7e-9, not 4.7-9`; `path` points at `"line X column Y"` (both from 1, counted in the text after a byte order mark: lines end at `\n`, and the column counts UTF-8 bytes, not characters, so `é` is 2 columns, `電` 3 and `😀` 4; the `\r` of a CRLF line end is the last byte of its line; the E001 of batch files and schedules counts the same way), and `json_path` (when valid JSON syntax) at the JSON path such as `components[1]`. Syntax errors stop at the first error; duplicate keys (the first 100 of them) and per-section / per-component schema errors are reported together. A misspelled field whose hint names the field meant is one error: that field is not also reported missing (`"resistance"` for `"resistance_ohm"` gives the unknown field alone; an unknown field like no field of the object, such as `"zzz"`, leaves a required field missing, and both are reported) |
 | E100–E102 | validation | `format` and `version`; a model that uses what its version does not have |
 | E110, E111, E113, W112, W114 | validation | `time_step_s`, `end_time_s`, the number of steps and of recorded rows |
 | E120–E126 | validation | names of components, nodes and buses; the ends of a component of N conductors (E126: both `buses` and `nodes`, neither, or ends of different lengths or of more than 12 nodes) |

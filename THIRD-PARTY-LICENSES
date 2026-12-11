@@ -113,7 +113,7 @@ This file is generated deterministically from `Cargo.lock` via
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | https://github.com/matklad/once_cell | Aleksey Kladov <aleksey.kladov@gmail.com> |
 | `once_cell_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | https://github.com/polyfill-rs/once_cell_polyfill | (not specified) |
 | `paste` | `1.0.15` | `MIT OR Apache-2.0` | https://github.com/dtolnay/paste | David Tolnay <dtolnay@gmail.com> |
-| `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite | (not specified) |
+| `pin-project-lite` | `0.2.19` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite | (not specified) |
 | `portable-atomic` | `1.15.0` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/portable-atomic | (not specified) |
 | `portable-atomic-util` | `0.2.8` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/portable-atomic-util | (not specified) |
 | `private-gemm-x86` | `0.1.22` | `MIT` | https://github.com/sarah-quinones/gemm-x64-v2/ | sarah quiñones <sarah@veganb.tw> |
@@ -140,11 +140,11 @@ This file is generated deterministically from `Cargo.lock` via
 | `schemars` | `1.2.3` | `MIT` | https://github.com/GREsau/schemars | Graham Esau <gesau@hotmail.co.uk> |
 | `schemars_derive` | `1.2.3` | `MIT` | https://github.com/GREsau/schemars | Graham Esau <gesau@hotmail.co.uk> |
 | `seq-macro` | `0.3.6` | `MIT OR Apache-2.0` | https://github.com/dtolnay/seq-macro | David Tolnay <dtolnay@gmail.com> |
-| `serde` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde | Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com> |
-| `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde | Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com> |
-| `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde | Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com> |
+| `serde` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde | Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com> |
+| `serde_core` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde | Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com> |
+| `serde_derive` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde | Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com> |
 | `serde_derive_internals` | `0.30.0` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde | Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com> |
-| `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json | (not specified) |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json | (not specified) |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes | RustCrypto Developers |
 | `slab` | `0.4.12` | `MIT` | https://github.com/tokio-rs/slab | Carl Lerche <me@carllerche.com> |
 | `strsim` | `0.11.1` | `MIT` | https://github.com/rapidfuzz/strsim-rs | Danny Guo <danny@dannyguo.com>, maxbachmann <oss@maxbachmann.de> |

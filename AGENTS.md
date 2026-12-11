@@ -42,10 +42,13 @@ contributors.
   frequency-dependent lines, in modes and in the phase domain, `line_constants` (with vector
   fitting in `rational`), the RL
   ladders of impedances that depend on the frequency `ladder`, the steady state and size of
-  electrolyzer stacks `electrolyzer`, the operating point of a converter from the Thevenin
+  electrolyzer stacks and the coefficients of PEM cells in the Tafel form `electrolyzer`, the operating point of a converter from the Thevenin
   equivalent at its bus `power_flow`, the governors, excitation
   systems and stabilizers of machines as control blocks `dynamics`
   and the MCP server `mcp_server` (command `openkeito-mcp`).
+- `fuzz/` holds the fuzz targets of the loaders (a workspace of its own, nightly;
+  [fuzz/README.md](fuzz/README.md)). An input that fuzzing finds goes into
+  `crates/openkeito-model/tests/data/fuzz/` with its fix, where `cargo test` runs it.
 - `docs/tutorial/` holds the tutorials: a page, a script that makes its figures and prints
   its numbers, and the figures; `python/tests/test_tutorial.py` checks every number of the
   pages against the scripts, so a change that moves one updates the page in the same commit.
@@ -78,8 +81,13 @@ contributors.
   build and `wasm-bindgen` steps above first when that directory is missing or out of date.
 - When a dependency changes: `cargo deny check licenses sources bans` (`deny.toml`). Every dependency must carry a license that MIT OR Apache-2.0 allows.
 - The workflow `.github/workflows/ci.yml` runs on pushes and pull requests (Windows, macOS,
-  Linux, wasm, Python and licenses), and can also be started by hand
-  (`gh workflow run CI --ref <branch>`).
+  Linux, wasm, Python, licenses and the oldest Rust, 1.85.0), and can also be started by hand
+  (`gh workflow run CI --ref <branch>`). `.github/workflows/security-nightly.yml` runs once a
+  day and by hand: the advisories of the Rust and Python dependencies, and Miri and
+  ThreadSanitizer on the tests of the thread pool.
+- The actions of the workflows are pinned to commit SHAs with the tag or branch in a
+  comment (`.github/dependabot.yml` proposes updates); pin a new one the same way. A crate
+  that needs no `unsafe` forbids it at its root.
 - A new component needs: the model structure with units in the field names and doc
   comments, validation, a catalog entry with an example, the element in `openkeito-core`, and a
   test against a closed-form solution.
@@ -104,12 +112,13 @@ contributors.
 - The software follows SemVer 2.0.0. The single source of the version is `version` in
   `[workspace.package]` of `Cargo.toml`; every crate inherits it, and `openkeito --version`
   and `summary.json` report it.
-- The `version` field of the model format (now `"0.20"`) is separate from the software
+- The `version` field of the model format (now `"0.21"`) is separate from the software
   version. Change it only when the format changes, and say so in the CHANGELOG.
 - To release: take the commits since the last tag and choose the next version (while
   0.y.z, a breaking change or `feat` raises y, `fix` or `perf` raises z). Update `version`
   in `Cargo.toml` and, with it, the `version` of the three workspace crates in
-  `[workspace.dependencies]`; refresh `Cargo.lock` with `cargo check`; add a section at the
+  `[workspace.dependencies]`; refresh `Cargo.lock` with `cargo check`, and `fuzz/Cargo.lock`
+  with `cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1`; add a section at the
   top of `CHANGELOG.md`; set `version` and `date-released` in `CITATION.cff`; commit
   `chore(release): X.Y.Z` and add the annotated tag `vX.Y.Z`.
 - Pushing tags, creating GitHub releases and publishing packages need the maintainer's

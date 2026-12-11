@@ -195,6 +195,31 @@ struct Cached<const M: usize> {
 /// its own history, and the reading interpolates in each at the same time.
 pub(crate) struct BergeronLine<const M: usize = 3> {
     name: String,
+    /// What does not change while the line runs (set by `new` and
+    /// `prepare`).
+    c: LineConst<M>,
+    /// The history of both ends; when the ends are solved apart, that of
+    /// end 0 (`Apart::hist` is that of end 1).
+    hist: History<M>,
+    /// The history terms of the regular stages of the present step, computed
+    /// when the step before it ended. Every stage reads at or before the
+    /// start of its step, so they are known then; the places they read are
+    /// neighbours in the history, which is read once per step this way and
+    /// not once per stage with everything else of the circuit in between.
+    ahead: [Option<Cached<M>>; 2],
+    cache: Cell<Option<Cached<M>>>,
+    /// What a line whose ends are solved apart keeps besides
+    /// (`LinkEnds::split`); `None` otherwise. The functions that a line
+    /// solved whole runs in every step are those it had before the ends
+    /// could be solved apart: the per-end ones are kept apart from them, as
+    /// sharing them slowed every Bergeron line by 40 % (`bergeron_ring_per_step`).
+    apart: Option<Box<Apart<M>>>,
+}
+
+/// The parts of a line that do not change while it runs, and the functions
+/// that read its history from them: read by both ends of a line whose ends
+/// are solved apart while each writes its own state.
+pub(crate) struct LineConst<const M: usize> {
     /// The number of conductors and of modes; the arrays hold M, of which
     /// the first n are used.
     n: usize,
@@ -211,9 +236,6 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
     delay: [Delay; M],
     /// How a travel time that is not a whole number of steps is read.
     taps: [Taps; M],
-    /// The history of both ends; when the ends are solved apart, that of
-    /// end 0 (`Apart::hist` is that of end 1).
-    hist: History<M>,
     /// Time steps to keep behind the present one.
     keep: u64,
     /// The steady state before t = 0: its angular frequency and the phasors
@@ -224,22 +246,9 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
     /// [0, 1): these do not change during a run.
     regular: [Option<Stage>; 2],
     places: [[(i64, f64); M]; 2],
-    /// The history terms of the regular stages of the present step, computed
-    /// when the step before it ended. Every stage reads at or before the
-    /// start of its step, so they are known then; the places they read are
-    /// neighbours in the history, which is read once per step this way and
-    /// not once per stage with everything else of the circuit in between.
-    ahead: [Option<Cached<M>>; 2],
     /// The first mode with the same travel time as mode k (k itself when
     /// there is none before it): they read at the same place.
     same: [usize; M],
-    cache: Cell<Option<Cached<M>>>,
-    /// What a line whose ends are solved apart keeps besides
-    /// (`LinkEnds::split`); `None` otherwise. The functions that a line
-    /// solved whole runs in every step are those it had before the ends
-    /// could be solved apart: the per-end ones are kept apart from them, as
-    /// sharing them slowed every Bergeron line by 40 % (`bergeron_ring_per_step`).
-    apart: Option<Box<Apart<M>>>,
 }
 
 /// What a line whose ends are solved apart keeps besides the history of end
@@ -247,17 +256,321 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
 struct Apart<const M: usize> {
     /// The history of end 1.
     hist: History<M>,
-    /// The history term of the stage solved last at each end, with the step
-    /// of that end.
-    end_cache: [Cell<Option<(u64, Cached<M>)>>; 2],
-    /// In place of `BergeronLine::ahead`: the history terms of the regular
-    /// stages of a step, and that step. They read at or before its start, so
-    /// they hold for either end while it is in that step, whatever the
-    /// other end has solved since.
-    ahead: Cell<(u64, [Option<Cached<M>>; 2])>,
-    /// The currents into the line at each end at the grid point it reached
-    /// last, `[end][conductor]`.
-    grid_current: Waves<M>,
+    /// What each end keeps for itself.
+    work: [EndWork<M>; 2],
+    /// The history of each end as it was at the start of a step, which the
+    /// other end reads during the step: `published[end][q]` for the steps
+    /// of parity q. An end brings the copy of the next parity up to date
+    /// when it has solved a step (`History::publish`), while the other end
+    /// reads the copy of the present one.
+    published: [[History<M>; 2]; 2],
+    /// The line was taken whole since the copies were last brought up to
+    /// date (`ends_apart` does it before it gives out the ends).
+    stale: bool,
+    /// The history terms of the regular stages of a step, that step, and
+    /// (for the terms of one end) the `History::edits` of that end they were
+    /// read at. Shared by the two ends when they are solved one at a time,
+    /// and then the terms of the histories as they were at the start of the
+    /// step: an end whose history changed in the step (an action) reads its
+    /// own (`end_history`). With views, each end keeps its own
+    /// (`end_terms`).
+    terms: RegularTerms<M>,
+    end_terms: [EndTerms<M>; 2],
+}
+
+/// See `Apart::terms`.
+type RegularTerms<const M: usize> = Cell<(u64, u64, [Option<Cached<M>>; 2])>;
+
+/// The terms of one end, on cache lines of their own.
+#[repr(align(128))]
+struct EndTerms<const M: usize>(RegularTerms<M>);
+
+/// No terms yet.
+fn no_terms<const M: usize>() -> RegularTerms<M> {
+    Cell::new((u64::MAX, 0, [None; 2]))
+}
+
+/// What an end solved apart keeps for itself (on cache lines of its own:
+/// the other end's thread writes its own beside it).
+#[repr(align(128))]
+struct EndWork<const M: usize> {
+    /// The history term of the stage solved last at the end, with the step
+    /// and the `History::edits` of the end.
+    end_cache: Cell<Option<(u64, u64, Cached<M>)>>,
+    /// The terms of the regular stages that the end read itself while the
+    /// terms shared with the other end did not hold for it (its history
+    /// changed in the step), for the step and its `edits`.
+    own_terms: RegularTerms<M>,
+    /// The currents into the line at the end at the grid point it reached
+    /// last, per conductor.
+    grid_current: [f64; M],
+}
+
+impl<const M: usize> EndWork<M> {
+    fn new() -> Self {
+        EndWork {
+            end_cache: Cell::new(None),
+            own_terms: no_terms(),
+            grid_current: [0.0; M],
+        }
+    }
+}
+
+/// The history term of `stage` of the present step of `end`, whose history
+/// is `hists[end]` (`hists` are those of end 0 and end 1), with the caches
+/// of the end in `work` and the terms of the regular stages in `terms`:
+/// shared by both ends of the line (`shared`), or the end's own.
+#[inline(never)]
+fn end_history<const M: usize>(
+    c: &LineConst<M>,
+    work: &EndWork<M>,
+    terms: &RegularTerms<M>,
+    shared: bool,
+    hists: [&History<M>; 2],
+    end: usize,
+    stage: &Stage,
+) -> Cached<M> {
+    let h = hists[end];
+    if let Some(j) = c.regular_number(h, stage) {
+        // The shared terms are those of the start of the step, which an end
+        // whose history changed since does not read: it keeps its own.
+        let (terms, shared) = if shared && !h.unchanged_in_step() {
+            (&work.own_terms, false)
+        } else {
+            (terms, shared)
+        };
+        let edits = if shared { 0 } else { h.edits };
+        let (step, at, mut read) = terms.get();
+        if step == h.step && at == edits {
+            if let Some(cached) = read[j] {
+                return cached;
+            }
+        } else {
+            read = [None; 2];
+        }
+        let cached = c.read_apart(hists, stage, Some(j), end);
+        read[j] = Some(cached);
+        terms.set((h.step, edits, read));
+        return cached;
+    }
+    let key = (stage.alpha.to_bits(), h.place(stage).to_bits());
+    if let Some((step, edits, cached)) = work.end_cache.get() {
+        if step == h.step && edits == h.edits && (cached.alpha, cached.fraction) == key {
+            return cached;
+        }
+    }
+    let cached = c.read_apart(hists, stage, None, end);
+    work.end_cache.set(Some((h.step, h.edits, cached)));
+    cached
+}
+
+/// `BergeronLine::ahead` and `cache`, for end 0 to forget.
+type WholeCaches<'a, const M: usize> = (
+    &'a mut [Option<Cached<M>>; 2],
+    &'a mut Cell<Option<Cached<M>>>,
+);
+
+/// One end of a line whose ends are solved apart, for one step (from
+/// `LinkEnds::ends_apart`): the end writes its own history and caches, and
+/// reads the history of the other end as it was at the start of the step.
+/// What one end does therefore changes nothing the other end reads, and the
+/// two can be solved on two threads.
+pub struct LineEnd<'a, const M: usize> {
+    c: &'a LineConst<M>,
+    end: usize,
+    hist: &'a mut History<M>,
+    work: &'a mut EndWork<M>,
+    /// The other end's history at the start of the step.
+    other: &'a History<M>,
+    /// The copy of this end's history for the next step, and its parity
+    /// (none when the end reads the other one's own history).
+    publish: Option<(&'a mut History<M>, usize)>,
+    /// End 0 forgets what the line computed for both ends at once
+    /// (`BergeronLine::ahead` and `cache`), which a step solved apart leaves
+    /// out of date.
+    whole: Option<WholeCaches<'a, M>>,
+    /// The terms of the regular stages (`Apart::terms`, or the end's own).
+    terms: &'a mut RegularTerms<M>,
+}
+
+impl<const M: usize> LineEnd<'_, M> {
+    #[inline]
+    fn hists(&self) -> [&History<M>; 2] {
+        if self.end == 0 {
+            [&*self.hist, self.other]
+        } else {
+            [self.other, &*self.hist]
+        }
+    }
+
+    #[inline]
+    fn history(&self, stage: &Stage) -> Cached<M> {
+        // An end solved on its own (no copy to bring up to date) shares the
+        // terms of the line with the other end.
+        let shared = self.publish.is_none();
+        end_history(
+            self.c,
+            self.work,
+            self.terms,
+            shared,
+            self.hists(),
+            self.end,
+            stage,
+        )
+    }
+
+    /// Forgets the history terms of the end at its present place (and, for
+    /// end 0, those of the line taken whole).
+    #[inline]
+    fn forget(&mut self) {
+        self.work.end_cache.set(None);
+        if let Some((ahead, cache)) = &mut self.whole {
+            **ahead = [None; 2];
+            cache.set(None);
+        }
+    }
+
+    /// The currents of `stage` at the end, added to the ports of the end in
+    /// `b` (the ports of the line).
+    fn rhs(&self, stage: &Stage, b: &mut [f64]) {
+        let j = self.history(stage).j[self.end];
+        for (node, j) in self.c.ends[self.end].iter().zip(&j).take(self.c.n) {
+            inject(b, *node, None, -j);
+        }
+    }
+
+    /// Takes the solution `x` (at the ports of the line) of `stage` at the
+    /// end.
+    fn advance(&mut self, stage: &Stage, x: &[f64]) {
+        let end = self.end;
+        let c = self.history(stage);
+        let v = self.c.mode_voltages(x);
+        let mut a = [[0.0; M]; 2];
+        for (k, mode) in self.c.modes.iter().enumerate().take(self.c.n) {
+            a[end][k] = (1.0 + mode.rho) * v[end][k] - mode.rho * c.e[end][k];
+        }
+        let n = self.c.n;
+        if self.hist.place(stage) >= 1.0 {
+            let nodes = &self.c.ends[end];
+            let mut i = [0.0; M];
+            for (p, i) in i.iter_mut().enumerate().take(n) {
+                *i = (1..n).fold(self.c.g[p][0] * volt(x, nodes[0]), |s, q| {
+                    s + self.c.g[p][q] * volt(x, nodes[q])
+                }) - c.j[end][p];
+            }
+            self.work.grid_current = i;
+        }
+        self.hist.push(stage, a, self.c.keep, n);
+        self.forget();
+    }
+
+    fn begin_part(&mut self, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
+        self.hist
+            .begin_part(self.c.step_s, t_start, t_end, ends_at_grid_point);
+        self.forget();
+    }
+
+    fn after_action(&mut self) {
+        self.hist.act(1 << self.end);
+        self.forget();
+    }
+
+    fn save(&mut self) {
+        self.hist.save();
+    }
+
+    fn restore(&mut self) {
+        self.hist.restore();
+        self.forget();
+    }
+
+    /// Brings the copy of the end's history that the other end reads in the
+    /// next step up to date: called when the end has solved its step.
+    fn publish(&mut self) {
+        if let Some((to, slot)) = &mut self.publish {
+            self.hist.publish(to, *slot);
+        }
+    }
+
+    fn stamp(&self, m: &mut dyn Stamp) {
+        for nodes in &self.c.ends {
+            stamp_conductance_matrix(m, nodes, &[None; M], &self.c.g, self.c.n);
+        }
+    }
+}
+
+impl<'a, const M: usize> LineEnd<'a, M> {
+    /// The end as an `EndView`.
+    fn into_view(self) -> EndView<'a> {
+        /// `LineEnd<'a, M>` as `LineEnd<'a, N>` when M == N.
+        ///
+        /// SAFETY: the caller checks M == N; the two are then one type. The
+        /// value is not dropped, and not used after it is copied.
+        unsafe fn same<A, B>(a: A) -> B {
+            debug_assert_eq!(std::mem::size_of::<A>(), std::mem::size_of::<B>());
+            let a = std::mem::ManuallyDrop::new(a);
+            std::mem::transmute_copy(&*a)
+        }
+        // SAFETY: each arm is taken only when M is its size.
+        match M {
+            3 => EndView::Three(unsafe { same(self) }),
+            6 => EndView::Six(unsafe { same(self) }),
+            12 => EndView::Twelve(unsafe { same(self) }),
+            _ => unreachable!("lines have 3, 6 or 12 conductors in their arrays"),
+        }
+    }
+}
+
+/// An end of a line solved apart, for one step (`LineEnd` of the size of
+/// the line).
+pub enum EndView<'a> {
+    Three(LineEnd<'a, 3>),
+    Six(LineEnd<'a, 6>),
+    Twelve(LineEnd<'a, 12>),
+}
+
+macro_rules! on_end {
+    ($view:expr, $end:ident => $body:expr) => {
+        match $view {
+            EndView::Three($end) => $body,
+            EndView::Six($end) => $body,
+            EndView::Twelve($end) => $body,
+        }
+    };
+}
+
+impl EndView<'_> {
+    /// The currents of `stage` at the end, added to the ports of the end in
+    /// `b`, the buffer of the ports of the link (`LinkEnds`).
+    pub fn rhs(&self, stage: &Stage, b: &mut [f64]) {
+        on_end!(self, e => e.rhs(stage, b))
+    }
+    /// Takes the solution `x` of `stage` at the end (`x` as `b`).
+    pub fn advance(&mut self, stage: &Stage, x: &[f64]) {
+        on_end!(self, e => e.advance(stage, x))
+    }
+    /// `Element::begin_part`, `after_action`, `save` and `restore` at the
+    /// end.
+    pub fn begin_part(&mut self, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
+        on_end!(self, e => e.begin_part(t_start, t_end, ends_at_grid_point))
+    }
+    pub fn after_action(&mut self) {
+        on_end!(self, e => e.after_action())
+    }
+    pub fn save(&mut self) {
+        on_end!(self, e => e.save())
+    }
+    pub fn restore(&mut self) {
+        on_end!(self, e => e.restore())
+    }
+    /// The end has solved its step: the other end reads it in the next one.
+    pub fn publish(&mut self) {
+        on_end!(self, e => e.publish())
+    }
+    /// The entries of the line (both ends) in the matrix of the circuit.
+    pub fn stamp(&self, m: &mut dyn Stamp) {
+        on_end!(self, e => e.stamp(m))
+    }
 }
 
 /// The samples of a line in the order of time, and the place the solution
@@ -315,6 +628,23 @@ struct History<const M: usize> {
     /// with room for every step kept: an entry holds for the steps from
     /// `first_step` to the present one, which `at_places_of` checks.
     at_places: Vec<Option<[Waves<M>; 2]>>,
+    /// Per copy of the history for the other end (`Apart::published`, by
+    /// the parity of the step): the number of the first sample changed since
+    /// the copy was last brought up to date.
+    changed: [u64; 2],
+    /// `actions` at the start of the steps of each parity: the other end
+    /// counts them as they were at the start of its step.
+    start_actions: [[u32; 2]; 2],
+    /// A sample of an earlier step that the second solution after an action
+    /// changed during the step: the step, the number of the sample and its
+    /// value before. The other end reads that value during the step.
+    undone: Option<(u64, u64, Waves<M>)>,
+    /// The number of changes to what a reading of earlier times sees (an
+    /// action, the samples after it, a restore), and that number when the
+    /// present step began: the history terms read before a change do not
+    /// hold after it (`end_history`).
+    edits: u64,
+    start_edits: u64,
 }
 
 impl<const M: usize> History<M> {
@@ -342,6 +672,11 @@ impl<const M: usize> History<M> {
             part: None,
             places: [None; 2],
             at_places: Vec::new(),
+            changed: [0; 2],
+            start_actions: [[0; 2]; 2],
+            undone: None,
+            edits: 0,
+            start_edits: 0,
         }
     }
 
@@ -364,12 +699,25 @@ impl<const M: usize> History<M> {
         self.acted = 0;
         self.last_act = [-1; 2];
         self.actions = [0; 2];
+        self.changed = [0; 2];
+        self.start_actions = [[0; 2]; 2];
+        self.undone = None;
+        self.edits += 1;
+        self.start_edits = self.edits;
+    }
+
+    /// Nothing changed what a reading of earlier times sees since the
+    /// present step began.
+    #[inline(always)]
+    fn unchanged_in_step(&self) -> bool {
+        self.edits == self.start_edits
     }
 
     /// A switching action took effect at the present time in the parts of
     /// the ends in `ends` (bits as in `Sample::marks`): they get a mark.
     /// True when there is any.
     fn act(&mut self, ends: u8) -> bool {
+        self.edits += 1;
         self.acted |= ends;
         for e in 0..2 {
             if ends & (1 << e) != 0 {
@@ -447,6 +795,8 @@ impl<const M: usize> History<M> {
     /// stage of t = 0+. True when it ends the time step.
     #[inline]
     fn push(&mut self, stage: &Stage, a: Waves<M>, keep: u64, n: usize) -> bool {
+        let before = self.dropped + self.samples.len() as u64;
+        self.changed = self.changed.map(|c| c.min(before));
         let place = self.place(stage);
         let position = self.step as f64 + place;
         match self.action {
@@ -468,6 +818,7 @@ impl<const M: usize> History<M> {
                 } else {
                     0.0
                 };
+                self.edits += 1;
                 self.samples.push_back(Sample {
                     fraction,
                     a,
@@ -491,6 +842,17 @@ impl<const M: usize> History<M> {
                 // order.
                 self.action = Action::None;
                 if number >= self.dropped && position > first {
+                    self.edits += 1;
+                    self.changed = self.changed.map(|c| c.min(number));
+                    // A sample of an earlier step: the other end reads its
+                    // value before during this step.
+                    let start = self.first[(self.step - self.first_step) as usize];
+                    let kept =
+                        matches!(self.undone, Some((s, k, _)) if s == self.step && k == number);
+                    if number < start && !kept {
+                        let before = self.samples[(number - self.dropped) as usize].a;
+                        self.undone = Some((self.step, number, before));
+                    }
                     let back = (first - at) / (position - first);
                     let after = &mut self.samples[(number - self.dropped) as usize].a;
                     for end in 0..2 {
@@ -513,6 +875,8 @@ impl<const M: usize> History<M> {
             // `begin_part` says otherwise.
             self.part = None;
             self.step += 1;
+            self.start_actions[(self.step % 2) as usize] = self.actions;
+            self.start_edits = self.edits;
             self.forget(keep);
             self.first
                 .push_back(self.dropped + self.samples.len() as u64);
@@ -549,6 +913,7 @@ impl<const M: usize> History<M> {
 
     fn restore(&mut self) {
         let (samples, step, action, last_mark, acted, last_act, actions) = self.saved;
+        self.edits += 1;
         self.actions = actions;
         self.action = action;
         self.last_mark = last_mark;
@@ -556,9 +921,68 @@ impl<const M: usize> History<M> {
         self.last_act = last_act;
         self.samples
             .truncate(samples.saturating_sub(self.dropped) as usize);
+        let total = self.dropped + self.samples.len() as u64;
+        self.changed = self.changed.map(|c| c.min(total));
         self.step = step;
         self.first
             .truncate((step.saturating_sub(self.first_step) + 1) as usize);
+    }
+
+    /// Brings `to`, the copy of this history for the steps of parity `slot`
+    /// (`Apart::published`), up to date: the samples changed since it was
+    /// last, and the rest of what this history keeps.
+    fn publish(&mut self, to: &mut History<M>, slot: usize) {
+        let total = self.dropped + self.samples.len() as u64;
+        while to.dropped < self.dropped && !to.samples.is_empty() {
+            to.samples.pop_front();
+            to.dropped += 1;
+        }
+        let from = if to.dropped == self.dropped {
+            let have = to.dropped + to.samples.len() as u64;
+            self.changed[slot].max(self.dropped).min(have)
+        } else {
+            to.samples.clear();
+            to.dropped = self.dropped;
+            self.dropped
+        };
+        to.samples.truncate((from - to.dropped) as usize);
+        to.samples.extend(
+            self.samples
+                .range((from - self.dropped) as usize..)
+                .copied(),
+        );
+        // The entries of `first` of the steps complete in both stay.
+        while to.first_step < self.first_step && !to.first.is_empty() {
+            to.first.pop_front();
+            to.first_step += 1;
+        }
+        if to.first_step == self.first_step {
+            let same = to.step.min(self.step).saturating_sub(self.first_step) as usize;
+            let same = same.min(to.first.len()).min(self.first.len());
+            to.first.truncate(same);
+            to.first.extend(self.first.range(same..).copied());
+        } else {
+            to.first.clone_from(&self.first);
+        }
+        if to.at_places.len() == self.at_places.len() && to.step <= self.step {
+            // The values of the steps completed since.
+            let mask = self.at_places.len().wrapping_sub(1);
+            for step in to.step..self.step {
+                let k = step as usize & mask;
+                to.at_places[k] = self.at_places[k];
+            }
+        } else {
+            to.at_places.clone_from(&self.at_places);
+        }
+        // What the other end reads besides (`LineConst::look`,
+        // `tap_values`): not the state of a step being solved.
+        to.first_step = self.first_step;
+        to.step = self.step;
+        to.last_mark = self.last_mark;
+        to.last_act = self.last_act;
+        to.actions = self.actions;
+        to.start_actions = self.start_actions;
+        self.changed[slot] = total;
     }
 
     /// Removes the time steps that no travel time reaches back to.
@@ -716,82 +1140,46 @@ where
     m
 }
 
-impl<const M: usize> BergeronLine<M> {
-    /// The line of `modes` between the nodes `from` and `to`, of which the
-    /// first `modes.modes.len()` (at most M) are its conductors.
-    pub fn new(name: String, from: [Node; M], to: [Node; M], modes: &LineModes) -> Self {
-        let n = modes.modes.len();
-        assert!(n <= M, "a line of {n} conductors in an element of {M}");
-        // The modes beyond n are never read.
-        let mut m = [Mode {
-            z: 1.0,
-            rho: 0.0,
-            tau: 0.0,
-        }; M];
-        for (mode, given) in m.iter_mut().zip(&modes.modes) {
-            let z = given.surge_impedance_ohm + given.resistance_ohm / 4.0;
-            *mode = Mode {
-                z,
-                rho: (given.surge_impedance_ohm - given.resistance_ohm / 4.0) / z,
-                tau: given.travel_time_s,
-            };
+impl<const M: usize> LineConst<M> {
+    /// The actions of both ends that a reading at the place of `at` (one of
+    /// `hists`) counts: those of its own end so far, and those of the other
+    /// end, when it has a history of its own, at the start of the step.
+    #[inline(always)]
+    fn actions_read(hists: [&History<M>; 2], at: &History<M>) -> u32 {
+        if std::ptr::eq(hists[0], hists[1]) {
+            return hists[0].actions[0] + hists[0].actions[1];
         }
-        let mut w = [[0.0; M]; M];
-        for (row, given) in w.iter_mut().zip(&modes.transform) {
-            for (v, x) in row.iter_mut().zip(given) {
-                *v = *x;
-            }
-        }
-        BergeronLine {
-            name,
-            n,
-            ends: [from, to],
-            w,
-            modes: m,
-            g: in_phases(&w, m.map(|m| 1.0 / m.z), n),
-            step_s: 0.0,
-            trapezoidal: false,
-            delay: [Delay::Whole(1); M],
-            taps: [Taps::of(1.5); M],
-            hist: History::new(),
-            apart: None,
-            keep: 3,
-            steady: None,
-            regular: [None; 2],
-            places: [[(0, 0.0); M]; 2],
-            ahead: [None; 2],
-            same: std::array::from_fn(|k| k),
-            cache: Cell::new(None),
-        }
+        let own = usize::from(!std::ptr::eq(at, hists[0]));
+        let other = 1 - own;
+        hists[own].actions[own] + hists[other].start_actions[(at.step % 2) as usize][other]
     }
 
-    /// The history of `end` when the ends are solved apart.
-    #[inline]
-    fn hist_of(&self, end: usize) -> &History<M> {
-        match (&self.apart, end) {
-            (Some(apart), 1) => &apart.hist,
-            _ => &self.hist,
-        }
+    /// For the values of end `e` read at the place of `at`: the step at whose
+    /// start the other end is read (`History::undone`), when `hists[e]` is
+    /// the history of the other end.
+    #[inline(always)]
+    fn undo(hists: [&History<M>; 2], at: &History<M>, e: usize) -> Option<u64> {
+        (!std::ptr::eq(hists[0], hists[1]) && !std::ptr::eq(hists[e], at)).then_some(at.step)
     }
 
-    #[inline]
-    fn hist_of_mut(&mut self, end: usize) -> &mut History<M> {
-        match (&mut self.apart, end) {
-            (Some(apart), 1) => &mut apart.hist,
-            _ => &mut self.hist,
-        }
-    }
-
-    /// Forgets the history terms of the ends solved apart, at the present
-    /// place (`clear`), or all of them (`all`): the history starts again.
+    /// `read` with the ends solved apart, at the place of `end`: each end's
+    /// own wave from its own history (`hists`, of end 0 and end 1), at the
+    /// same time.
     #[inline(never)]
-    fn clear_apart(&self, all: bool) {
-        if let Some(apart) = &self.apart {
-            apart.end_cache[0].set(None);
-            apart.end_cache[1].set(None);
-            if all {
-                apart.ahead.set((u64::MAX, [None; 2]));
-            }
+    fn read_apart(
+        &self,
+        hists: [&History<M>; 2],
+        stage: &Stage,
+        regular: Option<usize>,
+        end: usize,
+    ) -> Cached<M> {
+        let at = hists[end];
+        let e = self.waves_in(hists, at, stage, regular);
+        Cached {
+            alpha: stage.alpha.to_bits(),
+            fraction: at.place(stage).to_bits(),
+            e,
+            j: [self.sources(&e[0]), self.sources(&e[1])],
         }
     }
 
@@ -812,7 +1200,6 @@ impl<const M: usize> BergeronLine<M> {
         }
         v
     }
-
     /// `a` of mode `k` at both ends at the time `t` < 0.
     pub(super) fn before_start(&self, k: usize, t: f64) -> [f64; 2] {
         match &self.steady {
@@ -823,7 +1210,6 @@ impl<const M: usize> BergeronLine<M> {
             None => [0.0; 2],
         }
     }
-
     /// The place one travel time `delay` before the place `fraction` of a
     /// step: whole steps from the start of that step and a fraction in
     /// [0, 1).
@@ -843,62 +1229,6 @@ impl<const M: usize> BergeronLine<M> {
         }
         (step, fraction)
     }
-
-    /// The history term of `stage` of the present step.
-    #[inline]
-    fn history(&self, stage: &Stage) -> Cached<M> {
-        // A regular step that is solved whole: computed when the step
-        // before it ended. `begin_part` and `after_action` empty this, so
-        // nothing here belongs to a step that is split.
-        let key = (stage.alpha.to_bits(), stage.time_fraction.to_bits());
-        for c in self.ahead.iter().flatten() {
-            if (c.alpha, c.fraction) == key {
-                return *c;
-            }
-        }
-        if self.apart.is_some() {
-            // Both ends are at the same place; `ahead` stays empty.
-            return self.history_of_end(0, stage);
-        }
-        self.history_of_stage(stage)
-    }
-
-    /// The history term of a stage that was not computed ahead: read on its
-    /// own, and kept until the next solution is taken.
-    #[inline(never)]
-    fn history_of_stage(&self, stage: &Stage) -> Cached<M> {
-        let key = (stage.alpha.to_bits(), self.hist.place(stage).to_bits());
-        if let Some(c) = self.cache.get() {
-            if (c.alpha, c.fraction) == key {
-                return c;
-            }
-        }
-        // The stages of a part of a split step lie elsewhere in the step
-        // than those of a regular one.
-        let regular = match self.hist.part {
-            Some(_) => None,
-            None => self.regular.iter().position(|s| {
-                s.is_some_and(|s| (s.alpha.to_bits(), s.time_fraction.to_bits()) == key)
-            }),
-        };
-        let cached = self.read(stage, regular);
-        self.cache.set(Some(cached));
-        cached
-    }
-
-    /// The history term of `stage` of the present step, from the history.
-    /// `regular` is the number of the stage in a regular step.
-    fn read(&self, stage: &Stage, regular: Option<usize>) -> Cached<M> {
-        let hists = [&self.hist, &self.hist];
-        let e = self.waves_in(hists, &self.hist, stage, regular);
-        Cached {
-            alpha: stage.alpha.to_bits(),
-            fraction: self.hist.place(stage).to_bits(),
-            e,
-            j: [self.sources(&e[0]), self.sources(&e[1])],
-        }
-    }
-
     /// E of every mode at both ends for `stage` of the present step of
     /// `at` (one of `hists`, the histories of end 0 and end 1, which may be
     /// one). `regular` is the number of the stage in a regular step.
@@ -924,8 +1254,8 @@ impl<const M: usize> BergeronLine<M> {
                     };
                     looks[k] = Some(look);
                     [
-                        self.value_of(hists[0], k, 0, &look[0]),
-                        self.value_of(hists[1], k, 1, &look[1]),
+                        self.value_of(hists[0], k, 0, &look[0], Self::undo(hists, at, 0)),
+                        self.value_of(hists[1], k, 1, &look[1], Self::undo(hists, at, 1)),
                     ]
                 }
             };
@@ -935,7 +1265,6 @@ impl<const M: usize> BergeronLine<M> {
         }
         e
     }
-
     /// `a` of mode `k` at both ends where `look` reads the cubic through
     /// four steps (`Look::Taps`) for the stage `regular` of a regular step,
     /// from the values those steps keep at its place
@@ -956,7 +1285,7 @@ impl<const M: usize> BergeronLine<M> {
         if !matches!(self.delay[k], Delay::Fraction(_))
             || stage.is_initial()
             || at.samples.is_empty()
-            || hists[0].actions[0] + hists[1].actions[1] >= LOCK_ACTIONS
+            || Self::actions_read(hists, at) >= LOCK_ACTIONS
         {
             return None;
         }
@@ -990,7 +1319,6 @@ impl<const M: usize> BergeronLine<M> {
         }
         Some(a)
     }
-
     /// Where mode `k` reads `a` of each end for `stage` of the present step
     /// of `at` (one of `hists`, the histories of end 0 and end 1, which may
     /// be one), one travel time earlier. `regular` is the number of the
@@ -1025,7 +1353,7 @@ impl<const M: usize> BergeronLine<M> {
         };
         if stage.is_initial()
             || at.samples.is_empty()
-            || hists[0].actions[0] + hists[1].actions[1] >= LOCK_ACTIONS
+            || Self::actions_read(hists, at) >= LOCK_ACTIONS
         {
             return [one_back(0), one_back(1)];
         }
@@ -1081,34 +1409,51 @@ impl<const M: usize> BergeronLine<M> {
             }
         }
     }
-
     /// `a` of mode `k` at `end` as `look` says, in `h`.
     #[inline]
-    fn value_of(&self, h: &History<M>, k: usize, end: usize, look: &Look) -> f64 {
+    /// With `undo`, `h` is read as it was at the start of step `undo`
+    /// (`History::undone`).
+    fn value_of(
+        &self,
+        h: &History<M>,
+        k: usize,
+        end: usize,
+        look: &Look,
+        undo: Option<u64>,
+    ) -> f64 {
         match look {
-            Look::Old(r) => self.value_at(h, k, end, *r),
+            Look::Old(r) => self.value_at(h, k, end, *r, undo),
             Look::Taps(r) => {
                 let taps = &self.taps[k];
                 (0..taps.count).fold(0.0, |s, i| {
-                    s + taps.weights[i] * self.value_at(h, k, end, r[i])
+                    s + taps.weights[i] * self.value_at(h, k, end, r[i], undo)
                 })
             }
         }
     }
-
-    /// `a` of mode `k` at `end` at `reading` of `h`.
+    /// `a` of mode `k` at `end` at `reading` of `h` (`undo` as in
+    /// `value_of`).
     #[inline(always)]
-    fn value_at(&self, h: &History<M>, k: usize, end: usize, reading: Reading) -> f64 {
+    fn value_at(
+        &self,
+        h: &History<M>,
+        k: usize,
+        end: usize,
+        reading: Reading,
+        undo: Option<u64>,
+    ) -> f64 {
+        let a = |number: u64| match (undo, &h.undone) {
+            (Some(step), Some((s, n, before))) if *s == step && *n == number => before[end][k],
+            _ => h.sample(number).a[end][k],
+        };
         match reading {
             Reading::Before(t) => self.before_start(k, t)[end],
-            Reading::At(number) => h.sample(number).a[end][k],
+            Reading::At(number) => a(number),
             Reading::Between(before, after, weight) => {
-                let (p, q) = (h.sample(before), h.sample(after));
-                (1.0 - weight) * p.a[end][k] + weight * q.a[end][k]
+                (1.0 - weight) * a(before) + weight * a(after)
             }
         }
     }
-
     /// Where mode `k` reads for `stage` of the present step of `h`, one
     /// travel time earlier: a step and a place in it, or a time before
     /// t = 0. `regular` is the number of the stage in a regular step.
@@ -1135,7 +1480,6 @@ impl<const M: usize> BergeronLine<M> {
             Ok((step as u64, fraction))
         }
     }
-
     /// The number of `stage` among the stages of a regular step, when the
     /// present step of `h` is not split.
     #[inline]
@@ -1148,53 +1492,6 @@ impl<const M: usize> BergeronLine<M> {
             }),
         }
     }
-
-    /// With the ends solved apart: the history term of `stage` of the
-    /// present step of `end`.
-    #[inline(never)]
-    fn history_of_end(&self, end: usize, stage: &Stage) -> Cached<M> {
-        let apart = self.apart.as_ref().expect("ends solved apart");
-        let h = self.hist_of(end);
-        if let Some(j) = self.regular_number(h, stage) {
-            let (step, mut terms) = apart.ahead.get();
-            if step == h.step {
-                if let Some(c) = terms[j] {
-                    return c;
-                }
-            } else {
-                terms = [None; 2];
-            }
-            let c = self.read_apart(stage, Some(j), end);
-            terms[j] = Some(c);
-            apart.ahead.set((h.step, terms));
-            return c;
-        }
-        let key = (stage.alpha.to_bits(), h.place(stage).to_bits());
-        if let Some((step, c)) = apart.end_cache[end].get() {
-            if step == h.step && (c.alpha, c.fraction) == key {
-                return c;
-            }
-        }
-        let cached = self.read_apart(stage, None, end);
-        apart.end_cache[end].set(Some((h.step, cached)));
-        cached
-    }
-
-    /// `read` with the ends solved apart, at the place of `end`: each end's
-    /// own wave from its own history, at the same time.
-    #[inline(never)]
-    fn read_apart(&self, stage: &Stage, regular: Option<usize>, end: usize) -> Cached<M> {
-        let hists = [self.hist_of(0), self.hist_of(1)];
-        let at = hists[end];
-        let e = self.waves_in(hists, at, stage, regular);
-        Cached {
-            alpha: stage.alpha.to_bits(),
-            fraction: at.place(stage).to_bits(),
-            e,
-            j: [self.sources(&e[0]), self.sources(&e[1])],
-        }
-    }
-
     /// The known currents out of the line at an end, per conductor:
     /// W^T (E / z).
     #[inline(always)]
@@ -1210,6 +1507,187 @@ impl<const M: usize> BergeronLine<M> {
         }
         j
     }
+}
+
+impl<const M: usize> BergeronLine<M> {
+    /// `a` of mode `k` at both ends at the time `t` < 0
+    /// (`LineConst::before_start`).
+    pub(super) fn before_start(&self, k: usize, t: f64) -> [f64; 2] {
+        self.c.before_start(k, t)
+    }
+
+    /// The line of `modes` between the nodes `from` and `to`, of which the
+    /// first `modes.modes.len()` (at most M) are its conductors.
+    pub fn new(name: String, from: [Node; M], to: [Node; M], modes: &LineModes) -> Self {
+        let n = modes.modes.len();
+        assert!(n <= M, "a line of {n} conductors in an element of {M}");
+        // The modes beyond n are never read.
+        let mut m = [Mode {
+            z: 1.0,
+            rho: 0.0,
+            tau: 0.0,
+        }; M];
+        for (mode, given) in m.iter_mut().zip(&modes.modes) {
+            let z = given.surge_impedance_ohm + given.resistance_ohm / 4.0;
+            *mode = Mode {
+                z,
+                rho: (given.surge_impedance_ohm - given.resistance_ohm / 4.0) / z,
+                tau: given.travel_time_s,
+            };
+        }
+        let mut w = [[0.0; M]; M];
+        for (row, given) in w.iter_mut().zip(&modes.transform) {
+            for (v, x) in row.iter_mut().zip(given) {
+                *v = *x;
+            }
+        }
+        BergeronLine {
+            name,
+            c: LineConst {
+                n,
+                ends: [from, to],
+                w,
+                modes: m,
+                g: in_phases(&w, m.map(|m| 1.0 / m.z), n),
+                step_s: 0.0,
+                trapezoidal: false,
+                delay: [Delay::Whole(1); M],
+                taps: [Taps::of(1.5); M],
+                keep: 3,
+                steady: None,
+                regular: [None; 2],
+                places: [[(0, 0.0); M]; 2],
+                same: std::array::from_fn(|k| k),
+            },
+            hist: History::new(),
+            apart: None,
+            ahead: [None; 2],
+            cache: Cell::new(None),
+        }
+    }
+
+    /// End `end` on its own, reading the other end's own history (as it was
+    /// at the start of the step: `LineConst::actions_read`, `undo`); the
+    /// copies for the other end are then out of date.
+    fn end_alone(&mut self, end: usize) -> LineEnd<'_, M> {
+        let BergeronLine {
+            c,
+            hist,
+            apart,
+            ahead,
+            cache,
+            ..
+        } = self;
+        let apart = apart.as_mut().expect("ends solved apart");
+        apart.stale = true;
+        let Apart {
+            hist: hist1,
+            work: [work0, work1],
+            terms,
+            ..
+        } = &mut **apart;
+        let (own, other, work) = if end == 0 {
+            (hist, &*hist1, work0)
+        } else {
+            (hist1, &*hist, work1)
+        };
+        LineEnd {
+            c,
+            end,
+            hist: own,
+            work,
+            other,
+            publish: None,
+            whole: Some((ahead, cache)),
+            terms,
+        }
+    }
+
+    /// Forgets the history terms of the ends solved apart, at the present
+    /// place (`clear`), or all of them (`all`): the history starts again.
+    #[inline(never)]
+    fn clear_apart(&mut self, all: bool) {
+        if let Some(apart) = &mut self.apart {
+            for work in &apart.work {
+                work.end_cache.set(None);
+            }
+            if all {
+                apart.terms = no_terms();
+                apart.end_terms = [EndTerms(no_terms()), EndTerms(no_terms())];
+            }
+        }
+    }
+
+    /// The history term of `stage` of the present step.
+    #[inline]
+    fn history(&self, stage: &Stage) -> Cached<M> {
+        // A regular step that is solved whole: computed when the step
+        // before it ended. `begin_part` and `after_action` empty this, so
+        // nothing here belongs to a step that is split.
+        let key = (stage.alpha.to_bits(), stage.time_fraction.to_bits());
+        for c in self.ahead.iter().flatten() {
+            if (c.alpha, c.fraction) == key {
+                return *c;
+            }
+        }
+        if self.apart.is_some() {
+            // Both ends are at the same place; `ahead` stays empty.
+            return self.history_of_end(0, stage);
+        }
+        self.history_of_stage(stage)
+    }
+
+    /// The history term of a stage that was not computed ahead: read on its
+    /// own, and kept until the next solution is taken.
+    #[inline(never)]
+    fn history_of_stage(&self, stage: &Stage) -> Cached<M> {
+        let key = (stage.alpha.to_bits(), self.hist.place(stage).to_bits());
+        if let Some(c) = self.cache.get() {
+            if (c.alpha, c.fraction) == key {
+                return c;
+            }
+        }
+        // The stages of a part of a split step lie elsewhere in the step
+        // than those of a regular one.
+        let regular = match self.hist.part {
+            Some(_) => None,
+            None => self.c.regular.iter().position(|s| {
+                s.is_some_and(|s| (s.alpha.to_bits(), s.time_fraction.to_bits()) == key)
+            }),
+        };
+        let cached = self.read(stage, regular);
+        self.cache.set(Some(cached));
+        cached
+    }
+
+    /// The history term of `stage` of the present step, from the history.
+    /// `regular` is the number of the stage in a regular step.
+    fn read(&self, stage: &Stage, regular: Option<usize>) -> Cached<M> {
+        let hists = [&self.hist, &self.hist];
+        let e = self.c.waves_in(hists, &self.hist, stage, regular);
+        Cached {
+            alpha: stage.alpha.to_bits(),
+            fraction: self.hist.place(stage).to_bits(),
+            e,
+            j: [self.c.sources(&e[0]), self.c.sources(&e[1])],
+        }
+    }
+
+    /// With the ends solved apart: the history term of `stage` of the
+    /// present step of `end`.
+    #[inline]
+    fn history_of_end(&self, end: usize, stage: &Stage) -> Cached<M> {
+        let apart = self.apart.as_ref().expect("ends solved apart");
+        end_history(
+            &self.c,
+            &apart.work[end],
+            &apart.terms,
+            true,
+            [&self.hist, &apart.hist],
+            end,
+            stage,
+        )
+    }
 
     /// Starts the history at t = 0 with `a`.
     fn begin(&mut self, a: Waves<M>) {
@@ -1218,6 +1696,7 @@ impl<const M: usize> BergeronLine<M> {
         self.hist.begin(a);
         if let Some(apart) = &mut self.apart {
             apart.hist.begin(a);
+            apart.stale = true;
         }
         self.clear_apart(true);
     }
@@ -1288,6 +1767,7 @@ impl<const M: usize> BergeronLine<M> {
     /// the ends in `ends` (bits as in `Sample::marks`) are replaced.
     pub(crate) fn amend_after_action(&mut self, ends: u8, just_after: Waves<M>, first: Waves<M>) {
         if let Action::Sampled(number, _, _) = self.hist.action {
+            self.hist.edits += 1;
             for (k, a) in [(number, just_after), (number + 1, first)] {
                 if k >= self.hist.dropped {
                     if let Some(sample) =
@@ -1310,7 +1790,7 @@ impl<const M: usize> BergeronLine<M> {
     /// The steady state before t = 0 of what is recorded: its angular
     /// frequency and the phasors (rms) at both ends.
     pub(crate) fn set_steady(&mut self, omega: f64, a: [[Complex64; M]; 2]) {
-        self.steady = Some((omega, a));
+        self.c.steady = Some((omega, a));
         self.cache.set(None);
         self.ahead = [None; 2];
         self.clear_apart(true);
@@ -1330,8 +1810,8 @@ impl<const M: usize> BergeronLine<M> {
             // state (nothing without one), which leaves a run that starts on
             // the steady state on it to rounding.
             let t = stage.time_fraction / stage.alpha;
-            for k in 0..self.n {
-                let (late, at_zero) = (self.before_start(k, t), self.before_start(k, 0.0));
+            for k in 0..self.c.n {
+                let (late, at_zero) = (self.c.before_start(k, t), self.c.before_start(k, 0.0));
                 a[0][k] -= late[0] - at_zero[0];
                 a[1][k] -= late[1] - at_zero[1];
             }
@@ -1339,10 +1819,10 @@ impl<const M: usize> BergeronLine<M> {
             return;
         }
         if self.hist.samples.is_empty() {
-            let n = self.n;
+            let n = self.c.n;
             let at_zero: [[f64; 2]; M] = std::array::from_fn(|k| {
                 if k < n {
-                    self.before_start(k, 0.0)
+                    self.c.before_start(k, 0.0)
                 } else {
                     [0.0; 2]
                 }
@@ -1353,8 +1833,8 @@ impl<const M: usize> BergeronLine<M> {
             self.record_both_apart(stage, a);
             return;
         }
-        if self.hist.push(stage, a, self.keep, self.n) {
-            let regular = self.regular;
+        if self.hist.push(stage, a, self.c.keep, self.c.n) {
+            let regular = self.c.regular;
             for (j, stage) in regular.iter().enumerate() {
                 self.ahead[j] = stage.map(|stage| self.read(&stage, Some(j)));
             }
@@ -1364,23 +1844,28 @@ impl<const M: usize> BergeronLine<M> {
     /// `record` of both ends at once, when they are solved apart.
     #[inline(never)]
     fn record_both_apart(&mut self, stage: &Stage, a: Waves<M>) {
-        let (keep, n) = (self.keep, self.n);
+        let (keep, n) = (self.c.keep, self.c.n);
         self.hist.push(stage, a, keep, n);
         let apart = self.apart.as_mut().expect("ends solved apart");
         let complete = apart.hist.push(stage, a, keep, n);
-        apart.end_cache[0].set(None);
-        apart.end_cache[1].set(None);
+        for work in &apart.work {
+            work.end_cache.set(None);
+        }
         if complete {
-            let regular = self.regular;
+            let regular = self.c.regular;
             let mut terms = [None; 2];
             for (j, stage) in regular.iter().enumerate() {
-                terms[j] = stage.map(|stage| self.read_apart(&stage, Some(j), 0));
+                terms[j] = stage.map(|stage| {
+                    self.c
+                        .read_apart([&self.hist, &apart.hist], &stage, Some(j), 0)
+                });
             }
             let step = self.hist.step;
-            let apart = self.apart.as_ref().expect("ends solved apart");
-            apart.ahead.set((step, terms));
+            apart.terms = Cell::new((step, 0, terms));
             // Both ends are at this step: `history` takes them from `ahead`
-            // until an end is advanced on its own.
+            // until an end is advanced on its own. The copies for the other
+            // end are made when the ends are next solved apart.
+            apart.stale = true;
             self.ahead = terms;
         }
     }
@@ -1390,7 +1875,7 @@ impl<const M: usize> BergeronLine<M> {
     /// voltages at both ends and to opposite ones. `None` at a resonance of a
     /// line without losses, where one of them is infinite.
     fn mode_response(&self, k: usize, omega: f64) -> Option<(Complex64, Complex64)> {
-        let Mode { rho, tau, .. } = self.modes[k];
+        let Mode { rho, tau, .. } = self.c.modes[k];
         let p = Complex64::from_polar(1.0, -omega * tau);
         let common = Complex64::ONE + p * rho;
         let opposite = Complex64::ONE - p * (rho * rho);
@@ -1408,16 +1893,16 @@ impl<const M: usize> BergeronLine<M> {
     fn admittance(&self, omega: f64) -> ([[Complex64; M]; M], [[Complex64; M]; M]) {
         let mut own = [Complex64::ZERO; M];
         let mut transfer = [Complex64::ZERO; M];
-        for k in 0..self.n {
+        for k in 0..self.c.n {
             let (common, opposite) = self
                 .mode_response(k, omega)
                 .expect("phasor_singular was checked before the phasor solution");
-            own[k] = (common + opposite) / (2.0 * self.modes[k].z);
-            transfer[k] = (common - opposite) / (2.0 * self.modes[k].z);
+            own[k] = (common + opposite) / (2.0 * self.c.modes[k].z);
+            transfer[k] = (common - opposite) / (2.0 * self.c.modes[k].z);
         }
         (
-            in_phases(&self.w, own, self.n),
-            in_phases(&self.w, transfer, self.n),
+            in_phases(&self.c.w, own, self.c.n),
+            in_phases(&self.c.w, transfer, self.c.n),
         )
     }
 
@@ -1425,11 +1910,11 @@ impl<const M: usize> BergeronLine<M> {
     /// conductor.
     fn currents_phasor(&self, omega: f64, x: &[Complex64]) -> [[Complex64; M]; 2] {
         let (own, transfer) = self.admittance(omega);
-        let v = self.ends.map(|nodes| nodes.map(|n| phasor(x, n)));
+        let v = self.c.ends.map(|nodes| nodes.map(|n| phasor(x, n)));
         let mut i = [[Complex64::ZERO; M]; 2];
         for end in 0..2 {
-            for p in 0..self.n {
-                for q in 0..self.n {
+            for p in 0..self.c.n {
+                for q in 0..self.c.n {
                     i[end][p] += own[p][q] * v[end][q] + transfer[p][q] * v[1 - end][q];
                 }
             }
@@ -1445,7 +1930,7 @@ impl<const M: usize> Element for BergeronLine<M> {
     fn prepare(&mut self, stages: &Stages) -> Result<(), String> {
         let h = stages.time_step_s;
         let mut longest = 1.0_f64;
-        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
+        for (k, mode) in self.c.modes.iter().enumerate().take(self.c.n) {
             let steps = mode.tau / h;
             if steps < 1.0 - TRAVEL_TIME_TOLERANCE {
                 return Err(format!(
@@ -1457,33 +1942,33 @@ impl<const M: usize> Element for BergeronLine<M> {
             // Decimal numbers whose quotient is a whole number to rounding.
             let whole = steps.round();
             if (steps - whole).abs() <= TRAVEL_TIME_TOLERANCE * steps {
-                self.delay[k] = Delay::Whole(whole as i64);
+                self.c.delay[k] = Delay::Whole(whole as i64);
                 longest = longest.max(whole);
             } else {
-                self.delay[k] = Delay::Fraction(steps);
-                self.taps[k] = Taps::of(steps);
+                self.c.delay[k] = Delay::Fraction(steps);
+                self.c.taps[k] = Taps::of(steps);
                 longest = longest
                     .max(steps.ceil())
-                    .max(self.taps[k].furthest() as f64);
+                    .max(self.c.taps[k].furthest() as f64);
             }
         }
-        self.step_s = h;
-        self.trapezoidal = stages.method == openkeito_model::Method::Trapezoidal;
+        self.c.step_s = h;
+        self.c.trapezoidal = stages.method == openkeito_model::Method::Trapezoidal;
         self.apart = None;
         // One more than the reach, for a step that is solved again after
         // `restore`.
-        self.keep = longest as u64 + 1;
+        self.c.keep = longest as u64 + 1;
         // Room for the steps kept with two samples each and the grid point
         // before them, and no more: the samples go round in it, so all of
         // it is in use.
-        let room = 2 * self.keep as usize + 3;
+        let room = 2 * self.c.keep as usize + 3;
         self.hist.samples = VecDeque::with_capacity(room);
-        self.hist.first = VecDeque::with_capacity(self.keep as usize + 2);
-        self.hist.at_places = vec![None; (self.keep as usize + 2).next_power_of_two()];
+        self.hist.first = VecDeque::with_capacity(self.c.keep as usize + 2);
+        self.hist.at_places = vec![None; (self.c.keep as usize + 2).next_power_of_two()];
         // No sample yet: the solution at t = 0+ brings the first.
         self.begin([[0.0; M]; 2]);
         self.hist.samples.clear();
-        self.steady = None;
+        self.c.steady = None;
         self.hist.saved = (
             0,
             0,
@@ -1493,25 +1978,25 @@ impl<const M: usize> Element for BergeronLine<M> {
             [-1; 2],
             [0; 2],
         );
-        self.regular = [None; 2];
+        self.c.regular = [None; 2];
         self.hist.places = [None; 2];
         for (j, stage) in stages.regular.iter().enumerate().take(2) {
-            self.regular[j] = Some(*stage);
+            self.c.regular[j] = Some(*stage);
             self.hist.places[j] = Some(stage.time_fraction);
-            for k in 0..self.n {
-                self.places[j][k] = Self::back(self.delay[k], stage.time_fraction);
+            for k in 0..self.c.n {
+                self.c.places[j][k] = LineConst::<M>::back(self.c.delay[k], stage.time_fraction);
             }
         }
         let read_alike = |a: usize, b: usize| {
-            self.modes[a].tau.to_bits() == self.modes[b].tau.to_bits()
-                && match (self.delay[a], self.delay[b]) {
+            self.c.modes[a].tau.to_bits() == self.c.modes[b].tau.to_bits()
+                && match (self.c.delay[a], self.c.delay[b]) {
                     (Delay::Whole(m), Delay::Whole(n)) => m == n,
                     (Delay::Fraction(c), Delay::Fraction(d)) => c.to_bits() == d.to_bits(),
                     _ => false,
                 }
         };
-        let n = self.n;
-        self.same = std::array::from_fn(|k| {
+        let n = self.c.n;
+        self.c.same = std::array::from_fn(|k| {
             if k < n {
                 (0..k).find(|&first| read_alike(first, k)).unwrap_or(k)
             } else {
@@ -1521,14 +2006,14 @@ impl<const M: usize> Element for BergeronLine<M> {
         Ok(())
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
-        for nodes in &self.ends {
-            stamp_conductance_matrix(m, nodes, &[None; M], &self.g, self.n);
+        for nodes in &self.c.ends {
+            stamp_conductance_matrix(m, nodes, &[None; M], &self.c.g, self.c.n);
         }
     }
     fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
         let j = self.history(stage).j;
-        for (nodes, j) in self.ends.iter().zip(&j) {
-            for (node, j) in nodes.iter().zip(j).take(self.n) {
+        for (nodes, j) in self.c.ends.iter().zip(&j) {
+            for (node, j) in nodes.iter().zip(j).take(self.c.n) {
                 inject(b, *node, None, -j);
             }
         }
@@ -1536,27 +2021,27 @@ impl<const M: usize> Element for BergeronLine<M> {
     /// Currents 0 to n - 1: into the line at end 0, phases a, b, c (the
     /// conductors); n to 2n - 1: at end 1.
     fn current(&self, k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
-        let n = self.n;
+        let n = self.c.n;
         let (end, p) = (k / n, k % n);
-        let nodes = &self.ends[end];
+        let nodes = &self.c.ends[end];
         let j = self.history(stage).j[end];
-        (1..n).fold(self.g[p][0] * volt(x, nodes[0]), |s, q| {
-            s + self.g[p][q] * volt(x, nodes[q])
+        (1..n).fold(self.c.g[p][0] * volt(x, nodes[0]), |s, q| {
+            s + self.c.g[p][q] * volt(x, nodes[q])
         }) - j[p]
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let e = self.history(stage).e;
-        let v = self.mode_voltages(x);
+        let v = self.c.mode_voltages(x);
         let mut a = [[0.0; M]; 2];
         for end in 0..2 {
-            for (k, mode) in self.modes.iter().enumerate().take(self.n) {
+            for (k, mode) in self.c.modes.iter().enumerate().take(self.c.n) {
                 a[end][k] = (1.0 + mode.rho) * v[end][k] - mode.rho * e[end][k];
             }
         }
         self.record(stage, a);
     }
     fn begin_part(&mut self, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
-        let h = self.step_s;
+        let h = self.c.step_s;
         self.hist.part = Some((
             t_start / h - self.hist.step as f64,
             (t_end - t_start) / h,
@@ -1613,18 +2098,18 @@ impl<const M: usize> Element for BergeronLine<M> {
         self.clear_apart(false);
     }
     fn phasor_singular(&self, omega: f64) -> Option<usize> {
-        if (0..self.n).all(|k| self.mode_response(k, omega).is_some()) {
+        if (0..self.c.n).all(|k| self.mode_response(k, omega).is_some()) {
             return None;
         }
         // Any of its nodes names the place; gnd has no unknown.
-        Some(self.ends.iter().flatten().find_map(|n| *n).unwrap_or(0))
+        Some(self.c.ends.iter().flatten().find_map(|n| *n).unwrap_or(0))
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
         let (own, transfer) = self.admittance(omega);
         for end in 0..2 {
-            let (here, there) = (&self.ends[end], &self.ends[1 - end]);
-            for p in 0..self.n {
-                for q in 0..self.n {
+            let (here, there) = (&self.c.ends[end], &self.c.ends[1 - end]);
+            for p in 0..self.c.n {
+                for q in 0..self.c.n {
                     add(m, here[p], here[q], own[p][q]);
                     add(m, here[p], there[q], transfer[p][q]);
                 }
@@ -1632,34 +2117,34 @@ impl<const M: usize> Element for BergeronLine<M> {
         }
     }
     fn current_phasor(&self, k: usize, omega: f64, x: &[Complex64]) -> Complex64 {
-        self.currents_phasor(omega, x)[k / self.n][k % self.n]
+        self.currents_phasor(omega, x)[k / self.c.n][k % self.c.n]
     }
     fn init_from_phasor(&mut self, omega: f64, x: &[Complex64]) {
         // A = V + rho z I of every mode, with the mode currents
         // I_mode = W^-T I_phase written through the admittances of the modes.
-        let n = self.n;
+        let n = self.c.n;
         let mut a = [[Complex64::ZERO; M]; 2];
-        let v = self.ends.map(|nodes| nodes.map(|n| phasor(x, n)));
+        let v = self.c.ends.map(|nodes| nodes.map(|n| phasor(x, n)));
         for k in 0..n {
             let (common, opposite) = self
                 .mode_response(k, omega)
                 .expect("phasor_singular was checked before the phasor solution");
             let mode =
-                |end: usize| (0..n).fold(Complex64::ZERO, |s, p| s + v[end][p] * self.w[k][p]);
+                |end: usize| (0..n).fold(Complex64::ZERO, |s, p| s + v[end][p] * self.c.w[k][p]);
             let (v0, v1) = (mode(0), mode(1));
             // z times the mode currents into the line.
             let (sum, difference) = (common * (v0 + v1), opposite * (v0 - v1));
-            let rho = self.modes[k].rho;
+            let rho = self.c.modes[k].rho;
             a[0][k] = v0 + (sum + difference) * (0.5 * rho);
             a[1][k] = v1 + (sum - difference) * (0.5 * rho);
         }
-        self.steady = Some((omega, a));
+        self.c.steady = Some((omega, a));
         self.cache.set(None);
         self.ahead = [None; 2];
         self.clear_apart(true);
     }
     fn decoupled_ends(&self) -> Option<[Vec<usize>; 2]> {
-        Some(self.ends.map(|nodes| {
+        Some(self.c.ends.map(|nodes| {
             let mut unknowns: Vec<usize> = nodes.iter().flatten().copied().collect();
             unknowns.sort_unstable();
             unknowns.dedup();
@@ -1679,7 +2164,7 @@ impl<const M: usize> LinkEnds for BergeronLine<M> {
         // A travel time of one step reads, at the end of a step, the start
         // of the same step, where the other end keeps a second value after
         // an action of its own part (`History::push`).
-        self.delay[..self.n]
+        self.c.delay[..self.c.n]
             .iter()
             .all(|d| !matches!(d, Delay::Whole(1)))
     }
@@ -1687,71 +2172,92 @@ impl<const M: usize> LinkEnds for BergeronLine<M> {
         debug_assert!(self.hist.samples.is_empty());
         self.apart = Some(Box::new(Apart {
             hist: self.hist.clone(),
-            end_cache: [Cell::new(None), Cell::new(None)],
-            ahead: Cell::new((u64::MAX, [None; 2])),
-            grid_current: [[0.0; M]; 2],
+            work: [EndWork::new(), EndWork::new()],
+            published: std::array::from_fn(|_| std::array::from_fn(|_| self.hist.clone())),
+            stale: true,
+            terms: no_terms(),
+            end_terms: [EndTerms(no_terms()), EndTerms(no_terms())],
         }));
         self.cache.set(None);
         self.ahead = [None; 2];
     }
-    fn rhs_end(&self, end: usize, stage: &Stage, b: &mut [f64]) {
-        let j = self.history_of_end(end, stage).j[end];
-        for (node, j) in self.ends[end].iter().zip(&j).take(self.n) {
-            inject(b, *node, None, -j);
+    fn ends_apart(&mut self) -> [EndView<'_>; 2] {
+        // Both ends are at the start of the same step.
+        let step = self.hist.step;
+        let q = (step % 2) as usize;
+        let BergeronLine {
+            c,
+            hist,
+            apart,
+            ahead,
+            cache,
+            ..
+        } = self;
+        let c = &*c;
+        let Apart {
+            hist: hist1,
+            work: [work0, work1],
+            published: [copies0, copies1],
+            stale,
+            end_terms: [EndTerms(terms0), EndTerms(terms1)],
+            ..
+        } = &mut **apart.as_mut().expect("ends solved apart");
+        if std::mem::take(stale) {
+            // Taken whole since: each end as it is now, for the other.
+            hist.publish(&mut copies0[q], q);
+            hist1.publish(&mut copies1[q], q);
         }
-    }
-    fn advance_end(&mut self, end: usize, stage: &Stage, x: &[f64]) {
-        let c = self.history_of_end(end, stage);
-        let v = self.mode_voltages(x);
-        let mut a = [[0.0; M]; 2];
-        for (k, mode) in self.modes.iter().enumerate().take(self.n) {
-            a[end][k] = (1.0 + mode.rho) * v[end][k] - mode.rho * c.e[end][k];
-        }
-        let n = self.n;
-        if self.hist_of(end).place(stage) >= 1.0 {
-            let nodes = &self.ends[end];
-            let mut i = [0.0; M];
-            for (p, i) in i.iter_mut().enumerate().take(n) {
-                *i = (1..n).fold(self.g[p][0] * volt(x, nodes[0]), |s, q| {
-                    s + self.g[p][q] * volt(x, nodes[q])
-                }) - c.j[end][p];
-            }
-            self.apart.as_mut().expect("ends solved apart").grid_current[end] = i;
-        }
-        let keep = self.keep;
-        self.hist_of_mut(end).push(stage, a, keep, n);
-        // The history of the other end is read at times this end has
-        // passed: what was read there stays. The ends are no longer at the
-        // same place.
-        self.cache.set(None);
-        self.ahead = [None; 2];
-        self.apart.as_ref().expect("ends solved apart").end_cache[end].set(None);
+        let [even0, odd0] = copies0;
+        let [even1, odd1] = copies1;
+        let ((read0, write0), (read1, write1)) = if q == 0 {
+            ((&*even0, odd0), (&*even1, odd1))
+        } else {
+            ((&*odd0, even0), (&*odd1, even1))
+        };
+        let end0 = LineEnd {
+            c,
+            end: 0,
+            hist,
+            work: work0,
+            other: read1,
+            publish: Some((write0, 1 - q)),
+            whole: Some((ahead, cache)),
+            terms: terms0,
+        };
+        let end1 = LineEnd {
+            c,
+            end: 1,
+            hist: hist1,
+            work: work1,
+            other: read0,
+            publish: Some((write1, 1 - q)),
+            whole: None,
+            terms: terms1,
+        };
+        [end0.into_view(), end1.into_view()]
     }
     fn current_at_grid(&self, k: usize) -> f64 {
-        self.apart.as_ref().expect("ends solved apart").grid_current[k / self.n][k % self.n]
+        let n = self.c.n;
+        self.apart.as_ref().expect("ends solved apart").work[k / n].grid_current[k % n]
+    }
+    fn rhs_end(&mut self, end: usize, stage: &Stage, b: &mut [f64]) {
+        self.end_alone(end).rhs(stage, b);
+    }
+    fn advance_end(&mut self, end: usize, stage: &Stage, x: &[f64]) {
+        self.end_alone(end).advance(stage, x);
     }
     fn begin_part_end(&mut self, end: usize, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
-        let h = self.step_s;
-        self.hist_of_mut(end)
-            .begin_part(h, t_start, t_end, ends_at_grid_point);
-        self.cache.set(None);
-        self.ahead = [None; 2];
-        self.clear_apart(false);
+        self.end_alone(end)
+            .begin_part(t_start, t_end, ends_at_grid_point);
     }
     fn after_action_end(&mut self, end: usize) {
-        self.hist_of_mut(end).act(1 << end);
-        self.cache.set(None);
-        self.ahead = [None; 2];
-        self.clear_apart(false);
+        self.end_alone(end).after_action();
     }
     fn save_end(&mut self, end: usize) {
-        self.hist_of_mut(end).save();
+        self.end_alone(end).save();
     }
     fn restore_end(&mut self, end: usize) {
-        self.hist_of_mut(end).restore();
-        self.cache.set(None);
-        self.ahead = [None; 2];
-        self.clear_apart(false);
+        self.end_alone(end).restore();
     }
 }
 
@@ -1831,7 +2337,7 @@ mod tests {
     fn a_whole_number_of_steps_reads_the_same_stage_without_interpolation() {
         // tau = 3 steps, written so that tau / h is not 3 to the last bit.
         let (mut l, stages) = started(3e-5 * (1.0 + 1e-13), Method::TwoStageDirk, 0.3);
-        assert!(matches!(l.delay[0], Delay::Whole(3)));
+        assert!(matches!(l.c.delay[0], Delay::Whole(3)));
         // An irregular sequence: any interpolation would show.
         let v = |place: f64| (place * 1.7).sin() + 0.3;
         for s in 0..12_i64 {
@@ -1863,7 +2369,7 @@ mod tests {
         // exact for a polynomial of degree 3.
         let (mut l, stages) = started(2.4e-5, Method::Trapezoidal, 1.0);
         assert_eq!(
-            l.taps[0],
+            l.c.taps[0],
             Taps {
                 nearest: 1,
                 count: 4,
@@ -1924,15 +2430,18 @@ mod tests {
                     l.after_action();
                 }
                 for (j, stage) in stages.regular.iter().enumerate() {
-                    let hists = [l.hist_of(0), l.hist_of(1)];
+                    let hists = match &l.apart {
+                        Some(apart) => [&l.hist, &apart.hist],
+                        None => [&l.hist, &l.hist],
+                    };
                     for at in hists {
-                        for k in 0..l.n {
-                            let look = l.look(hists, at, k, stage, Some(j));
+                        for k in 0..l.c.n {
+                            let look = l.c.look(hists, at, k, stage, Some(j));
                             let read = [
-                                l.value_of(hists[0], k, 0, &look[0]),
-                                l.value_of(hists[1], k, 1, &look[1]),
+                                l.c.value_of(hists[0], k, 0, &look[0], None),
+                                l.c.value_of(hists[1], k, 1, &look[1], None),
                             ];
-                            match l.tap_values(hists, at, k, stage, Some(j)) {
+                            match l.c.tap_values(hists, at, k, stage, Some(j)) {
                                 Some(a) => {
                                     kept += 1;
                                     assert_eq!(
@@ -1959,7 +2468,7 @@ mod tests {
         // two steps back, half of each (a straight line: below 2 steps there
         // are not four steps to read).
         let (mut l, stages) = started(1.5e-5, Method::TwoStageDirk, 0.0);
-        assert_eq!((l.taps[0].nearest, l.taps[0].count), (1, 2));
+        assert_eq!((l.c.taps[0].nearest, l.c.taps[0].count), (1, 2));
         // 0 V at the grid points and 0.5 V at the first stages.
         let v = |place: f64| if place.fract() == 0.0 { 0.0 } else { 0.5 };
         for _ in 0..3 {
@@ -2044,10 +2553,13 @@ mod tests {
             } else {
                 vec![(t0, t0 + h)]
             };
+            // The ends for this step: each reads the other as it was at the
+            // start of the step, and gives its step to the other at the end.
+            let [mut end0, mut end1] = apart.ends_apart();
             for (ta, te) in &parts {
                 let split = parts.len() > 1;
                 if split {
-                    apart.begin_part_end(0, *ta, *te, *te == t0 + h);
+                    end0.begin_part(*ta, *te, *te == t0 + h);
                 }
                 let part = Stages::new(Method::TwoStageDirk, te - ta);
                 let these = if split {
@@ -2059,14 +2571,17 @@ mod tests {
                     let place = (ta + stage.time_fraction * (te - ta)) / h;
                     let mut x = [0.0; 6];
                     x[0] = v(place);
-                    apart.advance_end(0, stage, &x);
+                    end0.advance(stage, &x);
                 }
             }
             // End 1 of `apart` and both ends of `joint`, whole steps.
             for stage in &stages.regular {
                 let mut b = [0.0; 6];
-                apart.rhs_end(1, stage, &mut b);
-                let received = apart.history_of_end(1, stage).e[1][0];
+                end1.rhs(stage, &mut b);
+                let EndView::Three(view) = &end1 else {
+                    unreachable!("three conductors")
+                };
+                let received = view.history(stage).e[1][0];
                 let expected = joint.history(stage).e[1][0];
                 // The current at end 1 only, as the line taken whole gives.
                 let mut whole = [0.0; 6];
@@ -2080,12 +2595,14 @@ mod tests {
                 );
                 let mut x = [0.0; 6];
                 x[3] = 0.5 * received;
-                apart.advance_end(1, stage, &x);
+                end1.advance(stage, &x);
                 let mut y = [0.0; 6];
                 y[0] = v(s as f64 + stage.time_fraction);
                 y[3] = 0.5 * expected;
                 joint.advance(stage, &y);
             }
+            end0.publish();
+            end1.publish();
             assert_eq!(
                 (apart.hist.step, apart.apart.as_ref().unwrap().hist.step),
                 (s + 1, s + 1)
@@ -2193,8 +2710,8 @@ mod tests {
         // The equation of the time domain holds with the phasors:
         // z I = V - e^{-j w tau} ((1 + rho)/2 A_other + (1 - rho)/2 A_own).
         let i = l.currents_phasor(omega, &x);
-        let (_, a) = l.steady.unwrap();
-        let Mode { z, rho, tau } = l.modes[0];
+        let (_, a) = l.c.steady.unwrap();
+        let Mode { z, rho, tau } = l.c.modes[0];
         let p = Complex64::from_polar(1.0, -omega * tau);
         for end in 0..2 {
             let e = p * (a[1 - end][0] * (0.5 * (1.0 + rho)) + a[end][0] * (0.5 * (1.0 - rho)));

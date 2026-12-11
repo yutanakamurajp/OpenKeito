@@ -47,7 +47,8 @@ const encoder = new TextEncoder();
 
 function lineColumnRange(text, line, column) {
   if (line < 1) return null;
-  let start = 0;
+  // The parser counts the columns of the first line after a byte order mark.
+  let start = text.startsWith("\uFEFF") ? 1 : 0;
   for (let n = 1; n < line; n += 1) {
     const next = text.indexOf("\n", start);
     if (next < 0) return null;

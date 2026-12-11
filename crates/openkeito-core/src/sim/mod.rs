@@ -284,7 +284,8 @@ pub struct Simulator {
     action_times: Vec<f64>,
     next_action: usize,
     /// The time up to which the steps are taken with backward Euler after
-    /// a gap sparked over (`damping`).
+    /// a gap sparked over (`damping`), or after t = 0 under the trapezoidal
+    /// rule (`damp_start`).
     damp_until: f64,
     /// The gaps that sparked over and are still followed by `damping`.
     damp_watch: Vec<DampWatch>,
@@ -307,7 +308,7 @@ pub struct Simulator {
     /// Counts the changes of the matrix of every part (a switching action,
     /// a diode that changes its state, an operating point that moves a
     /// stamp): factors are those of the version they were computed for.
-    versions: Vec<u64>,
+    versions: Vec<parts::Version>,
     /// The zones of every element (`netlist::Netlist::zones`), and for the
     /// elements with decoupled ends (the lines) their two zones.
     zones: Vec<[u32; 2]>,
@@ -339,6 +340,11 @@ pub struct Simulator {
     pool: Option<Pool>,
     part_groups: Vec<usize>,
     link_groups: Vec<usize>,
+    /// The threads of the pool that solve a step without actions
+    /// (`plain_threads`).
+    plain_pool_threads: usize,
+    /// The most threads that solved a step of the run (`RunStats::threads`).
+    threads_used: std::cell::Cell<usize>,
     /// Steps without a switching action are solved by `plain_step`.
     plain: bool,
     /// The model asks for the division of the circuit.
@@ -625,7 +631,7 @@ impl Simulator {
             .map(|(e, z)| e.decoupled_ends().map(|_| *z))
             .collect();
         Ok(Simulator {
-            versions: vec![0; layout.parts.len()],
+            versions: vec![parts::Version(0); layout.parts.len()],
             zones: net.zones.clone(),
             line_zones,
             acted: vec![false; net.zone_count.max(1)],
@@ -641,6 +647,8 @@ impl Simulator {
             pool: None,
             part_groups: Vec::new(),
             link_groups: Vec::new(),
+            plain_pool_threads: 1,
+            threads_used: std::cell::Cell::new(1),
             plain: true,
             divide: m.simulation.partitioning() != model::Partitioning::Off,
             simple: !divided && net.roles.operating_points.is_empty(),
@@ -766,22 +774,33 @@ impl Simulator {
         self
     }
 
-    /// The number of threads that solve the parts of this circuit: at most
-    /// `threads` and what the machine offers, and one when the parts are too
-    /// few or too small for more to gain (`THREAD_WORK`).
+    /// The number of threads of the pool of this circuit: at most `threads`,
+    /// what the machine offers and the number of parts. The steps without
+    /// actions use fewer (`plain_threads`); whether the steps whose parts
+    /// take their own switching actions use them is measured
+    /// (`each::ThreadChoice`).
     fn threads_of_run(&self) -> usize {
-        if self.layout.is_whole() || !self.plain {
+        if self.layout.is_whole() {
             return 1;
         }
         if self.exact_threads {
             return self.threads.min(self.layout.parts.len());
         }
-        let work: usize = self.layout.parts.iter().map(parts::work).sum();
         self.threads
             .min(pool::available_threads())
             .min(self.layout.parts.len())
-            .min(work / parts::THREAD_WORK)
             .max(1)
+    }
+
+    /// The threads of the pool (`threads`) that solve a step without
+    /// actions: one when the parts are too small for more to gain
+    /// (`THREAD_WORK`).
+    fn plain_threads(&self, threads: usize) -> usize {
+        if self.exact_threads || !self.plain {
+            return threads;
+        }
+        let work: usize = self.layout.parts.iter().map(parts::work).sum();
+        threads.min(work / parts::THREAD_WORK).max(1)
     }
 
     /// Names of the internal quantities that elements offer as signals,
@@ -819,7 +838,7 @@ impl Simulator {
     #[inline]
     fn touch(&mut self, e: usize) {
         if let Some(p) = self.layout.part_of(e) {
-            self.versions[p] += 1;
+            self.versions[p].0 += 1;
         }
         self.acted_in(e);
     }
@@ -863,7 +882,7 @@ impl Simulator {
                 }
             }
             if any_changed {
-                self.versions[0] += 1;
+                self.versions[0].0 += 1;
             }
             return any_changed;
         }
@@ -957,7 +976,7 @@ impl Simulator {
                 part,
                 elements: &mut self.elements[part.elements.clone()],
                 lu: &mut lu.parts[p],
-                version: &mut self.versions[p],
+                version: &mut self.versions[p].0,
                 boundary: &boundary[p],
                 alpha_regular: self.alpha_regular,
                 ports: &part.ports,
@@ -1054,7 +1073,7 @@ impl Simulator {
                 part,
                 elements: &mut self.elements[part.elements.clone()],
                 lu: &mut lu.parts[p],
-                version: &mut self.versions[p],
+                version: &mut self.versions[p].0,
                 boundary: &boundary[p],
                 alpha_regular: self.alpha_regular,
                 ports: &part.ports,
@@ -1133,6 +1152,7 @@ impl Simulator {
         }
         let layout = &self.layout;
         let outputs = self.outputs.as_ref().expect("a divided circuit");
+        let on_threads = self.steps_on_threads();
         let (part_elements, link_elements) = self.elements.split_at_mut(layout.links_from);
         let staged_of_parts = outputs.staged_of_parts.last().map_or(0, |r| r.end);
         let (staged_parts, staged_links) = w.staged.split_at_mut(staged_of_parts);
@@ -1197,7 +1217,11 @@ impl Simulator {
             }
             let run = |g: usize| groups[g].lock().expect("no other thread").run(&plain);
             match &self.pool {
-                Some(pool) if groups.len() > 1 => pool.run(groups.len(), &run),
+                Some(pool) if groups.len() > 1 && on_threads > 1 => {
+                    let threads = self.plain_pool_threads.min(on_threads);
+                    self.threads_used.set(self.threads_used.get().max(threads));
+                    pool.run_on(threads, groups.len(), &run)
+                }
                 _ => (0..groups.len()).for_each(run),
             }
             for group in groups {
@@ -1256,7 +1280,11 @@ impl Simulator {
                 }
                 let run = |g: usize| groups[g].lock().expect("no other thread").run(&after);
                 match &self.pool {
-                    Some(pool) if groups.len() > 1 => pool.run(groups.len(), &run),
+                    Some(pool) if groups.len() > 1 && on_threads > 1 => {
+                        let threads = self.plain_pool_threads.min(on_threads);
+                        self.threads_used.set(self.threads_used.get().max(threads));
+                        pool.run_on(threads, groups.len(), &run)
+                    }
                     _ => (0..groups.len()).for_each(run),
                 }
             }
@@ -1871,16 +1899,28 @@ impl Simulator {
             preview_time: f64::NAN,
         };
         // The threads of the run and their tasks: several groups of parts
-        // per thread, so that a thread on a slower core holds up less.
+        // per thread, so that a thread on a slower core holds up less. The
+        // variable OPENKEITO_EXACT_THREADS (set to anything but "" or "0")
+        // makes the run use exactly the threads it is given (`use_threads`),
+        // for measurements.
+        if std::env::var_os("OPENKEITO_EXACT_THREADS").is_some_and(|v| !v.is_empty() && v != "0") {
+            self.exact_threads = true;
+        }
         self.pool = Pool::new(self.threads_of_run());
         let threads = self.pool.as_ref().map_or(1, Pool::threads);
-        let tasks = if threads > 1 { 4 * threads } else { 1 };
+        let plain_threads = self.plain_threads(threads);
+        self.plain_pool_threads = plain_threads;
+        let tasks = if plain_threads > 1 {
+            4 * plain_threads
+        } else {
+            1
+        };
         self.part_groups = parts::balanced(self.layout.parts.iter().map(parts::work), tasks);
         self.link_groups = parts::balanced(self.layout.links.iter().map(|_| 1), tasks);
         stats.parts = self.layout.parts.len();
         stats.largest_part_unknowns = self.parts().into_iter().max().unwrap_or(0);
         stats.links = self.layout.links.len();
-        stats.threads = threads;
+        self.threads_used.set(1);
 
         // The steady state before t = 0: switches in their initial state,
         // faults not started. Actions at t = 0 then take effect as usual.
@@ -1902,6 +1942,7 @@ impl Simulator {
         );
         let flush_result = Self::flush_output(&mut w, sink, stats);
         self.pool = None;
+        stats.threads = self.threads_used.get();
         run_result?;
         flush_result?;
         self.growth_warning(&w.growth, stats);
@@ -2092,7 +2133,9 @@ impl Simulator {
         if let Some(eps) = widened_initial_eps {
             let ratio = eps / stages.initial_interval;
             let trap_note = if self.method == model::Method::Trapezoidal {
-                "; under the trapezoidal rule committed initial states shift by about eps*dy/dt"
+                "; under the trapezoidal rule committed initial states shift by about eps*dy/dt, \
+                 and the first step damps the error this leaves, but in such a circuit the \
+                 error of the trapezoidal rule can still grow from step to step: use 2s-dirk"
             } else {
                 ""
             };
@@ -2112,7 +2155,35 @@ impl Simulator {
         if let Some(s) = steady.as_mut() {
             s.check(widened_initial_eps.unwrap_or(0.0), &w.x, &w.row);
         }
+        self.damp_start(widened_initial_eps.is_some());
         Ok(())
+    }
+
+    /// Under the trapezoidal rule, the step after t = 0 is taken with two
+    /// half steps of backward Euler (`damping`) when the start is not
+    /// consistent: an element starts from zero state, or t = 0+ was solved
+    /// over a widened interval (W222, which shifts the states by about
+    /// eps * dy/dt). A mode far faster than the step, or a quantity that the
+    /// circuit fixes algebraically (the current of a capacitor across an
+    /// ideal voltage, the voltage of an inductor in series with an ideal
+    /// current), then starts from a value that does not belong to the
+    /// solution, and the stability function of the trapezoidal rule, near -1
+    /// there, keeps that error with a change of sign at every step (#195:
+    /// 3812 A on 4649 A at 5e-5 s, 1 A with the half steps). A jump that
+    /// the first stage takes up (#156) is consistent after its second
+    /// solution and is left alone: the half steps would leave their error
+    /// of first order there, as an alternation that does not decay. Any
+    /// other start stays as it was, to the last bit.
+    fn damp_start(&mut self, widened: bool) {
+        if self.method != model::Method::Trapezoidal
+            || !(widened || self.zero_state.iter().any(|&z| z))
+        {
+            return;
+        }
+        self.damp_until = self.damp_until.max(self.h);
+        for p in 0..self.layout.parts.len() {
+            self.damp_part(p, self.h);
+        }
     }
 
     /// `attempt` of the stages at t = 0+ over the interval `eps`. Under the
@@ -2615,7 +2686,11 @@ impl Simulator {
                 "simulation.threads",
                 format!(
                     "threads is {} but the circuit is one part: it was solved by one thread",
-                    self.threads
+                    if self.threads == usize::MAX {
+                        "\"auto\"".to_string()
+                    } else {
+                        self.threads.to_string()
+                    }
                 ),
                 if self.divide {
                     "Threads solve the parts of a circuit that only bergeron_line components \

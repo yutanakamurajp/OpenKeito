@@ -146,6 +146,9 @@ pub(crate) fn from_said(
     json_path: Option<String>,
     kind: DocumentKind,
 ) -> Diagnostic {
+    // The parser says column 0 for a document that ends right after a line
+    // break (and for an empty one); positions count from 1.
+    let (line, column) = (line.max(1), column.max(1));
     let (what, schema) = kind.words();
     let general = format!(
         "The {what} must be one JSON document that follows the schema printed by `{schema}`. \
@@ -360,8 +363,9 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Line and column (from 1, in characters) of the last `"name"` in `text`
-/// that starts before the position `line`, `column` of the parser.
+/// Line and column (from 1, the column in UTF-8 bytes, like the parser's) of
+/// the last `"name"` in `text` that starts before the position `line`,
+/// `column` of the parser.
 fn last_string_before(
     text: &str,
     name: &str,
@@ -372,7 +376,7 @@ fn last_string_before(
     let mut found = None;
     for (k, l) in text.lines().enumerate().take(line) {
         for (byte, _) in l.match_indices(&quoted) {
-            let at = l[..byte].chars().count() + 1;
+            let at = byte + 1;
             if k + 1 < line || at < column {
                 found = Some((k + 1, at));
             }

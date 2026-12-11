@@ -8,12 +8,12 @@ pub use crate::controls::*;
 pub const FORMAT: &str = "openkeito-model";
 /// Current value of the `version` field. What a model of this version may
 /// use beyond the previous one is listed in `VERSION_ADDITIONS` (validation).
-pub const VERSION: &str = "0.20";
+pub const VERSION: &str = "0.21";
 /// Every `version` this crate reads. A model of an older version is also a
 /// valid model of every newer one.
-pub const SUPPORTED_VERSIONS: [&str; 20] = [
+pub const SUPPORTED_VERSIONS: [&str; 21] = [
     "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13",
-    "0.14", "0.15", "0.16", "0.17", "0.18", "0.19", "0.20",
+    "0.14", "0.15", "0.16", "0.17", "0.18", "0.19", "0.20", "0.21",
 ];
 /// The first version whose models have "switching": "interpolated" when
 /// `simulation.switching` is not given.
@@ -38,7 +38,8 @@ pub const GROUND: &str = "gnd";
 pub struct Model {
     /// Must be "openkeito-model".
     pub format: String,
-    /// Format version: "0.20"; "0.19" for a model without the additions of
+    /// Format version: "0.21"; "0.20" for a model without the additions of
+    /// 0.21 ("auto" as simulation.threads); "0.19" for a model without the additions of
     /// 0.20 (shaft and saturation on synchronous_machine); "0.18" for a model without the
     /// additions of
     /// 0.19 (controlled_inductor, controlled_capacitor, frequency_meter,
@@ -141,12 +142,29 @@ pub struct Simulation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitioning: Option<Partitioning>,
     /// Largest number of threads that solve the parts of a divided circuit
-    /// side by side. Default 1. The solver uses fewer when the parts are too
-    /// few or too small to gain from more; the results do not depend on the
-    /// number.
+    /// side by side: a whole number (default 1), or "auto" (format "0.21")
+    /// for as many as the machine offers. The solver uses fewer when the
+    /// parts are too few, and measures during the run whether the threads
+    /// gain; the results do not depend on the number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1))]
-    pub threads: Option<u32>,
+    pub threads: Option<Threads>,
+}
+
+/// `simulation.threads`: a largest number of threads, or "auto".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, expecting = "a whole number >= 1 or \"auto\"")]
+pub enum Threads {
+    /// At most this many threads (1 or more).
+    Count(u32),
+    /// "auto": as many as the machine offers (format "0.21").
+    Word(ThreadsWord),
+}
+
+/// The word of `Threads`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadsWord {
+    Auto,
 }
 
 /// Whether a circuit is divided into parts at its travelling-wave lines.
@@ -405,9 +423,14 @@ impl Simulation {
         self.partitioning.unwrap_or_default()
     }
 
-    /// Largest number of threads of a run (1 when not given).
+    /// Largest number of threads of a run (1 when not given); `usize::MAX`
+    /// for "auto" (as many as the machine offers).
     pub fn threads(&self) -> usize {
-        self.threads.unwrap_or(1).max(1) as usize
+        match self.threads {
+            None => 1,
+            Some(Threads::Count(n)) => n.max(1) as usize,
+            Some(Threads::Word(ThreadsWord::Auto)) => usize::MAX,
+        }
     }
 
     /// Steps between output rows (1 when not given).

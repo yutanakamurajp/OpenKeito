@@ -32,3 +32,6 @@ dll = ["openkeito-cli/dll"]
 
 [build-dependencies]
 pyo3-build-config = "0.30"
+
+[lints]
+workspace = true

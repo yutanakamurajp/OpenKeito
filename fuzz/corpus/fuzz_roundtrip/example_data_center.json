@@ -1,0 +1,49 @@
+{
+  "format": "openkeito-model",
+  "version": "0.17",
+  "name": "Data center with a pulsed power that leaves the grid at a voltage dip",
+  "description": "A large computing load on a 66 kV bus behind a transformer: constant power whose command alternates between 100 and 50 MW, as a synchronized computation does, and 20 Mvar; the power follows its command at 25 MW/ms. The load is a voltage_dependent_load with the exponents 0; its powers P0 and Q0 are control signals. A fault of 1.5 ohm per phase on the 154 kV side at 0.33 s takes the bus to about 0.4 per unit. When the voltage of the bus (the amplitude of the three phases at the instant) has been below 0.7 per unit for 3 ms, the load goes over to its own supply: a flip_flop holds the trip, both powers go to 0 and stay there. The grid loses the whole load, and the voltage after the fault, cleared from 0.4 s on, is higher than before it. The powers, the threshold and the delay are values for the example, not those of a standard or of a measurement, and the rectifiers and the dc link of the servers are not represented.",
+  "simulation": {
+    "time_step_s": 5e-5,
+    "end_time_s": 0.5,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "three_phase_source", "name": "GRID", "bus": "src", "line_voltage_rms_v": 156000.0, "frequency_hz": 50.0,
+     "impedance": {"type": "sequence", "r1_ohm": 0.5, "l1_h": 0.01, "r0_ohm": 1.0, "l0_h": 0.02}},
+    {"type": "fault", "name": "F1", "bus": "src", "phases": ["a", "b", "c"], "ground": true,
+     "fault_resistance_ohm": 1.5, "start_time_s": 0.33, "clear_time_s": 0.4},
+    {"type": "three_phase_transformer", "name": "TR", "buses": ["src", "dc"], "vector_group": "YNyn0",
+     "rated_power_mva": 300.0, "rated_voltage_kv": [154.0, 66.0], "rated_frequency_hz": 50.0,
+     "impedance_percent": 10.0, "resistance_percent": 0.4},
+    {"type": "voltage_dependent_load", "name": "IT", "bus": "dc", "rated_voltage_kv": 66.0, "rated_frequency_hz": 50.0,
+     "active_power_mw": "p_set", "reactive_power_mvar": "q_set",
+     "voltage_dependence": {"type": "exponential", "active_exponent": 0.0, "reactive_exponent": 0.0},
+     "minimum_voltage_pu": 0.7,
+     "operating_point": {"active_power_mw": 100.0, "reactive_power_mvar": 20.0}}
+  ],
+  "controls": [
+    {"type": "time_series", "name": "p_command", "times_s": [0.0, 0.1, 0.2, 0.3, 0.4], "values": [100.0, 50.0, 100.0, 100.0, 50.0]},
+    {"type": "rate_limiter", "name": "p_ramped", "input": "p_command", "rising_rate_per_s": 25000.0, "falling_rate_per_s": 25000.0},
+
+    {"type": "three_phase_measurement", "name": "v", "quantity": {"type": "bus_voltage", "bus": "dc"}},
+    {"type": "three_phase_measurement", "name": "i", "quantity": {"type": "branch_current", "component": "IT"}},
+    {"type": "expression", "name": "voltage_pu", "inputs": ["v.a", "v.b", "v.c"], "expression": "sqrt(u0^2 + u1^2 + u2^2)/66000"},
+    {"type": "expression", "name": "p_mw", "inputs": ["v.a", "v.b", "v.c", "i.a", "i.b", "i.c"], "expression": "(u0*u3 + u1*u4 + u2*u5)*1e-6"},
+
+    {"type": "expression", "name": "low", "inputs": ["voltage_pu"], "expression": "voltage_pu < 0.7"},
+    {"type": "timer", "name": "low_for_3_ms", "input": "low", "mode": "on_delay", "delay_s": 0.003},
+    {"type": "constant", "name": "never", "value": 0.0},
+    {"type": "flip_flop", "name": "tripped", "set": "low_for_3_ms", "reset": "never"},
+    {"type": "expression", "name": "p_set", "inputs": ["p_ramped", "tripped"], "expression": "p_ramped*(1 - tripped)"},
+    {"type": "expression", "name": "q_set", "inputs": ["tripped"], "expression": "20*(1 - tripped)"}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "dc"},
+    {"type": "branch_current", "component": "IT"},
+    {"type": "signal", "signal": "voltage_pu"},
+    {"type": "signal", "signal": "p_command"},
+    {"type": "signal", "signal": "p_mw"},
+    {"type": "signal", "signal": "tripped"}
+  ]
+}

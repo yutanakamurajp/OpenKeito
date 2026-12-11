@@ -1132,3 +1132,92 @@ fn write_switching_models() {
         std::fs::write(dir.join(format!("{name}.json")), model.to_string()).unwrap();
     }
 }
+
+/// The steps with switching actions solved part by part on threads (issue
+/// #51): every model of OPENKEITO_BENCH_MODELS ("path|partitioning;...",
+/// partitioning "as-is" to keep the model's) run on the numbers of threads
+/// of OPENKEITO_BENCH_THREADS (default "1,2,4,8"), exactly as many
+/// (`use_threads`), OPENKEITO_BENCH_ROUNDS times in turn (default 5). Prints
+/// the median time per step without the output, and checks that the rows,
+/// the events and the counts are those of one thread to the last bit. Pin
+/// the process to the cores to use (`start /affinity`).
+#[test]
+#[ignore = "run by hand"]
+fn parallel_switching_per_step() {
+    let threads = numbers("OPENKEITO_BENCH_THREADS", "1,2,4,8");
+    let rounds = numbers("OPENKEITO_BENCH_ROUNDS", "5")[0].max(1);
+    let models = std::env::var("OPENKEITO_BENCH_MODELS").expect("models");
+    println!(
+        "| Model | Partitioning | Parts | {} |",
+        threads
+            .iter()
+            .map(|t| format!("{t} threads (us)"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    println!("|---|---|---|{}", "---|".repeat(threads.len()));
+    for entry in models.split(';').filter(|e| !e.is_empty()) {
+        let (path, partitioning) = entry.split_once('|').unwrap_or((entry, "as-is"));
+        let text = std::fs::read_to_string(path).expect("a model");
+        let mut model: Value = serde_json::from_str(&text).expect("JSON");
+        if partitioning != "as-is" {
+            model["simulation"]["partitioning"] = partitioning.into();
+        }
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut times = vec![Vec::new(); threads.len()];
+        let mut reference: Option<(Vec<u64>, String)> = None;
+        let mut parts = 0;
+        for _ in 0..rounds {
+            for (i, &n) in threads.iter().enumerate() {
+                let mut sim = Simulator::from_model(&loaded.model).expect("builds");
+                sim.use_threads(n);
+                let mut bits = Vec::new();
+                let stats = sim
+                    .run(|t, row| {
+                        bits.push(t.to_bits());
+                        bits.extend(row.iter().map(|v| v.to_bits()));
+                        Ok(())
+                    })
+                    .expect("runs");
+                parts = stats.parts;
+                times[i].push((stats.timing.total_s - stats.timing.output_s) / stats.steps as f64);
+                let counts = format!(
+                    "{:?} {} {} {} {} {} {}",
+                    stats
+                        .events
+                        .iter()
+                        .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+                        .collect::<Vec<_>>(),
+                    stats.factorizations,
+                    stats.solves,
+                    stats.resolves,
+                    stats.instants_within_steps,
+                    stats.split_steps,
+                    stats.cycle_fallbacks,
+                );
+                match &reference {
+                    None => reference = Some((bits, counts)),
+                    Some((b, c)) => {
+                        assert!(*b == bits, "{path}: rows differ on {n} threads");
+                        assert!(
+                            *c == counts,
+                            "{path}: events or counts differ on {n} threads"
+                        );
+                    }
+                }
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let cells: Vec<String> = times
+            .iter_mut()
+            .map(|v| format!("{:.3}", 1e6 * median(v)))
+            .collect();
+        println!(
+            "| {path} | {partitioning} | {parts} | {} |",
+            cells.join(" | ")
+        );
+    }
+}

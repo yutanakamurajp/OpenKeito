@@ -351,7 +351,14 @@ fn check(model: &Value, parts: usize, allowed: Option<f64>, by_parts: f64) -> (R
             } else {
                 run(model, "every_line", threads)
             };
-            assert_eq!(parallel.stats.threads, threads.min(parts));
+            // The most threads that solved a step: all of them when the
+            // parts take their own actions; over the whole circuit only the
+            // steps without actions use them.
+            if joined {
+                assert!((1..=threads.min(parts)).contains(&parallel.stats.threads));
+            } else {
+                assert_eq!(parallel.stats.threads, threads.min(parts));
+            }
             let found = fingerprint(&parallel);
             assert!(
                 found.1 == reference.1,
@@ -727,6 +734,24 @@ fn threads_do_not_change_the_rows_of_a_model_that_asks_for_them() {
     let asked = run_sim(sim, h);
     assert!((1..=4).contains(&asked.stats.threads));
     assert!(fingerprint(&asked).0 == fingerprint(&one).0);
+}
+
+#[test]
+fn switching_steps_with_and_without_the_threads_in_turn_change_nothing() {
+    // With `simulation.threads` the run measures whether the steps whose
+    // parts take their own switching actions gain from the threads: blocks
+    // of steps with and without them take turns. The rows, events and
+    // counts are those of one thread.
+    let mut model = rectifier("interpolated");
+    let one = run(&model, "every_line", 1);
+    model["simulation"]["threads"] = 3.into();
+    let sim = simulator(&model, Some("every_line"));
+    let h = model["simulation"]["time_step_s"].as_f64().unwrap();
+    let asked = run_sim(sim, h);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert_eq!(asked.stats.threads, cores.min(3));
+    assert!(fingerprint(&asked) == fingerprint(&one));
+    same_events(&asked, &one);
 }
 
 #[test]

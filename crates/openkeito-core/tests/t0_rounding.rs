@@ -563,6 +563,63 @@ fn an_inductor_that_a_current_source_contradicts_leaves_no_voltage_swing() {
     check_jump("0 A in series with 0.192 A", &circuit, 1e-7, "V(n5)", exact);
 }
 
+/// A capacitor across the output of a vcvs whose control reads a node far
+/// from gnd (19 MOhm): t = 0+ is solved over a widened interval (W222), which
+/// shifts the states by about eps * dy/dt. The current of the capacitor is
+/// fixed by the circuit at every instant, and the trapezoidal rule kept the
+/// wrong one of the start with a change of sign at every row: 1.9e6 A for at
+/// most 10.6 A of 2S-DIRK at h / 50 (#194, its circuit 555).
+/// The step after t = 0 now takes two half steps of backward Euler: 0.26 of
+/// it at most over the 100 steps here. Over a longer run the error of the
+/// trapezoidal rule in this circuit still grows from step to step (#212), so
+/// only the start is checked.
+#[test]
+fn a_capacitor_across_a_vcvs_keeps_no_current_of_a_widened_start() {
+    let sine = |name: &str, a: &str, b: &str, kind: &str, amplitude: f64| {
+        json!({"type": kind, "name": name, "nodes": [a, b],
+            "waveform": {"type": "sine", "amplitude": amplitude, "frequency_hz": 50, "phase_deg": 0.0}})
+    };
+    let circuit = [
+        current("J6", "n1", "n5", 0.22),
+        inductor("L10", "gnd", "n2", 0.17),
+        resistor("R4", "n2", "n5", 0.21),
+        resistor("D2", "gnd", "n3", 1.9e7),
+        capacitor("C8", "n1", "n6", 0.0035),
+        json!({"name": "A5", "type": "vcvs", "output": ["n1", "n6"], "control": ["n3", "n6"],
+            "gain_v_per_v": -0.15}),
+        json!({"name": "W7", "nodes": ["gnd", "n2"], "type": "switch", "initially_closed": true}),
+        source("V9", "n3", "n5", -150.0),
+        sine("V3", "n4", "n1", "voltage_source", 620.0),
+        sine("J0", "gnd", "n1", "current_source", 43.0),
+        inductor("L1", "n1", "n2", 0.0031),
+    ];
+    let h = 1e-5;
+    let run = |method: &str, step: f64, solver: &str| {
+        run_model(&json!({
+            "format": "openkeito-model", "version": "0.20",
+            "simulation": {"time_step_s": step, "end_time_s": 100.0 * h, "method": method,
+                "initialization": "steady_state", "linear_solver": solver},
+            "components": circuit}))
+    };
+    let largest = |r: &common::Run, from: usize| {
+        let k = r.col("I(C8)");
+        r.rows[from..]
+            .iter()
+            .fold(0.0_f64, |m, row| m.max(row[k].abs()))
+    };
+    let reference = largest(&run("2s-dirk", h / 50.0, "dense"), 0);
+    for solver in ["dense", "sparse"] {
+        let r = run("trapezoidal", h, solver);
+        assert!(
+            r.stats.warnings.iter().any(|w| w.code == "W222"),
+            "{solver}"
+        );
+        let ratio = largest(&r, 1) / reference;
+        eprintln!("{solver}: largest I(C8) after t = 0 {ratio:.3} of 2S-DIRK at h / 50");
+        assert!(ratio < 0.5, "{solver}: {ratio:.3e}");
+    }
+}
+
 /// A capacitor across the output of a vcvs, where only inductors lead from it
 /// to gnd: t = 0+ is solved over a widened interval (W222), and there the
 /// matrix of the second solution was singular to working precision, so the

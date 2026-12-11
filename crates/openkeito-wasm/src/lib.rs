@@ -12,6 +12,8 @@
 //! solves the parts of a divided circuit one after the other (the results do
 //! not depend on the number of threads). `batch` is not offered.
 
+#![forbid(unsafe_code)]
+
 use openkeito_cli::{load_text, run_texts, scan_texts, validate_report, RunOutput};
 use openkeito_model::{Diagnostic, BATCH_FORMAT, SCHEDULE_FORMAT};
 use serde_json::{json, Value};

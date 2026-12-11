@@ -73,6 +73,7 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -140,6 +141,19 @@ BRANCHES = ("pi_line", "coupled_rl", "bergeron_line", "three_phase_transformer",
 SOURCES = ("three_phase_source", "three_phase_controlled_source")
 SINE_TYPES = ("three_phase_source", "three_phase_current_source", "synchronous_machine", "grid_following_converter")
 PHASES = ("a", "b", "c")
+
+
+#: The most components that a transition may be put together with, set by a
+#: caller that has such a limit (the MCP server); None: no limit.
+component_limit: ContextVar[int | None] = ContextVar("openkeito_transition_component_limit", default=None)
+
+
+class ComponentLimitError(ValueError):
+    """A transition needs more components than ``component_limit`` allows."""
+
+    def __init__(self, components: int):
+        super().__init__(f"the transition needs at least {components} components")
+        self.components = components
 
 
 def _has_sine_source(components: list[dict[str, Any]]) -> bool:
@@ -918,6 +932,12 @@ class _Assembly:
             kind = "out" if closed[0] else "in"
             used[kind] += 1
             kind += "" if used[kind] == 1 else f"{used[kind]}_"
+            limit = component_limit.get()
+            if limit is not None:
+                # Every part is a load and three switches or more: refused before they are made.
+                needed = len(self.components) + 4 * steps
+                if needed > limit:
+                    raise ComponentLimitError(needed)
             for j in range(steps):
                 at = [self.begin[k] + (j + 0.5) * ramp_s[k] / steps if k in ramp_s else self.begin[k]
                       for k in range(self.m)]

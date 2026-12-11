@@ -2,7 +2,7 @@
 // starts from, and the reading of an opened file.
 
 /// The newest version of the model format (docs/model.md).
-export const FORMAT_VERSION = "0.20";
+export const FORMAT_VERSION = "0.21";
 
 /// The model that "New" starts from: a source, a resistor and a capacitor,
 /// valid and quick to run, to be changed into what the reader wants.

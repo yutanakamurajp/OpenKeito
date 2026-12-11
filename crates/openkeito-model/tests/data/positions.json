@@ -1,0 +1,82 @@
+[
+  {
+    "name": "model: Japanese before an unknown field",
+    "kind": "model",
+    "text": "{\"format\": \"openkeito-model\", \"version\": \"0.20\", \"simulation\": {\"time_step_s\": 1e-5, \"end_time_s\": 1e-3}, \"components\": [{\"type\": \"resistor\", \"name\": \"R1\", \"nodes\": [\"n1\", \"gnd\"], \"resistance_ohm\": 1.0}], \"name\": \"直流回路\", \"zzz\": 1}",
+    "line": 1,
+    "column": 230,
+    "at": "\"zzz\""
+  },
+  {
+    "name": "model: surrogate pairs before an unknown field",
+    "kind": "model",
+    "text": "{\"format\": \"openkeito-model\", \"version\": \"0.20\", \"simulation\": {\"time_step_s\": 1e-5, \"end_time_s\": 1e-3}, \"components\": [{\"type\": \"resistor\", \"name\": \"R1\", \"nodes\": [\"n1\", \"gnd\"], \"resistance_ohm\": 1.0}], \"description\": \"😀🔌\", \"zzz\": 1}",
+    "line": 1,
+    "column": 233,
+    "at": "\"zzz\""
+  },
+  {
+    "name": "model: a byte order mark does not count",
+    "kind": "model",
+    "text": "﻿{\"zzz\": \"電圧\", \"format\": \"openkeito-model\", \"version\": \"0.20\", \"simulation\": {\"time_step_s\": 1e-5, \"end_time_s\": 1e-3}, \"components\": [{\"type\": \"resistor\", \"name\": \"R1\", \"nodes\": [\"n1\", \"gnd\"], \"resistance_ohm\": 1.0}]}",
+    "line": 1,
+    "column": 2,
+    "at": "\"zzz\""
+  },
+  {
+    "name": "model: CRLF line ends",
+    "kind": "model",
+    "text": "{\r\n  \"format\": \"openkeito-model\", \"version\": \"0.20\", \"simulation\": {\"time_step_s\": 1e-5, \"end_time_s\": 1e-3},\r\n  \"components\": [{\"type\": \"resistor\", \"name\": \"R1\", \"nodes\": [\"n1\", \"gnd\"], \"resistance_ohm\": 1.0}],\r\n  \"name\": \"é電😀\", \"zzz\": 1\r\n}\r\n",
+    "line": 4,
+    "column": 24,
+    "at": "\"zzz\""
+  },
+  {
+    "name": "model: a syntax error after non-ASCII text",
+    "kind": "model",
+    "text": "{\n  \"name\": \"電😀\" \"x\": 1\n}",
+    "line": 2,
+    "column": 21,
+    "at": "\"x\""
+  },
+  {
+    "name": "batch: Japanese and an emoji before an unknown field",
+    "kind": "batch",
+    "text": "{\"format\": \"openkeito-batch\", \"version\": \"0.1\", \"cases\": [], \"name\": \"夜間の試験😀\", \"zzz\": 1}",
+    "line": 1,
+    "column": 93,
+    "at": "\"zzz\""
+  },
+  {
+    "name": "batch: byte order mark and CRLF",
+    "kind": "batch",
+    "text": "﻿{\"format\": \"openkeito-batch\", \"version\": \"0.1\",\r\n  \"cases\": [{\"name\": \"a\", \"model\": \"電.json\", \"zzz\": 1}]}\r\n",
+    "line": 2,
+    "column": 48,
+    "at": "\"zzz\""
+  },
+  {
+    "name": "batch: the field named is the last one before the parser's place",
+    "kind": "batch",
+    "text": "{\"format\": \"openkeito-batch\", \"version\": \"0.1\", \"cases\": [], \"name\": \"電電電電電電\", \"zzz\": 1, \"description\": \"zzz\"}",
+    "line": 1,
+    "column": 92,
+    "at": "\"zzz\": 1"
+  },
+  {
+    "name": "schedule: Japanese before an unknown variant",
+    "kind": "schedule",
+    "text": "{\"format\": \"openkeito-schedule\", \"version\": \"0.1\", \"times\": [], \"series\": [], \"name\": \"翌日の計画😀\", \"interpolation\": \"zzz\"}",
+    "line": 1,
+    "column": 127,
+    "at": "\"zzz\""
+  },
+  {
+    "name": "schedule: byte order mark, CRLF and an unknown field",
+    "kind": "schedule",
+    "text": "﻿{\r\n  \"name\": \"電力\",\r\n  \"description\": \"é😀\", \"zzz\": 1\r\n}",
+    "line": 3,
+    "column": 28,
+    "at": "\"zzz\""
+  }
+]

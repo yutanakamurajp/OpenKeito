@@ -1,0 +1,34 @@
+{
+  "format": "openkeito-model",
+  "version": "0.12",
+  "name": "averaged grid-forming converter in a weak grid: a step of the power and a fault",
+  "description": "A 2 MVA grid-forming converter (the averaged model: a voltage source behind its reactor, with a virtual synchronous machine of H = 2 s and D = 20, a voltage droop of 5 % and a current limit of 1.1 per unit) delivering 1.6 MW at 6.6 kV behind a grid of short-circuit ratio 1.2 (X/R 10). The run starts from the steady state of a power flow: operating_point holds the powers of the converter and the voltage and angle of its bus, and the angle and the internal voltage of the converter follow from the phasor solution at t = 0. The power reference steps from 1.6 to 1.2 MW at 0.3 s; the frequency of the converter swings and settles. A three-phase fault through 0.035 per unit at the bus from 1.0 to 1.15 s holds the current at its limit (G1.limited is 1); the frequency loop takes the virtual power of the current reference before the limit (G1.p_virtual) with its gain scaled by the share of the current, and after the clearing the converter is a voltage source again. The signals of the converter are named G1.<...>, in per unit of its ratings.",
+  "simulation": {
+    "time_step_s": 5e-05,
+    "end_time_s": 2.0,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "three_phase_source", "name": "S1", "bus": "b0", "line_voltage_rms_v": 6600.0, "frequency_hz": 50.0, "angle_deg": -40.263219},
+    {"type": "coupled_rl", "name": "Z1", "buses": ["b0", "b1"], "impedance": {"type": "sequence", "r1_ohm": 1.805993, "l1_h": 0.05748653, "r0_ohm": 1.805993, "l0_h": 0.05748653}},
+    {"type": "grid_forming_converter", "name": "G1", "bus": "b1", "rated_power_mva": 2.0, "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0,
+     "active_power_control": {"type": "virtual_synchronous_machine", "inertia_constant_s": 2.0, "damping_pu": 20.0},
+     "reference": {"active_power_mw": "p_cmd"},
+     "operating_point": {"active_power_mw": 1.6, "reactive_power_mvar": 0.411436, "voltage_kv": 6.6, "angle_deg": 0.0}},
+    {"type": "fault", "name": "F1", "bus": "b1", "phases": ["a", "b", "c"], "ground": true, "fault_resistance_ohm": 0.76230, "start_time_s": 1.0, "clear_time_s": 1.15}
+  ],
+  "controls": [
+    {"type": "step", "name": "p_cmd", "time_s": 0.3, "before": 1.6, "after": 1.2}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "b1"},
+    {"type": "branch_current", "component": "G1"},
+    {"type": "signal", "signal": "G1.p"},
+    {"type": "signal", "signal": "G1.q"},
+    {"type": "signal", "signal": "G1.frequency_hz"},
+    {"type": "signal", "signal": "G1.emf"},
+    {"type": "signal", "signal": "G1.i_d"},
+    {"type": "signal", "signal": "G1.i_q"},
+    {"type": "signal", "signal": "G1.limited"}
+  ]
+}

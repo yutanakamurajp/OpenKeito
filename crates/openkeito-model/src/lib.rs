@@ -7,6 +7,8 @@
 //! `1.1141-6` (missing exponent letter) is rejected instead of being read as
 //! `1.1141`.
 
+#![forbid(unsafe_code)]
+
 mod batch;
 mod catalog;
 mod check;

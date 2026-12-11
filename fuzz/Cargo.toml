@@ -1,0 +1,46 @@
+# Fuzz targets for cargo-fuzz (README.md). A workspace of its own: they need a
+# nightly toolchain, and the root workspace excludes this folder.
+[package]
+name = "openkeito-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+openkeito-model = { path = "../crates/openkeito-model" }
+serde_json = "1"
+
+[[bin]]
+name = "fuzz_load_model"
+path = "fuzz_targets/fuzz_load_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_load_batch_schedule"
+path = "fuzz_targets/fuzz_load_batch_schedule.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_expression"
+path = "fuzz_targets/fuzz_expression.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_roundtrip"
+path = "fuzz_targets/fuzz_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

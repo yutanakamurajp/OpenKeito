@@ -462,7 +462,7 @@ configuration, build image, headers, serving, limits; Wrangler: `pages`; compres
 of this has been run: deploying is done by the maintainer.
 
 What the page needs from a host is little: static files, `text/javascript` for `.js`, ideally
-`application/wasm` for `.wasm`. `web/dist` is 77 files and 7.73 MB without `wasm-opt` (47 examples; limits of
+`application/wasm` for `.wasm`. `web/dist` is 77 files and 7.71 MB without `wasm-opt` (47 examples; limits of
 Pages: 20 000 files, 25 MiB per file).
 
 ### Direct upload (recommended)

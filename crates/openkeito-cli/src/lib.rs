@@ -5,6 +5,8 @@
 //! summary) and an exit code: 0 success, 1 the simulation failed, 2 the model
 //! or the request is invalid.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -1086,8 +1088,12 @@ where
             "switching": model.simulation.switching().as_str(),
             "partitioning": model.simulation.partitioning().as_str(),
             // The largest number of threads asked for: by the caller, or by
-            // the model. `solver.threads` is the number used.
-            "threads": opts.threads.unwrap_or(model.simulation.threads()).max(1),
+            // the model ("auto": as many as the machine offers).
+            // `solver.threads` is the most that solved a step.
+            "threads": match opts.threads.unwrap_or(model.simulation.threads()) {
+                usize::MAX => json!("auto"),
+                n => json!(n.max(1)),
+            },
         },
         "result": {
             "csv_path": path_of("result.csv"),

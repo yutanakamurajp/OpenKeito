@@ -1,0 +1,1 @@
+{"format": "openkeito-schedule", "version": "0.1", "times": ["2026-11-21T09:00:00+09:00"], "series": [{"target": "gen/0", "quantity": "voltage_pu", "values": [1.0]}]}

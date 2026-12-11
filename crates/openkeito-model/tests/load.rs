@@ -275,7 +275,7 @@ fn version_0_1_does_not_have_the_additions_of_0_2() {
         assert!(e[0].message.contains(what), "{}", e[0].message);
     }
     assert!(e[0].hint.contains("\"version\": \"0.2\""));
-    let e = errors(&BUCK.replace("\"0.2\"", "\"0.21\""));
+    let e = errors(&BUCK.replace("\"0.2\"", "\"0.22\""));
     assert_eq!(e[0].code, "E101");
     assert!(e[0].hint.contains("0.4"));
 }

@@ -13,6 +13,10 @@
 //! - A capacitive load of zero state beside a capacitance at the bus: the
 //!   charge moves at once, and the row at t = 0 under 2S-DIRK grows as 1/h
 //!   (W188, #181).
+//! - Under the trapezoidal rule, a load of zero state on the circuit of #181
+//!   and a capacitor of zero state beside a mode far faster than the step:
+//!   no swing from row to row after the start (#195), in every row; the same
+//!   circuit without zero state is not touched.
 //! - Machines that start from their operating point: the field voltage and
 //!   the mechanical torque at t = 0 are those of the operating point, also
 //!   beside machines that start from the phasor solution.
@@ -417,6 +421,114 @@ fn a_capacitance_of_zero_state_held_by_capacitances_takes_an_impulse() {
                 assert!(coarse < rest && fine < 1.01 * coarse, "{kind}");
             }
             assert!(trapezoidal < rest, "{kind}");
+        }
+    }
+}
+
+/// The largest error of the rows 1.. of `coarse` against every `every`-th
+/// row of `fine`, and of its last ten rows, relative to the largest value of
+/// the column in `fine`.
+fn error(coarse: &Run, fine: &Run, every: usize, name: &str) -> (f64, f64) {
+    let (c, f) = (column(coarse, name), column(fine, name));
+    let largest = f.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let e: Vec<f64> = (1..c.len())
+        .map(|j| (c[j] - f[every * j]).abs() / largest)
+        .collect();
+    let max = |e: &[f64]| e.iter().fold(0.0_f64, |m, &v| m.max(v));
+    (max(&e), max(&e[e.len() - 10..]))
+}
+
+#[test]
+fn a_load_of_zero_state_does_not_swing_under_the_trapezoidal_rule() {
+    // #195: the circuit of #181 without the capacitances at the bus. The
+    // load starts from zero state; the shunt R-L of the bus (L / R = 3e-7 s)
+    // is a mode far faster than the step, and under the trapezoidal rule the
+    // current of the load swung from row to row: 8132, 259, 7656, 168 A of
+    // the capacitor for 4217, 4076, 3935 A, an error of 0.82 to 1.17 of the
+    // largest current to the end (2 ms). The step after t = 0 now takes two
+    // half steps of backward Euler: 1.0e-4 to 3.0e-4. The reference is the
+    // trapezoidal rule at h / 100.
+    let loads = [
+        (
+            json!({"type": "three_phase_load", "name": "Q", "bus": "b2", "rated_voltage_kv": 20.0,
+            "rated_frequency_hz": F, "active_power_mw": 10.0, "reactive_power_mvar": -30.0,
+            "initialization": "zero_state"}),
+            vec!["I(Q.a)", "I(Q.b)", "I(Q.c)"],
+        ),
+        (
+            json!({"type": "voltage_dependent_load", "name": "Q", "bus": "b2",
+            "rated_voltage_kv": 20.0, "rated_frequency_hz": F, "active_power_mw": 10.0,
+            "reactive_power_mvar": -30.0,
+            "voltage_dependence": {"type": "exponential", "active_exponent": 2.0,
+                                   "reactive_exponent": 2.0},
+            "initialization": "zero_state"}),
+            vec!["I(Q.a)", "I(Q.b)", "I(Q.c)"],
+        ),
+        (
+            json!({"type": "capacitor", "name": "Q", "nodes": ["b2.a", "gnd"],
+            "capacitance_f": 2e-4, "initialization": "zero_state"}),
+            vec!["I(Q)"],
+        ),
+    ];
+    let h = 5e-5;
+    for (load, columns) in loads {
+        let kind = load["type"].as_str().unwrap().to_string();
+        let coarse = run_model(&beside_a_capacitance(load.clone(), false, "trapezoidal", h));
+        let fine = run_model(&beside_a_capacitance(load, false, "trapezoidal", h / 100.0));
+        for name in columns {
+            let (all, last) = error(&coarse, &fine, 100, name);
+            eprintln!("#195 {kind} {name}: {all:.2e}, last rows {last:.2e}");
+            assert!(
+                all < 1e-3 && last < 1e-3,
+                "{kind} {name}: {all:.3e} {last:.3e}"
+            );
+        }
+    }
+}
+
+/// A sine source, a resistor and an inductor to `b`, a capacitor of 200 uF
+/// from `b` to gnd, of zero state where `zero`, and from `b` to gnd a shunt
+/// R-L of L / R = 3e-7 s, far below the step.
+fn beside_a_fast_mode(zero: bool, method: &str, h: f64) -> Value {
+    let mut capacitor = json!({"type": "capacitor", "name": "C1", "nodes": ["b", "gnd"],
+        "capacitance_f": 2e-4});
+    if zero {
+        capacitor["initialization"] = "zero_state".into();
+    }
+    json!({"format": "openkeito-model", "version": "0.20",
+        "simulation": {"time_step_s": h, "end_time_s": 0.01, "method": method,
+                       "initialization": "steady_state"},
+        "components": [
+            {"type": "voltage_source", "name": "V1", "nodes": ["s", "gnd"],
+             "waveform": {"type": "sine", "amplitude": 1000.0, "frequency_hz": F, "phase_deg": 60.0}},
+            {"type": "resistor", "name": "R1", "nodes": ["s", "m"], "resistance_ohm": 0.5},
+            {"type": "inductor", "name": "L1", "nodes": ["m", "b"], "inductance_h": 5e-3},
+            capacitor,
+            {"type": "resistor", "name": "RL", "nodes": ["b", "x"], "resistance_ohm": 50.0},
+            {"type": "inductor", "name": "LL", "nodes": ["x", "gnd"], "inductance_h": 1.5e-5}]})
+}
+
+#[test]
+fn a_capacitor_of_zero_state_beside_a_fast_mode_does_not_swing() {
+    // The capacitor of zero state alone does not swing: its current at 0+ is
+    // that of the inductor. With the fast shunt R-L the trapezoidal rule kept
+    // an error of 0.98 of the largest V(x) with a change of sign at every
+    // row (0.010 in the last ten of 200 rows); with the half steps after
+    // t = 0, 8.5e-4 at most in every column. Without zero state the start is
+    // consistent, and the run is that of v0.28.0 to the last bit (3.3e-5).
+    let h = 5e-5;
+    let columns = ["V(x)", "V(b)", "I(C1)", "I(LL)", "I(L1)"];
+    for zero in [true, false] {
+        let coarse = run_model(&beside_a_fast_mode(zero, "trapezoidal", h));
+        let fine = run_model(&beside_a_fast_mode(zero, "trapezoidal", h / 100.0));
+        for name in columns {
+            let (all, last) = error(&coarse, &fine, 100, name);
+            eprintln!("zero state {zero} {name}: {all:.2e}, last rows {last:.2e}");
+            let allowed = if zero { 1e-3 } else { 5e-5 };
+            assert!(
+                all < allowed && last < allowed,
+                "{zero} {name}: {all:.3e} {last:.3e}"
+            );
         }
     }
 }

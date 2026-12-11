@@ -19,7 +19,11 @@ component as it is written in a model (a mapping with the fields of
   of the stack at a power;
 - :func:`size_stack` a stack of given coefficients sized for a power: the
   electrode area for a current density at that power and a number of cells
-  (or a dc voltage).
+  (or a dc voltage);
+- :func:`tafel_coefficients` the coefficients of the component for a cell
+  written in the Tafel form (an anode and a cathode, each with an exchange
+  current density and a charge transfer coefficient, and an area
+  resistance), as published for PEM cells, at one temperature.
 
 Ulleberg, O. (2003). Modeling of advanced alkaline electrolyzers: a system
 simulation approach. Int. J. Hydrogen Energy 28(1), 21-33.
@@ -32,6 +36,7 @@ from typing import Any, Mapping, Sequence
 
 __all__ = [
     "FARADAY_C_PER_MOL",
+    "GAS_J_PER_MOL_K",
     "HYDROGEN_KG_PER_MOL",
     "stack_voltage",
     "stack_current",
@@ -41,10 +46,13 @@ __all__ = [
     "power_to_voltage_table",
     "stack_at_power",
     "size_stack",
+    "tafel_coefficients",
 ]
 
 #: The Faraday constant in C/mol (CODATA 2018, exact).
 FARADAY_C_PER_MOL = 96485.33212
+#: The molar gas constant in J/(mol K) (CODATA 2018, exact).
+GAS_J_PER_MOL_K = 8.314462618
 #: The molar mass of H2 in kg/mol (twice the standard atomic weight of
 #: hydrogen, 1.00794 g/mol).
 HYDROGEN_KG_PER_MOL = 2.01588e-3
@@ -204,3 +212,69 @@ def size_stack(
         if n < 1 or n != cells_in_series:
             raise ValueError("cells_in_series must be a whole number >= 1")
     return dict(like, cells_in_series=n, electrode_area_m2=p / (n * u * j))
+
+
+def tafel_coefficients(
+    *,
+    temperature_c: float,
+    reversible_voltage_v: float,
+    area_resistance_ohm_cm2: float,
+    exchange_current_density_a_per_cm2: tuple[float, float],
+    charge_transfer_coefficients: tuple[float, float] = (0.5, 0.5),
+    electrons: float = 2.0,
+) -> dict[str, Any]:
+    """The fields of an ``electrolyzer_stack`` for a cell of the Tafel form
+
+        u(j) = u_rev + r j + (R T / (n F)) [ln(j / i0_a) / alpha_a + ln(j / i0_c) / alpha_c],
+
+    with T = ``temperature_c`` + 273.15 K, ``exchange_current_density_a_per_cm2``
+    = (i0_a, i0_c) of the anode and the cathode, ``charge_transfer_coefficients``
+    = (alpha_a, alpha_c) and n = ``electrons``; ``reversible_voltage_v`` and
+    ``area_resistance_ohm_cm2`` (r, of the membrane, plates and collectors of
+    one cell) are the values at that temperature, from whatever expressions a
+    source gives for them.
+
+    The two logarithms add up to one, s log10(j / i0_eff), exactly for any
+    alpha_a and alpha_c:
+
+        s = ln(10) (R T / (n F)) (1 / alpha_a + 1 / alpha_c),
+        ln i0_eff = (ln(i0_a) / alpha_a + ln(i0_c) / alpha_c) / (1 / alpha_a + 1 / alpha_c),
+
+    and the component's s log10(t j + 1) with t = 1 / i0_eff differs from it
+    only by the "+ 1": the cell voltage of the component is higher by
+    s log10(1 + i0_eff / j), which falls as the current density rises. (The
+    Tafel form itself is not meant for j near i0_c or below.)
+
+    Returns ``temperature_c``, ``reversible_voltage_v``, ``ohmic_coefficients``
+    [r, 0] (ohm m2), ``overvoltage_coefficients`` [s, 0, 0] (V) and
+    ``current_density_coefficients`` [1 / i0_eff, 0, 0] (m2/A), to put in a
+    stack with ``dict(stack, **coefficients)``. Every coefficient is a
+    constant: the set holds at ``temperature_c`` only. For another
+    temperature, evaluate u_rev, r and the exchange current densities there
+    and call the function again; changing ``temperature_c`` of the stack
+    alone would leave them at the old temperature."""
+    temperature = float(temperature_c)
+    kelvin = temperature + 273.15
+    r = float(area_resistance_ohm_cm2)
+    i0 = [float(v) for v in exchange_current_density_a_per_cm2]
+    alpha = [float(v) for v in charge_transfer_coefficients]
+    n = float(electrons)
+    if len(i0) != 2 or len(alpha) != 2:
+        raise ValueError("give (anode, cathode) for the exchange current densities and the coefficients")
+    if not kelvin > 0.0 or temperature == 0.0:
+        raise ValueError("temperature_c must be above -273.15 and not 0 (the component divides by it)")
+    if not r > 0.0:
+        raise ValueError("area_resistance_ohm_cm2 must be > 0")
+    if not all(v > 0.0 for v in i0) or not all(v > 0.0 for v in alpha) or not n > 0.0:
+        raise ValueError("exchange current densities, charge transfer coefficients and electrons must be > 0")
+    weights = [1.0 / a for a in alpha]
+    slope = math.log(10.0) * GAS_J_PER_MOL_K * kelvin / (n * FARADAY_C_PER_MOL) * sum(weights)
+    ln_i0_eff = sum(w * math.log(v) for w, v in zip(weights, i0)) / sum(weights)
+    i0_eff = math.exp(ln_i0_eff) * 1e4  # A/m2
+    return {
+        "temperature_c": temperature,
+        "reversible_voltage_v": float(reversible_voltage_v),
+        "ohmic_coefficients": [r * 1e-4, 0.0],
+        "overvoltage_coefficients": [slope, 0.0, 0.0],
+        "current_density_coefficients": [1.0 / i0_eff, 0.0, 0.0],
+    }

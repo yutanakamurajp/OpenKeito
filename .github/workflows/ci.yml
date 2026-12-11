@@ -1,5 +1,9 @@
 name: CI
 
+# The actions are pinned to commits (the comment names the tag or branch);
+# .github/dependabot.yml proposes their updates. The slow checks (advisories,
+# Miri, ThreadSanitizer) are in security-nightly.yml.
+
 # Runs on pushes and pull requests (and can also be started by hand with
 # `gh workflow run CI --ref <branch>`).
 on:
@@ -18,9 +22,10 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -32,6 +37,17 @@ jobs:
       - if: runner.os == 'Windows'
         run: cargo test -p openkeito-core -p openkeito-cli --features openkeito-cli/dll
 
+  msrv:
+    # The oldest toolchain that the workspace states (`rust-version` of
+    # Cargo.toml, "1.85 or later" in README.md), with Cargo.lock as it is.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.85.0
+      - run: cargo test --workspace --locked
+
   licenses:
     # The licenses and sources of the dependencies, and no dependency without a
     # version (deny.toml). A new license identifier fails until it is allowed.
@@ -39,12 +55,14 @@ jobs:
     # public manifest checks.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check licenses sources bans
       - run: python3 scripts/generate_licenses.py --check
@@ -59,9 +77,10 @@ jobs:
     # results (crates/openkeito-wasm/README.md).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
       - name: Build wasm and cli without host paths
         run: |
@@ -124,9 +143,11 @@ jobs:
             python: "3.10"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - name: Configure RUSTFLAGS to remap workspace and cargo paths

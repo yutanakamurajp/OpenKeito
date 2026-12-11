@@ -1,0 +1,1 @@
+max(x, y, floor(u0), round(u1), hypot(x, y), pow(abs(x), sign(y)))

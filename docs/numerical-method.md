@@ -104,8 +104,9 @@ nonsingular (otherwise it stops with E200) and widens ε by powers of ten up to
 `max(1e11, 10 · cond_reg)` (the final candidate `1 / α_regular` is accepted without the
 condition cap). When ε is widened, the solver emits warning `W222` and compares row 0 of
 a steady-state run against the phasor solution at `t = ε`; under the trapezoidal rule,
-committing the first `t = 0+` stage shifts initial states by O(ε·dy/dt). Circuits for
-which ε = 1e-6 h succeeds are unaffected.
+committing the first `t = 0+` stage shifts initial states by O(ε·dy/dt), and the step after
+t = 0 is then taken with two backward-Euler half steps ([the step after an
+action](#the-step-after-an-action)). Circuits for which ε = 1e-6 h succeeds are unaffected.
 
 **Rounding.** Over ε a capacitance is a conductance C/ε and an inductance one of ε/L, with the
 ratio LC/ε² (1e16 for 1 mH and 1 mF at h = 10 µs), and the right-hand side holds the current
@@ -367,6 +368,38 @@ thresholds move a decision by nanoseconds, far less than a step.
   first-order error of this one step is small.
 - **Both methods, after a gap sparks over**: backward-Euler half steps over a whole time step
   ([arresters with a series gap](#arresters-with-a-series-gap)).
+- **Trapezoidal rule, after t = 0**: when a component starts from zero state, or t = 0+ was
+  solved over a widened interval (W222, above), the step after t = 0 is also taken as two
+  backward-Euler half steps. Such a start does not fit the solution. Some parts of the circuit
+  then start from a value that does not belong to the solution: a mode far faster than the step
+  (a shunt R-L with L/R far below h), or a quantity that the circuit fixes algebraically (the
+  current of a capacitor directly across an ideal voltage or the output of a `vcvs`, the
+  voltage of an inductor in series with an ideal current). There the stability function of the
+  trapezoidal rule is close to −1, so it keeps that error with a change of sign at every step.
+  In #195, a load of −30 Mvar of zero state at a 20 kV bus beside a shunt R-L of 3e-7 s at
+  50 µs, this was 0.82 to 1.17 of the largest current up to the end of the run; with the half
+  steps it is 1.0e-4 to 3.0e-4. A capacitor of zero state behind an inductance alone starts
+  from the current of the inductance and does not swing.
+  - The step is of first order. An algebraic current keeps its error as a small alternation
+    that does not decay: h/4 times the derivative of the current at t = 0. For a capacitor
+    directly across a 50 Hz source, where that derivative is largest, this is ωh/4 of the
+    amplitude: 3.9e-3 at 50 µs and 7.9e-4 at 10 µs, against 2.1e-5 and 8.2e-7 without the half
+    steps. The half steps after an action leave the same.
+  - A jump that the first stage at t = 0+ takes up ([start of the run](#start-of-the-run),
+    #156) fits the solution after the second solution, and does not take the half steps:
+    there they would only leave that alternation. Every other start runs as before, to the
+    last bit.
+  - With W222 the half steps remove the error of the start: 1.9e6 A against at most 10.6 A
+    of 2S-DIRK, in a capacitor across a `vcvs` (#194). Where the control of the `vcvs` reads
+    the node of its own output, the error of the trapezoidal rule can still grow from step to
+    step afterwards (#212). Where the start nearly fitted, the half steps can instead seed such
+    a growing alternation: in 11 of 132 random circuits of this form whose first step takes
+    them, it reached 1 to 143 times the largest value of its column after 0.1 s, where it had
+    stayed below 0.03. They are kept there because W222 recommends 2S-DIRK for every such
+    circuit, and they lower the error of most of them by one or two orders of magnitude.
+  - A start from rest, or from initial values, in which a source whose value or slope at t = 0
+    does not fit the start sets off such a mode or quantity takes no half steps and can still swing
+    ([capabilities.md](capabilities.md#what-it-cannot-do-yet)).
 
 ## Operating points within a stage
 
@@ -4194,21 +4227,67 @@ factorizes its one matrix 4 times). A change of the stage coefficient, as in a s
 step, factorizes the parts that are split, each for its own coefficient; the others keep
 the factors of their regular stages.
 
-**Threads.** `simulation.threads` (default 1) is the largest number of threads. The parts
-of a step without an action are dealt out in groups of neighbouring parts of about equal
-size (unknowns plus elements), four groups per thread so that a thread on a slower core
-holds up less; the links likewise. The threads are started once per run and wait for the
-next step in a loop (they go to sleep when none comes for some milliseconds, as in a
-long run of steps with switching actions, which one thread solves); a step hands them its groups by
-storing one number, and the thread of the time loop takes groups as well. The solver uses
-fewer threads than asked when the parts are fewer, when the machine has fewer cores, or
-when the work of a step is below 100 unknowns and elements per thread (measured: below
-that, handing over and waiting, of the order of 1 µs per step, cost more than the
-threads save; see
+**Threads.** `simulation.threads` (default 1) is the largest number of threads, or
+`"auto"` for as many as the machine offers. The threads are started once per run, as many
+as asked for, the cores and the parts allow, and wait for the next step in a loop; a
+thread that has had nothing to do for some milliseconds goes to sleep, and only a step that
+has work for it wakes it. The parts of a step without an action are dealt out in groups of
+neighbouring parts of about equal size (unknowns plus elements), four groups per thread so
+that a thread on a slower core holds up less, on as many threads as the work of a step
+pays for (100 unknowns and elements per thread, below); the links likewise. A step hands
+them its groups by storing one number, and the thread of the time loop takes groups as
+well. In a step with switching actions whose parts take their own actions, the parts are
+dealt out in one group per thread, balanced by their size (the largest first, each to the
+group with the least so far), and a group is always solved by the same thread, so that
+the data of its parts stay in the caches of one core. Each part takes its grid point and
+the rest of its step in one task, so that the step hands the parts over once; when a part
+could still turn out to have nothing to do in the step (no part then reads control
+signals, and nothing in the circuit iterates), the grid points are handed over first and
+the rest after them, since such a part solves the step from the currents of the lines
+computed for all parts at once. A grid point that fails ends the step after the grid
+points, as with two hand-overs: what the parts did after theirs is not counted. Each
+end of a line between parts then reads the other end as it was at the start of the step
+(a copy that the other end brings up to date when it has solved the step, one for even and
+one for odd steps), so that no end reads what another thread writes. One thread that solves
+the parts in the order of the model reads the other end's own history instead, with no
+copy, and as it was at the start of the step too: the actions the other end counts (after
+eight actions a line reads its delayed values the old way) are those at the start of the
+step, and a value of an earlier step that the other end changed during the step (the value
+just after an action, once the second solution after it is known) is read as it was. Both
+ways read the same values, so the rows do not depend on the threads. The history terms
+of the regular stages of a line are kept for the step: shared by both ends on one thread
+only while the end that reads them has not changed its history in the step (an action at
+the grid point, the samples after it), since they are those of the start of the step;
+each end's own otherwise, and for the change count of its history. Steps without an
+action use fewer threads than the run has when the work of a step is below 100 unknowns
+and elements per thread (measured: below that, handing over and waiting, of the order of
+1 µs per step, cost more than the threads save). Whether the threads gain in a step with
+actions depends on how much each part has to do (switching instants, the size of the
+parts) and on the cores (on cores of different speeds, the parts given to the slower ones
+hold a step up), which the model does not tell, so the run measures how many threads to
+use. The candidates are 1 and the threads of the run, halved down to 2. After the first
+64 steps (on all threads), each candidate solves 64 steps in a row, one thread first and
+then from the most threads down, of which the first 8 (threads waking up, data moving
+between cores) and the slowest eighth do not count; a candidate more than 1.25 times as
+slow as the best so far ends the way down, so that a model on which the threads do not
+pay spends one segment on them. The fastest, more threads only when at least
+10 % faster than the best with fewer, solves the next 16384 steps, and then the run
+measures again. (Short blocks of the candidates taken in turn favoured more threads: on
+the IEEE 39-bus system divided at every line, one thread looked like 24 to 29 µs per step
+and 24 threads like 20, where runs held on them take 22.3 and 27.4.) Threads that a step
+does not use sleep at once, since threads waiting in a loop slow the others down. The
+choice holds for every step of a divided circuit; with the variable
+`OPENKEITO_EXACT_THREADS` set in the environment (to anything but an empty value or `0`)
+a run uses exactly the threads it is given (for measurements of the time per number of threads), and `solver.threads` reports
+the most threads that solved a step, which can therefore
+differ between runs of the same model, while the rows cannot (see
 `docs/performance.md`). Sequential and parallel runs give the same rows, events and counts
 to the last bit, on any number of threads (tests: a ring with a fault under both methods;
 diodes with switching at grid points and within steps; a synchronous machine with surge
-arresters; a machine with a grid-following converter). WebAssembly has no threads; there,
+arresters; a machine with a grid-following converter; 480 random rings of two to five PWM
+inverters, more than 300 of them divided, with `grid` and `interpolated` switching, lines
+of one to two steps and faults, each in the order of the model and the reverse, on one,
+two and three threads). WebAssembly has no threads; there,
 and with `threads` 1, the same code runs the groups one after the other.
 
 **Divided against undivided.** Solved over the whole circuit at every action, the

@@ -5,6 +5,8 @@
 //! values come back as numpy arrays. The Python package `openkeito` wraps
 //! these functions (python/openkeito/__init__.py).
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 

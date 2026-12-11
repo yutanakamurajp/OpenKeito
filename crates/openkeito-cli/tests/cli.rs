@@ -953,14 +953,17 @@ fn the_summary_reports_the_parts_and_the_threads_of_a_divided_circuit() {
         assert_eq!(code, 0, "{summary}");
         (summary, std::fs::read(out.join("result.csv")).unwrap())
     };
-    // Three areas joined by two lines; the model asks for two threads, and
-    // the solver takes one for parts this small.
+    // Three areas joined by two lines; the model asks for two threads. The
+    // run measures whether they gain in its steps with switching actions,
+    // which it starts on the threads: the most that solved a step is two
+    // (on a machine with two cores or more).
     let (summary, rows) = run("model", &[]);
     assert_eq!(summary["simulation"]["partitioning"], "every_line");
     assert_eq!(summary["simulation"]["threads"], 2);
     assert_eq!(summary["solver"]["parts"], 3);
     assert_eq!(summary["solver"]["links"], 2);
-    assert_eq!(summary["solver"]["threads"], 1);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    assert_eq!(summary["solver"]["threads"], cores.min(2));
     let unknowns = summary["solver"]["unknowns"].as_u64().unwrap();
     assert!(summary["solver"]["largest_part_unknowns"].as_u64().unwrap() < unknowns);
     assert_eq!(
@@ -974,6 +977,11 @@ fn the_summary_reports_the_parts_and_the_threads_of_a_divided_circuit() {
     assert!(rows == with_one);
     let (_, with_eight) = run("eight", &["--threads", "8"]);
     assert!(rows == with_eight);
+    // "auto": as many as the machine offers, at most one per part.
+    let (summary, with_auto) = run("auto", &["--threads", "auto"]);
+    assert_eq!(summary["simulation"]["threads"], "auto");
+    assert!(summary["solver"]["threads"].as_u64().unwrap() <= 3);
+    assert!(rows == with_auto);
 
     // Threads for a circuit that is one part: a warning that says why.
     let model = dir.join("one_part.json");
@@ -1005,6 +1013,17 @@ fn the_summary_reports_the_parts_and_the_threads_of_a_divided_circuit() {
     let (report, code) = openkeito(&["validate", model.to_str().unwrap()]);
     assert_eq!(code, 2);
     assert_eq!(report["errors"][0]["code"], "E301");
+    // "auto" is of format version 0.21.
+    m["simulation"]["threads"] = "auto".into();
+    std::fs::write(&model, m.to_string()).unwrap();
+    let (report, code) = openkeito(&["validate", model.to_str().unwrap()]);
+    assert_eq!(code, 2, "{report}");
+    assert_eq!(report["errors"][0]["code"], "E102");
+    assert_eq!(report["errors"][0]["path"], "simulation.threads");
+    m["version"] = "0.21".into();
+    std::fs::write(&model, m.to_string()).unwrap();
+    let (report, code) = openkeito(&["validate", model.to_str().unwrap()]);
+    assert_eq!(code, 0, "{report}");
 }
 
 /// A run in memory (for hosts without files, such as the browser) returns

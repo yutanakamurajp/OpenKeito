@@ -3,6 +3,8 @@
 //! Every command prints one JSON document on standard output. Exit codes:
 //! 0 success, 1 the simulation failed, 2 the model or the request is invalid.
 
+#![forbid(unsafe_code)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -46,10 +48,10 @@ enum Command {
         #[arg(long)]
         force: bool,
         /// Largest number of threads that solve the parts of a circuit
-        /// divided at its travelling-wave lines, instead of
-        /// `simulation.threads` of the model.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        threads: Option<u32>,
+        /// divided at its travelling-wave lines, or "auto" for as many as the
+        /// machine offers, instead of `simulation.threads` of the model.
+        #[arg(long, value_parser = parse_threads)]
+        threads: Option<usize>,
     },
     /// Compute the impedances of `frequency_scan` and write scan.csv and
     /// summary.json.
@@ -105,12 +107,24 @@ enum Command {
     },
 }
 
+/// `--threads`: a whole number >= 1, or "auto" (`usize::MAX`: as many as
+/// the machine offers).
+fn parse_threads(text: &str) -> Result<usize, String> {
+    if text == "auto" {
+        return Ok(usize::MAX);
+    }
+    match text.parse::<u32>() {
+        Ok(n) if n >= 1 => Ok(n as usize),
+        _ => Err("a whole number >= 1 or \"auto\"".to_string()),
+    }
+}
+
 fn file_command(
     model: &std::path::Path,
     out: PathBuf,
     force: bool,
     scan: bool,
-    threads: Option<u32>,
+    threads: Option<usize>,
 ) -> (Value, u8) {
     let label = model.display().to_string();
     match load_file(model) {
@@ -119,7 +133,7 @@ fn file_command(
                 out: Some(out),
                 force,
                 keep_rows: false,
-                threads: threads.map(|t| t as usize),
+                threads,
                 model_dir: model.parent().map(Path::to_path_buf),
             };
             let o = if scan {

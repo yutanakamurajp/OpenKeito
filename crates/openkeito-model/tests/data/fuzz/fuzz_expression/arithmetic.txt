@@ -1,0 +1,1 @@
+2*x^2 + sin(y) - atan2(x, vd)/pi

@@ -24,11 +24,14 @@ server talks to its client over standard input and output.
   as text and the results come back as text, in the page's own tab. The page loads nothing
   from another site.
 - **The MCP server** hands these functions to an AI agent, which is why it limits the
-  paths. The next section says how far.
+  paths and the resources that a call may use. [The MCP server](#the-mcp-server) says how
+  far.
 
 A model is data: there is no expression or script in it that would be executed, with one
 exception below. A very large model, a very small time step or a long run can use much
-processor time, memory and disk space; none of the parts limits that.
+processor time, memory and disk space. The command, the Python API and the WebAssembly module
+do not limit that (the model format only refuses more than 1e12 time steps); the MCP server
+has a [resource budget](#resource-budget).
 
 ## Control DLLs
 
@@ -71,9 +74,45 @@ agent may read and change as a whole.
   folder is checked; a single file's neighbours are not, nor the content of an archive).
 - Links deeper in an output directory than the tools write (one level for a run, two for
   a batch).
-- The use of processor time, memory and disk space by large models and long runs.
+- The use of processor time, memory and disk space beyond what the
+  [resource budget](#resource-budget) checks.
 - Everything, when the server is started with `--allow-any-path`: the tools then read and
   write any path that the user can. The server says so on standard error when it starts.
 
 A message that refuses a path names the place it resolved to, so an agent can learn where
 a link under the root leads.
+
+### Resource budget
+
+Before it writes anything, the server refuses a call that is over one of these limits
+(what each one counts, and for which tools: [docs/mcp.md](docs/mcp.md#resource-budget)):
+
+| Limit | Default | Option | Environment variable |
+|---|---|---|---|
+| `max_model_bytes` | 10 MiB | `--max-model-bytes` | `OPENKEITO_MCP_MAX_MODEL_BYTES` |
+| `max_components` | 5 000 | `--max-components` | `OPENKEITO_MCP_MAX_COMPONENTS` |
+| `max_steps` | 10 000 000 | `--max-steps` | `OPENKEITO_MCP_MAX_STEPS` |
+| `max_output_rows` | 1 000 000 | `--max-output-rows` | `OPENKEITO_MCP_MAX_OUTPUT_ROWS` |
+| `max_output_bytes` | 512 MiB | `--max-output-bytes` | `OPENKEITO_MCP_MAX_OUTPUT_BYTES` |
+| `max_cases` | 100 | `--max-cases` | `OPENKEITO_MCP_MAX_CASES` |
+| `max_estimated_wall_s` | 120 s | `--max-estimated-wall-s` | `OPENKEITO_MCP_MAX_ESTIMATED_WALL_S` |
+
+From Python the limits are those of `server(budget=Budget(...))`. `--no-budget` lifts them
+all; it is an option of the command only (no environment variable does it), and the server
+says so on standard error when it starts. The argument `max_wall_s` of `run_transitions` can
+only lower the limit on the wall time, never raise it.
+
+The budget guards against calls that are too large by mistake. It is not a sandbox, and these
+are outside it:
+
+- It is checked before a run from the model, the call and a short run. Nothing stops a run
+  that has started, and the wall time is an estimate (small runs of `run_model` and
+  `run_time_slices` are not estimated, nor are frequency scans).
+- The size of network and schedule files, and the time and memory to load and convert a
+  network, to solve its power flows and the optimal power flows of `make_schedule`.
+- The size of `events.csv` (it grows with the number of switchings) and of the summaries.
+- The number of calls, calls made at the same time, the threads of `jobs` and
+  `simulation.threads`, and what the results of earlier calls hold on disk.
+- Reading results with `query_results` (its answer is limited, the file it reads is not).
+
+For a hard limit, run the server under the limits of the operating system or in a container.

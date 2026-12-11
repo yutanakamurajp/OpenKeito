@@ -109,7 +109,7 @@ circuit switched onto 1 V:
 ```
 
 `openkeito schema` and `openkeito components` are the reference for field names, and
-[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.20"`,
+[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.21"`,
 and models of older versions are read as before. `examples/` holds 47 examples, from this
 circuit to faults, travelling-wave lines (also of N conductors and frequency-dependent), surge
 arresters (also with a series gap), the skin effect as an RL ladder, synchronous and induction machines, grid-following and grid-forming
@@ -142,7 +142,7 @@ hosted yet: [web/README.md](web/README.md) says how to build and open it locally
 
 | Document | Content |
 |---|---|
-| [docs/tutorial/](docs/tutorial/README.md) | tutorials: the first run, then an electrolyzer behind a rectifier, each with a script and figures |
+| [docs/tutorial/](docs/tutorial/README.md) | tutorials: the first run, an electrolyzer behind a rectifier, then a 10 MW plant with alkaline and PEM stacks, each with a script and figures |
 | [docs/capabilities.md](docs/capabilities.md) | what OpenKeito can do, with the test or example for each, and what it cannot do yet |
 | [docs/model.md](docs/model.md) | the model format: conventions, settings, components, results, batch files, diagnostics |
 | [docs/python.md](docs/python.md) | the Python package: runs, conversion from pandapower and PowSyBl, schedules, transitions, grid-connection tests, impedance by perturbation |

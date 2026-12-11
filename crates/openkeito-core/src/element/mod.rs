@@ -692,9 +692,10 @@ pub trait Element: Send {
 /// the end are read or written.
 ///
 /// What the solver relies on, besides what `decoupled_ends` says: with
-/// `apart`, everything an end reads in a step (`rhs_end`, `advance_end`)
-/// follows from the solutions of both ends up to the start of the step,
-/// whatever the places at which either end is solved within it.
+/// `apart`, everything an end reads in a step (`EndView::rhs`,
+/// `EndView::advance`) follows from the solutions of both ends up to the
+/// start of the step, whatever the places at which either end is solved
+/// within it; an end reads the other as it was at the start of the step.
 pub trait LinkEnds {
     /// True when the ends can be solved apart (every travel time longer
     /// than one step). Asked after `prepare`.
@@ -703,15 +704,20 @@ pub trait LinkEnds {
     /// before the solution at t = 0+. The operations of `Element` still act
     /// on both ends at once, at the same places.
     fn split(&mut self);
-    /// The currents of `stage` at `end`, added to the ports of `end` in `b`.
-    fn rhs_end(&self, end: usize, stage: &Stage, b: &mut [f64]);
-    /// Takes the solution `x` of `stage` at `end`.
-    fn advance_end(&mut self, end: usize, stage: &Stage, x: &[f64]);
+    /// The two ends for one step, at whose start they both are: each
+    /// solved on its own (`EndView`), reading the other as it was at the
+    /// start of the step. When an end has solved the step, `EndView::publish`
+    /// gives it to the other end for the next.
+    fn ends_apart(&mut self) -> [EndView<'_>; 2];
     /// Current `k` (as `Element::current`) at the grid point its end reached
-    /// last with `advance_end`.
+    /// last.
     fn current_at_grid(&self, k: usize) -> f64;
-    /// `Element::begin_part`, `after_action`, `save` and `restore` at one
-    /// end.
+    /// What `EndView` does, one end at a time, for parts solved one after
+    /// the other on one thread: the end reads the other end's own history,
+    /// as it was at the start of the step (what the copies of `ends_apart`
+    /// hold), with no copy.
+    fn rhs_end(&mut self, end: usize, stage: &Stage, b: &mut [f64]);
+    fn advance_end(&mut self, end: usize, stage: &Stage, x: &[f64]);
     fn begin_part_end(&mut self, end: usize, t_start: f64, t_end: f64, ends_at_grid_point: bool);
     fn after_action_end(&mut self, end: usize);
     fn save_end(&mut self, end: usize);

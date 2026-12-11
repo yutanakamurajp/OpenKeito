@@ -13,7 +13,8 @@ use crate::controls::Control;
 use crate::diagnostic::{self, closest, unknown_name, Diagnostic, DocumentKind};
 use crate::model::{
     version_at_least, FrequencyScan, Initialization, LinearSolver, Method, Model, Output,
-    Partitioning, Simulation, Switching, INTERPOLATED_BY_DEFAULT, THRESHOLD_FROM_OPERATING_POINT,
+    Partitioning, Simulation, Switching, Threads, INTERPOLATED_BY_DEFAULT,
+    THRESHOLD_FROM_OPERATING_POINT,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -31,9 +32,36 @@ struct DuplicateKey {
     column: usize,
 }
 
+/// The deepest nesting that the scanner follows with recursion. `read_model`
+/// scans only what `serde_json` has read (128 levels at most); this bound
+/// keeps the stack finite for any other text.
+const MAX_SCAN_DEPTH: usize = 256;
+
+/// The most duplicate keys reported for one document: each report holds the
+/// whole path of its key.
+const MAX_DUPLICATES: usize = 100;
+
+/// The positions are filed under a hash of the JSON path, not under the path
+/// itself: a long key above many values would otherwise be copied once for
+/// each of them (hundreds of megabytes for a document of 64 KiB).
+const PATH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The hash (FNV-1a) of a path that continues the one of `hash` with `text`.
+fn path_hash(hash: u64, text: &str) -> u64 {
+    text.bytes().fold(hash, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 struct Scan {
-    locs: HashMap<String, Loc>,
+    locs: HashMap<u64, Loc>,
     duplicates: Vec<DuplicateKey>,
+}
+
+impl Scan {
+    fn loc(&self, path: &str) -> Option<&Loc> {
+        self.locs.get(&path_hash(PATH_SEED, path))
+    }
 }
 
 struct Scanner<'a> {
@@ -42,7 +70,9 @@ struct Scanner<'a> {
     idx: usize,
     line: usize,
     col: usize,
-    locs: HashMap<String, Loc>,
+    /// The JSON path of the value being scanned.
+    path: String,
+    locs: HashMap<u64, Loc>,
     duplicates: Vec<DuplicateKey>,
 }
 
@@ -54,6 +84,7 @@ impl<'a> Scanner<'a> {
             idx: 0,
             line: 1,
             col: 1,
+            path: String::new(),
             locs: HashMap::new(),
             duplicates: Vec::new(),
         }
@@ -102,103 +133,116 @@ impl<'a> Scanner<'a> {
         None
     }
 
-    fn scan_value(&mut self, path: &str, key_pos: Option<(usize, usize)>) {
+    /// Skips an object or array without recursion, to the position after its
+    /// closing bracket (or the end of the text); returns the position of that
+    /// bracket.
+    fn skip_nested(&mut self) -> (usize, usize) {
+        let mut open = 0usize;
+        loop {
+            let at = self.pos();
+            match self.bytes.get(self.idx) {
+                None => return at,
+                Some(b'"') => {
+                    let _ = self.read_string();
+                }
+                Some(&b) => {
+                    self.bump();
+                    if matches!(b, b'{' | b'[') {
+                        open += 1;
+                    } else if matches!(b, b'}' | b']') {
+                        open = open.saturating_sub(1);
+                        if open == 0 {
+                            return at;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scans the members of the object whose '{' was just read; `hash` is
+    /// that of its path and `depth` that of its members.
+    fn scan_members(&mut self, hash: u64, depth: usize) {
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            self.skip_ws();
+            let kp = self.pos();
+            let Some(k) = self.read_string() else {
+                break;
+            };
+            let parent = self.path.len();
+            if parent > 0 {
+                self.path.push('.');
+            }
+            self.path.push_str(&k);
+            let child = path_hash(hash, &self.path[parent..]);
+            if !seen.insert(k.clone()) && self.duplicates.len() < MAX_DUPLICATES {
+                self.duplicates.push(DuplicateKey {
+                    json_path: self.path.clone(),
+                    key: k,
+                    line: kp.0,
+                    column: kp.1,
+                });
+            }
+            self.skip_ws();
+            if self.bytes.get(self.idx) == Some(&b':') {
+                self.bump();
+            }
+            self.scan_value(child, depth, Some(kp));
+            self.path.truncate(parent);
+            self.skip_ws();
+            if self.bytes.get(self.idx) == Some(&b',') {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Scans the items of the array whose '[' was just read, like
+    /// `scan_members`.
+    fn scan_items(&mut self, hash: u64, depth: usize) {
+        for i in 0usize.. {
+            let parent = self.path.len();
+            self.path.push_str(&format!("[{i}]"));
+            let child = path_hash(hash, &self.path[parent..]);
+            self.scan_value(child, depth, None);
+            self.path.truncate(parent);
+            self.skip_ws();
+            if self.bytes.get(self.idx) == Some(&b',') {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn scan_value(&mut self, hash: u64, depth: usize, key_pos: Option<(usize, usize)>) {
         self.skip_ws();
         let start = self.pos();
-        match self.bytes.get(self.idx).copied() {
-            Some(b'{') => {
+        let end = match self.bytes.get(self.idx).copied() {
+            Some(b'{' | b'[') if depth >= MAX_SCAN_DEPTH => self.skip_nested(),
+            Some(open @ (b'{' | b'[')) => {
+                let close = if open == b'{' { b'}' } else { b']' };
                 self.bump();
                 self.skip_ws();
-                let mut seen: HashSet<String> = HashSet::new();
-                if self.bytes.get(self.idx) != Some(&b'}') {
-                    loop {
-                        self.skip_ws();
-                        let kp = self.pos();
-                        let Some(k) = self.read_string() else {
-                            break;
-                        };
-                        let child_path = if path.is_empty() {
-                            k.clone()
-                        } else {
-                            format!("{path}.{k}")
-                        };
-                        if !seen.insert(k.clone()) {
-                            self.duplicates.push(DuplicateKey {
-                                json_path: child_path.clone(),
-                                key: k,
-                                line: kp.0,
-                                column: kp.1,
-                            });
-                        }
-                        self.skip_ws();
-                        if self.bytes.get(self.idx) == Some(&b':') {
-                            self.bump();
-                        }
-                        self.scan_value(&child_path, Some(kp));
-                        self.skip_ws();
-                        if self.bytes.get(self.idx) == Some(&b',') {
-                            self.bump();
-                        } else {
-                            break;
-                        }
+                if self.bytes.get(self.idx) != Some(&close) {
+                    if open == b'{' {
+                        self.scan_members(hash, depth + 1);
+                    } else {
+                        self.scan_items(hash, depth + 1);
                     }
                 }
                 self.skip_ws();
                 let end = self.pos();
-                if self.bytes.get(self.idx) == Some(&b'}') {
+                if self.bytes.get(self.idx) == Some(&close) {
                     self.bump();
                 }
-                self.locs.insert(
-                    path.to_string(),
-                    Loc {
-                        key: key_pos,
-                        start,
-                        end,
-                    },
-                );
-            }
-            Some(b'[') => {
-                self.bump();
-                self.skip_ws();
-                let mut i = 0usize;
-                if self.bytes.get(self.idx) != Some(&b']') {
-                    loop {
-                        let child_path = format!("{path}[{i}]");
-                        self.scan_value(&child_path, None);
-                        i += 1;
-                        self.skip_ws();
-                        if self.bytes.get(self.idx) == Some(&b',') {
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                self.skip_ws();
-                let end = self.pos();
-                if self.bytes.get(self.idx) == Some(&b']') {
-                    self.bump();
-                }
-                self.locs.insert(
-                    path.to_string(),
-                    Loc {
-                        key: key_pos,
-                        start,
-                        end,
-                    },
-                );
+                end
             }
             Some(b'"') => {
                 let _ = self.read_string();
-                let end = self.pos();
-                self.locs.insert(
-                    path.to_string(),
-                    Loc {
-                        key: key_pos,
-                        start,
-                        end,
-                    },
-                );
+                self.pos()
             }
             _ => {
                 while let Some(&b) = self.bytes.get(self.idx) {
@@ -207,23 +251,23 @@ impl<'a> Scanner<'a> {
                     }
                     self.bump();
                 }
-                let end = self.pos();
-                self.locs.insert(
-                    path.to_string(),
-                    Loc {
-                        key: key_pos,
-                        start,
-                        end,
-                    },
-                );
+                self.pos()
             }
-        }
+        };
+        self.locs.insert(
+            hash,
+            Loc {
+                key: key_pos,
+                start,
+                end,
+            },
+        );
     }
 }
 
 fn scan_json(text: &str) -> Scan {
     let mut s = Scanner::new(text);
-    s.scan_value("", None);
+    s.scan_value(PATH_SEED, 0, None);
     Scan {
         locs: s.locs,
         duplicates: s.duplicates,
@@ -231,18 +275,17 @@ fn scan_json(text: &str) -> Scan {
 }
 
 fn key_pos(scan: &Scan, path: &str) -> (usize, usize) {
-    scan.locs
-        .get(path)
+    scan.loc(path)
         .and_then(|l| l.key.or(Some(l.start)))
         .unwrap_or((1, 1))
 }
 
 fn start_pos(scan: &Scan, path: &str) -> (usize, usize) {
-    scan.locs.get(path).map_or((1, 1), |l| l.start)
+    scan.loc(path).map_or((1, 1), |l| l.start)
 }
 
 fn end_pos(scan: &Scan, path: &str) -> (usize, usize) {
-    scan.locs.get(path).map_or((1, 1), |l| l.end)
+    scan.loc(path).map_or((1, 1), |l| l.end)
 }
 
 fn push_said(
@@ -398,7 +441,7 @@ fn read_simulation(val: &Value, scan: &Scan, errors: &mut Vec<Diagnostic>) -> Op
         check_field::<Option<Partitioning>>(v, "simulation.partitioning", scan, errors);
     }
     if let Some(v) = map.get("threads") {
-        check_field::<Option<u32>>(v, "simulation.threads", scan, errors);
+        check_field::<Option<Threads>>(v, "simulation.threads", scan, errors);
     }
     None
 }
@@ -714,8 +757,12 @@ pub(crate) fn read_model(text: &str) -> Result<Model, Vec<Diagnostic>> {
         );
     }
     let Some(map) = root.as_object() else {
-        let err = serde_json::from_value::<Model>(root).unwrap_err();
-        let full = err.to_string();
+        // serde also reads a struct from an array of its fields in order, so
+        // an array may read as a model; it is not one all the same.
+        let full = serde_json::from_value::<Model>(root).map_or_else(
+            |e| e.to_string(),
+            |_| "invalid type: sequence, expected struct Model".to_string(),
+        );
         let said = full
             .rfind(" at line ")
             .map_or(full.as_str(), |k| &full[..k]);
@@ -860,4 +907,39 @@ pub(crate) fn read_model(text: &str) -> Result<Model, Vec<Diagnostic>> {
         outputs: outputs.expect("checked"),
         frequency_scan: frequency_scan.expect("checked"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scanner_ends_without_a_stack_overflow_on_any_nesting() {
+        for open in ["[", "{\"a\":"] {
+            // On a small stack, so that recursion without a bound would fail.
+            let text = open.repeat(1_000_000);
+            let scan = std::thread::Builder::new()
+                .stack_size(1024 * 1024)
+                .spawn(move || scan_json(&text))
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(scan.locs.len(), MAX_SCAN_DEPTH + 1);
+        }
+        // What follows a value that was skipped is still scanned.
+        let deep = format!("{}\"]\"{}", "[".repeat(300), "]".repeat(300));
+        let scan = scan_json(&format!("{{\"a\": {deep}, \"b\": 1, \"b\": 2}}"));
+        assert_eq!(scan.duplicates.len(), 1);
+        assert_eq!(scan.duplicates[0].json_path, "b");
+        assert_eq!(start_pos(&scan, "a"), (1, 7));
+        assert_eq!(end_pos(&scan, "a"), (1, 7 + deep.len() - 1));
+    }
+
+    #[test]
+    fn a_position_is_found_by_the_path_it_was_filed_under() {
+        let scan = scan_json("{\"a\": {\"b\": [1, {\"c\": 2}]}}");
+        assert_eq!(start_pos(&scan, "a.b[1].c"), (1, 23));
+        assert_eq!(key_pos(&scan, "a.b"), (1, 8));
+        assert_eq!(start_pos(&scan, "a.x"), (1, 1));
+    }
 }

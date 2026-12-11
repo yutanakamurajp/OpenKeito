@@ -34,6 +34,12 @@ use crate::netlist::{Netlist, Term};
 /// A matrix entry: row, column, value.
 pub(super) type Entry = (usize, usize, f64);
 
+/// The version of the matrix of a part (`Simulator::versions`), on a cache
+/// line of its own: the parts of a step change theirs side by side.
+#[derive(Clone, Copy, Default)]
+#[repr(align(128))]
+pub(super) struct Version(pub u64);
+
 /// A part of the circuit.
 pub(super) struct Part {
     /// Its elements among the elements of the circuit.
@@ -305,10 +311,13 @@ impl Layout {
         self.part_of_unknown[u] as usize
     }
 
-    /// The entries the links write into the matrix of part `p` for the
-    /// stage coefficient `alpha`; `links` are the elements of the links, in
-    /// their order.
-    pub fn boundary_of_part(&self, links: &[Box<dyn Element>], p: usize, alpha: f64) -> Vec<Entry> {
+    /// The entries the links write into the matrix of part `p`: `stamp(l,
+    /// m)` stamps link `l` (one with ports in the part) into `m`.
+    pub fn boundary_of_part(
+        &self,
+        p: usize,
+        mut stamp: impl FnMut(usize, &mut dyn Stamp),
+    ) -> Vec<Entry> {
         let mut entries = Vec::new();
         let mut collect = Collect(Vec::new());
         let first = self.first[p];
@@ -321,7 +330,7 @@ impl Layout {
                 continue;
             }
             collect.0.clear();
-            links[l].stamp(alpha, &mut collect);
+            stamp(l, &mut collect);
             for &(row, col, value) in &collect.0 {
                 let (row, col) = (link.ports[row], link.ports[col]);
                 if self.part_of_unknown[row] as usize == p {
@@ -353,6 +362,7 @@ pub(super) struct Slot {
 /// the trapezoidal rule, the part of a split step). A part in which nothing
 /// changed keeps both when another part switches.
 #[derive(Default)]
+#[repr(align(128))]
 pub(super) struct PartLu {
     regular: Option<Slot>,
     other: Option<Slot>,
@@ -864,7 +874,7 @@ pub(super) struct PartGroup<'a> {
     pub parts: &'a [Part],
     pub elements: &'a mut [Box<dyn Element>],
     pub lu: &'a mut [PartLu],
-    pub versions: &'a mut [u64],
+    pub versions: &'a mut [Version],
     /// Right-hand side, solution of the first of two stages and solution of
     /// the last stage, over the unknowns of the group.
     pub b: &'a mut [f64],
@@ -894,7 +904,7 @@ impl PartGroup<'_> {
                 elements: &mut self.elements
                     [part.elements.start - first_element..part.elements.end - first_element],
                 lu: &mut self.lu[i],
-                version: &mut self.versions[i],
+                version: &mut self.versions[i].0,
                 boundary: &s.boundary[p],
                 alpha_regular: s.alpha_regular,
                 ports: &part.ports,

@@ -719,9 +719,100 @@ in turn on the same idle machine (9 rounds each, same day), took the same time: 
   (6.5e-4 against 5.8e-4), and at 1 µs 2e-5 to 9e-5 apart. With `grid` both are within 1 %
   (currents) of each other against the reference.
 - Only the 8 inverters with `interpolated` and `every_line` reach a factor of 2, and only at
-  20 µs. Solving the parts of a step side by side on threads, and dividing a circuit at
-  chosen branches with an approximation (an artificial line), are therefore not done for
-  now.
+  20 µs. The parts of these steps are now also solved side by side on threads (next
+  section); dividing a circuit at chosen branches with an approximation (an artificial
+  line) is not done.
+
+## Switching steps solved part by part on threads (issue #51)
+
+With `simulation.threads` above 1 (or `"auto"`), the parts of a step with switching actions
+go to the threads too, each part with its grid point and the rest of its step in one task,
+the parts in one group per thread balanced by their size, each group always on the same
+thread ([numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)).
+Test `parallel_switching_per_step` of `benchmark.rs` runs a model on exactly 1, 2, 4 and 8
+threads (`Simulator::use_threads`) in turn, 5 rounds, the process pinned to the 8 P cores
+of a Core Ultra 9 285K (mask `C03C03`; 16 and 24 threads on all 24 cores, mask `FFFFFF`, 3
+rounds), and checks that the rows, the events and the counts of every number of threads
+are those of one thread to the last bit. Median time per step without the output, in µs,
+on an idle machine (1 to 12 % CPU load):
+
+| Model | Partitioning (parts) | 1 thread | 2 | 4 | 8 | 16 | 24 |
+|---|---|---|---|---|---|---|---|
+| 8 inverters, `interpolated`, 10 µs | `every_line` (8) | 32.4 | 29.1 | 24.8 | 20.5 | — | — |
+| 8 inverters, `interpolated`, 20 µs | `every_line` (8) | 55.6 | 44.3 | 35.8 | **27.2** | — | — |
+| | `auto` (2), 10 µs | 64.7 | 52.6 | 52.5 | 52.9 | — | — |
+| 8 inverters, `grid`, 10 µs | `every_line` (8) | 11.9 | 16.3 | 14.7 | 13.5 | — | — |
+| ring of 1000 buses | `auto` (70) | 306.5 | 197.4 | 125.3 | **81.5** | 77.2 | 71.4 |
+| IEEE 39-bus system | `auto` (4) | 17.2 | 14.5 | 12.5 | 12.5 | — | — |
+| | `every_line` (27) | 21.7 | 31.0 | 25.2 | 23.3 | 26.7 | 29.7 |
+| `examples/line_areas.json` | 3 parts | 1.23 | 2.65 | 3.21 | 3.10 | — | — |
+
+(The number of threads is at most the number of parts: 8 for the inverters with
+`every_line`, 2 with `auto`, 4 for the IEEE system with `auto`, 3 for `line_areas`.)
+
+- Eight threads make the ring of 1000 buses 3.8 times faster (4.3 with 24 threads on all
+  cores, against one thread at 309.0 µs in that run) and the eight inverters at 20 µs 2.0
+  times (1.6 at 10 µs). Where the parts are small (the IEEE system divided at every line)
+  or a step has little to do in each part (`grid`, `line_areas`), handing the parts over and
+  back costs more than the threads save.
+- These gains depend on the machine. On a Ryzen 9 9900X under WSL, with 8 physical cores
+  spread over its two core complexes, the same test gave 0.530 and 0.539 of one thread for
+  the inverters at 20 µs and 0.356 and 0.354 for the ring of 1000 buses.
+- Against the version before (handing every part over on its own, first for its grid point
+  and then for the rest of its step, on whichever thread took it): 98.8 µs at 8 threads for
+  the ring and 32.5 µs for the inverters at 20 µs. Summed over the parts, their work grew
+  on eight threads by 43 % (inverters) and 56 % (ring) over the same work on one thread;
+  with each part on the same thread and the data of the parts written side by side on cache
+  lines of their own, by 30 to 35 % and 17 to 23 %. A faster allocator (mimalloc in place of
+  the system heap, for a test) changed neither. What is left is data that crosses cores
+  every step: the copies of the line ends, the control signals previewed for the end of the
+  step, and the state of the parts that the thread of the time loop reads.
+- What still holds the inverters back: a step waits for its slowest part, and with PWM the
+  part with the most switching instants changes from step to step (about 21 µs of 55 at 20
+  µs on one thread, 24 µs on eight).
+
+Without `use_threads` the run measures how many threads its steps take (up to
+`threads`; [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)).
+`openkeito run` on the same machine, 5 rounds, median time per step without the output in
+µs; 1 and 8 threads on the 8 P cores, `"auto"` on all 24 cores; the build before is the
+one before these threads (issue #51):
+
+| Model | Before, 1 thread | 1 thread | 8 threads | `"auto"` | Threads taken (8 / `"auto"`) |
+|---|---|---|---|---|---|
+| 8 inverters, `interpolated`, 20 µs, `every_line` | 57.7 | 56.4 | 28.0 | 28.7 | 8 / 8 |
+| 8 inverters, `interpolated`, 10 µs, `every_line` | 33.6 | 33.2 | 21.0 | 21.3 | 8 / 8 |
+| 8 inverters, `interpolated`, 10 µs, `auto` | 65.4 | 66.9 | 53.7 | 53.4 | 2 / 2 |
+| 8 inverters, `grid`, 10 µs, `every_line` | 11.2 | 12.0 | 12.6 | 12.6 | 1 |
+| ring of 1000 buses, `auto` | 302.9 | 309.3 | 82.1 | 81.5 | 8 / 24 |
+| ring of 1000 buses, `every_line` (1000 parts) | 567.7 | 650.1 | 551.4 | 587.0 | 8 / 24 |
+| ring of 1000 buses, not divided | 351.5 | 358.4 | 358.3 | 361.8 | — |
+| IEEE 39-bus system, `auto` | 17.9 | 18.0 | 12.7 | 12.9 | 4 / 4 |
+| IEEE 39-bus system, `every_line` | 21.6 | 22.6 | 23.0 | 28.6 | 1 or 8 / 1 or 24 |
+| `examples/line_areas.json` | 1.30 | 1.37 | 1.45 | 1.44 | 1 |
+
+(The last column is the threads the steps were solved on for most of the run; `solver.threads`
+reports the most that solved a step, which includes those measured.)
+
+- The run takes the threads where they pay and keeps to one thread where they do not; the
+  measurement itself costs a few per cent in short runs (64 steps per candidate at the
+  start and every 16384 steps: the inverters run 3000 steps, `grid` and `line_areas`
+  5000 to 6000): the inverters with `grid` 12.6 against 12.0 µs on one thread, `line_areas`
+  1.45 against 1.37.
+- With `"auto"` the run also uses the 16 E cores. The parts are dealt out for cores of equal
+  speed, so there the measured number decides, and 64 steps can show a number of threads
+  faster than it is over the run: the IEEE system at every line takes 24 threads at times
+  and then runs 28.6 µs per step, against 22.6 on one thread. Give such a model a number of
+  threads, or 1.
+- On one thread, against the build before: 0.98 to 1.02 times the time per step for the
+  inverters with `interpolated`, the ring of 1000 buses with `auto`, the IEEE system with
+  `auto` and circuits that are not divided; 1.07 for the inverters with `grid`, 1.05 for the
+  IEEE system with `every_line` and for `line_areas`, and 1.15 for the ring of 1000 buses
+  with `every_line`. One thread solves the parts in the order of the model and reads the
+  other end of a line in its own history, with no copy. A line end whose part acted at the
+  grid point reads the history terms of its regular stages itself, where the two ends
+  share them otherwise (the inverters with `grid` act at most grid points); the rest is a
+  fixed cost per part and per line between parts, larger the smaller the parts (issue
+  #127).
 
 ## Control-load breakdown and thread scaling on a divided network (M10)
 

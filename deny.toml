@@ -4,12 +4,29 @@
 #   cargo install cargo-deny --locked
 #   cargo deny check licenses sources bans
 #
+# The advisories change without a change here, so they are checked every day
+# and not on pull requests (.github/workflows/security-nightly.yml):
+#
+#   cargo deny check advisories
+#
 # OpenKeito is MIT OR Apache-2.0. Every dependency must carry a permissive
 # license that both allow. A new license identifier fails the check, so that
 # someone looks at it before it is added to the list.
 
 [graph]
 all-features = true
+
+[advisories]
+# A vulnerability or an unsound or unmaintained crate fails the check, also an
+# indirect dependency ("all"; the default "workspace" reports unsound and
+# unmaintained only for direct ones). A yanked version only warns. To accept an
+# advisory, add its ID to `ignore` with the reason.
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "faer -> gemm 経由の proc-macro、上流の置き換え待ち" },
+]
 
 [licenses]
 confidence-threshold = 0.93

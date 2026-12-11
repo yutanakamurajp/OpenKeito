@@ -24,6 +24,13 @@ is taken from the root when it is relative, resolved (``..``, symbolic links,
 junctions) and refused when it then lies outside the root. ``--allow-any-path``
 lifts the limit; the server says so on standard error when it starts. The
 Python API and the ``openkeito`` command have no such limit.
+
+The tools also have a resource budget (``Budget``): limits on the size of a
+model, the number of its components, the time steps, the rows and bytes of the
+results, the cases of a batch and the estimated wall time. What is over a limit
+is refused before any output file or directory is made or changed. The options
+``--max-...`` (or the environment variables ``OPENKEITO_MCP_MAX_...``) change
+single limits; ``--no-budget`` lifts them all.
 """
 
 from __future__ import annotations
@@ -35,13 +42,15 @@ import json
 import math
 import os
 import sys
+import time
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Iterator
 
 import openkeito
 
-__all__ = ["server", "main"]
+__all__ = ["Budget", "server", "main"]
 
 INSTRUCTIONS = """OpenKeito is an electromagnetic transient (EMT) simulator. Models are JSON documents:
 read get_schema and list_components instead of guessing field names; units are part of the
@@ -53,7 +62,9 @@ events and warnings before reading values with query_results. Power-flow network
 or PowSyBl/CGMES) convert into models that start from their power flow; schedules (values of
 network elements over time) and disturbances run as time slices in parallel; run_transitions
 follows a schedule from one time to the next with machines and converters under control, each
-interval as a case of its own or (chain=true) all times in one run."""
+interval as a case of its own or (chain=true) all times in one run. The server has a resource
+budget (model size, components, time steps, result rows and bytes, cases, estimated wall time):
+a call over a limit is refused before anything is written, and the message says what to change."""
 
 #: The environment variable that names the root when --root is not given.
 ROOT_VARIABLE = "OPENKEITO_MCP_ROOT"
@@ -96,6 +107,70 @@ MAX_WARNINGS = 50
 PICKLE_SUFFIXES = (".p", ".pkl", ".pickle")
 POWSYBL_FORMATS = "CGMES, XIIDM, UCTE, IEEE-CDF, MATPOWER, PSS/E or PowerFactory"
 
+#: Bytes of one value of a result file with its comma, at most (a number such
+#: as -1.2345678901234567e-308).
+BYTES_PER_VALUE = 25
+#: Time steps of the short run that estimates the wall time.
+CALIBRATION_STEPS = 200
+#: run_model and run_time_slices estimate the wall time only from this many
+#: time steps times (components and control blocks + 1), summed over the
+#: cases: smaller runs are not worth a short run of their own.
+CALIBRATION_WORK = 10_000_000
+#: The prefix of the environment variables that change single limits.
+BUDGET_VARIABLE_PREFIX = "OPENKEITO_MCP_"
+
+
+@dataclass(frozen=True)
+class Budget:
+    """The resource limits of the MCP server's tools; None is no limit.
+
+    max_model_bytes: size of a model, as a file or as an inline document.
+    max_components: components and control blocks of one model together.
+    max_steps: time steps, summed over the cases of a call.
+    max_output_rows: rows of result.csv (or frequencies of scan.csv), summed
+    over the cases.
+    max_output_bytes: size of the result files as estimated before the run
+    (BYTES_PER_VALUE a value, and the model.json of a case of a batch).
+    max_cases: cases of run_time_slices, intervals of run_transitions, times of
+    make_schedule.
+    max_estimated_wall_s: wall time as estimated from a short run, summed over
+    the cases.
+
+    A value that is not a positive finite number (a whole number, except for
+    the seconds) raises ValueError."""
+
+    max_model_bytes: int | None = 10 * 1024 * 1024
+    max_components: int | None = 5_000
+    max_steps: int | None = 10_000_000
+    max_output_rows: int | None = 1_000_000
+    max_output_bytes: int | None = 512 * 1024 * 1024
+    max_cases: int | None = 100
+    max_estimated_wall_s: float | None = 120.0
+
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if value is None:
+                continue
+            seconds = f.name == "max_estimated_wall_s"
+            kinds = (int, float) if seconds else int
+            if isinstance(value, bool) or not isinstance(value, kinds) or not 0 < value < math.inf:
+                raise ValueError(f"{f.name} is {value!r}; give a positive {'number' if seconds else 'whole number'}"
+                                 " (None: no limit)")
+
+    @classmethod
+    def unbounded(cls) -> "Budget":
+        """No limit at all."""
+        return cls(**{f.name: None for f in fields(cls)})
+
+
+def _option(limit: str) -> str:
+    return "--" + limit.replace("_", "-")
+
+
+def _variable(limit: str) -> str:
+    return BUDGET_VARIABLE_PREFIX + limit.upper()
+
 
 def _tool_error(message: str) -> Exception:
     from mcp.server.mcpserver.exceptions import ToolError
@@ -123,6 +198,207 @@ def _dll_refusal(source: Any) -> list[dict[str, Any]]:
         for i, c in enumerate(controls)
         if isinstance(c, Mapping) and c.get("type") == "dll"
     ]
+
+
+def _shown(value: float) -> str:
+    if value >= 10**15:
+        return f"{float(value):.3g}" if value < 10**300 else "more than 1e300"
+    return f"{value:.3g}" if isinstance(value, float) else str(value)
+
+
+def _excess(budget: Budget, limit: str, what: str, value: float, adjust: str) -> str:
+    """The message of a call that is over a limit of the server."""
+    return (f"over the budget of this server ({limit}): {what} {_shown(value)}, and the limit is "
+            f"{_shown(getattr(budget, limit))}. {adjust}, or start openkeito-mcp with {_option(limit)} <value> "
+            f"(or {_variable(limit)}) to raise the limit (--no-budget lifts every limit)")
+
+
+def _over(budget: Budget, limit: str, what: str, value: float, adjust: str) -> None:
+    """Refuses a value above a limit."""
+    maximum = getattr(budget, limit)
+    if maximum is not None and value > maximum:
+        raise _tool_error(_excess(budget, limit, what, value, adjust))
+
+
+def _document(source: Any) -> Mapping[str, Any] | None:
+    """The model of a dict or JSON text; None for what is not a JSON object
+    (which the tool then reports as it does)."""
+    if isinstance(source, str):
+        try:
+            source = json.loads(source.removeprefix("\ufeff"))
+        except (ValueError, RecursionError):
+            return None
+    return source if isinstance(source, Mapping) else None
+
+
+def _component_count(document: Mapping[str, Any]) -> int:
+    return sum(len(part) for part in (document.get("components"), document.get("controls"))
+               if isinstance(part, list))
+
+
+def _check_components(document: Mapping[str, Any], budget: Budget) -> None:
+    _over(budget, "max_components", "the number of components and control blocks of the model is",
+          _component_count(document), "Reduce the model (components and controls)")
+
+
+def _run_size(document: Mapping[str, Any]) -> tuple[int, int | None] | None:
+    """(time steps, rows of result.csv) as openkeito-model counts them
+    (step_count). None where the simulation settings are not numbers that a run
+    could start with, which the run itself reports; the rows are None when
+    output_interval_steps is not one."""
+    sim = document.get("simulation")
+    if not isinstance(sim, Mapping):
+        return None
+    h, end = sim.get("time_step_s"), sim.get("end_time_s")
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in (h, end)):
+        return None
+    try:
+        if not (h > 0 and end > 0):
+            return None
+        ratio = float(end) / float(h)
+    except (OverflowError, ZeroDivisionError):
+        return None
+    if math.isnan(ratio):
+        return None
+    if math.isinf(ratio):
+        steps = 10**30
+    else:
+        steps = round(ratio) if abs(ratio - round(ratio)) <= 1e-6 else math.floor(ratio)
+    interval = sim.get("output_interval_steps")
+    if interval is None:
+        interval = 1
+    if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
+        return steps, None
+    return steps, steps // interval + 1
+
+
+def _sizes(documents: list[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], int, int | None]]:
+    """(document, time steps, rows) of the documents that have a size."""
+    return [(d, *size) for d, size in ((d, _run_size(d)) for d in documents) if size is not None]
+
+
+def _sample(document: Mapping[str, Any], steps: int) -> Any:
+    """The result of the first ``steps`` time steps of a model, in memory."""
+    sim = document["simulation"]
+    end = min(sim["end_time_s"], steps * sim["time_step_s"])
+    return openkeito.run({**document, "simulation": {**sim, "end_time_s": end}}, check=False)
+
+
+def _result_bytes(document: Mapping[str, Any], rows: int) -> int:
+    """The size of result.csv, from the columns that a run of one step has."""
+    columns = (_sample(document, 1).summary.get("result") or {}).get("columns")
+    if not isinstance(columns, list):
+        return 0  # the model does not run: the run itself says why
+    names = [str(c.get("name", "")) if isinstance(c, Mapping) else str(c) for c in columns]
+    header = sum(len(n.encode("utf-8")) + 1 for n in names)
+    return header + rows * (len(names) + 1) * BYTES_PER_VALUE
+
+
+def _wall_estimate(document: Mapping[str, Any], steps: int) -> float:
+    """The estimated wall time of a run: the time of a short run, with the
+    part spent stepping scaled to all the steps. The model is built once, so
+    that part is not scaled (openkeito.transition.estimate scales it too,
+    which for a large network gives several times the time of the run). A
+    model whose short run does not complete raises OpenKeitoError."""
+    start = time.perf_counter()
+    result = _sample(document, CALIBRATION_STEPS)
+    wall = time.perf_counter() - start
+    result.raise_for_status()
+    done = max(int(result.summary["simulation"]["steps"]), 1)
+    stepping = min(float(result.summary.get("elapsed_s", wall)), wall)
+    return (wall - stepping) + stepping * max(steps / done, 1.0)
+
+
+_MODEL_ADVICE = {
+    "steps": "Raise simulation.time_step_s or lower simulation.end_time_s",
+    "rows": "Raise simulation.output_interval_steps, raise time_step_s or lower end_time_s",
+    "bytes": "Raise simulation.output_interval_steps, list fewer outputs or lower end_time_s",
+}
+_SLICES_ADVICE = {
+    "steps": "Raise options.time_step_s, lower options.end_time_s, or give fewer times or disturbances",
+    "rows": "Raise options.output_interval_steps, lower options.end_time_s, or give fewer times or disturbances",
+    "bytes": "Raise options.output_interval_steps, record fewer options.outputs, or give fewer times or "
+             "disturbances",
+}
+_TRANSITIONS_ADVICE = {
+    "steps": "Raise options.time_step_s, shorten options.settle_time_s, ramp_time_s or start_time_s, or give "
+             "fewer intervals",
+    "rows": "Raise options.output_interval_steps, shorten options.settle_time_s or give fewer intervals",
+    "bytes": "Raise options.output_interval_steps, record fewer options.outputs or give fewer intervals",
+}
+
+
+def _size_excesses(documents: list[Mapping[str, Any]], budget: Budget, advice: Mapping[str, str],
+                   batch: bool) -> Iterator[str]:
+    """The messages of the limits on steps, rows and bytes that the runs of
+    ``documents`` are over together, in this order. The bytes are looked at
+    (which builds every model) only when they are asked for."""
+    sizes = _sizes(documents)
+    of_all = "of all cases together " if batch else ""
+    steps = sum(n for _, n, _ in sizes)
+    if budget.max_steps is not None and steps > budget.max_steps:
+        yield _excess(budget, "max_steps", f"the number of time steps {of_all}is", steps, advice["steps"])
+    rows = sum(r or 0 for _, _, r in sizes)
+    if budget.max_output_rows is not None and rows > budget.max_output_rows:
+        yield _excess(budget, "max_output_rows", f"the number of result rows {of_all}is", rows, advice["rows"])
+    if budget.max_output_bytes is None:
+        return
+    total = 0
+    for document, _, case_rows in sizes:
+        if case_rows is None:
+            continue
+        total += _result_bytes(document, case_rows)
+        if batch:
+            total += len(json.dumps(document))  # the case's model.json
+    if total > budget.max_output_bytes:
+        yield _excess(budget, "max_output_bytes", f"the estimated size {of_all}of the results in bytes is", total,
+                      advice["bytes"])
+
+
+def _check_runs(documents: list[Mapping[str, Any]], budget: Budget, advice: Mapping[str, str],
+                batch: bool = False) -> None:
+    """Refuses runs that are over the budget, before anything is written: the
+    steps, rows and bytes, and then, for runs that are not small, the wall
+    time estimated from a short run of each."""
+    for message in _size_excesses(documents, budget, advice, batch):
+        raise _tool_error(message)
+    if budget.max_estimated_wall_s is None:
+        return
+    sizes = _sizes(documents)
+    if sum(n * (_component_count(d) + 1) for d, n, _ in sizes) < CALIBRATION_WORK:
+        return
+    total = 0.0
+    for document, steps, _ in sizes:
+        try:
+            total += _wall_estimate(document, steps)
+        except openkeito.OpenKeitoError:
+            continue  # the model does not run: the run itself says why
+        _over(budget, "max_estimated_wall_s", "the estimated wall time in seconds is at least", total,
+              advice["steps"])
+
+
+def _check_scan(document: Mapping[str, Any], budget: Budget) -> None:
+    """The limits on the rows (frequencies) and bytes of a frequency scan."""
+    scan = document.get("frequency_scan")
+    if not isinstance(scan, Mapping):
+        return
+    listed, points = scan.get("frequencies_hz"), scan.get("points")
+    if isinstance(listed, list):
+        rows = len(listed)
+    elif isinstance(points, int) and not isinstance(points, bool):
+        rows = max(points, 0)
+    else:
+        rows = 1
+    advice = "Lower frequency_scan.points (or give fewer frequencies_hz)"
+    _over(budget, "max_output_rows", "the number of frequencies of the scan is", rows, advice)
+    nodes, buses = (v if isinstance(v, list) else [] for v in (scan.get("nodes"), scan.get("buses")))
+    # Magnitude and angle of every node and pair of nodes, and of the three
+    # sequences of every bus; a header name holds at most two node names.
+    columns = len(nodes) * (len(nodes) + 1) + 6 * len(buses)
+    header = (2 * sum(len(str(n)) + 12 for n in nodes) * (len(nodes) + 1)
+              + 6 * sum(len(str(b)) + 10 for b in buses))
+    _over(budget, "max_output_bytes", "the estimated size of the results in bytes is",
+          header + rows * (columns + 1) * BYTES_PER_VALUE, advice + " or scan fewer nodes and buses")
 
 
 def _reason(e: BaseException) -> str:
@@ -238,14 +514,37 @@ class _Paths:
                 self._no_links_out(entry, given, argument, depth - 1)
 
 
-def _model(model: dict[str, Any] | None, path: str | None, paths: _Paths) -> Any:
+def _model(model: dict[str, Any] | None, path: str | None, paths: _Paths, budget: Budget) -> Any:
+    """The model of a call (the document, or the text of the file), refused
+    when it is over the limits on its size and its number of components."""
     if (model is None) == (path is None):
         raise _tool_error("give either model (the JSON document) or path (a model file), not both")
-    if model is not None:
-        return model
-    file = paths.path(path, "path")
+    source = model if model is not None else _model_file(paths.path(path, "path"), budget)
+    if model is not None and budget.max_model_bytes is not None:
+        text = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+        _over(budget, "max_model_bytes", "the size of the model in bytes is",
+              len(text.encode("utf-8", "surrogatepass")), "Reduce the model")
+    if budget.max_components is not None:
+        document = _document(source)
+        if document is not None:
+            _check_components(document, budget)
+    return source
+
+
+def _model_file(file: Path, budget: Budget) -> str:
+    """The text of a model file; its size is checked before it is read."""
+    limit = budget.max_model_bytes
     try:
-        return file.read_text(encoding="utf-8")
+        if limit is not None:
+            _over(budget, "max_model_bytes", "the size of the model file in bytes is", file.stat().st_size,
+                  "Reduce the model")
+        with file.open(encoding="utf-8") as f:
+            # Bounded also when the file grows after the check.
+            text = f.read(-1 if limit is None else limit + 1)
+        if limit is not None:
+            _over(budget, "max_model_bytes", "the size of the model file in bytes is at least", len(text),
+                  "Reduce the model")
+        return text
     except UnicodeDecodeError as e:
         raise _tool_error(f"the model file {file} is not UTF-8 text; give the path of a model (a JSON "
                           "document, see get_schema)") from e
@@ -646,21 +945,28 @@ def _cases(result: Any) -> dict[str, Any]:
     return answer
 
 
-def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) -> Any:
+def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
+           budget: Budget | None = None) -> Any:
     """The MCP server with every tool registered.
 
     root: the folder under which the tools read and write (default: the
     environment variable OPENKEITO_MCP_ROOT, or else the working directory).
     Relative paths are taken from it. A root that is not an existing folder
     raises ValueError.
-    allow_any_path: do not refuse paths outside the root."""
+    allow_any_path: do not refuse paths outside the root.
+    budget: the resource limits of the tools (default: Budget();
+    Budget.unbounded() for none). The environment variables of the limits are
+    read by the command openkeito-mcp, not here."""
     from mcp.server.mcpserver import MCPServer
 
     paths = _Paths(root, allow_any_path)
+    budget = Budget() if budget is None else budget
     limit = (f"\nPaths: relative paths are taken from the root folder {paths.root}. "
              + ("Paths outside it are allowed (the server was started with --allow-any-path)."
                 if allow_any_path else
                 "The tools read and write only under it; a path that resolves to outside it is refused."))
+    limits = ", ".join(f"{name} {value}" for name, value in asdict(budget).items() if value is not None)
+    limit += f"\nBudget: {limits or 'no limits'}."
     s = MCPServer("openkeito", instructions=INSTRUCTIONS + limit, version=openkeito.__version__)
 
     @s.tool()
@@ -679,7 +985,7 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
     def validate_model(model: dict[str, Any] | None = None, path: str | None = None) -> dict[str, Any]:
         """Checks a model (the JSON document, or a file path) without running it. Returns valid,
         errors and warnings; each diagnostic has code, path, message and a hint saying what to change."""
-        source = _model(model, path, paths)
+        source = _model(model, path, paths, budget)
         refused = _dll_refusal(source)
         if refused:
             return {"tool": "openkeito", "version": openkeito.__version__, "model": {"path": path or "<inline>"},
@@ -693,7 +999,7 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         """Returns the connections of a model (the JSON document, or a file path) without running
         it: components with their terminals and signals, nodes, buses, control blocks, signals and
         diagnostics, plus valid, errors and warnings."""
-        source = _model(model, path, paths)
+        source = _model(model, path, paths, budget)
         if isinstance(source, str) and not source.lstrip().startswith("{"):
             return json.loads(openkeito._native.topology(source))
         return openkeito.topology(source)
@@ -705,13 +1011,18 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         directory; a directory that holds a result is refused unless force=true). Returns the summary:
         status, events, warnings and per-column statistics. For a model with more than 50 columns the
         per-column lists are left out (`omitted`; they are in the file `summary_path`) and
-        result.column_names lists the columns. Read values with query_results."""
+        result.column_names lists the columns. Read values with query_results.
+        A run over the server's budget (time steps, result rows or bytes, estimated wall time) is
+        refused before anything is written."""
         directory = paths.folder(out, "out")
-        source = _model(model, path, paths)
+        source = _model(model, path, paths, budget)
         refused = _dll_refusal(source)
         if refused:
             return {"tool": "openkeito", "version": openkeito.__version__, "model": {"path": path or "<inline>"},
                     "errors": refused, "warnings": [], "status": "failed"}
+        document = _document(source)
+        if document is not None:
+            _check_runs([document], budget, _MODEL_ADVICE)
         try:
             if isinstance(source, str) and not source.lstrip().startswith("{"):
                 result = openkeito.Result(openkeito._native.run(source, str(directory), force))
@@ -726,9 +1037,13 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
                        force: bool = False) -> dict[str, Any]:
         """Computes the model's frequency_scan (impedances against frequency) into `out`/scan.csv
         (a new directory; a directory that holds a result is refused unless force=true). Returns the
-        summary, shortened as that of run_model."""
+        summary, shortened as that of run_model. A scan over the server's budget (frequencies, size
+        of the result) is refused before anything is written."""
         directory = paths.folder(out, "out")
-        source = _model(model, path, paths)
+        source = _model(model, path, paths, budget)
+        document = _document(source)
+        if document is not None:
+            _check_scan(document, budget)
         try:
             if isinstance(source, str) and not source.lstrip().startswith("{"):
                 result = openkeito.Result(openkeito._native.scan(source, str(directory), force))
@@ -795,6 +1110,7 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
 
             label_cgmes_short_circuit_data(conv, read, given)
         conv.warnings.extend(notes)
+        _check_components(conv.model, budget)
         return {
             "model_path": _write_json(model_file, conv.model, force),
             "mapping_path": _write_json(mapping_file, conv.mapping, force),
@@ -816,6 +1132,8 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         inputs_file = paths.path(inputs_path, "inputs_path")
         net, _ = _network("pandapower", network, paths)
         inputs = _schedule(inputs_file, "inputs_path")
+        _over(budget, "max_cases", "the number of times of the input schedule is", len(inputs.times),
+              "Give a schedule with fewer times")
         from .pandapower import schedule_from_opf
 
         try:
@@ -840,15 +1158,31 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         index, IIDM bus id). Returns one row per case: status, the largest steady-state difference
         from the power flow, the departure from the steady state before the first switching, the
         number of warnings, and the diagnostics (`errors`) of a case that did not complete. Above
-        200 cases, 200 are listed (those that did not complete first; `cases_truncated`, `note`)."""
+        200 cases, 200 are listed (those that did not complete first; `cases_truncated`, `note`).
+        More cases than the server's budget allows, or cases that are over it together (time steps,
+        result rows or bytes, estimated wall time), are refused before anything is written."""
         directory, net, plan, options, notes = _prepare_schedule_run(
             source, network, schedule_path, out, jobs, options, short_circuit_profile, paths)
+        count = len(plan.times if times is None else times) * max(len(disturbances or []), 1)
+        _over(budget, "max_cases", "the number of cases (times x disturbances) is", count,
+              "Give fewer times or disturbances")
         if source == "pandapower":
-            from .pandapower import run_time_slices as run
+            from .pandapower import time_slices
         else:
-            from .powsybl import run_time_slices as run
+            from .powsybl import time_slices
+        from .convert import run_slices
+
+        options = dict(options)
+        keep_rows = options.pop("keep_rows", False)
         try:
-            result = run(net, plan, disturbances, times=times, jobs=jobs, out=directory, force=force, **options)
+            slices = time_slices(net, plan, disturbances, times=times, **options)
+        except Exception as e:
+            raise _failure("cannot run the time slices", e) from e
+        for case in slices:
+            _check_components(case.model, budget)
+        _check_runs([case.model for case in slices], budget, _SLICES_ADVICE, batch=True)
+        try:
+            result = run_slices(slices, jobs=jobs, out=directory, force=force, keep_rows=keep_rows)
         except Exception as e:
             raise _failure("cannot run the time slices", e) from e
         seen: list[str] = list(notes)
@@ -900,10 +1234,15 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         that got none, "no rating; rated for all times of the transition ..." those without a rating
         in the data. The row of a chain also has `times`: for every time after the first, time_s
         (the end of its settling time in the run) and the end_... values there against the power
-        flow of that time."""
+        flow of that time.
+        estimate_only=true returns the steps and the estimated wall time without running, with
+        `budget`: whether the run is within the server's limits, and which it is over. max_wall_s
+        refuses a run whose estimate is above it. The server's budget applies in any case: the
+        effective limit is the smaller of max_wall_s and the server's max_estimated_wall_s, so
+        max_wall_s cannot raise it. The intervals (of a chain too) count against max_cases."""
         if source not in ("pandapower", "powsybl"):
             raise _tool_error("source is 'pandapower' or 'powsybl'")
-        if max_wall_s is not None and max_wall_s <= 0:
+        if max_wall_s is not None and not max_wall_s > 0:  # also NaN
             raise _tool_error("max_wall_s must be > 0")
         directory, net, plan, options, notes = _prepare_schedule_run(
             source, network, schedule_path, out, jobs, options, short_circuit_profile, paths)
@@ -913,22 +1252,74 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
         else:
             from .powsybl import apply_schedule, check_schedule, from_powsybl as from_pandapower, transition as make_case
             rename_buses = True
-        from .transition import estimate as estimate_transition, make_transitions, run as run_cases
+        from .transition import (ComponentLimitError, chain_times, component_limit, estimate as estimate_transition,
+                                 make_transitions, run as run_cases, schedule_intervals)
 
+        # Counted before anything is converted; make_transitions reports what is wrong with them.
+        try:
+            if chain or times is not None:
+                count = len(chain_times(plan, times, intervals)) - 1
+            else:
+                count = len(schedule_intervals(plan, intervals))
+        except Exception:
+            count = 0
+        _over(budget, "max_cases", "the number of intervals is", count, "Give fewer intervals or times")
+        # The limit holds while the models are put together: options such as load_steps multiply the components.
+        previous = component_limit.set(budget.max_components)
         try:
             cases = make_transitions(
                 net, plan, intervals, make=make_case, options=options, times=times, chain=chain,
                 check=check_schedule, apply=apply_schedule, convert=from_pandapower, rename_buses=rename_buses)
+        except ComponentLimitError as e:
+            raise _tool_error(_excess(budget, "max_components", "the number of components of a transition is at least",
+                                      e.components, "Lower options.load_steps or reduce the network")) from e
         except Exception as e:
             raise _failure("cannot build the transitions", e) from e
-        if estimate_only or max_wall_s is not None:
-            try:
-                estimates = [{"case": t.name, "from_time": t.from_time, "to_time": t.to_time,
-                              **estimate_transition(t)} for t in cases]
-            except Exception as e:
-                raise _failure("cannot estimate the transitions", e) from e
-            total_steps = sum(e["steps"] for e in estimates)
-            total_wall = sum(e["estimated_wall_s"] for e in estimates)
+        finally:
+            component_limit.reset(previous)
+        for t in cases:
+            _check_components(t.model, budget)
+        models = [t.model for t in cases]
+        server_wall = budget.max_estimated_wall_s
+        if not estimate_only:
+            for message in _size_excesses(models, budget, _TRANSITIONS_ADVICE, batch=True):
+                raise _tool_error(message)
+        if estimate_only or max_wall_s is not None or server_wall is not None:
+            limits = [x for x in (max_wall_s, server_wall) if x is not None]
+            effective = min(limits) if limits else None
+            estimates = []
+            total_wall = 0.0
+            for t in cases:
+                # A run that is refused needs no estimate of the cases left; estimate_only reports them all.
+                if not estimate_only and effective is not None and total_wall > effective:
+                    break
+                try:
+                    size = estimate_transition(t, calibrate=False)
+                    wall = _wall_estimate(t.model, size["steps"])
+                    estimates.append({"case": t.name, "from_time": t.from_time, "to_time": t.to_time, **size,
+                                      "step_wall_us": wall / max(size["steps"], 1) * 1e6,
+                                      "estimated_wall_s": wall})
+                    total_wall += wall
+                except Exception as e:
+                    # When only the server's limit asks, a case that does not run is left to the run to report.
+                    if estimate_only or max_wall_s is not None:
+                        raise _failure("cannot estimate the transitions", e) from e
+            total_steps = sum(n for _, n, _ in _sizes(models))
+            at_least = "at least " if len(estimates) < len(cases) else ""
+            wall_message = None
+            if effective is not None and total_wall > effective:
+                if server_wall is not None and effective == server_wall:
+                    advice = _TRANSITIONS_ADVICE["steps"]
+                    if max_wall_s is not None:
+                        advice = f"max_wall_s={max_wall_s:g} does not raise the server's limit. {advice}"
+                    wall_message = _excess(budget, "max_estimated_wall_s",
+                                           f"the estimated wall time in seconds is {at_least}".rstrip(), total_wall,
+                                           advice)
+                else:
+                    wall_message = (f"estimated wall time {at_least}{total_wall:.2f} s exceeds "
+                                    f"max_wall_s={max_wall_s:g} s "
+                                    f"({total_steps} steps); shorten settle_time_s, increase time_step_s, or raise "
+                                    "max_wall_s")
             if estimate_only:
                 seen_est: list[str] = list(notes)
                 for t in cases:
@@ -940,18 +1331,20 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
                             "time_step_s", "end_time_s", "stages", "components", "controls", "switches", "step_wall_us"
                         )
                     })
+                exceeded = list(_size_excesses(models, budget, _TRANSITIONS_ADVICE, batch=True))
+                if wall_message is not None:
+                    exceeded.append(wall_message)
                 return {
                     "estimate_only": True,
                     "steps": total_steps,
                     "estimated_wall_s": total_wall,
+                    "budget": {"within_budget": not exceeded, "exceeded": exceeded, "limits": asdict(budget),
+                               "effective_max_wall_s": effective},
                     "cases": estimates,
                     **est_extra,
                 }
-            if max_wall_s is not None and total_wall > max_wall_s:
-                raise _tool_error(
-                    f"estimated wall time {total_wall:.2f} s exceeds max_wall_s={max_wall_s:g} s "
-                    f"({total_steps} steps); shorten settle_time_s, increase time_step_s, or raise max_wall_s"
-                )
+            if wall_message is not None:
+                raise _tool_error(wall_message)
         try:
             result = run_cases(cases, jobs=jobs, out=directory, force=force)
         except Exception as e:
@@ -978,6 +1371,30 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False) 
     return s
 
 
+def _budget(arguments: argparse.Namespace) -> Budget:
+    """The budget of the command line: for every limit the option, or else the
+    environment variable, or else the default. --no-budget lifts them all.
+    A value that is not a positive number raises ValueError."""
+    given = {}
+    for f in fields(Budget):
+        text, source = getattr(arguments, f.name), _option(f.name)
+        if text is not None and arguments.no_budget:
+            raise ValueError(f"{source} and --no-budget exclude each other")
+        if text is None:
+            text, source = os.environ.get(_variable(f.name)) or None, _variable(f.name)
+        if text is None:
+            continue
+        seconds = f.name == "max_estimated_wall_s"
+        try:
+            value = float(text) if seconds else int(text)
+            Budget(**{f.name: value})
+        except ValueError:
+            raise ValueError(f"{source} is {text!r}; give a positive {'number' if seconds else 'whole number'}"
+                             ) from None
+        given[f.name] = value
+    return Budget.unbounded() if arguments.no_budget else Budget(**given)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Runs the server on stdio. The transport reads and writes UTF-8 whatever
     the encoding of the console is."""
@@ -991,15 +1408,25 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--allow-any-path", action="store_true",
                         help="let the tools read and write outside the root too (anywhere the user who starts "
                              "the server can)")
+    for f in fields(Budget):
+        default = f"{f.default:g}" if isinstance(f.default, float) else str(f.default)
+        parser.add_argument(_option(f.name), metavar="N",
+                            help=f"resource limit of the tools (default: the environment variable "
+                                 f"{_variable(f.name)}, or else {default})")
+    parser.add_argument("--no-budget", action="store_true",
+                        help="lift every resource limit of the tools (no environment variable does this)")
     parser.add_argument("--version", action="version", version=f"openkeito-mcp {openkeito.__version__}")
     arguments = parser.parse_args(argv)
     try:
-        s = server(root=arguments.root, allow_any_path=arguments.allow_any_path)
+        s = server(root=arguments.root, allow_any_path=arguments.allow_any_path, budget=_budget(arguments))
     except ValueError as e:
         parser.error(str(e))
     if arguments.allow_any_path:
         print("openkeito-mcp: warning: started with --allow-any-path: the tools read and write any path that "
               "this user can, not only those under the root", file=sys.stderr, flush=True)
+    if arguments.no_budget:
+        print("openkeito-mcp: warning: started with --no-budget: the tools have no limit on processor time, "
+              "memory or disk space", file=sys.stderr, flush=True)
     s.run("stdio")
 
 

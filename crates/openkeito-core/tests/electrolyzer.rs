@@ -35,9 +35,13 @@ struct Stack {
 }
 
 /// The coefficients tabulated by Cantisani et al. (arXiv:2311.09882,
-/// Table I, from Rizwan et al. 2021), and a second set with every term of s
-/// and t in use.
-const SETS: [Stack; 2] = [
+/// Table I, from Rizwan et al. 2021), a second set with every term of s
+/// and t in use, and a PEM stack: the cell of Pfennig et al. (2025, Int. J.
+/// Hydrogen Energy 104, Tables 2 and 6: 25 cells of 6000 cm2) at 60 degC,
+/// mapped from its Tafel form by `openkeito.electrolyzer.tafel_coefficients`
+/// (docs/tutorial/02_electrolyzer_plant.py). Its coefficients hold at 60 degC
+/// only; the test at 40 degC uses them as numbers.
+const SETS: [Stack; 3] = [
     Stack {
         n: 200.0,
         area: 2.5,
@@ -56,7 +60,20 @@ const SETS: [Stack; 2] = [
         s: [0.08, 1e-4, 2e-6],
         t: [0.01, 2.0, 30.0],
     },
+    Stack {
+        n: 25.0,
+        area: 0.6,
+        temperature: 60.0,
+        u_rev: 1.1991225,
+        r: [1.2312719e-5, 0.0],
+        s: [0.1322082, 0.0, 0.0],
+        t: [0.05997601, 0.0, 0.0],
+    },
 ];
+
+/// The sets for a single step: the alkaline one at 0.3 A/cm2 and the PEM one
+/// at 2 A/cm2 (in A/m2).
+const RATED: [(usize, f64); 2] = [(0, 3000.0), (2, 2.0e4)];
 
 impl Stack {
     fn at(self, temperature: f64) -> Stack {
@@ -128,12 +145,12 @@ fn model(h: f64, end: f64, components: Vec<Value>, outputs: Vec<Value>) -> Value
 
 #[test]
 fn on_a_voltage_source_the_stack_draws_the_current_of_its_equation() {
-    // Both sets, two temperatures each, current densities 0.01 to 2 A/cm2.
+    // The three sets, two temperatures each, current densities 0.01 to 3 A/cm2.
     let mut worst: f64 = 0.0;
     for set in SETS {
         for temperature in [set.temperature, set.temperature - 20.0] {
             let stack = set.at(temperature);
-            for j in [100.0, 1e3, 5e3, 2e4] {
+            for j in [100.0, 1e3, 5e3, 2e4, 3e4] {
                 let i = j * stack.area;
                 let v = stack.voltage(i);
                 let m = model(
@@ -188,8 +205,13 @@ fn step_response(stack: Stack, c_per_m2: f64, i0: f64, di: f64, h: f64, end: f64
 
 #[test]
 fn a_step_of_the_current_jumps_by_r_ohm_and_rises_with_r_act_c_dl() {
-    let stack = SETS[0];
-    let i0 = 3000.0 * stack.area;
+    for (k, j0) in RATED {
+        step_of_the_current(SETS[k], j0);
+    }
+}
+
+fn step_of_the_current(stack: Stack, j0: f64) {
+    let i0 = j0 * stack.area;
     let di = 0.01 * i0;
     let r_act = stack.activation_resistance(i0);
     // C_dl per area that makes the time constant 10 ms.
@@ -240,8 +262,13 @@ fn the_stack_agrees_with_a_resistor_a_table_a_capacitor_and_a_source() {
     // resistor of 2000 points (log-spaced currents) in parallel with C_dl,
     // and the reversible voltage. A step of the load: the waveforms agree to
     // the error of the table.
-    let stack = SETS[0];
-    let i0 = 3000.0 * stack.area;
+    for (k, j0) in RATED {
+        agreement(SETS[k], j0);
+    }
+}
+
+fn agreement(stack: Stack, j0: f64) {
+    let i0 = j0 * stack.area;
     let di = 0.3 * i0;
     let c_per_m2 = 2.0;
     let c = c_per_m2 * stack.area / stack.n;

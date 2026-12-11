@@ -15,7 +15,9 @@ kept apart from everything else:
 
   (the mask is a hexadecimal set of logical processors), or give the mask in
   the environment variable OPENKEITO_PAPER_AFFINITY and let this module set
-  it. The runs with several threads need the cores they may use in the mask.
+  it. The runs with several threads need the cores they may use in the mask;
+  they use exactly the threads asked for (OPENKEITO_EXACT_THREADS), where a run
+  otherwise measures how many pay.
   The WebAssembly numbers are not measured here: they need Node and the
   built module (crates/openkeito-wasm/README.md).
 
@@ -138,10 +140,18 @@ def measure(ctx: lib.Context) -> dict:
         end = 0.01 if ctx.quick else 0.2
         us, s = per_step_us(ring(n, 10e-6, end, "auto", "bergeron_line", "off"), rounds)
         rows.append(("ring", n, s["solver"]["unknowns"], "bergeron_line", "auto", "off", 1, us))
-        for threads in (1, 2, 4, 8):
-            us, s = per_step_us(ring(n, 10e-6, end, "auto", "bergeron_line", "auto", threads), rounds)
-            rows.append(("ring", n, s["solver"]["unknowns"], "bergeron_line", "auto", "auto",
-                         s["solver"]["threads"], us))
+        before = os.environ.get("OPENKEITO_EXACT_THREADS")
+        os.environ["OPENKEITO_EXACT_THREADS"] = "1"
+        try:
+            for threads in (1, 2, 4, 8):
+                us, s = per_step_us(ring(n, 10e-6, end, "auto", "bergeron_line", "auto", threads), rounds)
+                rows.append(("ring", n, s["solver"]["unknowns"], "bergeron_line", "auto", "auto",
+                             s["solver"]["threads"], us))
+        finally:
+            if before is None:
+                del os.environ["OPENKEITO_EXACT_THREADS"]
+            else:
+                os.environ["OPENKEITO_EXACT_THREADS"] = before
     lib.write_csv(ctx, "performance_measured.csv",
                   ["system", "buses", "unknowns", "line", "linear_solver", "partitioning", "threads_used",
                    "us_per_step"], rows)

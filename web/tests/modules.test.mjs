@@ -103,6 +103,22 @@ test("locate handles escaped quotes, nested arrays, and non-ASCII columns", () =
   assert.equal(jp.slice(mid.start, mid.end), '  "値" ');
 });
 
+test("locate counts E001 positions as the loader does", () => {
+  // The cases of crates/openkeito-model/tests/positions.rs: line and UTF-8
+  // byte column from 1, after a byte order mark.
+  const url = new URL("../../crates/openkeito-model/tests/data/positions.json", import.meta.url);
+  const cases = JSON.parse(readFileSync(url, "utf8"));
+  assert.equal(cases.length, 10);
+  for (const c of cases) {
+    const r = locate(c.text, `line ${c.line} column ${c.column}`);
+    // The selection runs from the start of the line to the character at the column.
+    assert.ok(c.text.slice(r.end - 1).startsWith(c.at), c.name);
+    assert.ok(r.start === 0 || c.text[r.start - 1] !== "\r", c.name);
+    assert.ok(!c.text.slice(r.start, r.end).includes("\n"), c.name);
+    assert.notEqual(c.text[r.start], "\uFEFF", c.name);
+  }
+});
+
 test("decimate preserves peaks, NaN gaps, and log10 scale", () => {
   // Small path (n <= 2 * width)
   const txSmall = new Float64Array([0, 1, NaN, 3]);

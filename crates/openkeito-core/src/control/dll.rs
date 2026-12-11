@@ -31,6 +31,15 @@ pub(super) struct Dll {
     failure: Option<(&'static str, String)>,
 }
 
+// SAFETY: the parts of a divided circuit, solved on several threads, read
+// the controls through `&Controls` (previews of the signals, the vertices of
+// carriers). The methods of this block that take `&self` read only its plain
+// fields (`held` and the flags); the library and its instance are used only
+// through `&mut self` (`evaluate`, `commit`, `finish`), on the thread that
+// runs the time loop. Shared references to it on several threads therefore
+// never touch the DLL. (It is not `Send`: the DLL stays on its thread.)
+unsafe impl Sync for Dll {}
+
 impl Dll {
     pub fn new(d: &model::Dll, b: &Build, instance: Instance) -> Self {
         Dll {

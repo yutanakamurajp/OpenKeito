@@ -1,0 +1,5 @@
+# Builds, crashes and the inputs found while fuzzing; corpus/ holds the seeds.
+/target/
+/artifacts/
+/coverage/
+/work/

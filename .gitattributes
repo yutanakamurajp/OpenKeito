@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# Inputs of the fuzz targets keep their bytes (CRLF, byte order marks).
+fuzz/corpus/** -text
+crates/openkeito-model/tests/data/fuzz/** -text

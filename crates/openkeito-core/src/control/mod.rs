@@ -57,7 +57,7 @@ pub(crate) struct Context<'a> {
 }
 
 /// One control block.
-pub(crate) trait Block {
+pub(crate) trait Block: Sync {
     /// Writes the outputs of the block at `ctx.t` to `out`. `signals` holds
     /// the value of every signal: those the block reads directly are already
     /// at `ctx.t`; in a loop, others may still be those of the last pass or

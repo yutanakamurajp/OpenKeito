@@ -293,7 +293,11 @@ function sameSummaries(name, ours, theirs, exact) {
       close(ours.result?.last_time_s, theirs.result?.last_time_s),
     `${name}: numbers of the summaries differ by more than ${TOLERANCE}`,
   );
-  const counts = Object.entries(ours.solver ?? {}).filter(([, v]) => typeof v === "number");
+  // The threads are not a count of the solution (one in WebAssembly; the
+  // command measures whether they gain).
+  const counts = Object.entries(ours.solver ?? {}).filter(
+    ([k, v]) => typeof v === "number" && k !== "threads",
+  );
   const off = counts.filter(([k, v]) => {
     const w = theirs.solver?.[k];
     return typeof w !== "number" || Math.abs(v - w) > COUNT_TOLERANCE * Math.max(Math.abs(v), Math.abs(w));
