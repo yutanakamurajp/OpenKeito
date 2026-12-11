@@ -1,13 +1,14 @@
 # Python package
 
 The package `openkeito` runs the same core as the command in process (Python 3.10 or
-later), converts networks of pandapower and PowSyBl into models that start from their power
-flow, and runs schedules as time slices and transitions. This page describes:
+later), converts networks of pandapower and PowSyBl and OpenDSS circuits into models that
+start from their power flow, and runs schedules as time slices and transitions. This page describes:
 
 - [the run API](#running-models);
 - conversion [from pandapower](#from-a-power-flow-pandapower) and
   [from PowSyBl and CGMES](#from-a-load-flow-powsybl-cgmes), with
-  [short-circuit data](#short-circuit-data) and [phase-angle clocks](#phase-angle-clocks);
+  [short-circuit data](#short-circuit-data) and [phase-angle clocks](#phase-angle-clocks),
+  and [from OpenDSS](#from-a-power-flow-opendss) for distribution feeders;
 - [schedules and time slices](#schedules-and-time-slices);
 - [transitions](#transitions) from one time of a schedule to the next;
 - [grid-connection tests](#grid-connection-tests): a grid equivalent from a short-circuit
@@ -19,8 +20,10 @@ flow, and runs schedules as time slices and transitions. This page describes:
 - the fit of a [frequency-dependent line](#frequency-dependent-line);
 - [RL ladders](#rl-ladders) of impedances that depend on the frequency, such as the skin
   effect of a conductor;
-- the steady state of an [electrolyzer stack](#electrolyzer-stacks) and the table that turns
-  its power into a dc voltage;
+- the steady state of an [electrolyzer stack](#electrolyzer-stacks), its size for a power and
+  the table that turns its power into a dc voltage;
+- the [operating point of a converter](#operating-points-of-converters) from the Thevenin
+  equivalent of the network at its bus;
 - the [controls of synchronous machines](#machine-controls): standard governors, excitation
   systems and a stabilizer as control blocks.
 
@@ -35,10 +38,10 @@ The package is not on PyPI. Build it from the repository; this needs a Rust tool
 
 ```sh
 python -m pip install .                              # the package and numpy
-python -m pip install ".[pandapower,powsybl,mcp]"    # with the converters and the MCP server
+python -m pip install ".[pandapower,powsybl,opendss,mcp]"    # with the converters and the MCP server
 ```
 
-The extras are `pandapower`, `powsybl`, `pandas`, `mcp`, `paper` (for the figure scripts,
+The extras are `pandapower`, `powsybl`, `opendss`, `pandas`, `mcp`, `paper` (for the figure scripts,
 [paper/README.md](../paper/README.md)), and for development `test` and `lint`
 ([CONTRIBUTING.md](../CONTRIBUTING.md)). `maturin develop --release` in a virtual
 environment builds the module in place instead.
@@ -322,6 +325,78 @@ the pandapower converter has it. The clocks come from the extensions, from
   (YNyn6) sets `zero_sequence_inverted: true` on the `three_phase_ideal_transformer`, which
   reverses the zero-sequence turns ratio without warning; clocks other than 0 and 6 or unknown
   connections warn and pass the zero sequence as through YNyn0.
+
+## From a power flow (OpenDSS)
+
+```python
+import openkeito
+from openkeito.opendss import from_opendss
+conv = from_opendss("IEEE13Nodeckt.dss", end_time_s=0.2)   # compiles and solves the circuit
+result = openkeito.run(conv.model)
+conv.compare(result)["max_abs_dv_complex_pu"]               # about 1e-9 pu
+```
+
+The extra `opendss` installs DSS-Python (BSD-3-Clause), whose engine (DSS C-API) compiles
+and solves the circuit; its backend comes with KLUSolveX under the LGPL-2.1, installed as a
+package of its own. The converter reads the elements and the solution from the engine and
+does not parse the `.dss` text. `commands=[...]` are run after the file (or alone, without
+a file); the engine changes the working directory while it compiles, and the converter sets
+it back. Only the snapshot mode is converted: the circuit is solved with its controls (at
+its own tolerance), then the controls are switched off and it is solved again with tolerance
+1e-10 and up to 100 iterations, so the taps and capacitor states stay where the controls left
+them and only the residual of the iterations goes.
+
+The model (format `"0.14"`, `"initialization": "steady_state"`) is chosen so that its phasor
+solution is the power flow, as for pandapower:
+
+| OpenDSS | OpenKeito |
+|---|---|
+| `Vsource` (three phases, bus2 at ground) | `three_phase_source` behind the 3×3 impedance of its Yprim |
+| `Line` | `pi_line` of as many conductors as the line has, one section; without capacitance a `coupled_rl`; a switch (`switch=yes`) a `resistor` per conductor. A line open at one end has that end on a node of its own |
+| `Transformer` of two windings (one to three phases), regulators | one single-phase `transformer` per phase, between the nodes of each winding: a wye winding from phase to its neutral, a delta winding between two phases, every delta winding of the transformer the same way, decided by windings 1 and 2 (as the engine does): when exactly one of them is a delta, from phase k to k−1 if the one of the higher voltage of the two is the delta and from k to k+1 if it is the wye, the other way round with `LeadLag=Euro`; when both are wyes or both deltas, from k to k+1, with %R, %X (on the kVA of winding 1) and the taps of the power flow in the rated voltages |
+| `Transformer` of three windings (three-phase, or single-phase as the center-tap transformers of 120/240 V service) | per phase a star of three single-phase two-winding transformers around an internal node `<name>_star<k>` at 1 kV: the leg of winding i has the %R of winding i and the reactance of the star equivalent (X_H = (XHL + XHT − XLT)/2, and so on), on the kVA of winding 1; windings connected as for two windings. A star branch without positive reactance raises `ConversionError` |
+| magnetizing (`%imag`, `%noloadloss`) and anti-float shunts | measured from the engine (Yprim with and without them) and written as branches of resistors and inductors beside the transformers |
+| `Rneut`, `Xneut` of a wye winding | a resistor or a `coupled_rl` from the neutral to ground; 0 and 0 join the neutral to ground; a negative `Xneut` raises `ConversionError` |
+| `Load` | per branch (phase to neutral, or phase to phase for a delta) the constant admittance that draws its power-flow current at the power-flow voltage, whatever its model; a branch of negative conductance (negative power) becomes current sources; a branch without voltage in the power flow (a phase opened upstream) gets the constant impedance of the load's rating, named in the warnings |
+| `Capacitor`, shunt `Reactor` | the branches of their Yprim |
+| series `Reactor` | `coupled_rl` |
+| `Generator`, `PVSystem`, `Storage`, `Isource`, `WindGen` | per conductor the power-flow current as a current source, constant after t = 0 |
+| `RegControl`, `CapControl`, `InvControl` and the other controls | kept at the operating point (`openkeito.opendss.FROZEN_CONTROLS`), named in the warnings |
+| `Fuse`, `Recloser`, `Relay` | left out, named in the warnings |
+| `EnergyMeter`, `Monitor`, `Sensor` | ignored |
+
+- Node k of bus `650` becomes `650.a`, `650.b`, `650.c` for k = 1, 2, 3 and `650.n4`, … for
+  k ≥ 4; node 0 is `gnd`. A bus with nodes 1 to 3 is a model bus, so `fault("650", ...)` and
+  `place(conv, ...)` work on it as for the other converters. `conv.mapping` lists the buses
+  with their nodes and every element with its components.
+- Nodes without a path to ground (behind a delta winding with nothing grounded) are held by
+  `island_resistance_ohm` (100 MΩ) to ground, named in the warnings and in `conv.islands`;
+  `compare` compares them by their line-to-line voltages. These resistors are a load of 3V²/R
+  that the power flow does not have: on a 34.5 kV island they move the voltages outside it
+  by 1.5e-7 pu and 8.5e-6° (100 times more with 1 MΩ); raise `island_resistance_ohm` for
+  islands of a higher voltage.
+- Elements that cannot be represented are not left out silently: a fault, an
+  auto-transformer, a single-phase `Vsource`, a transformer of more than three windings, a
+  two-phase delta load, a line conductor without impedance and any
+  other class raise `ConversionError` with the list of what to change.
+- `conv.node_power_flow` holds the power-flow voltage of every model node,
+  `conv.element_currents` the terminal currents of the elements and
+  `conv.element_admittances` the Yprim of the lines, transformers, capacitors and reactors.
+
+The tests convert 45 small circuits (connections and phase shifts of two- and three-winding
+transformers, a center tap, magnetizing, taps, neutral impedances, loads of every connection,
+negative loads, a phase opened upstream, capacitors, reactors, switches, open ends,
+injections, islands), 96 more for the direction of the delta windings (every connection of
+two and three windings with a delta, every order of the rated voltages, ANSI and Euro) and
+the IEEE 13-, 34- and 123-node feeders: the steady state of the model is the power flow
+within 3.6e-10 pu (the four circuits with an island within 1.5e-7) and 1.6e-9, 3.9e-10 and
+1.6e-9 pu on
+the feeders, and the current of every converted element at the power-flow voltages is that
+of the engine within 2e-7 of its scale ([test_opendss.py](../python/tests/test_opendss.py)).
+The IEEE feeders are skipped where their files are not in the checkout. The IEEE 8500-node
+feeder (its 1 177 center-tap transformers as stars; 16 680 components, 8 531 nodes) is a test
+that runs when `OPENKEITO_IEEE8500` names its `Master.dss` (with `Set MaxIterations=100` and
+`Set MaxControlIter=100`): 3.6e-10 pu and 1.9e-8°, converted in about 1 s, 20 ms run in 3 to 6 s.
 
 ## Schedules and time slices
 
@@ -1113,6 +1188,16 @@ component = line.component("LINE1", nodes=[["b1.a", "b1.b", "b1.c"], ["b2.a", "b
   both checks on the JSON (W232, W233). These conditions are necessary for the passivity
   of the line, not sufficient (that depends on the admittances Yc·(1 ∓ A)/(1 ± A) of the
   two-port), and nothing is done to enforce passivity.
+- **dc (#160).** `fit_line` fits the band of the table (from 0.1 Hz with
+  `fit_frequencies()`) and nothing holds the value at 0 Hz (the 0 Hz point of
+  `fit_frequencies(dc=True)` is for `fit_phase_domain_line`). The dc resistance of the
+  fitted line is therefore off: 12.29 Ω for the true 6 Ω of the one conductor of
+  `python/tests/test_fd_line.py`, reached about 100 s after a dc voltage is applied;
+  11.4 to 11.5 Ω for the three phases and 15.3 to 16.2 Ω with the ground wire as a
+  conductor (after 30 s; numbers in [model.md](model.md#frequency-dependent-line)).
+  Transients above about 0.1 Hz and the steady state at 50 Hz do not see it. For dc
+  transmission or a long dc component, fit the line with `fit_phase_domain_line` and
+  `fit_frequencies(dc=True)` (6.00 Ω on the same line, [below](#line-in-the-phase-domain)).
 - `component(name, nodes=..., buses=...)` writes the JSON with `fit`: the length, the band,
   the reference and fundamental frequencies, the errors per mode and `transform_error`.
 - `examples/frequency_dependent_line.json` is the three phases of `ground_wire_line.json`
@@ -1430,7 +1515,71 @@ model["controls"].append({"type": "piecewise_linear", "name": "vdc_ref",
 - `power_to_voltage_table(stack, powers_mw)`: the voltages at which the stack takes the
   powers (each ≥ 0), in ascending order, as `x` (MW) and `y` (V) of a `piecewise_linear`
   block that turns a power reference into the reference of a dc-voltage controller; the
-  powers are found again from the voltages within 1e-9.
+  powers are found again from the voltages within 1e-9. The powers are those **of the
+  stack**: a rectifier in front of it takes more at its ac terminals (the losses of its
+  reactor), so give the rectifier the operating point of the stack's power
+  (`power_flow.converter_operating_point(..., dc_power_mw=...)`,
+  [below](#operating-points-of-converters)).
+- `stack_at_power(stack, power_mw)`: the steady state at a power: `current_a`,
+  `voltage_v`, `current_density_a_per_cm2`, `cell_voltage_v`, `hydrogen_kg_per_h` and
+  `energy_kwh_per_kg` (at the terminals of the stack). `hydrogen_kg_per_h(stack, current_a)`
+  and `HYDROGEN_KG_PER_MOL` (2.01588e-3) convert the signal `<name>.h2_mol_per_s` the same
+  way.
+- `size_stack(like, power_mw, current_density_a_per_cm2, cells_in_series=... | dc_voltage_v=...)`:
+  a copy of the stack `like` (its coefficients and temperature) that takes `power_mw` at
+  the current density: the area P/(N·u(j)·j) for N cells, or for a dc voltage the number of
+  cells nearest to it at that density and then the area (`test_electrolyzer.py`: the density
+  at the power within 1e-12). The example's stack (600 cells, 0.68 m²) is 1.5 MW at
+  0.2007 A/cm². The ratings of the converter and the transformer are not checked: nothing
+  warns of an overload, so size them by hand.
+
+[Tutorial 1](tutorial/01-electrolyzer.md) uses these functions on the example step by step.
+
+## Operating points of converters
+
+The `operating_point` of a `grid_following_converter` or a `grid_forming_converter` holds
+the voltage and the angle of its bus that a power flow gives for its powers
+([model.md](model.md#grid-following-converter)); when they do not agree, the run leaves
+the steady state from t = 0 and W220 reports it. For a converter on one bus of a network
+that is otherwise linear, `openkeito.power_flow` finds them from the model itself:
+
+```python
+from openkeito import power_flow
+
+eq = power_flow.thevenin(model, "ac", without=["REC"])     # the network seen from bus ac
+eq.voltage, eq.impedance_ohm, eq.short_circuit_mva
+op = power_flow.converter_operating_point(model, "REC", active_power_mw=-1.0)
+model["components"][2]["operating_point"] = op               # P, Q, voltage_kv, angle_deg
+```
+
+- `thevenin(model, bus, without=[...])`: the open-circuit phase-a voltage (rms phasor, V)
+  and the positive-sequence impedance per phase (Ω) at the bus, from two one-step runs of
+  the model with an ideal source at the bus (at 1.0 and 0.9 of the rated voltage of a
+  converter there). Every component of the phasor solution is included as the model has
+  it, with the clocks of the transformers (a Dyn1 turns the voltage by −30°); the converters named in `without` inject
+  nothing, the others their operating points. For `examples/electrolyzer.json` it is the
+  source referred through the transformer plus the leakage of the transformer within 2e-8
+  (`test_power_flow.py`).
+- `converter_operating_point(model, converter, active_power_mw=, reactive_power_mvar=)`:
+  the two-bus power flow behind that equivalent in closed form (the higher root), with the
+  powers injected into the bus (a rectifier's are negative; those not given are taken from
+  the converter's `operating_point`). The phasor solution of the model with the result puts
+  the bus at its voltage within 1e-9 and its angle within 1e-8° (three powers). A power
+  beyond what the network carries raises `ValueError`.
+- `dc_power_mw=` instead of `active_power_mw` gives the power of the source behind the
+  reactor of a `grid_following_converter` (its signal `p_dc`, here in MW), and the active power at the
+  bus is that power less the losses of `reactor_resistance_pu`: a stack on the dc side then
+  takes that power at t = 0 within 1e-8 (5.7 kW of losses for 1.5 MW in the example).
+- The equivalent assumes a linear network. Two things on the bus are not: a
+  `voltage_dependent_load` of constant power is taken at the current of its own operating
+  point (on the bus of `examples/electrolyzer.json`, 0.5 MW and 0.3 Mvar of constant power
+  put the bus of the phasor solution 1.6 V and 0.09° away from the result,
+  `test_power_flow.py`, without a warning); another converter on the bus is a constant
+  current, that of its `operating_point` at the voltage written there, so the result holds
+  only when that operating point is already the one of the combined power flow.
+- When several converters change together or the network has more than one source of
+  power that matters, use a power-flow tool ([pandapower](#from-a-power-flow-pandapower),
+  [PowSyBl](#from-a-load-flow-powsybl-cgmes)).
 
 ## Machine controls
 

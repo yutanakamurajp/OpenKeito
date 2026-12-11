@@ -31,7 +31,9 @@ responsive, and "Stop" ends a long run by ending the worker and starting a new o
 | `index.html`, `style.css`, `404.html`, `favicon.svg` | The page |
 | `config.js` | The one place for settings that depend on where the page is published: `repositoryUrl` (the link "Source"; empty hides the link) |
 | `examples.json` | The list of examples: file in `examples/`, group, title, a description of one or two lines, the columns shown first (`columns`, and `scanColumns` for the scan), the example shown first (`default`) |
-| `src/main.js` | The page: editor, mode toggle (`JSON`/`Form`), diagnostics, tabs, summary, events |
+| `src/main.js` | The page: editor, the tabs of the model (`JSON`/`Form`/`Diagnostics`), tabs of the results, summary, events |
+| `src/splitter.js` | The two borders that can be moved (between the model and the results, between the diagram and the tabs) |
+| `src/drafts.js`, `src/model_file.js` | Edits kept in the browser (`localStorage`); the model as a file: the name it is saved under, the model of "New", what an opened file is |
 | `src/worker.js` | The worker that holds the module |
 | `src/chart.js` | The charts (canvas, written for this page) |
 | `src/diagram.js`, `src/layout.js`, `src/render.js`, `src/symbols.js` | The diagram: what the page does with it, placing it, writing it as SVG, and the symbols (see "The diagram") |
@@ -42,7 +44,7 @@ responsive, and "Stop" ends a long run by ending the worker and starting a new o
 | `src/csv.js`, `src/decimate.js`, `src/locate.js`, `src/format.js`, `src/dom.js` | Reading the CSV, reducing curves to pixel columns, finding the place of a diagnostic in the text, numbers for the axes, building elements |
 | `build.mjs` | Assembles `web/dist` |
 | `serve.mjs` | A static server for a local look |
-| `tests/modules.test.mjs`, `tests/diagram.test.mjs`, `tests/overlay.test.mjs`, `tests/layout_sidecar.test.mjs`, `tests/inspector.test.mjs`, `tests/batch.test.mjs`, `tests/batch_view.test.mjs`, `tests/a11y.test.mjs`, `tests/diagram_edit.test.mjs`, `tests/diagram_power.test.mjs` | Tests of the parts that need no browser. Those of the diagram, overlay, inspector, edit panel, and real-example power views take the topology, runs, catalog, and schema from the module, which must be built first |
+| `tests/modules.test.mjs`, `tests/diagram.test.mjs`, `tests/overlay.test.mjs`, `tests/layout_sidecar.test.mjs`, `tests/inspector.test.mjs`, `tests/batch.test.mjs`, `tests/batch_view.test.mjs`, `tests/a11y.test.mjs`, `tests/diagram_edit.test.mjs`, `tests/diagram_power.test.mjs`, `tests/quick_fixes.test.mjs`, `tests/layout_a.test.mjs` | Tests of the parts that need no browser. Those of the diagram, overlay, inspector, edit panel, and real-example power views take the topology, runs, catalog, and schema from the module, which must be built first |
 | `_headers`, `cloudflare-build.sh` | For Cloudflare Pages, see below |
 
 The examples are not copied into `web/`: `build.mjs` takes the files that `examples.json`
@@ -66,9 +68,8 @@ cargo build --release -p openkeito-wasm --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir crates/openkeito-wasm/pkg \
     target/wasm32-unknown-unknown/release/openkeito_wasm.wasm
 
-# 2. optional: a smaller module (binaryen; measured for 0.7.0: 3.2 MB -> 2.4 MB, compressed 0.78 -> 0.73 MB)
-wasm-opt -O3 crates/openkeito-wasm/pkg/openkeito_wasm_bg.wasm \
-    -o crates/openkeito-wasm/pkg/openkeito_wasm_bg.wasm
+# 2. optional: install binaryen, so that step 3 makes the module smaller with wasm-opt -O3
+#    (or point WASM_OPT at its wasm-opt; --no-wasm-opt skips it)
 
 # 3. the page
 node web/build.mjs
@@ -76,6 +77,14 @@ node web/build.mjs
 # 4. look at it
 node web/serve.mjs            # http://127.0.0.1:8080/
 ```
+
+When `wasm-opt` of binaryen is installed (or `WASM_OPT` names it), `build.mjs` runs
+`wasm-opt -O3` on the module it copies and says so; without it, the module is copied as it is.
+The optimized module is written to a temporary directory of the machine first and then
+copied, and the copy is read back (its length and the magic number of WebAssembly): written
+in place to a network drive, it was once cut short.
+Measured for 0.27.0 with binaryen 133: 6.77 MB → 5.11 MB, with gzip 1.70 MB → 1.58 MB, in 6 s;
+the examples are then run from the smaller module.
 
 `build.mjs` writes `web/dist` (not in Git; emptied first): the page, `pkg/` with the module
 and its JavaScript glue, and `examples/`. It then runs every listed example from the module
@@ -105,7 +114,23 @@ clock costs.
 
 Checked in Chromium 150 and Firefox 155 on Windows 11.
 
-- **Diagram.** The first tab beside the model: the circuit, drawn from the model as it is
+- **Layout.** A bar at the top holds the example, the file (`New`, `Open…`, `Save model`),
+  `Run`, `Scan`, `Stop`, `Undo my edits`, the number of diagnostics and the state; it stays
+  in view. Below it the model is on the left, in three tabs (`JSON`, `Form`, `Diagnostics`,
+  the last with the number of errors and warnings), and the results on the right: the diagram
+  above, the tabs `Waveforms`, `Scan`, `Summary`, `Events`, `Batch` below, so that the
+  diagram and the waveforms are seen together. The border between the model and the results
+  (20 % to 70 % of the width) and the one between the diagram and the tabs (15 % to 85 %)
+  are dragged, or moved with the arrow keys (2 %), Page Up/Down (10 %), Home and End once
+  focused; a double-click or Enter puts one back (36 %, 66 %). Where they were is kept in the
+  browser (`openkeito-split-x`, `openkeito-split-y`). The controls of the diagram are one row
+  above it (the faces, `3-phase`, `Levels`, `Move`, the menu `Layout`, `?` for "About the
+  diagram", and the zoom), and the time of a run one row below it. Below 1200 px the parts
+  are one above the other, the diagram as wide as the page. Measured in Edge on Windows
+  after a run, the median height of the names in the diagram (main, before this layout, in
+  brackets): `three_phase_fault` 21 px at 1440 × 900 (18), 21 px at 1024 × 768 (21);
+  `transition_three_times`, taller than its frame, 12 px (11) and 14 px (14).
+- **Diagram.** Above the tabs of the results: the circuit, drawn from the model as it is
   typed (300 ms after the last keystroke, with `validate`). Nothing about the picture is in
   the model, and nothing is random: the same model gives the same SVG.
   - *One diagram, two ways of drawing.* A bus is a bar and a three-phase component one line
@@ -133,8 +158,9 @@ Checked in Chromium 150 and Firefox 155 on Windows 11.
     the component or block the text cursor is in is framed in the diagram (and its face
     shown). What an error or a warning is about is drawn in its colour with a mark (a disc
     with `!` for an error, a triangle for a warning): the component, the block, the node or
-    the bus (`diagnostics` of the topology document). While the text cannot be read, the tab
-    says so in place of a diagram.
+    the bus (`diagnostics` of the topology document). While the text cannot be read (in the
+    middle of an edit), the last diagram stays, faded and not pressable, below a line that says
+    why; a model that was never readable, or another model being loaded, shows the line alone.
   - *Results.* After a run, the values of the row at the cursor of the waveforms are
     written into the diagram, and the switches, diodes and faults are drawn as that row has
     them; `Levels` (on by default) colors buses and components by voltage and current
@@ -142,13 +168,15 @@ Checked in Chromium 150 and Firefox 155 on Windows 11.
     on in the waveforms. See "Results on the diagram" below.
   - *Layout adjustment.* Toggling `Move` lets you drag rails horizontally and items in both
     axes (beyond a 3 px pointer threshold) while rerouting connecting wires. `Export layout`
-    and `Import layout` save and load `openkeito-layout` `"0.1"` sidecar JSON without
+    and `Import layout` (in the menu `Layout`) save and load `openkeito-layout` `"0.1"` sidecar JSON without
     modifying the model JSON; `Reset layout` restores the automatic placement. Sidecar
     overrides for bundled examples are persisted per example in `localStorage`.
   - *Keys.* Tab reaches `.diagram-view` and then one of its components; Enter, Space, or the
     arrow keys move into and across components, links, and (after a run) the nodes, buses,
     and signals that have columns (Home and End jump to the first and last stop, Enter or
-    Space activates); `+`, `−`, `0` (fit the width) and `1` (full size) zoom, as do the
+    Space activates); `+`, `−`, `0` (fit: the width and, beside the results, the height of the frame
+    when the whole diagram can be read so, at 75 % or more; else the width, and the diagram
+    scrolls) and `1` (full size) zoom, as do the
     buttons and Ctrl+wheel. After a run, `,` and `.` go one row back and on, `[` and `]` to
     the event before and to the next. The diagram scrolls in its frame.
   - *Large models.* The components lie in rows that are packed from the top, the nets side
@@ -168,7 +196,27 @@ Checked in Chromium 150 and Firefox 155 on Windows 11.
   `validate`; errors and warnings are listed below with code, path, message and hint. A path
   is a button that selects the place in the text (`components[1].resistance_ohm`, or
   `line 14 column 4` when the text cannot be read), and the lines are marked in the margin.
-  Ctrl+Enter runs.
+  Their number is also on a button in the bar (`✕ 2 errors`), which opens the list.
+  Ctrl+Enter runs. `+ Component` in `Form` mode gives the new component nodes and buses that
+  the model does not use yet (`n1`, `n2` of the example become `n4`, `n5` in `rlc`; `gnd`
+  stays), so it joins the circuit only where it is connected.
+- **The model as a file, and edits kept.** `Open…` reads a model file (or drop one on the
+  editor; a layout file is sent to `Import layout`), `Save model` writes the text as
+  `<example or file name>.json`, and `New` starts from a small valid model (a source, a
+  resistor and a capacitor, format `"0.20"`). The edits of an example are kept in the
+  browser (`localStorage`, key `openkeito-draft:<file>`; nothing is sent) 0.4 s after the last
+  one and when the page is left: choosing the example again, or reloading, brings them back
+  (without running them; the list marks the example `(edited)`), and `Undo my edits` returns
+  to the example. A model of your own (opened or new) has one place of its own, `Your model`
+  at the top of the list and the address `#own`; opening another asks first when the kept one
+  has edits. The line below the buttons says what is kept, and `Forget them` removes it all.
+  Without storage (a private window), or when a model is too large for it (`localStorage`
+  holds about 5 million characters, and a model of your own is kept with its original:
+  1.2 MB of JSON is kept, 3.7 MB is not), the line and the list say that it is not kept
+  and that `Save model` writes it to a file; the edits last for the visit. `Open…` takes
+  files up to 20 MB. Measured in Edge on Windows with a chain of resistors: 30 000 (4.0 MB)
+  open in 2.6 s, are checked in 7 s and run (10 steps) in 9.5 s; 150 000 (20 MB) in 16 s,
+  121 s and 6 min.
 - **Running.** The run that follows the choice of an example leaves the open tab as it is;
   a run started with the button or Ctrl+Enter shows the waveforms.
 - **Waveforms.** One panel per unit (voltage, current, signals; never two scales in one
@@ -201,7 +249,7 @@ columns, 3.4 ms for 1 000 000 rows.
 
 Colors: eight categorical colors in a fixed order for the light and for the dark scheme
 (a ninth column of a panel starts again with a dashed line). The scheme follows the system;
-"Theme" in the header overrides it.
+"Theme" in the bar overrides it.
 
 ### The diagram
 
@@ -316,11 +364,10 @@ that is already there, so that a move of the cursor touches nothing else. What i
   that phase (a fault in phase a, seen at phase b) shows no value there. The line below the
   diagram and the waveforms have all three.
 - **Time.** The row is the cursor of the waveforms: moving the pointer over a chart, the
-  arrow keys there, the slider above the diagram, the buttons to the event before and to
+  arrow keys there, the slider below the diagram, the buttons to the event before and to
   the next one, and a press in the Events tab all set the same row. Until one of them is
-  used, the diagram shows the first row. With "Show the waveforms below the diagram" (on at
-  first; the choice is kept) the Diagram tab has the charts below it, so that one can be
-  watched while the cursor moves in the other.
+  used, the diagram shows the first row. The diagram is above the waveforms, so that one
+  can be watched while the cursor moves in the other.
 - **States.** A `switch` and a `controlled_switch` are drawn open or closed (the closed
   contact has its two ends marked), a conducting `diode` is filled, a `fault` that is on is
   drawn in the colour of an error; the word below the symbol says the same (`open`,
@@ -415,7 +462,7 @@ configuration, build image, headers, serving, limits; Wrangler: `pages`; compres
 of this has been run: deploying is done by the maintainer.
 
 What the page needs from a host is little: static files, `text/javascript` for `.js`, ideally
-`application/wasm` for `.wasm`. `web/dist` is 74 files and 7.42 MB (47 examples; limits of
+`application/wasm` for `.wasm`. `web/dist` is 77 files and 7.73 MB without `wasm-opt` (47 examples; limits of
 Pages: 20 000 files, 25 MiB per file).
 
 ### Direct upload (recommended)

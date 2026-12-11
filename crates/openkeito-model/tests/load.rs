@@ -39,8 +39,16 @@ fn a_number_without_exponent_letter_is_an_error_with_a_fix() {
 
 #[test]
 fn unknown_and_misspelled_fields_are_errors() {
+    // A misspelled required field is one mistake: the unknown field, whose
+    // hint names the field meant. That field missing is not a second error.
     assert_eq!(
         codes(&VALID.replace("resistance_ohm", "resistance")),
+        ["E001"]
+    );
+    // An unknown field that is like no field here leaves the required one
+    // missing: two errors, each with its own hint.
+    assert_eq!(
+        codes(&VALID.replace("resistance_ohm", "zzz")),
         ["E001", "E001"]
     );
     assert_eq!(
@@ -54,6 +62,57 @@ fn unknown_and_misspelled_fields_are_errors() {
         codes(&VALID.replace("\"resistor\"", "\"resistance\"")),
         ["E001"]
     );
+}
+
+#[test]
+fn a_misspelled_required_field_is_one_error_everywhere() {
+    let one = |text: String| {
+        let mut errors = load_str(&text).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let d = errors.remove(0);
+        assert_eq!(d.code, "E001");
+        d
+    };
+    // In a component: the unknown field, with the field meant in its hint.
+    let d = one(VALID.replace("resistance_ohm", "resistnce_ohm"));
+    assert_eq!(d.json_path.as_deref(), Some("components[1].resistnce_ohm"));
+    assert!(
+        d.hint
+            .starts_with("Write \"resistance_ohm\" in place of \"resistnce_ohm\"."),
+        "{}",
+        d.hint
+    );
+    // In the simulation.
+    let d = one(VALID.replace("\"time_step_s\"", "\"time_stp_s\""));
+    assert_eq!(d.json_path.as_deref(), Some("simulation.time_stp_s"));
+    assert!(
+        d.hint
+            .starts_with("Write \"time_step_s\" in place of \"time_stp_s\"."),
+        "{}",
+        d.hint
+    );
+    // At the top of the model.
+    let d = one(VALID.replace("\"simulation\"", "\"simulaton\""));
+    assert_eq!(d.json_path.as_deref(), Some("simulaton"));
+    // In an object inside a component.
+    let d = one(VALID.replace("\"value\": 1.0", "\"valu\": 1.0"));
+    assert_eq!(d.json_path.as_deref(), Some("components[0].waveform.valu"));
+    // In a component that holds an object without that field either.
+    let d = one(VALID.replace("\"name\": \"E1\", \"nodes\"", "\"name\": \"E1\", \"node\""));
+    assert_eq!(d.json_path.as_deref(), Some("components[0].node"));
+    assert!(
+        d.hint.starts_with("Write \"nodes\" in place of \"node\"."),
+        "{}",
+        d.hint
+    );
+    // Two misspelled fields: two errors, not four.
+    let two = VALID
+        .replace("\"time_step_s\"", "\"time_stp_s\"")
+        .replace("resistance_ohm", "resistance");
+    assert_eq!(codes(&two), ["E001", "E001"]);
+    // A required field missing without a misspelling is still reported.
+    let d = one(VALID.replace(", \"resistance_ohm\": 1000.0", ""));
+    assert_eq!(d.json_path.as_deref(), Some("components[1].resistance_ohm"));
 }
 
 #[test]

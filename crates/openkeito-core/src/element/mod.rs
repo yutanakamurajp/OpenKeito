@@ -59,6 +59,22 @@ pub enum DcBranch {
 /// nodes, and the unknown of the current between them, if it has one.
 pub type Port = (Node, Node, Option<usize>);
 
+/// What a dependent source reads and what it drives through its gain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drive {
+    /// The nodes it reads: those of a voltage, or those of the sense port of
+    /// a current.
+    pub read: (Node, Node),
+    /// True when it reads the current of a sense port.
+    pub reads_current: bool,
+    /// The nodes of its output.
+    pub output: (Node, Node),
+    /// True when its output is a current.
+    pub drives_current: bool,
+    /// The gain: V/V, ohm, S or A/A.
+    pub gain: f64,
+}
+
 /// One implicit stage of a time step.
 ///
 /// For a state `y` with derivative `f`, every supported method can be written
@@ -572,9 +588,21 @@ pub trait Element: Send {
     fn separate_ports(&self) -> Option<Vec<Port>> {
         None
     }
+    /// For a dependent source: what it reads and what it drives. The
+    /// departure of its output from the dc solution is relative to at least
+    /// a fraction of what the read side gives there (`sim/steady.rs`).
+    fn drive(&self) -> Option<Drive> {
+        None
+    }
     /// For a capacitor: its nodes, which no direct current joins but which
-    /// move together.
-    fn dc_open(&self) -> Option<(Node, Node)> {
+    /// move together, and its capacitance in farad (that at t = 0).
+    fn dc_open(&self) -> Option<(Node, Node, f64)> {
+        None
+    }
+    /// For a dependent source of voltage (`vcvs`, `ccvs`): the nodes of its
+    /// output, a branch without resistance whose voltage the solution
+    /// decides.
+    fn dc_output(&self) -> Option<(Node, Node)> {
         None
     }
     /// Adds the element at zero frequency. The default passes the real

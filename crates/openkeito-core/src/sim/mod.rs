@@ -354,6 +354,8 @@ pub struct Simulator {
     /// Steps with actions are solved over the whole circuit even where the
     /// parts could take their own (for comparisons).
     whole_switching: bool,
+    /// See `with_part_order`.
+    part_order: u64,
 }
 
 impl std::fmt::Debug for Simulator {
@@ -645,6 +647,7 @@ impl Simulator {
             detail_timing: false,
             each: None,
             whole_switching: false,
+            part_order: 0,
             switching: m.simulation.switching(),
             crossings,
             stage_history: net.elements.iter().any(|e| e.decoupled_ends().is_some()),
@@ -742,6 +745,16 @@ impl Simulator {
     /// every run.
     pub fn with_whole_switching(mut self, whole: bool) -> Self {
         self.whole_switching = whole;
+        self
+    }
+
+    /// Solves the parts of a step whose parts take their own switching
+    /// actions in another order: 0 is the order of the model, 1 the reverse,
+    /// any other number a shuffle drawn from it. The results do not depend
+    /// on the order (nor on the number of threads); this is for tests of
+    /// that. The variable `OPENKEITO_PART_ORDER` does the same for a run.
+    pub fn with_part_order(mut self, order: u64) -> Self {
+        self.part_order = order;
         self
     }
 
@@ -900,30 +913,14 @@ impl Simulator {
 
     /// The error of part `p` as an error of the run at time `t`.
     fn part_error(&self, p: usize, error: PartError, t: f64) -> SimError {
-        let label = |k: usize| self.labels[self.layout.parts[p].unknowns.start + k].clone();
-        match error {
-            PartError::Singular(k) => SimError::Singular {
-                time_s: t,
-                unknown: label(k),
-                dependent_sources: self.elements[self.layout.parts[p].elements.clone()]
-                    .iter()
-                    .filter(|e| e.is_dependent_source())
-                    .map(|e| e.name().to_string())
-                    .collect(),
-            },
-            PartError::NonFinite(k) => SimError::NonFinite {
-                time_s: t,
-                unknown: label(k),
-            },
-            PartError::NotConverged {
-                components,
-                iterations,
-            } => SimError::OperatingPointNotConverged {
-                time_s: t,
-                components,
-                iterations,
-            },
-        }
+        let part = &self.layout.parts[p];
+        part_error_in(
+            &self.labels,
+            part,
+            &self.elements[part.elements.clone()],
+            error,
+            t,
+        )
     }
 
     /// Ensures `boundary_other` holds the link boundary entries for `alpha`
@@ -963,6 +960,7 @@ impl Simulator {
                 version: &mut self.versions[p],
                 boundary: &boundary[p],
                 alpha_regular: self.alpha_regular,
+                ports: &part.ports,
             };
             if let Err(k) = run.refresh(alpha, &mut counts) {
                 failed = Some((p, PartError::Singular(k)));
@@ -1059,6 +1057,7 @@ impl Simulator {
                 version: &mut self.versions[p],
                 boundary: &boundary[p],
                 alpha_regular: self.alpha_regular,
+                ports: &part.ports,
             };
             let (b, x) = (&mut w.b[unknowns.clone()], &mut w.x[unknowns]);
             let result = if initial {
@@ -1792,7 +1791,7 @@ impl Simulator {
     /// part of the step, or the rounding of the grid time itself in a long
     /// run.
     fn time_tolerance(&self, t: f64) -> f64 {
-        (1e-9 * self.h).max(4.0 * f64::EPSILON * t)
+        split::time_tolerance(self.h, t)
     }
 
     #[cfg(test)]
@@ -2116,6 +2115,36 @@ impl Simulator {
         Ok(())
     }
 
+    /// `attempt` of the stages at t = 0+ over the interval `eps`. Under the
+    /// trapezoidal rule, where the first stage took up a jump (its solution
+    /// differs from that of the second, `start.rs`), solves them again with
+    /// the second solution in the first stage: the states it keeps then carry
+    /// no rounding of the large numbers of the jump, which the derivatives of
+    /// the second stage would multiply by C / eps or L / eps (#156).
+    fn attempt_initial(
+        &mut self,
+        lu: &mut Lu,
+        stages: &[Stage],
+        eps: f64,
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        for p in lu.parts.iter_mut() {
+            (p.first, p.jumped, p.take_second) = (None, false, false);
+        }
+        self.attempt(lu, stages, 0.0, eps, w, stats)?;
+        if !lu.parts.iter().any(|p| p.jumped) {
+            return Ok(());
+        }
+        for e in self.elements.iter_mut() {
+            e.restore();
+        }
+        for p in lu.parts.iter_mut() {
+            p.take_second = p.jumped;
+        }
+        self.attempt(lu, stages, 0.0, eps, w, stats)
+    }
+
     /// Solves the `t = 0+` stages. Starts with the default negligible interval
     /// `stages.initial_interval` (1e-6 h). If that matrix is singular (for
     /// example, a large capacitor whose ends reach ground only through large
@@ -2134,7 +2163,7 @@ impl Simulator {
     ) -> Result<Option<f64>, SimError> {
         match self.refresh(lu, stages.initial[0].alpha, 0.0, stats) {
             Ok(()) => {
-                match self.attempt(lu, &stages.initial, 0.0, stages.initial_interval, w, stats) {
+                match self.attempt_initial(lu, &stages.initial, stages.initial_interval, w, stats) {
                     Ok(()) => return Ok(None),
                     Err(SimError::Singular { .. }) => {
                         for e in self.elements.iter_mut() {
@@ -2194,15 +2223,13 @@ impl Simulator {
                 .iter()
                 .map(|s| Stage { alpha, ..*s })
                 .collect();
+            // Widen further where the second solution at t = 0+ is singular
+            // (#146), but not beyond the widest interval.
+            for p in trial_lu.parts.iter_mut() {
+                p.second_needed = !is_last;
+            }
             let mut attempt_stats = RunStats::default();
-            match self.attempt(
-                &mut trial_lu,
-                &initial_stages,
-                0.0,
-                eps,
-                w,
-                &mut attempt_stats,
-            ) {
+            match self.attempt_initial(&mut trial_lu, &initial_stages, eps, w, &mut attempt_stats) {
                 Ok(()) => {
                     stats.solves += attempt_stats.solves;
                     stats.factorizations += attempt_stats.factorizations;
@@ -2839,6 +2866,41 @@ pub fn last_detail_control_s() -> f64 {
 
 #[cfg(test)]
 mod ports_tests;
+
+/// The error of a part (its labels of unknowns and its elements) as an error
+/// of the run at time `t`.
+pub(in crate::sim) fn part_error_in(
+    labels: &[String],
+    part: &parts::Part,
+    elements: &[Box<dyn Element>],
+    error: PartError,
+    t: f64,
+) -> SimError {
+    let label = |k: usize| labels[part.unknowns.start + k].clone();
+    match error {
+        PartError::Singular(k) => SimError::Singular {
+            time_s: t,
+            unknown: label(k),
+            dependent_sources: elements
+                .iter()
+                .filter(|e| e.is_dependent_source())
+                .map(|e| e.name().to_string())
+                .collect(),
+        },
+        PartError::NonFinite(k) => SimError::NonFinite {
+            time_s: t,
+            unknown: label(k),
+        },
+        PartError::NotConverged {
+            components,
+            iterations,
+        } => SimError::OperatingPointNotConverged {
+            time_s: t,
+            components,
+            iterations,
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {

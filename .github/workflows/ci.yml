@@ -144,6 +144,6 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"RUSTFLAGS={value}\n")
           PY
-      - run: python -m pip install ".[test,lint,pandapower,powsybl,mcp,paper]"
-      - run: python -m pyflakes python paper scripts
+      - run: python -m pip install ".[test,lint,pandapower,powsybl,opendss,mcp,paper]"
+      - run: python -m pyflakes python paper scripts docs/tutorial
       - run: python -m pytest

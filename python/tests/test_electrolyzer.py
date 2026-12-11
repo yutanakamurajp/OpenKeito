@@ -60,6 +60,40 @@ def test_hydrogen_follows_faraday():
     )
 
 
+def test_the_state_at_a_power():
+    at = electrolyzer.stack_at_power(STACK, 1.2)
+    assert at["voltage_v"] * at["current_a"] == pytest.approx(1.2e6, rel=1e-12)
+    assert at["voltage_v"] == pytest.approx(electrolyzer.stack_voltage(STACK, at["current_a"]), rel=1e-15)
+    assert at["current_density_a_per_cm2"] == pytest.approx(at["current_a"] / 2.5e4, rel=1e-15)
+    assert at["cell_voltage_v"] == pytest.approx(cell(at["current_a"] / 2.5), rel=1e-12)
+    kg_h = 0.98 * 200 * at["current_a"] / (2 * 96485.33212) * 2.01588e-3 * 3600
+    assert at["hydrogen_kg_per_h"] == pytest.approx(kg_h, rel=1e-14)
+    assert at["energy_kwh_per_kg"] == pytest.approx(1.2e3 / kg_h, rel=1e-14)
+    assert electrolyzer.stack_at_power(STACK, 0.0)["current_a"] == 0.0
+    with pytest.raises(ValueError):
+        electrolyzer.stack_at_power(STACK, -1.0)
+
+
+def test_a_sized_stack_takes_its_power_at_its_current_density():
+    sized = electrolyzer.size_stack(STACK, 10.0, 0.4, cells_in_series=300)
+    assert sized["cells_in_series"] == 300
+    assert {k: v for k, v in sized.items() if k not in ("cells_in_series", "electrode_area_m2")} == {
+        k: v for k, v in STACK.items() if k not in ("cells_in_series", "electrode_area_m2")}
+    at = electrolyzer.stack_at_power(sized, 10.0)
+    assert at["current_density_a_per_cm2"] == pytest.approx(0.4, rel=1e-12)
+    assert sized["electrode_area_m2"] == pytest.approx(10e6 / (300 * cell(4000.0) * 4000.0), rel=1e-14)
+    # By a dc voltage: the number of cells nearest to it at that density.
+    by_v = electrolyzer.size_stack(STACK, 10.0, 0.4, dc_voltage_v=1000.0)
+    assert by_v["cells_in_series"] == round(1000.0 / cell(4000.0))
+    assert electrolyzer.stack_at_power(by_v, 10.0)["voltage_v"] == pytest.approx(1000.0, abs=cell(4000.0) / 2)
+    for bad in [dict(cells_in_series=300, dc_voltage_v=1000.0), {}, dict(cells_in_series=0),
+                dict(cells_in_series=2.5)]:
+        with pytest.raises(ValueError):
+            electrolyzer.size_stack(STACK, 10.0, 0.4, **bad)
+    with pytest.raises(ValueError):
+        electrolyzer.size_stack(STACK, 0.0, 0.4, cells_in_series=300)
+
+
 def test_the_simulator_draws_the_current_of_the_voltage():
     model = {
         "format": "openkeito-model",

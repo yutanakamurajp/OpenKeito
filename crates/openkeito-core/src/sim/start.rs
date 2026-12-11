@@ -50,8 +50,25 @@ const NO_CURRENT: f64 = 1e-9;
 const LAST_DIGITS: f64 = 4.0 * f64::EPSILON;
 
 /// ... and no current of a capacitance by more than this fraction of the
-/// largest current of the set: it is 0 in a dc circuit.
+/// largest current of the set (it is 0 in a dc circuit), nor by more than
+/// what moves the voltage of that capacitance by `VOLTAGE` of the largest
+/// voltage of the set over a regular stage: the trapezoidal rule takes this
+/// current as the derivative of the voltage (#157).
 const CAPACITANCE: f64 = 1e-6;
+
+/// Under the trapezoidal rule the first stage at t = 0+ took up a jump where
+/// the voltage that the current of a capacitance moves it by over the stage
+/// differs from that of the second stage by more than this fraction of the
+/// largest voltage of the connected set, or a node voltage by more than that
+/// voltage itself (the jump of the current of an inductance L gives L di / eps
+/// there; an operating point that takes another segment in the second stage
+/// moves a node voltage by less), ...
+const JUMP: f64 = 1e-3;
+
+/// ... and by more than this many times what `agree` lets pass in a set
+/// without a voltage. Without a jump the two differ by what changes over the
+/// interval and by the rounding that `agree` lets pass.
+const JUMP_OVER_NONE: f64 = 1e3;
 
 impl PartRun<'_> {
     /// `stage` for a stage at t = 0+: where the rounding of the capacitances
@@ -67,24 +84,46 @@ impl PartRun<'_> {
         x: &mut [f64],
         counts: &mut Counts,
     ) -> Result<(), PartError> {
+        let solved = self.start_solution(stage, t, port_b, b, x, counts)?;
+        self.watch_jump(stage, x, solved);
+        Ok(())
+    }
+
+    /// The solution of `start_stage` in `x`, with the system of the second
+    /// solution and the currents of the capacitances in the solution taken;
+    /// `None` without a second solution.
+    fn start_solution(
+        &mut self,
+        stage: &Stage,
+        t: f64,
+        port_b: &[f64],
+        b: &mut [f64],
+        x: &mut [f64],
+        counts: &mut Counts,
+    ) -> Result<Option<(System, Vec<f64>)>, PartError> {
         self.follow_node_voltages();
         let unsettled = match self.stage(stage, t, port_b, b, x, counts) {
             Ok(()) => None,
             Err(e @ PartError::NotConverged { .. }) => Some(e),
             Err(e) => return Err(e),
         };
-        let Some((mut y, system)) = self.second_solution(stage, t, port_b, counts) else {
-            return unsettled.map_or(Ok(()), Err);
+        let (mut y, system) = match self.second_solution(stage, t, port_b, counts) {
+            Ok(Some(solution)) => solution,
+            // A wider interval may make the matrix regular
+            // (`Simulator::solve_initial`). The error only says so: it is
+            // not reported, and at the widest interval the nodal equations
+            // stay.
+            Err(k) if self.lu.second_needed => {
+                return Err(PartError::Singular(k.min(x.len().saturating_sub(1))));
+            }
+            _ => return unsettled.map_or(Ok(None), Err),
         };
-        if unsettled.is_none() {
-            // The currents of the capacitances as the node voltages give them.
-            let mut given = Vec::with_capacity(y.len() - x.len());
-            for e in self.elements.iter() {
-                given.extend((0..e.capacitances()).map(|k| e.capacitance_current(k, t, stage, x)));
-            }
-            if agree(&system, &y, x, &given) {
-                return Ok(());
-            }
+        let given = self.capacitance_currents(t, stage, x);
+        if unsettled.is_none()
+            && !(stage.commit && self.lu.take_second)
+            && agree(&system, &y, x, &given, stage.alpha / self.alpha_regular)
+        {
+            return Ok(Some((system, given)));
         }
         for iterations in 0..MAX_OPERATING_POINT_ITERATIONS {
             self.take(&y, x);
@@ -92,7 +131,8 @@ impl PartRun<'_> {
             if !any_moved {
                 counts.iterations += iterations;
                 counts.max_iterations = counts.max_iterations.max(iterations);
-                return Ok(());
+                let currents = y.split_off(x.len());
+                return Ok(Some((system, currents)));
             }
             if matrix_changed {
                 *self.version += 1;
@@ -100,15 +140,56 @@ impl PartRun<'_> {
                     .map_err(PartError::Singular)?;
             }
             match self.second_solution(stage, t, port_b, counts) {
-                Some((next, _)) => y = next,
-                None => break,
+                Ok(Some((next, _))) => y = next,
+                _ => break,
             }
         }
         // Back to the nodal equations.
         self.follow_node_voltages();
-        match unsettled {
-            Some(e) => Err(e),
-            None => self.stage(stage, t, port_b, b, x, counts),
+        if let Some(e) = unsettled {
+            return Err(e);
+        }
+        self.stage(stage, t, port_b, b, x, counts)?;
+        let given = self.capacitance_currents(t, stage, x);
+        Ok(Some((system, given)))
+    }
+
+    /// The currents of the capacitances as the node voltages `x` give them.
+    fn capacitance_currents(&self, t: f64, stage: &Stage, x: &[f64]) -> Vec<f64> {
+        let mut currents = Vec::new();
+        for e in self.elements.iter() {
+            currents.extend((0..e.capacitances()).map(|k| e.capacitance_current(k, t, stage, x)));
+        }
+        currents
+    }
+
+    /// Under the trapezoidal rule, keeps what the first stage at t = 0+ gave
+    /// (`x`, and how far the currents of the capacitances move their voltages
+    /// over the stage); the second stage compares its own with it (`jumped`).
+    /// `solved` is what `start_solution` gave: without a second solution in
+    /// both stages nothing is compared.
+    fn watch_jump(&mut self, stage: &Stage, x: &[f64], solved: Option<(System, Vec<f64>)>) {
+        let first = self.lu.first.take();
+        let Some((system, currents)) = solved else {
+            return;
+        };
+        if !stage.commit && first.is_none() {
+            return;
+        }
+        let n = x.len();
+        let mut y = x.to_vec();
+        y.extend(currents);
+        // i / (alpha C): the matrix holds -1 / (alpha C) on the diagonal of the
+        // row of the current of a capacitance.
+        let mut moves = y.clone();
+        for &(row, col, a) in &system.entries {
+            if row == col && row >= n {
+                moves[row] = y[row] * a.abs();
+            }
+        }
+        match first {
+            None => self.lu.first = Some(moves),
+            Some(first) => self.lu.jumped = jumped(&first, &moves, &system, &y, n),
         }
     }
 
@@ -135,15 +216,15 @@ impl PartRun<'_> {
 
     /// The refined solution of `stage` with the currents of the capacitances
     /// as unknowns after those of the part, and its system; `None` when the
-    /// matrix is singular to working precision or the refinement does not
-    /// settle.
+    /// refinement does not settle, and the unknown that cannot be determined
+    /// when the matrix is singular to working precision.
     fn second_solution(
         &mut self,
         stage: &Stage,
         t: f64,
         port_b: &[f64],
         counts: &mut Counts,
-    ) -> Option<(Vec<f64>, System)> {
+    ) -> Result<Option<(Vec<f64>, System)>, usize> {
         let n = self.part.unknowns.len();
         let mut b = vec![0.0; n];
         for &(unknown, port) in &self.part.ports {
@@ -181,9 +262,7 @@ impl PartRun<'_> {
                 Slot {
                     alpha: stage.alpha,
                     version: *self.version,
-                    factors: Solver::new(sparse, b.len(), assemble)
-                        .factor(assemble)
-                        .ok()?,
+                    factors: Solver::new(sparse, b.len(), assemble).factor(assemble)?,
                 }
             }
         };
@@ -194,8 +273,34 @@ impl PartRun<'_> {
         let refined = refine(factors, &entries, &b, &mut y, &scales);
         counts.solves += 1 + refined.solves;
         let settled = refined.stopped.is_none_or(|(_, c)| c <= REFINED);
-        (settled && y.iter().all(|v| v.is_finite())).then_some((y, System { entries, b, scales }))
+        Ok((settled && y.iter().all(|v| v.is_finite()))
+            .then_some((y, System { entries, b, scales })))
     }
+}
+
+/// True when the first stage at t = 0+ under the trapezoidal rule took up a
+/// jump: `first` and `second` (the node voltages, then what the currents of
+/// the capacitances move their voltages by over the stage) differ by more
+/// than the largest voltage of the connected set in the second stage (a node
+/// voltage) or `JUMP` of it (a capacitance), and by more than
+/// `JUMP_OVER_NONE` times what `agree` lets pass in a set without a voltage.
+/// `y` is the solution of the second stage with the currents of the
+/// capacitances after the `n` unknowns of the part, and `system` that of its
+/// second solution.
+fn jumped(first: &[f64], second: &[f64], system: &System, y: &[f64], n: usize) -> bool {
+    let System { entries, b, scales } = system;
+    let (largest, terms) = (scales.largest(y), scales.terms(entries, b, y));
+    first
+        .iter()
+        .zip(second)
+        .enumerate()
+        .filter(|&(k, _)| k >= n || scales.is_voltage[k])
+        .any(|(k, (a, b))| {
+            let set = 2 * scales.set[k] + 1;
+            let share = if k < n { 1.0 } else { JUMP };
+            let bound = (share * largest[set]).max(JUMP_OVER_NONE * NO_VOLTAGE * terms[set]);
+            (a - b).abs() > bound
+        })
 }
 
 /// The matrix of the second solution, as the elements wrote it, its right-hand
@@ -235,7 +340,7 @@ struct Compared {
 /// node voltage, in the currents that are unknowns, in those of the
 /// conductances between two nodes and from a node to gnd, and in those of the
 /// capacitances (`given` in `x`).
-fn agree(system: &System, y: &[f64], x: &[f64], given: &[f64]) -> bool {
+fn agree(system: &System, y: &[f64], x: &[f64], given: &[f64], longer: f64) -> bool {
     let System { entries, b, scales } = system;
     let n = x.len();
     let voltage = |k: usize| k < n && scales.is_voltage[k];
@@ -252,6 +357,18 @@ fn agree(system: &System, y: &[f64], x: &[f64], given: &[f64]) -> bool {
     if (0..n).any(|k| voltage(k) && off(k)) {
         return false;
     }
+    // 1 / (alpha C) of every capacitance, for the regular alpha.
+    let mut per_ampere = vec![0.0_f64; y.len() - n];
+    for &(row, col, a) in entries {
+        if row == col && row >= n {
+            per_ampere[row - n] += a.abs() * longer;
+        }
+    }
+    let moves = |k: usize, given: f64| {
+        let set = 2 * scales.set[k] + 1;
+        let allowed = (VOLTAGE * largest[set]).max(NO_VOLTAGE * terms[set]);
+        (given - y[k]).abs() * per_ampere[k - n] > allowed
+    };
     let mut currents = Vec::new();
     // Per node: the sum of its conductances (the one to gnd), the largest of
     // them, and the rounding of the sum of its currents.
@@ -302,7 +419,7 @@ fn agree(system: &System, y: &[f64], x: &[f64], given: &[f64]) -> bool {
     currents.iter().all(|c| {
         let allowed = (CURRENT * c.value.abs()).max(NO_CURRENT * most[c.set]);
         c.difference.abs() <= allowed + c.digits
-    }) && (n..y.len())
-        .zip(given)
-        .all(|(k, given)| (given - y[k]).abs() <= CAPACITANCE * most[scales.set[k]])
+    }) && (n..y.len()).zip(given).all(|(k, given)| {
+        (given - y[k]).abs() <= CAPACITANCE * most[scales.set[k]] && !moves(k, *given)
+    })
 }

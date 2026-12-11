@@ -325,7 +325,7 @@ pub(crate) fn unknown_name<'a>(said: &'a str, kind: &str) -> Option<(&'a str, Ve
 /// The name among `expected` that `name` was most likely meant to be: one
 /// that starts with it or that it starts with (a unit left out or added),
 /// or else the one fewest changes of a letter away, when those are few.
-fn closest<'a>(name: &str, expected: &[&'a str]) -> Option<&'a str> {
+pub(crate) fn closest<'a>(name: &str, expected: &[&'a str]) -> Option<&'a str> {
     let lower = name.to_ascii_lowercase();
     if lower.len() >= 2 {
         let related: Vec<&str> = expected

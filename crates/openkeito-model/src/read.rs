@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::components::Component;
 use crate::controls::Control;
-use crate::diagnostic::{self, unknown_name, Diagnostic, DocumentKind};
+use crate::diagnostic::{self, closest, unknown_name, Diagnostic, DocumentKind};
 use crate::model::{
     version_at_least, FrequencyScan, Initialization, LinearSolver, Method, Model, Output,
     Partitioning, Simulation, Switching, INTERPOLATED_BY_DEFAULT, THRESHOLD_FROM_OPERATING_POINT,
@@ -262,6 +262,20 @@ fn push_said(
     ));
 }
 
+/// The path of the field that the unknown field `name` of the object at
+/// `parent` was most likely meant to be (the one its hint names:
+/// `components[4]` + `resistnce_ohm` → `components[4].resistance_ohm`). A
+/// missing field at that path is the same mistake, already reported with the
+/// unknown one, and is not reported again.
+fn meant_path(parent: &str, name: &str, expected: &[&str]) -> Option<String> {
+    let field = closest(name, expected)?;
+    Some(if parent.is_empty() {
+        field.to_string()
+    } else {
+        format!("{parent}.{field}")
+    })
+}
+
 fn unknown_field_said(name: &str, expected: &[&str]) -> String {
     if expected.is_empty() {
         format!("unknown field `{name}`, there are no fields")
@@ -332,8 +346,10 @@ fn read_simulation(val: &Value, scan: &Scan, errors: &mut Vec<Diagnostic>) -> Op
         push_said(errors, said, line, col, Some("simulation".to_string()));
         return None;
     };
+    let mut meant = Vec::new();
     for key in map.keys() {
         if !SIMULATION_FIELDS.contains(&key.as_str()) {
+            meant.extend(meant_path("simulation", key, SIMULATION_FIELDS));
             let jp = format!("simulation.{key}");
             let (line, col) = key_pos(scan, &jp);
             push_said(
@@ -346,7 +362,7 @@ fn read_simulation(val: &Value, scan: &Scan, errors: &mut Vec<Diagnostic>) -> Op
         }
     }
     for req in ["time_step_s", "end_time_s"] {
-        if !map.contains_key(req) {
+        if !map.contains_key(req) && !meant.contains(&format!("simulation.{req}")) {
             let (line, col) = end_pos(scan, "simulation");
             push_said(
                 errors,
@@ -443,6 +459,40 @@ fn find_variant_path(val: &Value, prefix: &str, target: &str) -> Option<String> 
         Value::String(s) if s == target => Some(prefix.to_string()),
         _ => None,
     }
+}
+
+/// The object at the JSON path `path` inside `val`, whose own path is `prefix`.
+fn object_at<'a>(
+    val: &'a Value,
+    prefix: &str,
+    path: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    let mut rest = path.strip_prefix(prefix)?;
+    let mut current = val;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('[') {
+            let end = r.find(']')?;
+            current = current.as_array()?.get(r[..end].parse::<usize>().ok()?)?;
+            rest = &r[end + 1..];
+        } else {
+            let r = rest.strip_prefix('.')?;
+            let end = r.find(['.', '[']).unwrap_or(r.len());
+            current = current.as_object()?.get(&r[..end])?;
+            rest = &r[end..];
+        }
+    }
+    current.as_object()
+}
+
+/// Whether the missing field `name` is one that an unknown field was meant
+/// to be (`meant`), in an object that indeed lacks it.
+fn meant_missing(val: &Value, prefix: &str, name: &str, meant: &[String]) -> bool {
+    meant.iter().any(|m| {
+        m.strip_suffix(name)
+            .and_then(|p| p.strip_suffix('.'))
+            .and_then(|parent| object_at(val, prefix, parent))
+            .is_some_and(|object| !object.contains_key(name))
+    })
 }
 
 fn find_missing_obj(val: &Value, prefix: &str, missing: &str) -> Option<String> {
@@ -563,15 +613,22 @@ fn remove_key_recursive(val: &mut Value, target: &str) -> bool {
     }
 }
 
+/// Records the error `said` of the item at `base_path`. `meant`: the fields
+/// that its unknown fields were most likely meant to be (`meant_path`); one of
+/// them missing is not recorded again.
 fn record_value_error(
     val: &Value,
     base_path: &str,
     said: &str,
     scan: &Scan,
     errors: &mut Vec<Diagnostic>,
+    meant: &mut Vec<String>,
 ) {
-    if let Some((name, _)) = unknown_name(said, "unknown field") {
+    if let Some((name, expected)) = unknown_name(said, "unknown field") {
         let jp = find_key_path(val, base_path, name).unwrap_or_else(|| base_path.to_string());
+        if let Some(parent) = jp.strip_suffix(name).and_then(|p| p.strip_suffix('.')) {
+            meant.extend(meant_path(parent, name, &expected));
+        }
         let (line, col) = key_pos(scan, &jp);
         push_said(errors, said, line, col, Some(jp));
     } else if let Some((name, _)) = unknown_name(said, "unknown variant") {
@@ -582,10 +639,16 @@ fn record_value_error(
         .strip_prefix("missing field `")
         .and_then(|r| r.strip_suffix('`'))
     {
+        // The parser does not say which object lacks the field: a source
+        // without `nodes` holds a waveform without them too. A misspelling
+        // of the field decides it.
+        if meant_missing(val, base_path, name, meant) {
+            return;
+        }
         let obj_path =
             find_missing_obj(val, base_path, name).unwrap_or_else(|| base_path.to_string());
-        let (line, col) = end_pos(scan, &obj_path);
         let jp = format!("{obj_path}.{name}");
+        let (line, col) = end_pos(scan, &obj_path);
         push_said(errors, said, line, col, Some(jp));
     } else if let Some(jp) = find_value_mismatch(val, base_path, said) {
         let (line, col) = start_pos(scan, &jp);
@@ -603,6 +666,7 @@ fn check_item<T: DeserializeOwned>(
     errors: &mut Vec<Diagnostic>,
 ) -> Option<T> {
     let mut current = val.clone();
+    let mut meant = Vec::new();
     for _ in 0..16 {
         match serde_json::from_value::<T>(current.clone()) {
             Ok(v) => return Some(v),
@@ -611,7 +675,7 @@ fn check_item<T: DeserializeOwned>(
                 let said = full
                     .rfind(" at line ")
                     .map_or(full.as_str(), |k| &full[..k]);
-                record_value_error(&current, base_path, said, scan, errors);
+                record_value_error(&current, base_path, said, scan, errors, &mut meant);
                 if let Some((unknown, _)) = unknown_name(said, "unknown field") {
                     if remove_key_recursive(&mut current, unknown) {
                         continue;
@@ -659,8 +723,10 @@ pub(crate) fn read_model(text: &str) -> Result<Model, Vec<Diagnostic>> {
         return Err(errors);
     };
 
+    let mut meant = Vec::new();
     for key in map.keys() {
         if !MODEL_FIELDS.contains(&key.as_str()) {
+            meant.extend(meant_path("", key, MODEL_FIELDS));
             let (line, col) = key_pos(&scan, key);
             push_said(
                 &mut errors,
@@ -672,7 +738,7 @@ pub(crate) fn read_model(text: &str) -> Result<Model, Vec<Diagnostic>> {
         }
     }
     for req in ["format", "version", "simulation", "components"] {
-        if !map.contains_key(req) {
+        if !map.contains_key(req) && !meant.iter().any(|m| m == req) {
             let (line, col) = end_pos(&scan, "");
             push_said(
                 &mut errors,

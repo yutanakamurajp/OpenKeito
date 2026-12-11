@@ -973,7 +973,7 @@ fn what_a_dependent_source_drives_belongs_to_the_dc_part() {
     has_no_steady_state(
         "a vcvs across an inductor",
         &with(vec![vcvs(), inductor("L", "o", "gnd", 1e-3)]),
-        "singular",
+        "L and the output of A form a loop",
     );
     // A component without a dc model on the driven set.
     let codes = |components: Vec<Value>| -> Vec<&'static str> {
@@ -1369,6 +1369,416 @@ fn a_run_that_leaves_a_steady_state_of_0_v_dc_is_reported() {
             // sine, which charges the capacitor.
             if what != "behind a sine" {
                 assert!(!run_with(start), "{what}, {method}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_loop_through_the_output_of_a_dependent_source_takes_the_flux_linkage_0() {
+    // #144: L3 closes a loop with the output of A5 and the sense port of G2.
+    // The output is at 0 V dc (its control is), so the loop has a steady
+    // state, and J9 flows round it through the output: I(L3) = 0. Before,
+    // the matrix was singular, and the rounding gave -10 A in 21 of 40
+    // orders (dense).
+    starts_in_every_order(
+        "#144",
+        &[
+            json!({"name": "J9", "nodes": ["n4", "n1"], "type": "current_source",
+                "waveform": {"type": "dc", "value": 10.0}}),
+            inductor("L7", "gnd", "n2", 0.1),
+            resistor("R1", "n2", "n1", 1000.0),
+            json!({"name": "A5", "type": "vcvs", "output": ["n3", "n1"],
+                "control": ["n4", "n5"], "gain_v_per_v": -0.62}),
+            inductor("L3", "n4", "n1", 0.1),
+            json!({"name": "G2", "type": "cccs", "output": ["n3", "n2"],
+                "sense": ["n4", "n3"], "gain_a_per_a": -6.3}),
+            inductor("L6", "n3", "n5", 0.1),
+        ],
+        &[("L3", 0.0), ("L6", 0.0)],
+    );
+    // With a ccvs in place of the vcvs, the sense port of H5 (the current of
+    // L6) decides the current of the loop: the flux linkage 0 would leave the
+    // output at 38.6 V, and the loop takes v = 0 for L3 as the other
+    // inductors do. I(L3) = -10 A is the unique solution, which v0.27.0 had.
+    starts_in_every_order(
+        "#144 with a ccvs",
+        &[
+            json!({"name": "J9", "nodes": ["n4", "n1"], "type": "current_source",
+                "waveform": {"type": "dc", "value": 10.0}}),
+            inductor("L7", "gnd", "n2", 0.1),
+            resistor("R1", "n2", "n1", 1000.0),
+            inductor("L3", "n4", "n1", 0.1),
+            json!({"name": "G2", "type": "cccs", "output": ["n3", "n2"],
+                "sense": ["n4", "n3"], "gain_a_per_a": -6.3}),
+            inductor("L6", "n3", "n5", 0.1),
+            json!({"name": "H5", "type": "ccvs", "output": ["n3", "n1"],
+                "sense": ["n5", "n6"], "transresistance_ohm": -0.62}),
+            resistor("R6", "n6", "gnd", 10.0),
+        ],
+        &[("L3", -10.0), ("L6", 0.0)],
+    );
+    // An output at 100 V across an inductor: no steady state.
+    has_no_steady_state(
+        "a vcvs at 100 V across L",
+        &[
+            dc_source("E", "s", "gnd", 100.0),
+            resistor("R1", "s", "c", 10.0),
+            resistor("R2", "c", "gnd", 10.0),
+            json!({"type": "vcvs", "name": "A", "control": ["c", "gnd"],
+                "output": ["o", "gnd"], "gain_v_per_v": 2.0}),
+            inductor("L", "o", "gnd", 1e-3),
+        ],
+        "the output of A",
+    );
+}
+
+fn capacitor(name: &str, a: &str, b: &str, farads: f64) -> Value {
+    json!({"type": "capacitor", "name": name, "nodes": [a, b], "capacitance_f": farads})
+}
+
+fn open_switch(name: &str, a: &str, b: &str) -> Value {
+    json!({"type": "switch", "name": name, "nodes": [a, b], "initially_closed": false,
+        "close_time_s": 1.0})
+}
+
+#[test]
+fn what_only_capacitors_join_to_the_rest_starts_without_charge() {
+    // #145: a set of nodes that only capacitors and open switches join to
+    // the rest takes the voltage at which the charge of those capacitors is
+    // 0. Before, its equations were singular (E206).
+    let bus = || {
+        vec![
+            dc_source("E", "bus", "gnd", 1000.0),
+            resistor("R", "bus", "gnd", 10.0),
+        ]
+    };
+    let with = |more: Vec<Value>| [bus(), more].concat();
+    /// A name, the components and the voltages expected at t = 0.
+    type Case<'a> = (&'a str, Vec<Value>, Vec<(&'a str, f64)>);
+    let cases: Vec<Case> = vec![
+        (
+            "breaker, L, C",
+            with(vec![
+                open_switch("S", "bus", "a"),
+                inductor("L", "a", "b", 1e-3),
+                capacitor("C", "b", "gnd", 1e-4),
+            ]),
+            vec![("a", 0.0), ("b", 0.0)],
+        ),
+        (
+            "C, L, breaker",
+            with(vec![
+                capacitor("C", "bus", "a", 1e-4),
+                inductor("L", "a", "b", 1e-3),
+                open_switch("S", "b", "gnd"),
+            ]),
+            vec![("a", 1000.0), ("b", 1000.0)],
+        ),
+        (
+            "breaker, C",
+            with(vec![
+                open_switch("S", "bus", "a"),
+                capacitor("C", "a", "gnd", 1e-4),
+            ]),
+            vec![("a", 0.0)],
+        ),
+        (
+            "C, breaker",
+            with(vec![
+                capacitor("C", "bus", "a", 1e-4),
+                open_switch("S", "a", "gnd"),
+            ]),
+            vec![("a", 1000.0)],
+        ),
+        (
+            "breaker, C, C",
+            with(vec![
+                open_switch("S", "bus", "a"),
+                capacitor("C1", "a", "b", 1e-4),
+                capacitor("C2", "b", "gnd", 1e-4),
+            ]),
+            vec![("a", 0.0), ("b", 0.0)],
+        ),
+        (
+            "a divider of C and L, C",
+            with(vec![
+                capacitor("C1", "bus", "a", 1e-4),
+                inductor("L", "a", "b", 1e-3),
+                capacitor("C2", "b", "gnd", 3e-4),
+            ]),
+            vec![("a", 250.0), ("b", 250.0)],
+        ),
+        (
+            "an isolated output of a vcvs with a Y capacitor",
+            with(vec![
+                json!({"type": "vcvs", "name": "A", "control": ["bus", "gnd"],
+                    "output": ["o", "m"], "gain_v_per_v": 0.1}),
+                resistor("R3", "o", "m", 5.0),
+                capacitor("CY", "m", "gnd", 1e-6),
+            ]),
+            vec![("o", 100.0), ("m", 0.0)],
+        ),
+    ];
+    for (what, components, exact) in cases {
+        for (k, order) in orders(&components).into_iter().enumerate() {
+            let mut m = model(1e-5, 2e-4, order);
+            m["simulation"]["method"] = METHODS[k % 2].into();
+            m["simulation"]["linear_solver"] = ["dense", "sparse"][k / 2 % 2].into();
+            let r = match try_run(&m) {
+                Ok(r) => r,
+                Err(e) => panic!("{what}, order {k}: {:?}", e.to_diagnostic()),
+            };
+            for &(node, v) in &exact {
+                let x = r.first(&format!("V({node})"));
+                assert!(
+                    (x - v).abs() <= 1e-9 * 1000.0,
+                    "{what}, order {k}: V({node}) {x} {v}"
+                );
+            }
+            assert!(r.codes().is_empty(), "{what}: {:?}", r.stats.warnings);
+        }
+    }
+    // A direct current into such a set has no steady state.
+    has_no_steady_state(
+        "a current into C and L",
+        &with(vec![
+            dc_current("J", "a", 1.0),
+            inductor("L", "a", "b", 1e-3),
+            capacitor("C", "b", "gnd", 1e-4),
+        ]),
+        "only capacitors join to the rest",
+    );
+}
+
+#[test]
+fn a_link_without_a_small_resistance_that_departs_is_reported() {
+    // 400 V through two reactors to a link with a load of 2000 A (#155). Left
+    // out of the steady state, its capacitor lets the poles swing from 0 to
+    // 800 V. The current of the reactors would give 2e9 V across the discharge
+    // resistor of 1 Mohm, which is no scale for the 400 V that the link has.
+    let link = |ohms: f64, excluded: bool| {
+        let mut c = json!({"type": "capacitor", "name": "CL", "nodes": ["p", "n"],
+            "capacitance_f": 1e-4});
+        if excluded {
+            c["initialization"] = "exclude".into();
+        }
+        vec![
+            dc_source("E", "s", "gnd", 400.0),
+            inductor("L1", "s", "p", 1e-4),
+            inductor("L2", "gnd", "n", 1e-4),
+            c,
+            json!({"type": "current_source", "name": "J", "nodes": ["p", "n"],
+                "waveform": {"type": "dc", "value": 2000.0}}),
+            resistor("RD", "p", "n", ohms),
+        ]
+    };
+    for ohms in [1e6, 1e3, 10.0] {
+        for method in METHODS {
+            for excluded in [true, false] {
+                let mut m = model(1e-6, 2e-3, link(ohms, excluded));
+                m["simulation"]["method"] = method.into();
+                let r = run(&m);
+                assert_eq!(
+                    r.codes().contains(&"W220"),
+                    excluded,
+                    "{ohms} ohm, {method}, excluded {excluded}: {:?}",
+                    r.stats.initialization
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_dependent_source_drives_from_0_v_or_0_a_is_relative_to_its_gain() {
+    // A source that reads the current of a capacitor, or the voltage behind
+    // one, on a 1500 V bus (#147): its output is 0 dc, and the rounding of what
+    // it reads moves it by up to 1.5e-7 V. That is no departure next to what
+    // its gain gives from the bus (10 V, 100 V and 15 mV here).
+    let capacitor = |name: &str, a: &str, b: &str, farads: f64| json!({"type": "capacitor", "name": name, "nodes": [a, b], "capacitance_f": farads});
+    let bus = |more: Vec<Value>| {
+        let mut c = vec![
+            dc_source("E", "s", "gnd", 1500.0),
+            resistor("RS", "s", "b", 0.05),
+            inductor("LS", "b", "c", 1e-3),
+            resistor("RL", "c", "gnd", 15.0),
+        ];
+        c.extend(more);
+        c
+    };
+    let ccvs = vec![
+        capacitor("CL", "c", "k", 1e-3),
+        json!({"type": "ccvs", "name": "H", "sense": ["k", "gnd"], "output": ["m", "gnd"],
+            "transresistance_ohm": 0.1}),
+        resistor("RM", "m", "gnd", 1000.0),
+    ];
+    let cccs = vec![
+        capacitor("CL", "c", "k", 1e-3),
+        json!({"type": "cccs", "name": "F", "sense": ["k", "gnd"], "output": ["m", "gnd"],
+            "gain_a_per_a": 1e-3}),
+        resistor("RM", "m", "gnd", 1000.0),
+    ];
+    let vcvs = vec![
+        capacitor("CD", "c", "k", 1e-6),
+        resistor("RD", "k", "gnd", 1e4),
+        json!({"type": "vcvs", "name": "A", "control": ["k", "gnd"], "output": ["m", "gnd"],
+            "gain_v_per_v": 1.0}),
+        resistor("RM", "m", "gnd", 1000.0),
+    ];
+    for (what, more) in [("ccvs", &ccvs), ("cccs", &cccs), ("vcvs", &vcvs)] {
+        for h in [1e-6, 1e-5, 5e-5] {
+            for method in METHODS {
+                let mut m = model(h, 0.01, bus(more.clone()));
+                m["simulation"]["method"] = method.into();
+                let r = run(&m);
+                assert!(
+                    !r.codes().contains(&"W220"),
+                    "{what}, {h} s, {method}: {:?}",
+                    r.stats.initialization
+                );
+            }
+        }
+    }
+    // What does depart is reported: a capacitor charged to `volts` behind 1
+    // ohm, which the steady state leaves out, at the output of the cccs.
+    let excluded = |volts: f64| {
+        let mut r = resistor("RX", "m", "z", 1.0);
+        r["initialization"] = "exclude".into();
+        let mut c = capacitor("CX", "z", "gnd", 1e-3);
+        c["initial_voltage_v"] = volts.into();
+        c["initialization"] = "exclude".into();
+        [r, c]
+    };
+    for (volts, reported) in [(0.0, false), (0.01, true), (1.0, true)] {
+        for method in METHODS {
+            let mut components = bus(cccs.clone());
+            components.extend(excluded(volts));
+            let mut m = model(1e-5, 0.01, components);
+            m["simulation"]["method"] = method.into();
+            let r = run(&m);
+            assert_eq!(
+                r.codes().contains(&"W220"),
+                reported,
+                "{volts} V, {method}: {:?}",
+                r.stats.initialization
+            );
+        }
+    }
+}
+
+#[test]
+fn what_a_source_reads_beside_a_large_value_departs_by_its_own_output() {
+    // A source that reads a small value beside a large one: 10 V across 0.1
+    // ohm of a 500 kV line, or 10 mA beside the 2 kA of a reactor. Its output
+    // (about 10 V) is compared with itself, not with what its gain would give
+    // from the 500 kV or the 2 kA: a departure of 0.3 % of the output is
+    // reported.
+    let line = vec![
+        dc_source("E", "s", "gnd", 500e3),
+        resistor("RS", "s", "a", 0.1),
+        inductor("LS", "a", "b", 1e-2),
+        resistor("RL", "b", "gnd", 5000.0),
+        json!({"type": "vcvs", "name": "A", "control": ["s", "a"], "output": ["m", "gnd"],
+            "gain_v_per_v": 1.0}),
+    ];
+    let reactor = vec![
+        dc_source("E", "s", "gnd", 400.0),
+        inductor("L1", "s", "a", 1e-3),
+        resistor("RL", "a", "gnd", 0.2),
+        resistor("R2", "s", "bb", 4e4),
+        json!({"type": "ccvs", "name": "H", "sense": ["bb", "gnd"], "output": ["m", "gnd"],
+            "transresistance_ohm": 1000.0}),
+    ];
+    // The output: 10 ohm and 1 kohm, and a capacitor that the steady state
+    // leaves out behind 1 ohm, charged `rel` above the dc voltage of the output.
+    let output = |volts: f64, rel: Option<f64>| {
+        let mut c = vec![
+            resistor("ROUT", "m", "o", 10.0),
+            resistor("RO", "o", "gnd", 1000.0),
+        ];
+        if let Some(rel) = rel {
+            let mut r = resistor("RX", "o", "z", 1.0);
+            r["initialization"] = "exclude".into();
+            let mut x = json!({"type": "capacitor", "name": "CX", "nodes": ["z", "gnd"],
+                "capacitance_f": 1e-3});
+            x["initial_voltage_v"] = (volts * (1.0 + rel)).into();
+            x["initialization"] = "exclude".into();
+            c.extend([r, x]);
+        }
+        c
+    };
+    // The dc voltage at o: 10 V (500e3 * 0.1 / 5000.1, or 10 mA * 1 kohm)
+    // across 10 ohm and 1 kohm.
+    let line_volts = 500e3 * 0.1 / 5000.1 * 1000.0 / 1010.0;
+    let reactor_volts = 400.0 / 4e4 * 1000.0 * 1000.0 / 1010.0;
+    for (what, read, volts) in [
+        ("vcvs", &line, line_volts),
+        ("ccvs", &reactor, reactor_volts),
+    ] {
+        for (rel, reported) in [(None, false), (Some(3e-3), true), (Some(3e-2), true)] {
+            for method in METHODS {
+                let mut components = read.clone();
+                components.extend(output(volts, rel));
+                let mut m = model(1e-5, 0.01, components);
+                m["simulation"]["method"] = method.into();
+                let r = run(&m);
+                assert_eq!(
+                    r.codes().contains(&"W220"),
+                    reported,
+                    "{what}, {rel:?}, {method}: {:?}",
+                    r.stats.initialization
+                );
+            }
+        }
+    }
+}
+
+/// Random dc circuits with dependent sources whose loops through the output
+/// of a `vcvs` or `ccvs` have their currents decided by sense ports: each
+/// with its values at t = 0 and its warnings in v0.27.0, where the matrix
+/// decided them alone (the same in 6 orders with both solvers, and the run
+/// stays there). The flux linkage 0 of those loops made them E206.
+const DEPENDENT_LOOPS: &str = include_str!("data/dc_dependent_loops.json");
+
+#[test]
+fn loops_whose_currents_sense_ports_decide_keep_them() {
+    let cases: Vec<Value> = serde_json::from_str(DEPENDENT_LOOPS).expect("the data are JSON");
+    assert_eq!(cases.len(), 53);
+    for case in &cases {
+        let seed = &case["seed"];
+        let values = case["values"].as_object().expect("values");
+        let scale = values
+            .values()
+            .fold(1.0_f64, |m, v| m.max(v.as_f64().expect("a number").abs()));
+        // Those of the run; the data have those of the validation too (W144).
+        let warnings: Vec<&str> = (case["warnings"].as_array().expect("warnings").iter())
+            .map(|w| w.as_str().expect("a code"))
+            .filter(|w| *w >= "W200")
+            .collect();
+        let components = case["model"]["components"].as_array().expect("components");
+        let reversed: Vec<Value> = components.iter().rev().cloned().collect();
+        for (k, order) in [components.clone(), reversed].into_iter().enumerate() {
+            for (j, solver) in ["dense", "sparse"].into_iter().enumerate() {
+                let mut m = case["model"].clone();
+                m["components"] = Value::Array(order.clone());
+                m["simulation"]["linear_solver"] = solver.into();
+                m["simulation"]["method"] = METHODS[(k + j) % 2].into();
+                let r = match try_run(&m) {
+                    Ok(r) => r,
+                    Err(e) => panic!("seed {seed}, {solver}: {:?}", e.to_diagnostic()),
+                };
+                for (name, v) in values {
+                    let (x, v) = (r.first(name), v.as_f64().expect("a number"));
+                    assert!(
+                        (x - v).abs() <= 1e-6 * scale,
+                        "seed {seed}, order {k}, {solver}: {name} {x} {v}"
+                    );
+                }
+                let mut codes = r.codes();
+                codes.sort_unstable();
+                codes.dedup();
+                assert_eq!(codes, warnings, "seed {seed}");
             }
         }
     }

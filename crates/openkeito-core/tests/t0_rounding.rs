@@ -441,3 +441,168 @@ fn the_neutral_of_a_capacitive_load_starts_at_zero() {
         }
     }
 }
+
+/// Under the trapezoidal rule a capacitor takes the current of the first row
+/// as the derivative of its voltage. A large link with 1 nF or 10 nF from each
+/// pole to gnd: 1e-6 of the 5 kA of the link, which the nodal solution may
+/// keep, moves the voltage of 1 nF by 2.7 V over the next step (#157). The
+/// pole n is at 0 V.
+#[test]
+fn small_capacitors_at_the_poles_of_a_large_link_do_not_move() {
+    for (volts, henries, farads, amperes, small, ground) in [
+        (400.0, 1e-4, 1e-2, 5000.0, 1e-9, 1e6),
+        (800.0, 1e-4, 1.0, 1000.0, 1e-8, 1e6),
+        (400.0, 1e-3, 0.1, 5000.0, 1e-9, 1e5),
+    ] {
+        let link = [
+            capacitor("CP", "p", "gnd", small),
+            capacitor("CN", "n", "gnd", small),
+            source("E", "s", "g", volts),
+            resistor("G", "g", "gnd", ground),
+            inductor("L1", "s", "p", henries),
+            capacitor("C1", "p", "n", farads),
+            current("JL", "p", "n", amperes),
+            inductor("L2", "n", "g", henries),
+        ];
+        let allowed = 1e-5 * volts;
+        let exact = [
+            ("V(n)", 0.0, allowed, allowed),
+            ("V(p)", volts, allowed, allowed),
+        ];
+        let what = format!("{volts} V, {farads} F, {amperes} A, {small} F");
+        check(&what, &link, 5e-5, &exact);
+    }
+}
+
+/// `"initialization": "none"` under the trapezoidal rule, with initial values
+/// that the sources contradict: the first stage at t = 0+ takes up the jump,
+/// and the rounding of its large numbers was left in the states. The run then
+/// swung from step to step: -40 kA and +41 kA for 420 A, +2347 V and -2349 V
+/// for -1.26 V (#156). `exact` are the rows of the discrete equations of the
+/// trapezoidal rule solved in 60 digits.
+fn check_jump(what: &str, circuit: &[Value], h: f64, name: &str, exact: [f64; 7]) {
+    let largest = exact.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    for solver in ["dense", "sparse"] {
+        for first in 0..circuit.len() {
+            let mut components = circuit.to_vec();
+            components.rotate_left(first);
+            let r = run_model(&json!({
+                "format": "openkeito-model", "version": "0.17",
+                "simulation": {"time_step_s": h, "end_time_s": 6.0 * h, "method": "trapezoidal",
+                    "initialization": "none", "linear_solver": solver},
+                "components": components}));
+            let k = r.col(name);
+            for (step, (row, value)) in r.rows.iter().zip(exact).enumerate() {
+                let d = (row[k] - value).abs();
+                assert!(
+                    d <= 1e-5 * largest,
+                    "{what}, {solver}, from component {first}: {name} = {} at step {step}, \
+                     not {value}",
+                    row[k]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_capacitor_between_two_sources_that_contradict_it_carries_their_current() {
+    let sine = json!({"type": "voltage_source", "name": "V3", "nodes": ["gnd", "n3"],
+        "waveform": {"type": "sine", "amplitude": 1000.0, "frequency_hz": 50,
+            "phase_deg": 141.86127179904747, "offset": 300.0}});
+    let circuit = [
+        capacitor("C2", "n3", "n1", 0.0017),
+        source("V0", "n1", "gnd", 1000.0),
+        capacitor("C4", "n3", "n1", 1.6e-7),
+        sine,
+        current("J1", "n1", "n2", 25.0),
+        inductor("L5", "n2", "n1", 0.011),
+    ];
+    let exact = [
+        420.095669,
+        420.1992823,
+        420.3028406,
+        420.406371,
+        420.5098463,
+        420.6132937,
+        420.7166859,
+    ];
+    check_jump(
+        "1.7 mF between 1 kV and a sine",
+        &circuit,
+        1e-6,
+        "I(V3)",
+        exact,
+    );
+}
+
+#[test]
+fn an_inductor_that_a_current_source_contradicts_leaves_no_voltage_swing() {
+    let sine = json!({"type": "current_source", "name": "J2", "nodes": ["n2", "n3"],
+        "waveform": {"type": "sine", "amplitude": 0.64, "frequency_hz": 50,
+            "phase_deg": 0.0, "offset": 0.192}});
+    let circuit = [
+        inductor("L7", "n6", "n1", 0.083),
+        capacitor("C0", "n1", "gnd", 3e-5),
+        capacitor("C1", "n2", "n1", 2.3e-4),
+        sine,
+        resistor("R6", "n5", "n4", 4000.0),
+        resistor("R5", "n4", "n6", 0.0039),
+        inductor("L4", "gnd", "n5", 1.4e-4),
+        inductor("L3", "n4", "n3", 0.019),
+    ];
+    let exact = [
+        -1.262961337,
+        -1.256900678,
+        -1.250869097,
+        -1.244866461,
+        -1.23889263,
+        -1.232947466,
+        -1.227030831,
+    ];
+    check_jump("0 A in series with 0.192 A", &circuit, 1e-7, "V(n5)", exact);
+}
+
+/// A capacitor across the output of a vcvs, where only inductors lead from it
+/// to gnd: t = 0+ is solved over a widened interval (W222), and there the
+/// matrix of the second solution was singular to working precision, so the
+/// first row kept 1334 A in place of 0 A in 10 of the 11 rotations with the
+/// dense solver (#146). The interval is now widened until it is regular.
+#[test]
+fn a_capacitor_across_the_output_of_a_vcvs_starts_without_current() {
+    let circuit = [
+        resistor("R4", "n2", "n5", 1.9),
+        inductor("L1", "n1", "n2", 0.035),
+        inductor("L10", "gnd", "n2", 0.11),
+        current("J0", "gnd", "n1", 5.6),
+        diode("D2", "gnd", "n3", 0.0095, 1.9e7),
+        current("J6", "n1", "n5", 18.0),
+        capacitor("C8", "n1", "n6", 7.5e-5),
+        source("V9", "n3", "n5", -1000.0),
+        json!({"name": "A5", "type": "vcvs", "output": ["n1", "n6"], "control": ["n3", "n6"],
+            "gain_v_per_v": -1.5}),
+        json!({"name": "W7", "nodes": ["gnd", "n2"], "type": "switch", "initially_closed": true}),
+        source("V3", "n4", "n1", 1000.0),
+    ];
+    for method in METHODS {
+        for solver in ["dense", "sparse"] {
+            for first in 0..circuit.len() {
+                let mut components = circuit.to_vec();
+                components.rotate_left(first);
+                let r = run_model(&json!({
+                    "format": "openkeito-model", "version": "0.16",
+                    "simulation": {"time_step_s": 1e-5, "end_time_s": 2e-4, "method": method,
+                        "initialization": "steady_state", "linear_solver": solver},
+                    "components": components}));
+                let k = r.col("I(C8)");
+                for (step, row) in r.rows.iter().enumerate() {
+                    assert!(
+                        row[k].abs() < 1e-6,
+                        "{method}, {solver}, from component {first}: I(C8) = {} at step {step}",
+                        row[k]
+                    );
+                }
+            }
+        }
+    }
+}

@@ -54,8 +54,8 @@ virtual environment kept in `.venv` and run the Python checks:
 
 ```sh
 python -m venv .venv                     # then activate it
-python -m pip install ".[test,lint,pandapower,powsybl,mcp,paper]"
-python -m pyflakes python paper
+python -m pip install ".[test,lint,pandapower,powsybl,opendss,mcp,paper]"
+python -m pyflakes python paper docs/tutorial
 python -m pytest
 ```
 

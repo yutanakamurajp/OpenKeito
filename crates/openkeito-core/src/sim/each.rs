@@ -23,6 +23,17 @@
 //! split there, and by the interpolation of the lines between other
 //! samples.
 //!
+//! A part is solved through a `PartCtx`: its elements, factors, unknowns
+//! and staged values, and a `PartState` with everything it keeps and works
+//! in (the zones it acted in, the crossings it located, its actions, its
+//! preview of the control signals, its events and counts of the step, the
+//! currents at the ports of its link ends). What every part reads during
+//! the step and none writes is in `Shared`. What the parts counted is added
+//! to the run in the order of the parts, and their events are put in the
+//! order of an instant over the whole circuit, so that neither the order in
+//! which the parts are solved (`Simulator::with_part_order`) nor, later,
+//! the threads that solve them change a result.
+//!
 //! The controls are evaluated at grid points on the solution of every part,
 //! as before. A block that changes its state within a step on a previewed
 //! gate signal (`Block::accept`, the latches, and with "interpolated" the
@@ -35,20 +46,25 @@
 use openkeito_model::Method;
 
 use super::parts::{
-    eval_terms, peak_magnitudes, Counts, Entry, PartError, PartGroup, PartRun, Plain,
+    eval_terms, peak_magnitudes, Counts, Entry, Layout, Magnitudes, Outputs, Part, PartError,
+    PartGroup, PartLu, PartRun, Plain,
 };
-use super::report::{cancel_reversals, push_event};
-use super::split::{scheduled_times, At, Crossings, Scheduled, SAFE_PART};
+use super::report::{cancel_reversals, push_event, Events, SwitchEvent};
+use super::split::{
+    scheduled_times, shortest_part, time_tolerance, At, Crossings, Scheduled, SAFE_PART,
+};
 use super::stages::StepKind;
 use super::{
-    ControllerHook, DampWatch, GridPoint, Matrix, RunStats, SimError, Simulator, Stages, Steady,
-    Work, DAMPING_FLOOR, MAX_DAMPING_EXTENSIONS,
+    part_error_in, ControllerHook, DampWatch, GridPoint, Matrix, RunStats, SimError, Simulator,
+    Stages, Steady, Work, DAMPING_FLOOR, MAX_DAMPING_EXTENSIONS,
 };
 use crate::clock::Stopwatch;
-use crate::element::{SignalResponse, Stage, SwitchAction, Tolerance};
+use crate::control::Controls;
+use crate::element::{Element, LinkEnds, SignalResponse, Stage, SwitchAction, Tolerance};
 
 /// What a part keeps from step to step when it takes its own switching
-/// instants. Elements are numbered among those of the circuit.
+/// instants, and what it works in during a step. Elements are numbered
+/// among those of the circuit.
 pub(super) struct PartState {
     /// The ends of links in the part: link and end.
     ends: Vec<(usize, usize)>,
@@ -79,6 +95,110 @@ pub(super) struct PartState {
     boundary_other: (f64, Vec<Entry>),
     /// Largest voltage and current of its solutions in the present step.
     peaks: (f64, f64),
+    /// The gaps of the part that sparked over and are watched
+    /// (`Simulator::damp_watch`), and the gaps whose damping reached its
+    /// limit in the present step.
+    damp_watch: Vec<DampWatch>,
+    capped: Vec<usize>,
+    /// The zones the part acted in since its last action
+    /// (`Simulator::acted`), numbered within the part (`Each::zone_place`);
+    /// the last place is for any zone outside the part.
+    acted: Vec<bool>,
+    /// The crossings located in the last attempt (`Simulator::located`).
+    located: Vec<(usize, f64)>,
+    /// The switching actions being handled.
+    actions: Vec<(String, SwitchAction)>,
+    /// The control signals previewed at `preview_time` (NaN when none).
+    preview: Vec<f64>,
+    preview_time: f64,
+    /// The vertices of the carriers within a part of the step.
+    vertices: Vec<f64>,
+    /// The ports of its link ends: the unknown within the part and the
+    /// place in `port_b`; the currents of its link ends there; the first
+    /// place of every end of `ends`; room for the ports of a link.
+    ports: Vec<(usize, usize)>,
+    port_b: Vec<f64>,
+    end_slots: Vec<usize>,
+    link_values: Vec<f64>,
+    /// What the part did in the present step: its events and the counts of
+    /// its trial solutions and instants, whether it took an action that
+    /// ends the steady state, and the error it stopped at.
+    stats: PartStats,
+    steady_off: bool,
+    error: Option<SimError>,
+}
+
+/// What a part did in a step and the run counts (`RunStats`): its events,
+/// trial solutions and instants.
+#[derive(Default)]
+struct PartStats {
+    events: Vec<SwitchEvent>,
+    resolves: u64,
+    max_resolves_per_step: u64,
+    cycle_fallbacks: u64,
+    instants_within_steps: u64,
+}
+
+impl Events for PartStats {
+    #[inline]
+    fn events(&mut self) -> &mut Vec<SwitchEvent> {
+        &mut self.events
+    }
+}
+
+/// What the parts of a call of `for_each_part` did, taken in the order of
+/// the parts.
+#[derive(Default)]
+struct StepAcc {
+    tally: Tally,
+    /// A part took an action: the steady state ends.
+    steady_off: bool,
+    /// The first part (in the order of the model) that failed, and its
+    /// error.
+    failed: Option<(usize, SimError)>,
+    /// With `collect`: the events and counts of the parts (those up to the
+    /// one that failed), and the gaps whose damping reached its limit.
+    collect: bool,
+    stats: PartStats,
+    capped: Vec<usize>,
+    /// A part kept events or counts that were not collected.
+    pending: bool,
+}
+
+impl StepAcc {
+    /// Takes what part `p` did (its tally is taken apart).
+    fn absorb(&mut self, p: usize, s: &mut PartState) {
+        self.steady_off |= std::mem::take(&mut s.steady_off);
+        if let Some(e) = s.error.take() {
+            self.failed.get_or_insert((p, e));
+        }
+        let ps = &s.stats;
+        let empty = ps.events.is_empty()
+            && ps.resolves == 0
+            && ps.cycle_fallbacks == 0
+            && ps.instants_within_steps == 0
+            && ps.max_resolves_per_step == 0
+            && s.capped.is_empty();
+        self.pending |= !self.collect && !empty;
+        if self.collect && !empty {
+            let ps = &mut s.stats;
+            if self.failed.as_ref().is_none_or(|f| p <= f.0) {
+                let out = &mut self.stats;
+                out.events.append(&mut ps.events);
+                out.resolves += ps.resolves;
+                out.max_resolves_per_step = out.max_resolves_per_step.max(ps.max_resolves_per_step);
+                out.cycle_fallbacks += ps.cycle_fallbacks;
+                out.instants_within_steps += ps.instants_within_steps;
+                self.capped.append(&mut s.capped);
+            }
+            *ps = PartStats {
+                events: std::mem::take(&mut ps.events),
+                ..PartStats::default()
+            };
+            ps.events.clear();
+            s.capped.clear();
+        }
+    }
 }
 
 /// The parts that solve their switching steps on their own.
@@ -89,6 +209,20 @@ pub(super) struct Each {
     /// The place of the events of every element at one instant
     /// (`event_place`), by its name.
     event_order: std::collections::HashMap<String, (u8, usize)>,
+    /// The part of every zone (`ALL_PARTS` when the zones are not numbered
+    /// within parts) and its place among the zones of that part.
+    zone_part: Vec<u32>,
+    zone_place: Vec<u32>,
+    /// The order in which the parts of a step are solved
+    /// (`Simulator::with_part_order`), and whether that is the order of the
+    /// model.
+    order: Vec<usize>,
+    in_order: bool,
+    /// What the parts of a step did (kept for its vectors).
+    acc: StepAcc,
+    /// The tally of every part, when they are not solved in the order of
+    /// the model.
+    tallies: Vec<Tally>,
 }
 
 /// What the parts of a step counted, added to the run when the step is
@@ -113,6 +247,113 @@ impl Tally {
         self.solves = self.solves.max(self.part_solves);
         self.part_solves = 0;
     }
+
+    /// Adds what a part counted.
+    fn add(&mut self, part: &Tally) {
+        self.counts.merge(&part.counts);
+        self.factorize_s += part.factorize_s;
+        self.split |= part.split;
+        self.limit |= part.limit;
+        self.solves = self.solves.max(part.solves);
+    }
+}
+
+/// What every part reads during a step and no part writes.
+struct Shared<'a> {
+    layout: &'a Layout,
+    controls: &'a Controls,
+    overrides: &'a [(usize, f64)],
+    /// The control signals previewed at `preview_time` for every part (the
+    /// end of the step), NaN when none.
+    preview: &'a [f64],
+    preview_time: f64,
+    boundary_regular: &'a [Vec<Entry>],
+    alpha_regular: f64,
+    magnitudes: &'a [Magnitudes],
+    outputs: &'a Outputs,
+    /// The currents of the links at their ports for the regular stages of
+    /// the step, for the parts in which nothing happens.
+    ahead: &'a [Vec<f64>; 2],
+    /// The largest values of the run up to the start of the step.
+    peaks: (f64, f64),
+    zones: &'a [[u32; 2]],
+    line_zones: &'a [Option<[u32; 2]>],
+    zone_part: &'a [u32],
+    zone_place: &'a [u32],
+    end_ports: &'a [[Vec<usize>; 2]],
+    labels: &'a [String],
+    stages: &'a Stages,
+    method: Method,
+    h: f64,
+    regular_condition: f64,
+    interpolated: bool,
+    has_diodes: bool,
+}
+
+impl Shared<'_> {
+    /// The place of zone `z` in what part `p` notes (`PartState::acted`):
+    /// its place among the zones of the part, or the last one for a zone
+    /// outside it.
+    #[inline]
+    fn zone_in(&self, p: usize, z: u32, places: usize) -> usize {
+        let part = self.zone_part[z as usize];
+        if part == p as u32 || part == ALL_PARTS {
+            self.zone_place[z as usize] as usize
+        } else {
+            places - 1
+        }
+    }
+
+    /// `Simulator::min_part`.
+    fn min_part(&self, t: f64) -> f64 {
+        shortest_part(self.regular_condition, self.h, t)
+    }
+
+    /// `Simulator::action_tolerance`.
+    fn action_tolerance(&self, t: f64) -> f64 {
+        if self.interpolated {
+            self.min_part(t)
+        } else {
+            time_tolerance(self.h, t)
+        }
+    }
+}
+
+/// The elements of the links, in the order of the links.
+struct LinkElements<'a> {
+    items: &'a mut [Box<dyn Element>],
+}
+
+impl LinkElements<'_> {
+    fn ends(&mut self, l: usize) -> &mut dyn LinkEnds {
+        self.items[l].link_ends().expect("a link")
+    }
+
+    fn ends_ref(&self, l: usize) -> &dyn LinkEnds {
+        self.items[l].link_ends_ref().expect("a link")
+    }
+}
+
+/// A part with what it reads and writes during a step. Nothing in it
+/// belongs to another part.
+struct PartCtx<'a> {
+    p: usize,
+    part: &'a Part,
+    /// The elements of the part; element `i` of the circuit is
+    /// `elements[i - part.elements.start]`.
+    elements: &'a mut [Box<dyn Element>],
+    lu: &'a mut PartLu,
+    version: &'a mut u64,
+    /// Its unknowns in the solution of the step, in the solution of the
+    /// first of two regular stages, and in the right-hand side.
+    x: &'a mut [f64],
+    x_first: &'a mut [f64],
+    b: &'a mut [f64],
+    staged: &'a mut [f64],
+    s: &'a mut PartState,
+    /// What the part counts: the tally of the call (parts in the order of
+    /// the model) or its own.
+    tally: &'a mut Tally,
 }
 
 /// Why the steps with switching actions are solved over the whole circuit.
@@ -151,6 +392,72 @@ pub(super) fn reason_for_whole(sim: &Simulator) -> Option<&'static str> {
     None
 }
 
+/// `Each::zone_part` of a zone that every part numbers as the circuit does.
+const ALL_PARTS: u32 = u32::MAX;
+
+/// The part of every zone and its place among the zones of the part, and
+/// the number of zones of every part: from the zones of the elements of the
+/// parts and of the ends of links. A zone lies in one part (the parts are
+/// cut at lines, which bound the zones); if one were found in two, every
+/// part numbers the zones as the circuit does.
+fn zones_of_parts(
+    zones: &[[u32; 2]],
+    zone_count: usize,
+    parts: &[Part],
+    ends: &[Vec<(usize, usize)>],
+    links: &[super::parts::Link],
+) -> (Vec<u32>, Vec<u32>, Vec<usize>) {
+    let mut zone_part = vec![u32::MAX - 1; zone_count];
+    let mut zone_place = vec![0; zone_count];
+    let mut counts = vec![0; parts.len()];
+    let mut shared = false;
+    for (p, part) in parts.iter().enumerate() {
+        let of_ends = ends[p].iter().map(|&(l, end)| zones[links[l].element][end]);
+        let of_elements = part.elements.clone().flat_map(|e| zones[e]);
+        for z in of_elements.chain(of_ends) {
+            let z = z as usize;
+            if zone_part[z] == u32::MAX - 1 {
+                zone_part[z] = p as u32;
+                zone_place[z] = counts[p] as u32;
+                counts[p] += 1;
+            } else if zone_part[z] != p as u32 {
+                shared = true;
+            }
+        }
+    }
+    if shared {
+        let all = (0..zone_count as u32).collect();
+        return (
+            vec![ALL_PARTS; zone_count],
+            all,
+            vec![zone_count; parts.len()],
+        );
+    }
+    (zone_part, zone_place, counts)
+}
+
+/// The order in which `parts` parts are solved: 0 the order of the model, 1
+/// the reverse, another number a shuffle drawn from it.
+fn part_order(parts: usize, order: u64) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..parts).collect();
+    match order {
+        0 => {}
+        1 => v.reverse(),
+        seed => {
+            // xorshift64*, enough to mix the parts of a test.
+            let mut state = seed;
+            for i in (1..parts).rev() {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                let r = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+                v.swap(i, (r % (i as u64 + 1)) as usize);
+            }
+        }
+    }
+    v
+}
+
 impl Simulator {
     /// Sets up the solution of switching steps part by part when the
     /// circuit allows it (`reason_for_whole`), after the elements were
@@ -173,6 +480,7 @@ impl Simulator {
         let parts = self.layout.parts.len();
         let mut ends = vec![Vec::new(); parts];
         let mut end_ports = Vec::with_capacity(self.layout.links.len());
+        let mut widest = 0;
         for (l, link) in self.layout.links.iter().enumerate() {
             let e = &mut self.elements[link.element];
             let nodes = e.decoupled_ends().expect("a link");
@@ -183,10 +491,19 @@ impl Simulator {
             }
             e.link_ends().expect("a link").split();
             end_ports.push(nodes);
+            widest = widest.max(link.ports.len());
         }
+        let (zone_part, zone_place, zone_counts) = zones_of_parts(
+            &self.zones,
+            self.acted.len(),
+            &self.layout.parts,
+            &ends,
+            &self.layout.links,
+        );
         let mut state = Vec::with_capacity(parts);
         for (p, ends) in ends.into_iter().enumerate() {
-            let range = self.layout.parts[p].elements.clone();
+            let part = &self.layout.parts[p];
+            let range = part.elements.clone();
             let inside = |e: &usize| range.contains(e);
             let made: Vec<usize> = (0..self.elements.len())
                 .map(|k| self.made(k))
@@ -200,6 +517,23 @@ impl Simulator {
                     .iter()
                     .any(|e| e.decoupled_ends().is_some());
             let diodes: Vec<usize> = self.diodes.iter().copied().filter(inside).collect();
+            // The ports of its link ends get places of their own, end after
+            // end; the ports of the part read them there.
+            let mut end_slots = Vec::with_capacity(ends.len());
+            let mut place_of = std::collections::HashMap::new();
+            let mut slots = 0;
+            for &(l, end) in &ends {
+                end_slots.push(slots);
+                for &k in &end_ports[l][end] {
+                    place_of.insert(self.layout.links[l].buffer.start + k, slots);
+                    slots += 1;
+                }
+            }
+            let ports = part
+                .ports
+                .iter()
+                .map(|&(unknown, port)| (unknown, place_of[&port]))
+                .collect();
             state.push(PartState {
                 instant_limit: 20 + 2 * (two_state + crossings.len()) as u64,
                 ends,
@@ -217,6 +551,21 @@ impl Simulator {
                 alpha: f64::NAN,
                 boundary_other: (f64::NAN, Vec::new()),
                 peaks: (0.0, 0.0),
+                damp_watch: Vec::new(),
+                capped: Vec::new(),
+                acted: vec![false; zone_counts[p] + 1],
+                located: Vec::new(),
+                actions: Vec::new(),
+                preview: vec![0.0; self.controls.values.len()],
+                preview_time: f64::NAN,
+                vertices: Vec::new(),
+                ports,
+                port_b: vec![0.0; slots],
+                end_slots,
+                link_values: vec![0.0; widest],
+                stats: PartStats::default(),
+                steady_off: false,
+                error: None,
             });
         }
         // At an instant over the whole circuit, the actions of the elements
@@ -235,10 +584,22 @@ impl Simulator {
             };
             event_order.insert(self.elements[e].name().to_string(), (kind, k));
         }
+        let order = match std::env::var("OPENKEITO_PART_ORDER") {
+            Ok(v) if v == "reverse" => 1,
+            Ok(v) => v.parse().unwrap_or(self.part_order),
+            Err(_) => self.part_order,
+        };
+        let order = part_order(parts, order);
         self.each = Some(Each {
             parts: state,
             end_ports,
             event_order,
+            in_order: order.iter().enumerate().all(|(k, &p)| k == p),
+            order,
+            zone_part,
+            zone_place,
+            acc: StepAcc::default(),
+            tallies: (0..parts).map(|_| Tally::default()).collect(),
         });
     }
 
@@ -258,6 +619,198 @@ impl Simulator {
 
     fn each_mut(&mut self) -> &mut Each {
         self.each.as_mut().expect("switching steps part by part")
+    }
+
+    /// Runs `task` for every part, in the order of `Each::order`, with what
+    /// every part reads (the values of the step: the largest values of the
+    /// run so far and the condition estimate are those at its start).
+    fn for_each_part(
+        &mut self,
+        matrix: &mut Matrix,
+        w: &mut Work,
+        stages: &Stages,
+        acc: &mut StepAcc,
+        mut task: impl FnMut(&mut PartCtx, &Shared, &mut LinkElements),
+    ) {
+        let regular_condition = self.regular_condition.get();
+        let interpolated = self.places_instants();
+        let Simulator {
+            elements,
+            layout,
+            controls,
+            versions,
+            each,
+            magnitudes,
+            outputs,
+            boundary_regular,
+            zones,
+            line_zones,
+            labels,
+            alpha_regular,
+            method,
+            h,
+            peaks,
+            diodes,
+            ..
+        } = self;
+        let Each {
+            parts: states,
+            end_ports,
+            order,
+            in_order,
+            tallies,
+            zone_part,
+            zone_place,
+            ..
+        } = each.as_mut().expect("switching steps part by part");
+        let in_order = *in_order;
+        let outputs = outputs.as_ref().expect("a divided circuit");
+        let Work {
+            x,
+            b,
+            x_first,
+            staged,
+            preview,
+            preview_time,
+            overrides,
+            ahead,
+            ..
+        } = w;
+        let shared = Shared {
+            layout,
+            controls,
+            overrides,
+            preview,
+            preview_time: *preview_time,
+            boundary_regular,
+            alpha_regular: *alpha_regular,
+            magnitudes,
+            outputs,
+            ahead,
+            peaks: *peaks,
+            zones,
+            line_zones,
+            zone_part,
+            zone_place,
+            end_ports,
+            labels,
+            stages,
+            method: *method,
+            h: *h,
+            regular_condition,
+            interpolated,
+            has_diodes: !diodes.is_empty(),
+        };
+        /// Takes the first `n` of `slice`.
+        fn take<'a, T>(slice: &mut &'a mut [T], n: usize) -> &'a mut [T] {
+            let (head, tail) = std::mem::take(slice).split_at_mut(n);
+            *slice = tail;
+            head
+        }
+        let (part_elements, link_elements) = elements.split_at_mut(layout.links_from);
+        let mut links = LinkElements {
+            items: link_elements,
+        };
+        // Every part cut out of the circuit, with its own tally.
+        let mut elements = part_elements;
+        let (mut x, mut x_first, mut b) = (&mut x[..], &mut x_first[..], &mut b[..]);
+        let mut staged = &mut staged[..];
+        let ctxs = layout
+            .parts
+            .iter()
+            .zip(matrix.lu.parts.iter_mut())
+            .zip(versions.iter_mut())
+            .zip(states.iter_mut())
+            .zip(tallies.iter_mut())
+            .enumerate()
+            .map(|(p, ((((part, lu), version), s), tally))| {
+                let n = part.unknowns.len();
+                PartCtx {
+                    p,
+                    part,
+                    elements: take(&mut elements, part.elements.len()),
+                    lu,
+                    version,
+                    x: take(&mut x, n),
+                    x_first: take(&mut x_first, n),
+                    b: take(&mut b, n),
+                    staged: take(&mut staged, outputs.staged_of_parts[p].len()),
+                    s,
+                    tally,
+                }
+            });
+        if in_order {
+            // Each part is solved as soon as it is cut out, and counts in
+            // the tally of the call (as one tally over the parts in order).
+            for ctx in ctxs {
+                let p = ctx.p;
+                let s = ctx.s;
+                let mut ctx = PartCtx {
+                    s: &mut *s,
+                    tally: &mut acc.tally,
+                    ..ctx
+                };
+                task(&mut ctx, &shared, &mut links);
+                acc.absorb(p, s);
+            }
+        } else {
+            let mut ctxs: Vec<PartCtx> = ctxs.collect();
+            for &p in order.iter() {
+                task(&mut ctxs[p], &shared, &mut links);
+            }
+            for ctx in ctxs {
+                acc.tally.add(&std::mem::take(ctx.tally));
+                acc.absorb(ctx.p, ctx.s);
+            }
+        }
+    }
+
+    /// Adds what `acc` took from the parts to the step: the tally, the end
+    /// of the steady state, the events and counts and the gaps capped.
+    fn apply(
+        &mut self,
+        acc: &mut StepAcc,
+        tally: &mut Tally,
+        steady: &mut Option<Steady>,
+        stats: &mut RunStats,
+    ) {
+        tally.add(&std::mem::take(&mut acc.tally));
+        if std::mem::take(&mut acc.steady_off) {
+            if let Some(steady) = steady.as_mut() {
+                steady.active = false;
+            }
+        }
+        let collected = &mut acc.stats;
+        stats.events.append(&mut collected.events);
+        stats.resolves += collected.resolves;
+        stats.max_resolves_per_step = stats
+            .max_resolves_per_step
+            .max(collected.max_resolves_per_step);
+        stats.cycle_fallbacks += collected.cycle_fallbacks;
+        stats.instants_within_steps += collected.instants_within_steps;
+        *collected = PartStats {
+            events: std::mem::take(&mut collected.events),
+            ..PartStats::default()
+        };
+        for e in acc.capped.drain(..) {
+            match self.damp_capped.iter_mut().find(|(i, _)| *i == e) {
+                Some((_, n)) => *n += 1,
+                None => self.damp_capped.push((e, 1)),
+            }
+        }
+    }
+
+    /// Collects the events and counts of the parts after the grid points,
+    /// when the step goes no further (nothing happens, or part `failed`
+    /// stopped the run).
+    fn collect_parts(&mut self, acc: &mut StepAcc) {
+        acc.collect = true;
+        if !std::mem::take(&mut acc.pending) && acc.failed.is_none() {
+            return;
+        }
+        for (p, s) in self.each_mut().parts.iter_mut().enumerate() {
+            acc.absorb(p, s);
+        }
     }
 
     /// One time step whose parts take their own switching actions:
@@ -281,16 +834,36 @@ impl Simulator {
         let parts = self.layout.parts.len();
         let interpolated = self.places_instants();
         let mut tally = Tally::default();
+        let mut acc = std::mem::take(&mut self.each_mut().acc);
         w.preview_time = f64::NAN;
+        // The gaps watched over the whole circuit (since the start) are
+        // watched by their parts.
+        if !self.damp_watch.is_empty() {
+            for watch in std::mem::take(&mut self.damp_watch) {
+                let p = self.layout.part_of(watch.element).expect("a gap in a part");
+                self.each_mut().parts[p].damp_watch.push(watch);
+            }
+        }
         // The grid point of every part.
         let mut points = std::mem::take(&mut w.points);
         points.clear();
         points.resize(parts, GridPoint::default());
         if step > 0 {
             self.set_time(t0);
-            for (p, point) in points.iter_mut().enumerate() {
-                *point = self.grid_point_of(p, t0, stages, matrix, w, steady, &mut tally, stats)?;
-                tally.part_done();
+            acc.collect = false;
+            self.for_each_part(matrix, w, stages, &mut acc, |ctx, sh, links| {
+                match ctx.grid_point(sh, links, t0) {
+                    Ok(g) => points[ctx.p] = g,
+                    Err(e) => ctx.s.error = Some(e),
+                }
+                ctx.tally.part_done();
+            });
+            if acc.failed.is_some() {
+                self.collect_parts(&mut acc);
+                self.apply(&mut acc, &mut tally, steady, stats);
+                let (_, e) = acc.failed.take().expect("a part failed");
+                self.each_mut().acc = acc;
+                return Err(e);
             }
         }
         // Nothing happens anywhere: the parts on their own as in a step
@@ -301,6 +874,9 @@ impl Simulator {
             && (!interpolated || self.nothing_scheduled(t0, t1));
         if quiet {
             w.points = points;
+            self.collect_parts(&mut acc);
+            self.apply(&mut acc, &mut tally, steady, stats);
+            self.each_mut().acc = acc;
             self.finish_tally(&tally, stats);
             if matrix.alpha != stages.alpha() {
                 self.refresh(&mut matrix.lu, stages.alpha(), t0, stats)?;
@@ -339,16 +915,38 @@ impl Simulator {
                 self.port_currents(&stages.regular[k], times[k], &mut w.ahead[k]);
             }
         }
-        for p in 0..parts {
-            let point = points[p];
-            if quiet[p] {
-                self.quiet_of(p, stages, times, matrix, w, &mut tally)?;
+        // Every part that places instants asks for the control signals at
+        // the end of the step: they are previewed once for all.
+        if interpolated
+            && !self.controls.is_empty()
+            && (0..parts).any(|p| !quiet[p] && !self.each().parts[p].signal_readers.is_empty())
+        {
+            self.controls
+                .preview_with_overrides(t1, &mut w.preview, &w.overrides);
+            w.preview_time = t1;
+        }
+        acc.collect = true;
+        acc.pending = false;
+        self.for_each_part(matrix, w, stages, &mut acc, |ctx, sh, links| {
+            let p = ctx.p;
+            ctx.s.preview_time = f64::NAN;
+            let result = if quiet[p] {
+                ctx.quiet(sh, links, times)
             } else if interpolated {
-                self.split_of(p, step, point, stages, matrix, w, steady, &mut tally, stats)?;
+                ctx.split(sh, links, step, points[p])
             } else {
-                self.whole_of(p, t0, t1, point, stages, matrix, w, &mut tally)?;
+                ctx.whole(sh, links, t0, t1, points[p])
+            };
+            if let Err(e) = result {
+                ctx.s.error = Some(e);
             }
-            tally.part_done();
+            ctx.tally.part_done();
+        });
+        self.apply(&mut acc, &mut tally, steady, stats);
+        let failed = acc.failed.take();
+        self.each_mut().acc = acc;
+        if let Some((_, e)) = failed {
+            return Err(e);
         }
         w.points = points;
         // Only the order of the events of different parts within the step
@@ -431,72 +1029,6 @@ impl Simulator {
                 .any(|&t| t > t0 + min_part)
     }
 
-    /// The regular stages of part `p`, in which nothing happens, solved as in
-    /// a step without actions (`PartGroup::run`) with the currents of the
-    /// links in `w.ahead`; then the ends of links in the part are advanced.
-    fn quiet_of(
-        &mut self,
-        p: usize,
-        stages: &Stages,
-        times: [f64; 2],
-        matrix: &mut Matrix,
-        w: &mut Work,
-        tally: &mut Tally,
-    ) -> Result<(), SimError> {
-        let alpha = stages.alpha();
-        self.matrix_of(p, matrix, alpha, false, times[0], stages, tally)?;
-        let outputs = self.outputs.as_ref().expect("a divided circuit");
-        let part = &self.layout.parts[p];
-        let unknowns = part.unknowns.clone();
-        let plain = Plain {
-            stages: &stages.regular,
-            times,
-            port_b: [&w.ahead[0], &w.ahead[1]],
-            boundary: &self.boundary_regular,
-            alpha_regular: self.alpha_regular,
-            outputs,
-            magnitudes: (!self.diodes.is_empty()).then_some(&self.magnitudes[..]),
-        };
-        let mut group = PartGroup {
-            first_part: p,
-            parts: &self.layout.parts[p..p + 1],
-            elements: &mut self.elements[part.elements.clone()],
-            lu: &mut matrix.lu.parts[p..p + 1],
-            versions: &mut self.versions[p..p + 1],
-            b: &mut w.b[unknowns.clone()],
-            x_first: &mut w.x_first[unknowns.clone()],
-            x: &mut w.x[unknowns.clone()],
-            staged: &mut w.staged[outputs.staged_of_parts[p].clone()],
-            counts: Counts::default(),
-            error: None,
-        };
-        group.run(&plain);
-        let (counts, error) = (group.counts, group.error);
-        tally.counts.merge(&counts);
-        if let Some((p, e, t)) = error {
-            return Err(self.part_error(p, e, t));
-        }
-        tally.part_solves += stages.regular.len() as u64;
-        let count = stages.regular.len();
-        let each = self.each.as_mut().expect("switching steps part by part");
-        each.parts[p].crossings.start_valid = false;
-        for &(l, end) in &each.parts[p].ends {
-            let link = &self.layout.links[l];
-            for (k, stage) in stages.regular.iter().enumerate() {
-                let from = if k + 1 == count { &w.x } else { &w.x_first };
-                let x = &mut w.port_x[link.buffer.clone()];
-                for &port in &each.end_ports[l][end] {
-                    x[port] = from[link.ports[port]];
-                }
-                self.elements[link.element]
-                    .link_ends()
-                    .expect("a link")
-                    .advance_end(end, stage, x);
-            }
-        }
-        Ok(())
-    }
-
     /// Adds what the parts of a step counted to the run.
     fn finish_tally(&self, tally: &Tally, stats: &mut RunStats) {
         if !tally.counts.is_empty() {
@@ -511,34 +1043,48 @@ impl Simulator {
     fn damping_of(&self, p: usize, t: f64) -> bool {
         t < self.each().parts[p].damp_until - self.action_tolerance(t)
     }
+}
 
-    /// The step of part `p` from t0 to t1 with switching at grid points.
-    #[allow(clippy::too_many_arguments)]
-    fn whole_of(
-        &mut self,
-        p: usize,
-        t0: f64,
-        t1: f64,
-        point: GridPoint,
-        stages: &Stages,
-        matrix: &mut Matrix,
-        w: &mut Work,
-        tally: &mut Tally,
-    ) -> Result<(), SimError> {
-        let kind = self.kind_of(p, t0, point.changed, point.opened_at_zero);
-        let stages_now = stages.of(kind);
-        let alpha = stages_now[0].alpha;
-        let dirty = point.changed && !point.fresh;
-        self.matrix_of(p, matrix, alpha, dirty, t0, stages, tally)?;
-        self.attempt_of(
-            p, matrix, stages_now, t0, t1, t1, false, false, None, w, tally,
-        )?;
-        Ok(())
+impl PartCtx<'_> {
+    /// Element `i` of the circuit, which lies in the part.
+    fn el(&self, i: usize) -> &dyn Element {
+        &*self.elements[i - self.part.elements.start]
     }
 
-    /// The stages of the part of part `p` from `t` (`kind_after`).
-    fn kind_of(&self, p: usize, t: f64, after_action: bool, opened_at_zero: bool) -> StepKind {
-        if (opened_at_zero && self.method == Method::TwoStageDirk) || self.damping_of(p, t) {
+    fn el_mut(&mut self, i: usize) -> &mut dyn Element {
+        &mut *self.elements[i - self.part.elements.start]
+    }
+
+    /// The error of the part as an error of the run at time `t`.
+    fn error(&self, sh: &Shared, error: PartError, t: f64) -> SimError {
+        part_error_in(sh.labels, self.part, self.elements, error, t)
+    }
+
+    /// Notes that the matrix of the part changed with element `e`
+    /// (`Simulator::touch`).
+    fn touch(&mut self, sh: &Shared, e: usize) {
+        debug_assert_eq!(sh.layout.part_of(e), Some(self.p));
+        *self.version += 1;
+        self.acted_in(sh, e);
+    }
+
+    /// Notes that element `e` took a switching action (`Simulator::acted_in`).
+    fn acted_in(&mut self, sh: &Shared, e: usize) {
+        let places = self.s.acted.len();
+        for z in sh.zones[e] {
+            self.s.acted[sh.zone_in(self.p, z, places)] = true;
+        }
+    }
+
+    /// True when the step of the part from `t` follows a gap of the part
+    /// that sparked over (`Simulator::damping`).
+    fn damping(&self, sh: &Shared, t: f64) -> bool {
+        t < self.s.damp_until - sh.action_tolerance(t)
+    }
+
+    /// The stages of the part from `t` (`kind_after`).
+    fn kind(&self, sh: &Shared, t: f64, after_action: bool, opened_at_zero: bool) -> StepKind {
+        if (opened_at_zero && sh.method == Method::TwoStageDirk) || self.damping(sh, t) {
             StepKind::HalfSteps
         } else if after_action {
             StepKind::AfterEvent
@@ -547,33 +1093,47 @@ impl Simulator {
         }
     }
 
-    /// Makes the factors of part `p` those of `alpha` and its present
-    /// states (`set_matrix`).
-    #[allow(clippy::too_many_arguments)]
-    fn matrix_of(
+    /// The step of the part from t0 to t1 with switching at grid points.
+    fn whole(
         &mut self,
-        p: usize,
-        matrix: &mut Matrix,
+        sh: &Shared,
+        links: &mut LinkElements,
+        t0: f64,
+        t1: f64,
+        point: GridPoint,
+    ) -> Result<(), SimError> {
+        let kind = self.kind(sh, t0, point.changed, point.opened_at_zero);
+        let stages_now = sh.stages.of(kind);
+        let alpha = stages_now[0].alpha;
+        let dirty = point.changed && !point.fresh;
+        self.matrix(sh, links, alpha, dirty, t0)?;
+        self.attempt(sh, links, stages_now, t0, t1, t1, false, false, None)?;
+        Ok(())
+    }
+
+    /// Makes the factors of the part those of `alpha` and its present
+    /// states (`set_matrix`).
+    fn matrix(
+        &mut self,
+        sh: &Shared,
+        links: &mut LinkElements,
         alpha: f64,
         dirty: bool,
         t: f64,
-        stages: &Stages,
-        tally: &mut Tally,
     ) -> Result<(), SimError> {
-        if dirty || self.each().parts[p].alpha != alpha {
-            self.use_alpha_of(p, alpha, stages)?;
-            self.refresh_of(p, matrix, alpha, t, tally)?;
+        if dirty || self.s.alpha != alpha {
+            self.use_alpha(sh, alpha)?;
+            self.refresh(sh, links, alpha, t)?;
         }
         Ok(())
     }
 
-    /// `use_alpha` for the elements of part `p`.
-    fn use_alpha_of(&mut self, p: usize, alpha: f64, stages: &Stages) -> Result<(), SimError> {
-        if stages.alphas().contains(&alpha) {
+    /// `use_alpha` for the elements of the part.
+    fn use_alpha(&mut self, sh: &Shared, alpha: f64) -> Result<(), SimError> {
+        if sh.stages.alphas().contains(&alpha) {
             return Ok(());
         }
-        for e in self.layout.parts[p].elements.clone() {
-            let e = &mut self.elements[e];
+        for e in self.elements.iter_mut() {
             e.prepare_alpha(alpha)
                 .map_err(|detail| SimError::IllConditioned {
                     component: e.name().to_string(),
@@ -583,141 +1143,195 @@ impl Simulator {
         Ok(())
     }
 
-    /// Makes the factors of part `p` for `alpha` those of its present
+    /// Makes the factors of the part for `alpha` those of its present
     /// states, and the ones in use (`refresh`).
-    fn refresh_of(
+    fn refresh(
         &mut self,
-        p: usize,
-        matrix: &mut Matrix,
+        sh: &Shared,
+        links: &mut LinkElements,
         alpha: f64,
         t: f64,
-        tally: &mut Tally,
     ) -> Result<(), SimError> {
         let started = Stopwatch::start();
-        let each = self.each.as_mut().expect("switching steps part by part");
-        let state = &mut each.parts[p];
-        let other = alpha != self.alpha_regular && !self.layout.links.is_empty();
-        if other && state.boundary_other.0 != alpha {
-            state.boundary_other = (
+        let s = &mut *self.s;
+        let other = alpha != sh.alpha_regular && !sh.layout.links.is_empty();
+        if other && s.boundary_other.0 != alpha {
+            s.boundary_other = (
                 alpha,
-                self.layout.boundary_of_part(&self.elements, p, alpha),
+                sh.layout.boundary_of_part(links.items, self.p, alpha),
             );
         }
-        let part = &self.layout.parts[p];
         let mut run = PartRun {
-            part,
-            elements: &mut self.elements[part.elements.clone()],
-            lu: &mut matrix.lu.parts[p],
-            version: &mut self.versions[p],
+            part: self.part,
+            elements: self.elements,
+            lu: self.lu,
+            version: self.version,
             boundary: if other {
-                &state.boundary_other.1
+                &s.boundary_other.1
             } else {
-                &self.boundary_regular[p]
+                &sh.boundary_regular[self.p]
             },
-            alpha_regular: self.alpha_regular,
+            alpha_regular: sh.alpha_regular,
+            ports: &s.ports,
         };
-        let result = run.refresh(alpha, &mut tally.counts);
-        state.alpha = alpha;
-        tally.factorize_s += started.elapsed_s();
-        result.map_err(|k| self.part_error(p, PartError::Singular(k), t))
+        let result = run.refresh(alpha, &mut self.tally.counts);
+        s.alpha = alpha;
+        self.tally.factorize_s += started.elapsed_s();
+        result.map_err(|k| self.error(sh, PartError::Singular(k), t))
     }
 
-    /// Writes the currents of the ends of links in part `p` for `stage` into
-    /// `w.port_b`.
-    fn port_currents_of(&self, p: usize, stage: &Stage, w: &mut Work) {
-        let each = self.each();
-        for &(l, end) in &each.parts[p].ends {
-            let link = &self.layout.links[l];
-            let b = &mut w.port_b[link.buffer.clone()];
-            for &k in &each.end_ports[l][end] {
-                b[k] = 0.0;
+    /// Writes the currents of the link ends of the part for `stage` into
+    /// `PartState::port_b`.
+    fn port_currents(&mut self, sh: &Shared, links: &LinkElements, stage: &Stage) {
+        let s = &mut *self.s;
+        for (n, &(l, end)) in s.ends.iter().enumerate() {
+            let ports = &sh.end_ports[l][end];
+            let values = &mut s.link_values[..sh.layout.links[l].ports.len()];
+            for &k in ports {
+                values[k] = 0.0;
             }
-            self.elements[link.element]
-                .link_ends_ref()
-                .expect("a link")
-                .rhs_end(end, stage, b);
-        }
-    }
-
-    /// Advances the elements of part `p` and the ends of links in it over
-    /// `stage` with the solution in `w.x`.
-    fn advance_of(&mut self, p: usize, stage: &Stage, w: &mut Work) {
-        let part = &self.layout.parts[p];
-        let x = &w.x[part.unknowns.clone()];
-        for e in &mut self.elements[part.elements.clone()] {
-            e.advance(stage, x);
-        }
-        let each = self.each.as_ref().expect("switching steps part by part");
-        for &(l, end) in &each.parts[p].ends {
-            let link = &self.layout.links[l];
-            let x = &mut w.port_x[link.buffer.clone()];
-            for &k in &each.end_ports[l][end] {
-                x[k] = w.x[link.ports[k]];
+            links.ends_ref(l).rhs_end(end, stage, values);
+            let first = s.end_slots[n];
+            for (j, &k) in ports.iter().enumerate() {
+                s.port_b[first + j] = values[k];
             }
-            self.elements[link.element]
-                .link_ends()
-                .expect("a link")
-                .advance_end(end, stage, x);
         }
     }
 
-    /// `Element::begin_part` for the elements of part `p` and the ends of
-    /// links in it.
-    fn begin_part_of(&mut self, p: usize, ta: f64, te: f64, at_grid_point: bool) {
-        for e in &mut self.elements[self.layout.parts[p].elements.clone()] {
+    /// Advances the link ends of the part over `stage` with the solution
+    /// `x` of the part.
+    fn advance_ends(
+        s: &mut PartState,
+        sh: &Shared,
+        links: &mut LinkElements,
+        first_unknown: usize,
+        stage: &Stage,
+        x: &[f64],
+    ) {
+        for &(l, end) in &s.ends {
+            let link = &sh.layout.links[l];
+            let values = &mut s.link_values[..link.ports.len()];
+            for &k in &sh.end_ports[l][end] {
+                values[k] = x[link.ports[k] - first_unknown];
+            }
+            links.ends(l).advance_end(end, stage, values);
+        }
+    }
+
+    /// Advances the elements of the part and its link ends over `stage`
+    /// with the solution of the part.
+    fn advance(&mut self, sh: &Shared, links: &mut LinkElements, stage: &Stage) {
+        for e in self.elements.iter_mut() {
+            e.advance(stage, self.x);
+        }
+        Self::advance_ends(self.s, sh, links, self.part.unknowns.start, stage, self.x);
+    }
+
+    /// The regular stages of the part, in which nothing happens, solved as
+    /// in a step without actions (`PartGroup::run`) with the currents of
+    /// the links in `Shared::ahead`; then its link ends are advanced.
+    fn quiet(
+        &mut self,
+        sh: &Shared,
+        links: &mut LinkElements,
+        times: [f64; 2],
+    ) -> Result<(), SimError> {
+        let stages = sh.stages;
+        let alpha = stages.alpha();
+        self.matrix(sh, links, alpha, false, times[0])?;
+        let plain = Plain {
+            stages: &stages.regular,
+            times,
+            port_b: [&sh.ahead[0], &sh.ahead[1]],
+            boundary: sh.boundary_regular,
+            alpha_regular: sh.alpha_regular,
+            outputs: sh.outputs,
+            magnitudes: sh.has_diodes.then_some(sh.magnitudes),
+        };
+        let p = self.p;
+        let mut group = PartGroup {
+            first_part: p,
+            parts: std::slice::from_ref(self.part),
+            elements: self.elements,
+            lu: std::slice::from_mut(self.lu),
+            versions: std::slice::from_mut(self.version),
+            b: self.b,
+            x_first: self.x_first,
+            x: self.x,
+            staged: self.staged,
+            counts: Counts::default(),
+            error: None,
+        };
+        group.run(&plain);
+        let (counts, error) = (group.counts, group.error);
+        self.tally.counts.merge(&counts);
+        if let Some((_, e, t)) = error {
+            return Err(self.error(sh, e, t));
+        }
+        self.tally.part_solves += stages.regular.len() as u64;
+        let count = stages.regular.len();
+        self.s.crossings.start_valid = false;
+        let first = self.part.unknowns.start;
+        for (k, stage) in stages.regular.iter().enumerate() {
+            let x: &[f64] = if k + 1 == count { self.x } else { self.x_first };
+            Self::advance_ends(self.s, sh, links, first, stage, x);
+        }
+        Ok(())
+    }
+
+    /// `Element::begin_part` for the elements of the part and its link
+    /// ends.
+    fn begin_part(&mut self, links: &mut LinkElements, ta: f64, te: f64, at_grid_point: bool) {
+        for e in self.elements.iter_mut() {
             e.begin_part(ta, te, at_grid_point);
         }
-        let each = self.each.as_ref().expect("switching steps part by part");
-        for &(l, end) in &each.parts[p].ends {
-            self.elements[self.layout.links[l].element]
-                .link_ends()
-                .expect("a link")
-                .begin_part_end(end, ta, te, at_grid_point);
+        for &(l, end) in &self.s.ends {
+            links.ends(l).begin_part_end(end, ta, te, at_grid_point);
         }
     }
 
-    /// `Element::after_action` for the elements of part `p` and the ends of
-    /// links in it.
-    /// The lines among them are told at the ends in the zones noted for
-    /// the action (`Simulator::after_action_all`).
-    fn after_action_of(&mut self, p: usize) {
-        let any = self.acted.iter().any(|&a| a);
-        let told = |acted: &[bool], z: u32| !any || acted[z as usize];
-        for e in self.layout.parts[p].elements.clone() {
-            match self.line_zones[e] {
-                Some([a, b]) => self.elements[e]
-                    .after_action_at_ends([told(&self.acted, a), told(&self.acted, b)]),
-                None => self.elements[e].after_action(),
+    /// `Element::after_action` for the elements of the part and its link
+    /// ends. The lines among them are told at the ends in the zones noted
+    /// for the action (`Simulator::after_action_all`).
+    fn after_action(&mut self, sh: &Shared, links: &mut LinkElements) {
+        let acted = &self.s.acted;
+        let any = acted.iter().any(|&a| a);
+        let p = self.p;
+        let told = |z: u32| {
+            // The zones asked about are those of the part.
+            debug_assert!(
+                sh.zone_part[z as usize] == p as u32 || sh.zone_part[z as usize] == ALL_PARTS
+            );
+            !any || acted[sh.zone_in(p, z, acted.len())]
+        };
+        let first = self.part.elements.start;
+        for (k, e) in self.elements.iter_mut().enumerate() {
+            match sh.line_zones[first + k] {
+                Some([a, b]) => e.after_action_at_ends([told(a), told(b)]),
+                None => e.after_action(),
             }
         }
-        let each = self.each.as_ref().expect("switching steps part by part");
-        for &(l, end) in &each.parts[p].ends {
-            let element = self.layout.links[l].element;
-            if told(&self.acted, self.zones[element][end]) {
-                self.elements[element]
-                    .link_ends()
-                    .expect("a link")
-                    .after_action_end(end);
+        for &(l, end) in &self.s.ends {
+            let element = sh.layout.links[l].element;
+            if told(sh.zones[element][end]) {
+                links.ends(l).after_action_end(end);
             }
         }
-        self.acted.fill(false);
+        self.s.acted.fill(false);
     }
 
     /// `Element::save` (or with `restore`, `Element::restore`) for the
-    /// elements of part `p` and the ends of links in it.
-    fn save_of(&mut self, p: usize, restore: bool) {
-        for e in &mut self.elements[self.layout.parts[p].elements.clone()] {
+    /// elements of the part and its link ends.
+    fn save(&mut self, links: &mut LinkElements, restore: bool) {
+        for e in self.elements.iter_mut() {
             if restore {
                 e.restore();
             } else {
                 e.save();
             }
         }
-        let each = self.each.as_ref().expect("switching steps part by part");
-        for &(l, end) in &each.parts[p].ends {
-            let ends = self.elements[self.layout.links[l].element]
-                .link_ends()
-                .expect("a link");
+        for &(l, end) in &self.s.ends {
+            let ends = links.ends(l);
             if restore {
                 ends.restore_end(end);
             } else {
@@ -726,34 +1340,38 @@ impl Simulator {
         }
     }
 
-    /// Thresholds of the diode states of part `p` (`tolerance`): its own
-    /// solution `w.x` and factors, and the peaks of the run up to the start
-    /// of the step and of the part within it.
-    fn tolerance_of(&self, p: usize, x: &[f64], matrix: &Matrix) -> Tolerance {
-        let part = &self.layout.parts[p];
-        let x = &x[part.unknowns.clone()];
-        let m = &self.magnitudes[p];
-        let elements = &self.elements[part.elements.clone()];
+    /// Thresholds of the diode states of the part (`tolerance`): its own
+    /// solution and factors, and the peaks of the run up to the start of
+    /// the step and of the part within it.
+    fn tolerance(&self, sh: &Shared) -> Tolerance {
+        let x: &[f64] = self.x;
+        let m = &sh.magnitudes[self.p];
+        let elements: &[Box<dyn Element>] = self.elements;
         let (v, i) = peak_magnitudes(&m.voltages, &m.currents, &m.two_state, x, |e| {
             elements[e].conduction_current(x)
         });
-        let own = self.each().parts[p].peaks;
-        let condition = matrix.lu.parts[p].active().condition_estimate();
+        let own = self.s.peaks;
+        let condition = self.lu.active().condition_estimate();
         let relative = 1e-6_f64.max(1e-14 * condition);
         Tolerance {
-            voltage: (relative * v.max(self.peaks.0).max(own.0)).max(1e-12),
-            current: (relative * i.max(self.peaks.1).max(own.1)).max(1e-12),
+            voltage: (relative * v.max(sh.peaks.0).max(own.0)).max(1e-12),
+            current: (relative * i.max(sh.peaks.1).max(own.1)).max(1e-12),
         }
     }
 
-    /// The diode states of part `p` into `Each::states`.
-    fn diode_states_of(&mut self, p: usize) -> Vec<i8> {
-        let each = self.each.as_ref().expect("switching steps part by part");
-        each.parts[p]
+    /// True when the solution of the part contradicts the state of element
+    /// `e` (`Simulator::inconsistent`).
+    fn inconsistent(&self, e: usize, tol: &Tolerance) -> bool {
+        self.el(e).inconsistent(self.x, tol)
+    }
+
+    /// The diode states of the part.
+    fn diode_states(&self) -> Vec<i8> {
+        self.s
             .diodes
             .iter()
             .map(|&i| {
-                let e = &self.elements[i];
+                let e = self.el(i);
                 if e.conducting().unwrap_or(false) {
                     e.direction()
                 } else {
@@ -763,28 +1381,25 @@ impl Simulator {
             .collect()
     }
 
-    /// The currents of the diodes of part `p` in the solution `x`.
-    fn diode_currents_of(&self, p: usize, x: &[f64]) -> Vec<f64> {
-        self.each().parts[p]
+    /// The currents of the diodes of the part in its solution.
+    fn diode_currents(&self) -> Vec<f64> {
+        self.s
             .diodes
             .iter()
-            .map(|&i| {
-                self.layout
-                    .with(i, x, |x| self.elements[i].conduction_current(x))
-            })
+            .map(|&i| self.el(i).conduction_current(self.x))
             .collect()
     }
 
-    /// Solves `stages` of part `p` from `ta` to `te` (`attempt_located`):
+    /// Solves `stages` of the part from `ta` to `te` (`attempt_located`):
     /// with `locate`, its zero crossings are placed; the earliest fraction
     /// is returned, and the part is not advanced over its last stage when
     /// that lies before `stop_before`. The outputs of the part are taken
     /// when `te` is the end `t1` of the step.
     #[allow(clippy::too_many_arguments)]
-    fn attempt_of(
+    fn attempt(
         &mut self,
-        p: usize,
-        matrix: &mut Matrix,
+        sh: &Shared,
+        links: &mut LinkElements,
         stages: &[Stage],
         ta: f64,
         te: f64,
@@ -792,23 +1407,20 @@ impl Simulator {
         locate: bool,
         start_known: bool,
         stop_before: Option<f64>,
-        w: &mut Work,
-        tally: &mut Tally,
     ) -> Result<Option<f64>, SimError> {
-        let locate = locate && !self.each().parts[p].crossings.is_empty();
+        let first = self.part.elements.start;
+        let locate = locate && !self.s.crossings.is_empty();
         let mut found = None;
         let mut stage_fraction = None;
         if locate {
-            self.located.clear();
-            let each = self.each.as_mut().expect("switching steps part by part");
-            let crossings = &mut each.parts[p].crossings;
+            self.s.located.clear();
+            let crossings = &mut self.s.crossings;
             if start_known && !crossings.start_valid {
-                crossings.evaluate(&self.elements, &self.layout, &w.x, None, At::Start);
+                crossings.evaluate_part(self.elements, first, self.x, None, At::Start);
             }
         } else {
-            self.each_mut().parts[p].crossings.start_valid = false;
+            self.s.crossings.start_valid = false;
         }
-        let unknowns = self.layout.parts[p].unknowns.clone();
         for (k, stage) in stages.iter().enumerate() {
             let last = k + 1 == stages.len();
             let t = if last {
@@ -816,154 +1428,138 @@ impl Simulator {
             } else {
                 ta + stage.time_fraction * (te - ta)
             };
-            self.port_currents_of(p, stage, w);
+            self.port_currents(sh, links, stage);
             {
-                let each = self.each.as_ref().expect("switching steps part by part");
-                let state = &each.parts[p];
-                let part = &self.layout.parts[p];
-                let other = stage.alpha != self.alpha_regular && !self.layout.links.is_empty();
+                let s = &mut *self.s;
+                let other = stage.alpha != sh.alpha_regular && !sh.layout.links.is_empty();
                 let mut run = PartRun {
-                    part,
-                    elements: &mut self.elements[part.elements.clone()],
-                    lu: &mut matrix.lu.parts[p],
-                    version: &mut self.versions[p],
-                    boundary: if other && state.boundary_other.0 == stage.alpha {
-                        &state.boundary_other.1
+                    part: self.part,
+                    elements: self.elements,
+                    lu: self.lu,
+                    version: self.version,
+                    boundary: if other && s.boundary_other.0 == stage.alpha {
+                        &s.boundary_other.1
                     } else {
-                        &self.boundary_regular[p]
+                        &sh.boundary_regular[self.p]
                     },
-                    alpha_regular: self.alpha_regular,
+                    alpha_regular: sh.alpha_regular,
+                    ports: &s.ports,
                 };
-                let (b, x) = (&mut w.b[unknowns.clone()], &mut w.x[unknowns.clone()]);
-                tally.part_solves += 1;
-                if let Err(e) = run.stage(stage, t, &w.port_b, b, x, &mut tally.counts) {
-                    return Err(self.part_error(p, e, t));
+                self.tally.part_solves += 1;
+                let result = run.stage(stage, t, &s.port_b, self.b, self.x, &mut self.tally.counts);
+                if let Err(e) = result {
+                    return Err(self.error(sh, e, t));
                 }
             }
             if locate && k == 0 && !last {
-                let each = self.each.as_mut().expect("switching steps part by part");
-                each.parts[p].crossings.evaluate(
-                    &self.elements,
-                    &self.layout,
-                    &w.x,
-                    None,
-                    At::Stage,
-                );
+                self.s
+                    .crossings
+                    .evaluate_part(self.elements, first, self.x, None, At::Stage);
                 stage_fraction = Some(stage.time_fraction);
             }
             if last {
                 if locate {
-                    let tol = self.tolerance_of(p, &w.x, matrix);
-                    let each = self.each.as_mut().expect("switching steps part by part");
-                    let crossings = &mut each.parts[p].crossings;
-                    crossings.evaluate(&self.elements, &self.layout, &w.x, Some(&tol), At::End);
-                    crossings.locate(start_known, stage_fraction, &mut self.located);
-                    found = self.located.iter().map(|l| l.1).reduce(f64::min);
+                    let tol = self.tolerance(sh);
+                    let s = &mut *self.s;
+                    s.crossings
+                        .evaluate_part(self.elements, first, self.x, Some(&tol), At::End);
+                    s.crossings
+                        .locate(start_known, stage_fraction, &mut s.located);
+                    found = s.located.iter().map(|l| l.1).reduce(f64::min);
                     if let (Some(theta), Some(limit)) = (found, stop_before) {
                         if theta < limit {
                             return Ok(found);
                         }
                     }
-                    crossings.accept();
+                    s.crossings.accept();
                 }
                 if te == t1 {
-                    self.record_of(p, t, stage, w);
+                    self.record(sh, t, stage);
                 }
-                if !self.each().parts[p].diodes.is_empty() && !stage.is_initial() {
-                    let part = &self.layout.parts[p];
-                    let x = &w.x[part.unknowns.clone()];
-                    let m = &self.magnitudes[p];
-                    let elements = &self.elements[part.elements.clone()];
+                if !self.s.diodes.is_empty() && !stage.is_initial() {
+                    let x: &[f64] = self.x;
+                    let m = &sh.magnitudes[self.p];
+                    let elements: &[Box<dyn Element>] = self.elements;
                     let (v, i) = peak_magnitudes(&m.voltages, &m.currents, &m.two_state, x, |e| {
                         elements[e].conduction_current(x)
                     });
-                    let peaks = &mut self.each_mut().parts[p].peaks;
+                    let peaks = &mut self.s.peaks;
                     *peaks = (peaks.0.max(v), peaks.1.max(i));
                 }
             }
-            self.advance_of(p, stage, w);
+            self.advance(sh, links, stage);
         }
         Ok(found)
     }
 
-    /// The outputs and measured quantities of part `p` from its solution
+    /// The outputs and measured quantities of the part from its solution
     /// of `stage` at the end of the step, before it is advanced.
-    fn record_of(&self, p: usize, t: f64, stage: &Stage, w: &mut Work) {
-        let outputs = self.outputs.as_ref().expect("a divided circuit");
-        let part = &self.layout.parts[p];
-        let x = &w.x[part.unknowns.clone()];
-        let elements = &self.elements[part.elements.clone()];
-        let staged = &mut w.staged[outputs.staged_of_parts[p].clone()];
-        for owned in &outputs.of_parts[p] {
-            staged[owned.staged] =
+    fn record(&mut self, sh: &Shared, t: f64, stage: &Stage) {
+        let x: &[f64] = self.x;
+        let elements: &[Box<dyn Element>] = self.elements;
+        for owned in &sh.outputs.of_parts[self.p] {
+            self.staged[owned.staged] =
                 eval_terms(&owned.terms, x, |e, k| elements[e].current(k, t, stage, x));
         }
     }
 
-    /// The switching actions of part `p` at the grid point `t0`
+    /// The switching actions of the part at the grid point `t0`
     /// (`grid_point`).
-    #[allow(clippy::too_many_arguments)]
-    fn grid_point_of(
+    fn grid_point(
         &mut self,
-        p: usize,
+        sh: &Shared,
+        links: &mut LinkElements,
         t0: f64,
-        stages: &Stages,
-        matrix: &mut Matrix,
-        w: &mut Work,
-        steady: &mut Option<Steady>,
-        tally: &mut Tally,
-        stats: &mut RunStats,
     ) -> Result<GridPoint, SimError> {
         let mut changed = false;
         // What touched the zones since the last action (the diodes settled
         // after it) is not an action now.
-        self.acted.fill(false);
+        self.s.acted.fill(false);
         let mut opened_at_zero = false;
         let mut fresh = false;
-        self.extend_damping_of(p, t0, &w.x);
-        let start = self.diode_states_of(p);
-        let start_current = self.diode_currents_of(p, &w.x);
+        self.extend_damping(sh, t0);
+        let start = self.diode_states();
+        let start_current = self.diode_currents();
         let mut reversed = Vec::new();
         if !start.is_empty() {
             // The factors the step before left.
-            let tol = self.tolerance_of(p, &w.x, matrix);
+            let tol = self.tolerance(sh);
             for (k, &state) in start.iter().enumerate() {
-                let e = self.each().parts[p].diodes[k];
-                if self.inconsistent(e, &w.x, &tol) {
+                let e = self.s.diodes[k];
+                if self.inconsistent(e, &tol) {
                     if state != 0 {
                         reversed.push(k);
                     }
-                    self.elements[e].flip();
-                    self.touch(e);
+                    self.el_mut(e).flip();
+                    self.touch(sh, e);
                     changed = true;
                 }
             }
         }
-        let tol = self.action_tolerance(t0);
-        changed |= self.pre_step_of(p, t0, tol, &mut w.actions);
-        for (name, action) in w.actions.drain(..) {
+        let tol = sh.action_tolerance(t0);
+        let mut actions = std::mem::take(&mut self.s.actions);
+        changed |= self.pre_step(sh, t0, tol, &mut actions);
+        for (name, action) in actions.drain(..) {
             changed = true;
-            push_event(stats, t0, &name, action);
+            push_event(&mut self.s.stats, t0, &name, action);
         }
-        let (switched, value_changed, restamped) = self.read_signals_of(p, t0, stats);
+        self.s.actions = actions;
+        let (switched, value_changed, restamped) = self.read_signals(sh, t0);
         changed |= switched || restamped;
         if changed || value_changed {
-            self.each_mut().parts[p].crossings.start_valid = false;
+            self.s.crossings.start_valid = false;
         }
         if changed {
-            self.after_action_of(p);
-            if let Some(s) = steady.as_mut() {
-                s.active = false;
-            }
+            self.after_action(sh, links);
+            self.s.steady_off = true;
         }
         if changed && !start.is_empty() {
-            self.settle_of(p, matrix, &stages.probe, t0, w, tally, stats)?;
+            self.settle(sh, links, &sh.stages.probe, t0)?;
             fresh = true;
-            self.diode_events_of(p, t0, &start, &start_current, stats);
-            let state = &mut self.each_mut().parts[p];
-            state.instant_time = t0;
-            state.instant_states.clone_from(&start);
-            let now = self.diode_states_of(p);
+            self.diode_events(sh, t0, &start, &start_current);
+            self.s.instant_time = t0;
+            self.s.instant_states.clone_from(&start);
+            let now = self.diode_states();
             opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
         }
         Ok(GridPoint {
@@ -973,75 +1569,71 @@ impl Simulator {
         })
     }
 
-    /// `pre_step` for the elements of part `p`.
-    fn pre_step_of(
+    /// `pre_step` for the elements of the part.
+    fn pre_step(
         &mut self,
-        p: usize,
+        sh: &Shared,
         t: f64,
         tol: f64,
         actions: &mut Vec<(String, SwitchAction)>,
     ) -> bool {
         let mut any = false;
-        let made = std::mem::take(&mut self.each_mut().parts[p].made);
+        let made = std::mem::take(&mut self.s.made);
         for &e in &made {
-            if self.elements[e].pre_step_changed(t, tol, actions) {
-                self.touch(e);
+            if self.el_mut(e).pre_step_changed(t, tol, actions) {
+                self.touch(sh, e);
                 any = true;
             }
         }
-        self.each_mut().parts[p].made = made;
+        self.s.made = made;
         any
     }
 
-    /// `read_signals` for the elements of part `p`.
-    fn read_signals_of(&mut self, p: usize, t: f64, stats: &mut RunStats) -> (bool, bool, bool) {
+    /// `read_signals` for the elements of the part.
+    fn read_signals(&mut self, sh: &Shared, t: f64) -> (bool, bool, bool) {
         let (mut switched, mut value_changed, mut restamped) = (false, false, false);
-        let readers = std::mem::take(&mut self.each_mut().parts[p].signal_readers);
+        let readers = std::mem::take(&mut self.s.signal_readers);
         for &i in &readers {
-            let e = &mut self.elements[i];
-            match e.read_signals(&self.controls.values) {
+            let e = self.el_mut(i);
+            match e.read_signals(&sh.controls.values) {
                 SignalResponse::Unchanged => {}
                 SignalResponse::ValueChanged => value_changed = true,
                 SignalResponse::Restamped => {
                     value_changed = true;
                     restamped = true;
-                    self.touch(i);
+                    self.touch(sh, i);
                 }
                 SignalResponse::Fired => {
                     switched = true;
-                    self.acted_in(i);
+                    self.acted_in(sh, i);
                 }
                 SignalResponse::Switched(action) => {
                     switched = true;
                     let name = e.name().to_string();
-                    push_event(stats, t, &name, action);
-                    self.touch(i);
+                    push_event(&mut self.s.stats, t, &name, action);
+                    self.touch(sh, i);
                 }
             }
         }
-        self.each_mut().parts[p].signal_readers = readers;
+        self.s.signal_readers = readers;
         (switched, value_changed, restamped)
     }
 
-    /// `extend_damping` for the gaps of part `p`.
-    fn extend_damping_of(&mut self, p: usize, t0: f64, x: &[f64]) {
-        if self.damp_watch.is_empty() {
+    /// `extend_damping` for the gaps of the part.
+    fn extend_damping(&mut self, sh: &Shared, t0: f64) {
+        if self.s.damp_watch.is_empty() {
             return;
         }
-        let damping = self.damping_of(p, t0);
+        let damping = self.damping(sh, t0);
         let mut extend = false;
-        let mut watch = std::mem::take(&mut self.damp_watch);
-        let mut capped = Vec::new();
-        let range = self.layout.parts[p].elements.clone();
+        let mut watch = std::mem::take(&mut self.s.damp_watch);
+        let mut capped = std::mem::take(&mut self.s.capped);
         watch.retain_mut(|w| {
-            if !range.contains(&w.element) {
-                return true;
-            }
-            let e = &self.elements[w.element];
+            let e = self.el(w.element);
             if e.conducting() != Some(true) {
                 return false;
             }
-            let v = self.layout.with(w.element, x, |x| e.gap_voltage(x));
+            let v = e.gap_voltage(self.x);
             let fast = w.last.abs() - v.abs() > 0.5 * v.abs()
                 && v.abs() > DAMPING_FLOOR * e.sparkover_voltage();
             w.last = v;
@@ -1059,33 +1651,22 @@ impl Simulator {
             extend = true;
             true
         });
-        self.damp_watch = watch;
-        for e in capped {
-            match self.damp_capped.iter_mut().find(|(i, _)| *i == e) {
-                Some((_, n)) => *n += 1,
-                None => self.damp_capped.push((e, 1)),
-            }
-        }
+        self.s.damp_watch = watch;
+        self.s.capped = capped;
         if extend {
-            let h = self.h;
-            let state = &mut self.each_mut().parts[p];
-            state.damp_until = state.damp_until.max(t0 + h);
+            self.s.damp_until = self.s.damp_until.max(t0 + sh.h);
         }
     }
 
-    /// `settle` for the diodes of part `p`.
-    #[allow(clippy::too_many_arguments)]
-    fn settle_of(
+    /// `settle` for the diodes of the part.
+    fn settle(
         &mut self,
-        p: usize,
-        matrix: &mut Matrix,
+        sh: &Shared,
+        links: &mut LinkElements,
         probe: &Stage,
         t: f64,
-        w: &mut Work,
-        tally: &mut Tally,
-        stats: &mut RunStats,
     ) -> Result<(), SimError> {
-        let start = self.diode_states_of(p);
+        let start = self.diode_states();
         let n = start.len();
         let limit = 20 + 2 * n as u64;
         let mut visited = vec![start.clone()];
@@ -1093,68 +1674,73 @@ impl Simulator {
         let mut single = false;
         let mut resolves = 0;
         let t_probe = t + 1.0 / probe.alpha;
-        let unknowns = self.layout.parts[p].unknowns.clone();
         loop {
-            self.refresh_of(p, matrix, probe.alpha, t, tally)?;
-            self.port_currents_of(p, probe, w);
+            self.refresh(sh, links, probe.alpha, t)?;
+            self.port_currents(sh, links, probe);
             {
-                let each = self.each.as_ref().expect("switching steps part by part");
-                let state = &each.parts[p];
-                let part = &self.layout.parts[p];
-                let other = probe.alpha != self.alpha_regular && !self.layout.links.is_empty();
+                let s = &mut *self.s;
+                let other = probe.alpha != sh.alpha_regular && !sh.layout.links.is_empty();
                 let mut run = PartRun {
-                    part,
-                    elements: &mut self.elements[part.elements.clone()],
-                    lu: &mut matrix.lu.parts[p],
-                    version: &mut self.versions[p],
+                    part: self.part,
+                    elements: self.elements,
+                    lu: self.lu,
+                    version: self.version,
                     boundary: if other {
-                        &state.boundary_other.1
+                        &s.boundary_other.1
                     } else {
-                        &self.boundary_regular[p]
+                        &sh.boundary_regular[self.p]
                     },
-                    alpha_regular: self.alpha_regular,
+                    alpha_regular: sh.alpha_regular,
+                    ports: &s.ports,
                 };
-                let (b, x) = (&mut w.b[unknowns.clone()], &mut w.x[unknowns.clone()]);
-                tally.part_solves += 1;
-                if let Err(e) = run.stage(probe, t_probe, &w.port_b, b, x, &mut tally.counts) {
-                    return Err(self.part_error(p, e, t_probe));
+                self.tally.part_solves += 1;
+                let result = run.stage(
+                    probe,
+                    t_probe,
+                    &s.port_b,
+                    self.b,
+                    self.x,
+                    &mut self.tally.counts,
+                );
+                if let Err(e) = result {
+                    return Err(self.error(sh, e, t_probe));
                 }
             }
             resolves += 1;
-            let tol = self.tolerance_of(p, &w.x, matrix);
-            let diodes = &self.each().parts[p].diodes;
+            let tol = self.tolerance(sh);
             let bad: Vec<usize> = (0..n)
-                .filter(|&k| self.inconsistent(diodes[k], &w.x, &tol))
+                .filter(|&k| self.inconsistent(self.s.diodes[k], &tol))
                 .collect();
             if bad.is_empty() {
+                let stats = &mut self.s.stats;
                 stats.resolves += resolves;
                 stats.max_resolves_per_step = stats.max_resolves_per_step.max(resolves);
                 return Ok(());
             }
             if resolves >= limit {
-                return Err(self.not_settled_of(p, t, &changed, &bad, resolves));
+                return Err(self.not_settled(t, &changed, &bad, resolves));
             }
             let flips: Vec<usize> = if single { vec![bad[0]] } else { bad.clone() };
             for &k in &flips {
-                let e = self.each().parts[p].diodes[k];
-                self.elements[e].flip();
-                self.touch(e);
+                let e = self.s.diodes[k];
+                self.el_mut(e).flip();
+                self.touch(sh, e);
             }
-            let mut state = self.diode_states_of(p);
+            let mut state = self.diode_states();
             if visited.contains(&state) {
                 if single {
-                    return Err(self.not_settled_of(p, t, &changed, &bad, resolves));
+                    return Err(self.not_settled(t, &changed, &bad, resolves));
                 }
                 for &k in &flips[1..] {
-                    let e = self.each().parts[p].diodes[k];
-                    self.elements[e].flip();
-                    self.touch(e);
+                    let e = self.s.diodes[k];
+                    self.el_mut(e).flip();
+                    self.touch(sh, e);
                 }
                 single = true;
-                stats.cycle_fallbacks += 1;
-                state = self.diode_states_of(p);
+                self.s.stats.cycle_fallbacks += 1;
+                state = self.diode_states();
                 if visited.contains(&state) {
-                    return Err(self.not_settled_of(p, t, &changed, &bad, resolves));
+                    return Err(self.not_settled(t, &changed, &bad, resolves));
                 }
             }
             for (k, (now, before)) in state.iter().zip(&start).enumerate() {
@@ -1165,19 +1751,12 @@ impl Simulator {
         }
     }
 
-    /// `not_settled` for the diodes of part `p`.
-    fn not_settled_of(
-        &self,
-        p: usize,
-        t: f64,
-        changed: &[bool],
-        bad: &[usize],
-        resolves: u64,
-    ) -> SimError {
-        let diodes = &self.each().parts[p].diodes;
+    /// `not_settled` for the diodes of the part.
+    fn not_settled(&self, t: f64, changed: &[bool], bad: &[usize], resolves: u64) -> SimError {
+        let diodes = &self.s.diodes;
         let components = (0..changed.len())
             .filter(|k| changed[*k] || bad.contains(k))
-            .map(|k| self.elements[diodes[k]].name().to_string())
+            .map(|k| self.el(diodes[k]).name().to_string())
             .collect();
         SimError::SwitchingNotSettled {
             time_s: t,
@@ -1186,23 +1765,17 @@ impl Simulator {
         }
     }
 
-    /// `diode_events` for the diodes of part `p`.
-    fn diode_events_of(
-        &mut self,
-        p: usize,
-        t: f64,
-        start: &[i8],
-        current: &[f64],
-        stats: &mut RunStats,
-    ) {
-        let end = self.diode_states_of(p);
+    /// `diode_events` for the diodes of the part.
+    fn diode_events(&mut self, sh: &Shared, t: f64, start: &[i8], current: &[f64]) {
+        let end = self.diode_states();
         let mut damp = false;
         for (k, (&now, &before)) in end.iter().zip(start).enumerate() {
             if now == before {
                 continue;
             }
-            let i = self.each().parts[p].diodes[k];
-            let e = &self.elements[i];
+            let i = self.s.diodes[k];
+            let e = &*self.elements[i - self.part.elements.start];
+            let stats = &mut self.s.stats;
             if before != 0 {
                 push_event(stats, t, e.name(), SwitchAction::Open(current[k]));
             }
@@ -1211,8 +1784,8 @@ impl Simulator {
                 if e.damps_after_closing() {
                     damp = true;
                     let v = e.sparkover_voltage();
-                    self.damp_watch.retain(|w| w.element != i);
-                    self.damp_watch.push(DampWatch {
+                    self.s.damp_watch.retain(|w| w.element != i);
+                    self.s.damp_watch.push(DampWatch {
                         element: i,
                         last: v,
                         extensions: 0,
@@ -1221,37 +1794,45 @@ impl Simulator {
             }
         }
         if damp {
-            let h = self.h;
-            let state = &mut self.each_mut().parts[p];
-            state.damp_until = state.damp_until.max(t + h);
+            self.s.damp_until = self.s.damp_until.max(t + sh.h);
         }
     }
 
-    /// True when an element of part `p` would switch on the control signals
-    /// previewed at time `t` (`would_switch_at`). The preview of a time is
-    /// kept for the other parts of the step.
-    fn would_switch_of(&self, p: usize, t: f64, w: &mut Work) -> bool {
-        if w.preview_time.to_bits() != t.to_bits() {
-            self.controls
-                .preview_with_overrides(t, &mut w.preview, &w.overrides);
-            w.preview_time = t;
+    /// Makes the preview of the part that of time `t`: the one of the step
+    /// (`Shared::preview`) when it is of `t`. A preview depends only on
+    /// the time and the signals at the start of the step.
+    fn ensure_preview(&mut self, sh: &Shared, t: f64) {
+        let s = &mut *self.s;
+        if s.preview_time.to_bits() != t.to_bits() {
+            if sh.preview_time.to_bits() == t.to_bits() {
+                s.preview.copy_from_slice(sh.preview);
+            } else {
+                sh.controls
+                    .preview_with_overrides(t, &mut s.preview, sh.overrides);
+            }
+            s.preview_time = t;
         }
-        self.each().parts[p]
-            .signal_readers
+    }
+
+    /// True when an element of the part would switch on the control signals
+    /// previewed at time `t` (`would_switch_at`).
+    fn would_switch(&mut self, sh: &Shared, t: f64) -> bool {
+        self.ensure_preview(sh, t);
+        let s = &*self.s;
+        s.signal_readers
             .iter()
-            .any(|&i| self.elements[i].would_switch(&w.preview))
+            .any(|&i| self.el(i).would_switch(&s.preview))
     }
 
-    /// `next_scheduled` for part `p`.
-    fn next_scheduled_of(
+    /// `next_scheduled` for the part.
+    fn next_scheduled(
         &mut self,
-        p: usize,
+        sh: &Shared,
         ta: f64,
         t1: f64,
         min_part: f64,
-        w: &mut Work,
     ) -> Option<Scheduled> {
-        let state = &mut self.each_mut().parts[p];
+        let state = &mut *self.s;
         while state
             .action_times
             .get(state.next_action)
@@ -1265,25 +1846,26 @@ impl Simulator {
             .copied()
             .filter(|&t| t < t1 - min_part);
         let mut gate = None;
-        if !self.each().parts[p].signal_readers.is_empty() && !self.controls.is_empty() {
+        if !self.s.signal_readers.is_empty() && !sh.controls.is_empty() {
             let mut end = at.unwrap_or(t1);
-            let mut switches = self.would_switch_of(p, end, w);
-            if !switches && self.controls.has_vertices() {
-                self.controls.vertices(ta, end, &mut w.vertices);
-                for k in 0..w.vertices.len() {
-                    let v = w.vertices[k];
-                    if self.would_switch_of(p, v, w) {
+            let mut switches = self.would_switch(sh, end);
+            if !switches && sh.controls.has_vertices() {
+                let mut vertices = std::mem::take(&mut self.s.vertices);
+                sh.controls.vertices(ta, end, &mut vertices);
+                for &v in &vertices {
+                    if self.would_switch(sh, v) {
                         end = v;
                         switches = true;
                         break;
                     }
                 }
+                self.s.vertices = vertices;
             }
             if switches {
                 let (mut lo, mut hi) = (ta, end);
                 for _ in 0..40 {
                     let mid = 0.5 * (lo + hi);
-                    if self.would_switch_of(p, mid, w) {
+                    if self.would_switch(sh, mid) {
                         hi = mid;
                     } else {
                         lo = mid;
@@ -1298,49 +1880,41 @@ impl Simulator {
         at.map(|at| Scheduled { at, gate })
     }
 
-    /// `act` for part `p`.
+    /// `act` for the part.
     #[allow(clippy::too_many_arguments)]
-    fn act_of(
+    fn act(
         &mut self,
-        p: usize,
+        sh: &Shared,
+        links: &mut LinkElements,
         t: f64,
         t1: f64,
         theta_max: Option<f64>,
         gate: Option<f64>,
         probe: &Stage,
-        stages: &Stages,
-        matrix: &mut Matrix,
-        w: &mut Work,
-        steady: &mut Option<Steady>,
-        tally: &mut Tally,
-        stats: &mut RunStats,
     ) -> Result<GridPoint, SimError> {
-        let timed = std::mem::take(&mut self.each_mut().parts[p].timed);
+        let timed = std::mem::take(&mut self.s.timed);
         for &i in &timed {
-            self.elements[i].set_time(t);
+            self.el_mut(i).set_time(t);
         }
-        self.each_mut().parts[p].timed = timed;
-        let start = self.diode_states_of(p);
-        let start_current = self.diode_currents_of(p, &w.x);
-        {
-            let state = &mut self.each_mut().parts[p];
-            if state.instant_time != t {
-                state.instant_time = t;
-                state.instant_states.clone_from(&start);
-            }
+        self.s.timed = timed;
+        let start = self.diode_states();
+        let start_current = self.diode_currents();
+        if self.s.instant_time != t {
+            self.s.instant_time = t;
+            self.s.instant_states.clone_from(&start);
         }
         let mut changed = false;
         // What touched the zones since the last action (the diodes settled
         // after it) is not an action now.
-        self.acted.fill(false);
+        self.s.acted.fill(false);
         let mut reversed = Vec::new();
+        let mut actions = std::mem::take(&mut self.s.actions);
         if let Some(max) = theta_max {
-            for n in 0..self.located.len() {
-                let (function, theta) = self.located[n];
+            let located = std::mem::take(&mut self.s.located);
+            for &(function, theta) in &located {
                 if theta <= max {
-                    let state = &self.each().parts[p];
-                    let (i, k) = state.crossings.function(function);
-                    let is_diode = if let Some(d) = state.diodes.iter().position(|&d| d == i) {
+                    let (i, k) = self.s.crossings.function(function);
+                    let is_diode = if let Some(d) = self.s.diodes.iter().position(|&d| d == i) {
                         if start[d] != 0 {
                             reversed.push(d);
                         }
@@ -1349,108 +1923,101 @@ impl Simulator {
                     } else {
                         false
                     };
-                    let before = w.actions.len();
-                    self.elements[i].take_event(k, &mut w.actions);
-                    if is_diode || w.actions.len() > before {
-                        self.touch(i);
+                    let before = actions.len();
+                    self.el_mut(i).take_event(k, &mut actions);
+                    if is_diode || actions.len() > before {
+                        self.touch(sh, i);
                     }
                 }
             }
+            self.s.located = located;
         }
-        self.located.clear();
-        let tol = self.min_part(t);
-        changed |= self.pre_step_of(p, t, tol, &mut w.actions);
-        for (name, action) in w.actions.drain(..) {
+        self.s.located.clear();
+        let tol = sh.min_part(t);
+        changed |= self.pre_step(sh, t, tol, &mut actions);
+        for (name, action) in actions.drain(..) {
             changed = true;
-            push_event(stats, t, &name, action);
+            push_event(&mut self.s.stats, t, &name, action);
         }
+        self.s.actions = actions;
         if let Some(tg) = gate {
-            if w.preview_time.to_bits() != tg.to_bits() {
-                self.controls
-                    .preview_with_overrides(tg, &mut w.preview, &w.overrides);
-                w.preview_time = tg;
-            }
-            let n = self.each().parts[p].signal_readers.len();
+            self.ensure_preview(sh, tg);
+            let preview = std::mem::take(&mut self.s.preview);
+            let n = self.s.signal_readers.len();
             for k in 0..n {
-                let i = self.each().parts[p].signal_readers[k];
-                let e = &mut self.elements[i];
-                if !e.would_switch(&w.preview) {
+                let i = self.s.signal_readers[k];
+                let e = self.el_mut(i);
+                if !e.would_switch(&preview) {
                     continue;
                 }
-                match e.read_signals(&w.preview) {
+                match e.read_signals(&preview) {
                     SignalResponse::Switched(action) => {
                         changed = true;
                         let name = e.name().to_string();
-                        push_event(stats, t, &name, action);
-                        self.touch(i);
+                        push_event(&mut self.s.stats, t, &name, action);
+                        self.touch(sh, i);
                     }
                     SignalResponse::Fired => {
                         changed = true;
-                        self.acted_in(i);
+                        self.acted_in(sh, i);
                     }
-                    SignalResponse::ValueChanged => {
-                        self.each_mut().parts[p].crossings.start_valid = false
-                    }
+                    SignalResponse::ValueChanged => self.s.crossings.start_valid = false,
                     SignalResponse::Restamped => {
-                        self.each_mut().parts[p].crossings.start_valid = false;
-                        self.touch(i);
+                        self.s.crossings.start_valid = false;
+                        self.touch(sh, i);
                     }
                     SignalResponse::Unchanged => {}
                 }
             }
+            self.s.preview = preview;
         }
         let mut out = GridPoint {
             changed,
             ..GridPoint::default()
         };
         if changed {
-            self.each_mut().parts[p].crossings.start_valid = false;
-            stats.instants_within_steps += 1;
-            self.after_action_of(p);
-            if let Some(s) = steady.as_mut() {
-                s.active = false;
-            }
+            self.s.crossings.start_valid = false;
+            self.s.stats.instants_within_steps += 1;
+            self.after_action(sh, links);
+            self.s.steady_off = true;
         }
         if changed && !start.is_empty() {
-            self.use_alpha_of(p, probe.alpha, stages)?;
-            if self.each().parts[p].stage_history {
-                self.begin_part_of(p, t, t1, true);
+            self.use_alpha(sh, probe.alpha)?;
+            if self.s.stage_history {
+                self.begin_part(links, t, t1, true);
             }
-            self.settle_of(p, matrix, probe, t, w, tally, stats)?;
+            self.settle(sh, links, probe, t)?;
             out.fresh = true;
-            self.diode_events_of(p, t, &start, &start_current, stats);
-            let now = self.diode_states_of(p);
+            self.diode_events(sh, t, &start, &start_current);
+            let now = self.diode_states();
             out.opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
-            let state = &self.each().parts[p];
-            let names: Vec<&str> = state
+            let first = self.part.elements.start;
+            let elements: &[Box<dyn Element>] = self.elements;
+            let s = &mut *self.s;
+            let names: Vec<&str> = s
                 .diodes
                 .iter()
-                .map(|&i| self.elements[i].name())
+                .map(|&i| elements[i - first].name())
                 .collect();
-            cancel_reversals(stats, t, &names, &state.instant_states, &now);
+            cancel_reversals(&mut s.stats, t, &names, &s.instant_states, &now);
         }
         Ok(out)
     }
 
-    /// The step of part `p` with switching instants within it
+    /// The step of the part with switching instants within it
     /// (`step_split`).
-    #[allow(clippy::too_many_arguments)]
-    fn split_of(
+    fn split(
         &mut self,
-        p: usize,
+        sh: &Shared,
+        links: &mut LinkElements,
         step: u64,
         point: GridPoint,
-        stages: &Stages,
-        matrix: &mut Matrix,
-        w: &mut Work,
-        steady: &mut Option<Steady>,
-        tally: &mut Tally,
-        stats: &mut RunStats,
     ) -> Result<(), SimError> {
-        let h = self.h;
+        let h = sh.h;
+        let stages = sh.stages;
         let t0 = step as f64 * h;
         let t1 = (step + 1) as f64 * h;
-        let min_part = self.min_part(t1);
+        let min_part = sh.min_part(t1);
         let probe_at = |t: f64| {
             if t == t0 {
                 stages.probe
@@ -1461,9 +2028,9 @@ impl Simulator {
         let mut after_action = point.changed;
         let mut opened_at_zero = point.opened_at_zero;
         let mut dirty = point.changed && !point.fresh;
-        let limit = self.each().parts[p].instant_limit;
-        let stage_history = self.each().parts[p].stage_history;
-        let has_crossings = !self.each().parts[p].crossings.is_empty();
+        let limit = self.s.instant_limit;
+        let stage_history = self.s.stage_history;
+        let has_crossings = !self.s.crossings.is_empty();
         let mut instants = 0;
         let mut ta = t0;
         loop {
@@ -1471,13 +2038,10 @@ impl Simulator {
             let mut te = t1;
             let mut gate = None;
             if placing {
-                if let Some(s) = self.next_scheduled_of(p, ta, t1, min_part, w) {
+                if let Some(s) = self.next_scheduled(sh, ta, t1, min_part) {
                     if s.at <= ta {
                         let probe = probe_at(ta);
-                        let r = self.act_of(
-                            p, ta, t1, None, s.gate, &probe, stages, matrix, w, steady, tally,
-                            stats,
-                        )?;
+                        let r = self.act(sh, links, ta, t1, None, s.gate, &probe)?;
                         instants += 1;
                         after_action |= r.changed;
                         opened_at_zero |= r.opened_at_zero;
@@ -1491,32 +2055,32 @@ impl Simulator {
                 }
             } else if instants == limit {
                 // Counted once per step (`step_each`), as over the circuit.
-                tally.limit = true;
+                self.tally.limit = true;
                 instants += 1;
             }
             let whole = ta == t0 && te == t1;
             let length = te - ta;
-            let kind = self.kind_of(p, ta, after_action, opened_at_zero);
+            let kind = self.kind(sh, ta, after_action, opened_at_zero);
             let part = stages.part(kind, if whole { 1.0 } else { length / h });
             if !whole {
-                tally.split = true;
+                self.tally.split = true;
             }
             if !whole || (stage_history && instants > 0) {
-                self.begin_part_of(p, ta, te, te == t1);
+                self.begin_part(links, ta, te, te == t1);
             }
-            self.matrix_of(p, matrix, part.alpha(), dirty, ta, stages, tally)?;
+            self.matrix(sh, links, part.alpha(), dirty, ta)?;
             dirty = false;
             let locate = placing && has_crossings;
             let stages_now = part.stages();
             let save = locate
                 && (stage_history || stages_now[..stages_now.len() - 1].iter().any(|s| s.commit));
             if save {
-                self.save_of(p, false);
+                self.save(links, false);
             }
             let stop = 1.0 - min_part / length;
-            let found = self.attempt_of(
-                p,
-                matrix,
+            let found = self.attempt(
+                sh,
+                links,
                 stages_now,
                 ta,
                 te,
@@ -1524,24 +2088,22 @@ impl Simulator {
                 locate,
                 !after_action,
                 Some(stop),
-                w,
-                tally,
             )?;
             match found {
                 Some(theta) if theta < stop => {
                     if save {
-                        self.save_of(p, true);
+                        self.save(links, true);
                     }
                     let mut t_star = ta;
                     if theta * length > min_part {
                         t_star = ta + theta * length;
-                        tally.split = true;
+                        self.tally.split = true;
                         let first = stages.part(kind, (t_star - ta) / h);
-                        self.begin_part_of(p, ta, t_star, false);
-                        self.matrix_of(p, matrix, first.alpha(), false, ta, stages, tally)?;
-                        self.attempt_of(
-                            p,
-                            matrix,
+                        self.begin_part(links, ta, t_star, false);
+                        self.matrix(sh, links, first.alpha(), false, ta)?;
+                        self.attempt(
+                            sh,
+                            links,
                             first.stages(),
                             ta,
                             t_star,
@@ -1549,28 +2111,13 @@ impl Simulator {
                             false,
                             false,
                             None,
-                            w,
-                            tally,
                         )?;
                         after_action = false;
                         opened_at_zero = false;
                     }
                     let theta_max = theta + min_part / length;
                     let probe = probe_at(t_star);
-                    let r = self.act_of(
-                        p,
-                        t_star,
-                        t1,
-                        Some(theta_max),
-                        None,
-                        &probe,
-                        stages,
-                        matrix,
-                        w,
-                        steady,
-                        tally,
-                        stats,
-                    )?;
+                    let r = self.act(sh, links, t_star, t1, Some(theta_max), None, &probe)?;
                     instants += 1;
                     after_action |= r.changed;
                     opened_at_zero |= r.opened_at_zero;
@@ -1584,20 +2131,7 @@ impl Simulator {
                         break;
                     }
                     let probe = probe_at(te);
-                    let r = self.act_of(
-                        p,
-                        te,
-                        t1,
-                        found.map(|_| 1.0),
-                        gate,
-                        &probe,
-                        stages,
-                        matrix,
-                        w,
-                        steady,
-                        tally,
-                        stats,
-                    )?;
+                    let r = self.act(sh, links, te, t1, found.map(|_| 1.0), gate, &probe)?;
                     instants += 1;
                     after_action = r.changed;
                     opened_at_zero = r.opened_at_zero;

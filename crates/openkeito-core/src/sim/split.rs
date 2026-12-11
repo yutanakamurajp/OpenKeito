@@ -77,6 +77,18 @@ pub(super) struct Crossings {
     pub start_valid: bool,
 }
 
+/// The rounding of a time `t` within a run with step `h`.
+pub(super) fn time_tolerance(h: f64, t: f64) -> f64 {
+    (1e-9 * h).max(4.0 * f64::EPSILON * t)
+}
+
+/// `Simulator::min_part` from the largest condition estimate of the matrix
+/// of the regular stages and the step `h`.
+pub(super) fn shortest_part(regular_condition: f64, h: f64, t: f64) -> f64 {
+    let fraction = (regular_condition / MAX_PART_CONDITION).clamp(MIN_PART, SAFE_PART);
+    (fraction * h).max(time_tolerance(h, t))
+}
+
 /// The fraction of a part at which a zero-crossing function, positive while
 /// the state holds, crossed zero, given that its value `end` at the end of
 /// the part contradicts the state. `start` is its value at the start of the
@@ -176,6 +188,32 @@ impl Crossings {
             layout.with(i, x, |x| {
                 elements[i].event_functions(x, tol, &mut g[first..first + n])
             });
+        }
+    }
+
+    /// `evaluate` for functions whose elements all lie in one part:
+    /// `elements` are those of the part, the first of them element `first`
+    /// of the circuit, and `x` its solution.
+    pub fn evaluate_part(
+        &mut self,
+        elements: &[Box<dyn Element>],
+        first: usize,
+        x: &[f64],
+        tol: Option<&Tolerance>,
+        at: At,
+    ) {
+        let zero = Tolerance {
+            voltage: 0.0,
+            current: 0.0,
+        };
+        let tol = tol.unwrap_or(&zero);
+        let g = match at {
+            At::Start => &mut self.start,
+            At::Stage => &mut self.stage,
+            At::End => &mut self.end,
+        };
+        for &(i, first_function, n) in &self.owners {
+            elements[i - first].event_functions(x, tol, &mut g[first_function..first_function + n]);
         }
     }
 
@@ -285,9 +323,7 @@ impl Simulator {
     /// `MAX_PART_CONDITION`; never more than 5 % of the step), and not less
     /// than the rounding of the time itself.
     pub(super) fn min_part(&self, t: f64) -> f64 {
-        let fraction =
-            (self.regular_condition.get() / MAX_PART_CONDITION).clamp(MIN_PART, SAFE_PART);
-        (fraction * self.h).max(self.time_tolerance(t))
+        shortest_part(self.regular_condition.get(), self.h, t)
     }
 
     /// Largest number of switching instants placed within one time step.

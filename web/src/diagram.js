@@ -34,6 +34,30 @@ const MAX_SCALE = 3;
 const MIN_FIT = 0.75;
 /// The largest: a small circuit is shown larger than drawn.
 const MAX_FIT = 1.5;
+/// The scale of "Fit" for a diagram `placed` ({ width, height }) in a frame
+/// `room` wide and `high` high (0: the height is not to be fitted). The
+/// height is fitted only when the whole diagram can be read so (at MIN_FIT
+/// or more); a taller one fills the width and scrolls.
+export function fitScale(room, high, placed) {
+  if (!(room > 0) || !(placed?.width > 0)) return 1;
+  const wide = room / placed.width;
+  let scale = wide;
+  if (high > 0 && placed.height > 0) {
+    const tall = high / placed.height;
+    if (tall >= MIN_FIT) scale = Math.min(wide, tall);
+  }
+  return Math.max(MIN_FIT, Math.min(MAX_FIT, scale));
+}
+
+/// Whether "Fit" fits the height of the frame as well as its width.
+export function fitsHeight(view) {
+  if (typeof getComputedStyle !== "function") return false;
+  try {
+    return getComputedStyle(view).getPropertyValue("--diagram-fit").trim() === "contain";
+  } catch {
+    return false;
+  }
+}
 /// The overview is at most this high, in px.
 const OVERVIEW_HEIGHT = 110;
 /// Minimum pointer travel (in screen px) before a press in layout edit mode
@@ -173,7 +197,9 @@ export class Diagram {
     });
     this.empty = h("p", { class: "empty" });
     this.note = h("p", { class: "note", hidden: true });
-    this.status = h("p", { class: "hint diagram-status", role: "status", "aria-live": "polite" });
+    this.staleNote = h("p", { class: "note diagram-stale-note", role: "status", hidden: true });
+    this.stale = false;
+    this.status =h("p", { class: "hint diagram-status", role: "status", "aria-live": "polite" });
 
     // The row of the result that the diagram shows.
     this.slider = h("input", {
@@ -232,7 +258,7 @@ export class Diagram {
           { class: "zoom-buttons", role: "group", "aria-label": "Zoom" },
           zoom("−", "Zoom out (−)", () => this.zoomBy(1 / 1.25)),
           zoom("+", "Zoom in (+)", () => this.zoomBy(1.25)),
-          zoom("Fit", "Fit the width (0)", () => this.fit()),
+          zoom("Fit", "Fit the frame (0)", () => this.fit()),
           zoom("1:1", "Full size (1)", () => this.zoomBy(1 / this.scale)),
         ),
         h(
@@ -241,12 +267,24 @@ export class Diagram {
           this.expandButton,
           this.heatButton,
           this.moveButton,
-          this.exportLayoutButton,
-          h("label", { class: "quiet-button layout-import-button" }, "Import layout", this.importLayoutInput),
-          this.resetLayoutButton,
+          // The files of the layout are seldom used: in a menu, so that the
+          // controls of the diagram are one row.
+          (this.layoutMenu = h(
+            "details",
+            { class: "layout-menu" },
+            h("summary", { class: "quiet-button", title: "Export, import or reset the positions" }, "Layout"),
+            h(
+              "div",
+              { class: "layout-menu-items" },
+              this.exportLayoutButton,
+              h("label", { class: "quiet-button layout-import-button" }, "Import layout", this.importLayoutInput),
+              this.resetLayoutButton,
+            ),
+          )),
         ),
       ),
       this.timeBar,
+      this.staleNote,
       this.note,
       this.empty,
       this.overview,
@@ -320,9 +358,23 @@ export class Diagram {
   /// Shows the model of a `topology` document; without one (the text is not
   /// a model), `message` in its place. `result`: the run of this very model
   /// ({ table, columns, events, model }), or null.
-  setTopology(topology, message = "", result = null) {
+  ///
+  /// `keepLast`: while the text cannot be read (the middle of an edit), the
+  /// last diagram stays, faded and not pressable, with `message` above it.
+  setTopology(topology, message = "", result = null, { keepLast = false } = {}) {
     const started = performance.now();
     const usable = topology && Array.isArray(topology.components);
+    if (!usable && keepLast && this.topology) {
+      this.cancelDrag();
+      this.stale = true;
+      this.view.classList.add("diagram-stale");
+      this.staleNote.textContent = `${message || "The text is not a model at the moment."} The diagram below is the last one that could be drawn.`;
+      this.staleNote.hidden = false;
+      return;
+    }
+    this.stale = false;
+    this.view.classList.remove("diagram-stale");
+    this.staleNote.hidden = true;
     this.topology = usable ? topology : null;
     this.result = usable ? result : null;
     if (!usable) {
@@ -750,7 +802,11 @@ export class Diagram {
     this.fitted = true;
     const room = this.view.clientWidth - 4;
     const placed = this.placed[this.face];
-    this.setScale(room > 0 ? Math.max(MIN_FIT, Math.min(MAX_FIT, room / placed.width)) : 1);
+    // Where the page gives the frame its height (the CSS property
+    // --diagram-fit is "contain"), the diagram fits that too. Not where the
+    // frame takes the height of the diagram: it would shrink step by step.
+    const high = fitsHeight(this.view) ? this.view.clientHeight - 4 : 0;
+    this.setScale(fitScale(room, high, placed));
   }
 
   /// The overview is there while the diagram is larger than its frame by
@@ -875,6 +931,8 @@ export class Diagram {
   /// A press on a component, a block, a link to the other face, or a node,
   /// bus or signal that has columns in the result.
   activate(target) {
+    // A faded diagram is that of an older text: its paths may point elsewhere.
+    if (this.stale) return;
     const chip = target.closest?.(".chip");
     if (chip) {
       this.follow(chip.dataset);

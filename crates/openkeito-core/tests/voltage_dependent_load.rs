@@ -168,6 +168,46 @@ fn the_steady_state_of_a_constant_power_is_the_closed_form() {
 }
 
 #[test]
+fn a_constant_power_with_a_neutral_of_its_own_settles() {
+    // #154: the star point a node, grounded through a resistor. Balanced, it
+    // stays at 0 V and the closed form is that of a neutral at gnd. Before,
+    // the solutions did not settle (E207) from about 84 ohm at 1 MW.
+    let z = c(0.2, 1.5);
+    for rn in [1.0, 1e3, 1e6] {
+        for (p, q) in [(5.0, 1.5), (5.0, -1.0), (1.0, 0.0), (0.0, 3.0)] {
+            let m = model(
+                json!({"end_time_s": 0.1}),
+                vec![
+                    source(V0, z.re, z.im),
+                    load(
+                        json!(p),
+                        json!(q),
+                        exponents(0.0, 0.0),
+                        json!({"neutral": "nn"}),
+                    ),
+                    json!({"type": "resistor", "name": "RN", "nodes": ["nn", "gnd"],
+                        "resistance_ohm": rn}),
+                ],
+                vec![],
+            );
+            let r = run_model(&m);
+            let s = c(p * 1e6, q * 1e6);
+            let v = voltage_of_constant_power(V0, z, s);
+            let (vp, ip) = (r.steady("V(b.a)"), r.steady("I(LD.a)"));
+            println!(
+                "Rn {rn} P {p} Q {q}: {:.4} pu, {} solutions",
+                v / V0,
+                r.stats.solves
+            );
+            assert!((vp.norm() * 3.0_f64.sqrt() / v - 1.0).abs() < 1e-10);
+            check("S of the phasors", 3.0 * vp * ip.conj(), s, 1e-10);
+            assert!(!codes(&r.stats).contains(&"W220"), "{:?}", r.stats.warnings);
+            assert!((column(&r, "S(LD_active_power_mw)")[100] - p).abs() < 1e-3);
+        }
+    }
+}
+
+#[test]
 fn a_power_that_the_network_cannot_bring_has_no_steady_state() {
     // Over a reactance x at unity power factor the largest power is
     // E^2 / (2 x), at the voltage E / sqrt(2).

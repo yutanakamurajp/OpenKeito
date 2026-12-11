@@ -506,7 +506,11 @@ export class InspectorPanel {
     if (!this.parsed.ok || !this.catalogIndex || !typeName) return;
     const prevList = Array.isArray(this.parsed.model[section]) ? this.parsed.model[section] : [];
     const nextIndex = prevList.length;
-    const res = addItem(this.text, section, typeName, this.catalogIndex);
+    // A new component gets nodes and buses of its own: joined to the circuit
+    // only where the reader connects it (the diagnostics say what is open).
+    const res = addItem(this.text, section, typeName, this.catalogIndex, {
+      freshConnections: section === "components",
+    });
     this.commitEdit(res, { nextSelection: `${section}[${nextIndex}]` });
   }
 

@@ -18,6 +18,7 @@ use openkeito_model::Diagnostic;
 
 use super::dc::{DcSet, LEAST_BESIDE_CAPACITORS};
 use super::{PhasorValue, Probe, RunStats, SimError, Simulator, SteadyStateReport};
+use crate::element::{Drive, Node};
 use crate::linalg::{Complex64, Solver, Stamp};
 use crate::netlist::Term;
 
@@ -40,6 +41,22 @@ impl Stamp<f64> for TrackStamp<'_> {
 /// A relative departure from the steady state above this means the time
 /// step is too large for the frequency (or the steady state is wrong).
 const DEVIATION_WARNING: f64 = 1e-3;
+
+/// A connected set of the dc part whose own voltage is above this fraction
+/// of the largest one of the sets that capacitors join to it (and above the
+/// rounding, `dc::ROUNDING`) has a voltage of its own: its departure is
+/// relative to that voltage, not to the least amplitude of a set that
+/// inductors hold at 0 V (`dc::LEAST_AMPLITUDE`, which can be far above it
+/// where no small resistance carries the current of the inductors).
+const OWN_VOLTAGE: f64 = 1e-3;
+
+/// The departure of a connected set that a dependent source drives is
+/// relative to at least this fraction of its gain times the scale of what it
+/// reads (`Simulator::raise_driven`). A source that reads 0 V or 0 A dc
+/// drives its output from the rounding of the read side, which was up to
+/// 5e-10 of that scale in the circuits of #147: 1e-5 leaves a factor 20 to the
+/// warning, and stays below the output of a source that reads 1e-5 of it.
+const LEAST_DRIVEN: f64 = 1e-5;
 
 /// Largest number of phasor solutions for the elements whose current is no
 /// linear function of their voltages. The error shrinks by a factor below 1
@@ -87,8 +104,11 @@ pub(super) struct Steady {
 struct DcVoltages {
     unknowns: Vec<usize>,
     /// What their departure is relative to: the largest dc value or amplitude
-    /// of the sine among them (at least `DcSet::least_amplitude`, and
-    /// `LEAST_BESIDE_CAPACITORS` of what capacitors join to them).
+    /// of the sine among them (in a set without a voltage of its own
+    /// (`OWN_VOLTAGE`), the largest `DcSet::least_amplitude` of the sets that
+    /// capacitors join to it), at least `LEAST_BESIDE_CAPACITORS` of what
+    /// capacitors join to them and `LEAST_DRIVEN` of the scale of what a
+    /// dependent source drives there.
     amplitude: f64,
     max_dv: f64,
 }
@@ -353,26 +373,33 @@ impl Simulator {
             let values = (set.unknowns.iter()).fold(0.0_f64, |a, &i| a.max(dc[i].abs()));
             values.max(largest(&mut set.unknowns.iter().map(|&i| x[i])))
         };
-        let mut groups: HashMap<usize, (f64, f64)> = HashMap::new();
+        let mut groups: HashMap<usize, (f64, f64, f64)> = HashMap::new();
         for set in &dc_sets {
-            let (v, least) = groups.entry(set.group).or_default();
+            let (v, least, current) = groups.entry(set.group).or_default();
             *v = v.max(voltage(set));
             *least = least.max(set.least_amplitude);
+            *current = current.max(set.current);
         }
-        let dc_sets = dc_sets
-            .into_iter()
+        let mut amplitudes: Vec<f64> = (dc_sets.iter())
             .map(|set| {
-                let (own, (joined, least)) = (voltage(&set), groups[&set.group]);
-                let own = if own > set.least_amplitude {
+                let (own, (joined, least, _)) = (voltage(set), groups[&set.group]);
+                // The least amplitude is for a set without a voltage of its
+                // own.
+                let own_voltage = own > OWN_VOLTAGE * joined && own > set.rounding;
+                let own = if own > set.least_amplitude || own_voltage {
                     own
                 } else {
                     least
                 };
-                DcVoltages {
-                    amplitude: own.max(LEAST_BESIDE_CAPACITORS * joined),
-                    unknowns: set.unknowns,
-                    max_dv: 0.0,
-                }
+                own.max(LEAST_BESIDE_CAPACITORS * joined)
+            })
+            .collect();
+        self.raise_driven(&dc_sets, &groups, &mut amplitudes);
+        let dc_sets = (dc_sets.into_iter().zip(amplitudes))
+            .map(|(set, amplitude)| DcVoltages {
+                amplitude,
+                unknowns: set.unknowns,
+                max_dv: 0.0,
             })
             .collect();
         let voltage_amplitude = largest(&mut held_voltages.iter().map(|&i| x[i]));
@@ -400,6 +427,74 @@ impl Simulator {
             max_di: 0.0,
             solutions,
         })
+    }
+
+    /// Raises the amplitude of the sets that a dependent source drives to
+    /// `LEAST_DRIVEN` of the scale of the rounding of what it reads, times its
+    /// gain. The scale of a voltage it reads is the largest voltage of the
+    /// sets that capacitors join to the read nodes, that of a current the
+    /// largest inductor current of the sets that capacitors join to the sense
+    /// port; an output current gives a voltage across the largest conductance
+    /// of a node of the set. A set that a source drives carries the scale on
+    /// to a source that reads it (chains of dependent sources). What the
+    /// source does give from what it reads is the voltage of the output set
+    /// itself, which the amplitude has already.
+    fn raise_driven(
+        &self,
+        sets: &[DcSet],
+        groups: &HashMap<usize, (f64, f64, f64)>,
+        amplitudes: &mut [f64],
+    ) {
+        let set_of: HashMap<usize, usize> = (sets.iter().enumerate())
+            .flat_map(|(k, set)| set.unknowns.iter().map(move |&u| (u, k)))
+            .collect();
+        let drives: Vec<(usize, Drive)> = (self.elements.iter().enumerate())
+            .filter(|(idx, _)| self.dc_part[*idx])
+            .filter_map(|(idx, e)| e.drive().map(|d| (idx, d)))
+            .collect();
+        let sets_of = |idx: usize, (a, b): (Node, Node)| {
+            [a, b]
+                .into_iter()
+                .flatten()
+                .filter_map(|k| set_of.get(&self.layout.unknown(idx, k)).copied())
+                .collect::<Vec<usize>>()
+        };
+        // The scale that a source gives to the sets it drives.
+        let mut driven = vec![0.0_f64; sets.len()];
+        // A chain of n sources needs n passes.
+        for _ in 0..drives.len() {
+            let mut raised = false;
+            for &(idx, d) in &drives {
+                let read = (sets_of(idx, d.read).into_iter())
+                    .map(|k| {
+                        let (voltage, _, current) = groups[&sets[k].group];
+                        if d.reads_current {
+                            current
+                        } else {
+                            voltage.max(driven[k])
+                        }
+                    })
+                    .fold(0.0_f64, f64::max);
+                for k in sets_of(idx, d.output) {
+                    let scale = d.gain.abs() * read;
+                    let scale = match (d.drives_current, sets[k].conductance > 0.0) {
+                        (false, _) => scale,
+                        (true, true) => scale / sets[k].conductance,
+                        (true, false) => 0.0,
+                    };
+                    if scale > driven[k] {
+                        driven[k] = scale;
+                        raised = true;
+                    }
+                }
+            }
+            if !raised {
+                break;
+            }
+        }
+        for (amplitude, scale) in amplitudes.iter_mut().zip(driven) {
+            *amplitude = amplitude.max(LEAST_DRIVEN * scale);
+        }
     }
 
     /// The report of the steady state: phasors and the departure from them.

@@ -1,10 +1,11 @@
 // Assembles the browser demo into one directory of static files.
 //
-//   node web/build.mjs [--pkg <dir>] [--out <dir>] [--no-check]
+//   node web/build.mjs [--pkg <dir>] [--out <dir>] [--no-check] [--no-wasm-opt]
 //
-// --pkg       the output of wasm-bindgen (default: crates/openkeito-wasm/pkg)
-// --out       the directory to write (default: web/dist; it is emptied first)
-// --no-check  do not run the examples
+// --pkg          the output of wasm-bindgen (default: crates/openkeito-wasm/pkg)
+// --out          the directory to write (default: web/dist; it is emptied first)
+// --no-check     do not run the examples
+// --no-wasm-opt  copy the module as it is, even when wasm-opt is installed
 //
 // The page has no build step of its own: its files are copied as they are.
 // What this script adds is what the page must not keep copies of: the
@@ -17,7 +18,9 @@
 // drifted apart. Exit code 0: the directory is ready.
 // Needs Node 18 or later and nothing else.
 
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -43,6 +46,54 @@ function option(name, fallback) {
 const pkg = option("--pkg", join(root, "crates/openkeito-wasm/pkg"));
 const out = option("--out", join(web, "dist"));
 const check = !args.includes("--no-check");
+const wasmOpt = !args.includes("--no-wasm-opt");
+
+/// Makes the copied module smaller with `wasm-opt -O3` of binaryen when it is
+/// installed (the command `wasm-opt`, or the path in WASM_OPT); without it the
+/// module is copied as it is. The examples are then run from the smaller one.
+/// Whether `bytes` begin as a WebAssembly module does (\0asm).
+function isWasm(bytes) {
+  return bytes.length >= 8 && bytes.subarray(0, 4).toString("hex") === "0061736d";
+}
+
+function optimizeModule(file) {
+  if (!wasmOpt) return;
+  const command = process.env.WASM_OPT || "wasm-opt";
+  const probe = spawnSync(command, ["--version"], { encoding: "utf8" });
+  if (probe.error || probe.status !== 0) {
+    console.log("wasm-opt is not installed: the module is copied as it is (web/README.md, step 2).");
+    return;
+  }
+  const before = statSync(file).size;
+  // Not in place: written over a network drive, the file was cut short. The
+  // result goes to a directory of this machine first, and is read back.
+  const work = mkdtempSync(join(tmpdir(), "openkeito-wasm-opt-"));
+  const optimized = join(work, "module.wasm");
+  try {
+    const run = spawnSync(command, ["-O3", file, "-o", optimized], { encoding: "utf8" });
+    if (run.error || run.status !== 0) fail(`wasm-opt failed: ${run.error?.message ?? run.stderr}`);
+    if (!existsSync(optimized)) {
+      fail(`wasm-opt (${command}) ended without error but wrote no module; ${file} is left as it was`);
+    }
+    const result = readFileSync(optimized);
+    if (!isWasm(result)) {
+      fail(
+        `wasm-opt (${command}) wrote ${result.length} bytes that are not WebAssembly ` +
+          `(they do not start with \\0asm); ${file} is left as it was`,
+      );
+    }
+    copyFileSync(optimized, file);
+    const written = readFileSync(file);
+    if (written.length !== result.length || !isWasm(written)) {
+      fail(`the optimized module was cut short when copied to ${file} (${written.length} of ${result.length} bytes)`);
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  const after = readFileSync(file).length;
+  const mb = (n) => (n / 1e6).toFixed(2);
+  console.log(`wasm-opt (${probe.stdout.trim()}): the module ${mb(before)} MB -> ${mb(after)} MB`);
+}
 
 /// The files of the page, relative to web/. Everything else in web/ (this
 /// script, the server, the README) stays out of the published directory.
@@ -105,6 +156,7 @@ mkdirSync(join(out, "pkg"), { recursive: true });
 mkdirSync(join(out, "examples"), { recursive: true });
 for (const item of PAGE) cpSync(join(web, item), join(out, item), { recursive: true });
 for (const file of MODULE) cpSync(join(pkg, file), join(out, "pkg", file));
+optimizeModule(join(out, "pkg", "openkeito_wasm_bg.wasm"));
 for (const file of listed) cpSync(join(root, "examples", file), join(out, "examples", file));
 
 // Run the examples from the assembled directory, as the page will.

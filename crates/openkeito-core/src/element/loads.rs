@@ -622,7 +622,16 @@ impl Element for VoltageDependentLoad {
             return OperatingPoint::Consistent;
         }
         let (np, nq) = self.local_exponents(u);
-        let (gs, bs) = (0.5 * np * g, 0.5 * nq * b);
+        // A neutral of its own (not gnd) sees the impedance of what joins it
+        // to gnd, often a large resistor, and a constant power (n = 0) left
+        // it to that alone: the solutions did not settle (E207) with 1 kohm
+        // at a 1 MW load (#154). The matrix then takes at least Y / 2.
+        let floor = if self.neutral.is_some() {
+            1.0
+        } else {
+            f64::MIN
+        };
+        let (gs, bs) = (0.5 * np.max(floor) * g, 0.5 * nq.max(floor) * b);
         let wanted = Branches::at_ratio(gs, bs, self.omega0, ratio);
         let change = (wanted.admittance(omega) - self.phasor_stamped.admittance(omega)).norm();
         let restamp = change > PHASOR_RESTAMP * y.norm();

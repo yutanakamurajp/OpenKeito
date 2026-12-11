@@ -128,14 +128,22 @@ leaves. The second solution replaces the first where the two differ:
   of what is practical, and the first solution stays: of 2160 links this was so in 96, all with 1 to
   5 V, 5 to 50 kA and 10 mH or more and with no resistance below 1 GΩ (−1.8 V in place of 0 at t = 0
   with 5 V, 50 kA and two reactors of 1 H).
-- the current of a capacitance by more than 1e-6 of the largest current of the set,
+- the current of a capacitance by more than 1e-6 of the largest current of the set, or by more than
+  what moves its voltage by 1e-7 of the largest voltage of the set over a regular stage (the
+  trapezoidal rule takes this current as the derivative of the voltage: 0.1 mA, 2e-8 of a link of
+  5 kA, moved 1 nF from a pole to gnd by 2.7 V over the first step of 50 µs, #157; of 1296 links of
+  1 and 10 mF and 864 of 30 mF to 10 F with 1 to 100 nF from the poles to gnd, 7 and 67 were off by
+  more than 1e-3 of the source voltage, and none is),
 - another current by more than 1e-5 of itself (and 1e-9 of the largest).
 
 The operating points then follow the second solution. So they do where they do not settle with the
 first one: the limiter of a link between two reactors was thrown to and fro by the wrong voltage
 (E205 in 25 of 84 runs, and in none now). Elsewhere, and where the matrix of the
 second solution is singular to working precision or its refinement does not settle, the first one
-stays, to the last bit; no example of the repository comes nearer to these limits than a factor
+stays, to the last bit (but while ε is being widened, W222, a singular matrix of the second solution
+widens it further, and only at the widest ε does the first one stay: a capacitor across the output
+of a `vcvs` that only inductors join to gnd kept 1334 A in place of 0 in the row of t = 0 in 10 of
+24 orders of the components with the dense solver, and keeps none, #146); no example of the repository comes nearer to these limits than a factor
 of 10. The first solution still decides whether ε is widened (W222).
 
 This costs one more factorization of every part (the two stages of the trapezoidal rule share it),
@@ -154,7 +162,7 @@ to 1500 V, 50 to 1000 A, no resistance or a bleeder of 10 kΩ to 1 MΩ, every or
 most. Of 15 037 random dc circuits, compared with their exact solution in every voltage and current
 of every row, 1272 were off by more than 1e-3 (of the own value, at least 1e-3 of the largest of the
 circuit) without W220 with the first solution alone, and 58 are; of 2979 without a resistance below
-1 kΩ, 341 were and 100 are. Five things remain:
+1 kΩ, 341 were and 100 are. Three things remain:
 
 - The states are doubles. A node that only inductances and current sources reach has a voltage of
   about 1e-16·L·I/ε, where I is the largest current that passes it (2 mV beside 17 kA with 1 mH at
@@ -162,21 +170,6 @@ circuit) without W220 with the first solution alone, and 58 are; of 2979 without
   is not the voltage of the capacitance but the largest node voltage of the connected part (4 µA
   with 0.18 mF at 1000 V and h = 1 µs; 73 A with 6.7 mF at 2.2 kV beside a node at 12.8 MV and h =
   0.1 µs).
-- The trapezoidal rule takes the derivative of a capacitor voltage, i/C, from the solution at
-  `t = 0+`, and the bound on i is relative to the largest current of the connected set: 5 mA beside
-  5 kA. In a small capacitance that is a fast change of its voltage: 0.1 mA in 1 nF are 2.5 V in half
-  a step of 50 µs. So the voltages to gnd of a large dc link with 1 to 100 nF from its poles to gnd,
-  earthed by a large resistance or inductance, jump in the first step although the row of t = 0 is
-  right (#157): by more than 1e-3 of the source voltage in 7 of 1296 links of 1 and 10 mF (0.67 % at
-  most) and in 67 of 864 of 30 mF to 10 F (4.0 % at most), 61 of these without W220. 2S-DIRK keeps no
-  derivative from `t = 0+` and has no such error (5e-7 at most in the first 1296).
-- Under the trapezoidal rule the first of the two stages at `t = 0+` (below) is kept (#156). Where the
-  initial values contradict the sources it moves the states by a jump, and a first solution that
-  agrees with the second one within 1e-7 can be off by 1e-14: the second stage multiplies that by
-  C/ε or L/ε, and the rule never damps it. A steady-state start has no such jump. In six circuits
-  looked at, all started with `"initialization": "none"`, taking the second solution in that stage
-  in every case removed the error; it is not done because it would change the last digits of every
-  run of the trapezoidal rule.
 - The regular steps have the same rounding with h in place of ε: for LC/h² of 1e9 the voltage to
   gnd is uncertain by 4e-6 of the largest voltage, and a current of some µA beside 1 F at 1 µs is not
   resolved.
@@ -191,6 +184,20 @@ yields the derivatives. A wrong derivative here is never damped by the trapezoid
 alternates in sign from step to step for the whole run (this happened before version 0.3,
 when both solutions took the sources at 0, to the current of a capacitor across a sine
 source).
+
+Where the first one takes up a jump, the rounding of its large numbers stays in the states,
+and the second one multiplies it by C/ε or L/ε (#156): −40 kA and +41 kA from step to step
+in place of 420 A through 1.7 mF between a dc source and a sine source, +2347 V and −2349 V
+in place of −1.26 V beside an inductor at 0 A in series with a current source. A part took
+up such a jump where the solutions of the two stages differ in the voltage i·ε/C that the
+current of a capacitance moves it by over the stage by more than 1e-3 of the largest voltage
+of the connected set, or in a node voltage by more than that voltage itself (a jump of the
+current of an inductance gives L·Δi/ε there; an operating point that takes another segment
+in the second stage moves a node voltage by less), and in either by more than 1e3 times the
+rounding that a set without a voltage is allowed above. The two stages are then solved again
+with the second solution in the first one: both circuits are within 3e-6 of the discrete equations solved in
+60 digits. A start that fits the sources (the steady state, initial values that agree with
+them) has no jump and is solved as before, to the last bit.
 
 Before that solution, time-controlled actions at t = 0 take effect and the diode states
 are settled for the initial conditions (as at any grid point with a switching action,
@@ -1910,11 +1917,30 @@ steps, never a value of another stage.
   runs of the second set), 26 grew in 0.24.1 and 10 now, those 10 switched every step and
   with the same values as in 0.24.1 (up to 3.7e57): lines that switch often grow where 0.24.1 grew, under either
   method. A rerun of the second set by those who made it (15 920 runs) counted 135 in
-  0.24.1 and 45 now, the same picture. The circuits of the scans that grew in 0.24.1, or with
+  0.24.1 and 45 now, the same picture. A later count with an end switched within every
+  step only (#169; a `bergeron_line` of one and of three conductors and a
+  `frequency_dependent_line` of three, weakly damped, switched at one end, at both ends, by
+  a resistance and a switch from end to end, and in series with the source, 90 circuits
+  each: 1 080 runs of 4e4 steps under the trapezoidal rule, in 0.24.2 and now) found 29
+  growing, the same 29 with the same ratios in both versions: W223 was given in 20 (ratios
+  1.2e6 to 3.7e57), 7 completed without it (all on the `frequency_dependent_line`: ratios
+  5.98, 6.15, 10.7, 460, 948, 2 340 and 9.5e8) and 2 failed (2e181). This count and the
+  26 and 10 above differ in their circuits (every step against every 1, 5 or 20 steps)
+  and in the versions they compare (0.24.2 and now against 0.24.1 and the head of this
+  change); they have not been reconciled. The circuits of the scans that grew in 0.24.1, or with
   the forms tried before (the quadratic per stage, the cubic through actions, an end apart
   from the other near actions), are in `line_stability.rs`. The cubic reading is what stops
   the growth of #161: with the convolution of P per stage taken out (back to straight lines
   from one solution to the next) none of the first scans grew either.
+- **Limit (#169).** An end that switches within every step locks its line in the reading
+  of 0.24.1 after 8 actions, so such a line can grow as it did in 0.24.1, under the
+  default 2S-DIRK as under the trapezoidal rule, and W223 does not always report it (7 of
+  the 29 of the later count above completed without it). The growth comes from the two
+  ends reading differently, which can give the one-step matrix an eigenvalue above 1; it
+  is left for further work. Where a line end switches within every step (PWM at a line
+  end, a switch in series with a line), run the model again with another `time_step_s`
+  and with the other `method` and compare, and check that the largest values of the
+  output do not keep rising towards the end of the run.
 
 **Phasors.** With a(t − τ) → e^{−jωτ}·A the same equations give, per mode with
 p = e^{−jωτ}, the admittance (1 − p)/((1 + pρ)·z) to equal voltages at both ends and
@@ -2300,8 +2326,21 @@ rest is a current at the voltage of the solution before, and the solution is rep
 currents agree to 1e-11. The error shrinks by |1 − n/2|·|Y·Z| per solution, Z the impedance of
 the network at the load: at once for a constant impedance, and for a constant power by a factor
 below 1 for every voltage above that of the largest power. At 98 % of the largest power over a
-reactance the voltage agrees with the closed form within 1e-9. The matrix is factorized again
-when (n/2)·Y has moved by more than a tenth of Y.
+reactance the voltage agrees with the closed form within 1e-9. A load whose `neutral` is a
+node and not gnd takes at least Y/2 into the matrix (n taken as 1 where it is below): with
+(n/2)·Y alone, a constant power left the star point to what joins it to gnd, often a large
+resistor, and the solutions did not settle (E207) from a neutral resistance of 1.5 to 10 times
+1/G of a phase (84 Ω at 1 MW, 6.6 kV, behind 4 mH; issue #154). With the floor, 1 Ω, 1 kΩ and
+1 MΩ settle on the closed form within 1e-10 in the test, on a balanced bus. On an unbalanced one
+the star point moves, and with a large neutral resistance the iteration can still shrink too
+slowly, the more so the larger the unbalance. With a resistor from phase a to gnd at the same
+load, a constant power settles with 100 Ω and 300 Ω in the neutral (E207 up to v0.27.0); with
+50 Ω to 5 kΩ from phase a, a constant power and a constant current (n = 1) are E207 with every
+neutral resistance from 3 kΩ to 1 MΩ tried, as up to v0.27.0 for the current; with 50 kΩ (a small
+unbalance), the constant power is E207 from 3 kΩ to 300 kΩ and settles with 1 MΩ, and the
+constant current is E207 only from 10 kΩ to 100 kΩ. A constant impedance settles, and so does a
+neutral with nothing joined to it. The matrix is factorized again when
+(n/2)·Y has moved by more than a tenth of Y.
 
 **The frequency** (`frequency_dependence`, and the block `frequency_meter`, which uses the same
 code). With the space vector z = (2/3)(va − vb/2 − vc/2) + j(vb − vc)/√3 at the grid point n
@@ -2880,9 +2919,10 @@ state, the solution gives no scale for it.)
 With these equations a resistive network has one solution, except for loops of branches
 without resistance. They are found before the solution, in the graph of the inductors and the
 branches of a given voltage (voltage sources, with 0 V for a sine, closed ideal switches and
-the sense ports of dependent sources). A spanning forest of this graph takes the voltage
-branches first. Every inductor that is not in the forest closes one loop with it, in which the
-sum of the voltages gives v_a − v_b:
+the sense ports of dependent sources, and the outputs of a `vcvs` and a `ccvs`, whose voltage
+is known only from the solution). A spanning forest of this graph takes the voltage branches
+first, then the outputs. Every inductor that is not in the forest closes one loop with it, in
+which the sum of the voltages gives v_a − v_b:
 
 - When the sources in the loop do not cancel (the sum is above 2nε·Σ|E| for n sources, ε =
   2.2e-16: the rounding of the values and of the sum), L di/dt stays at a constant voltage and
@@ -2897,12 +2937,41 @@ The loops of any spanning forest generate all loops of the graph, so the equatio
 currents, do not depend on the forest, on the order or on the directions of the components. In
 a network without dependent sources they are the currents of the least energy Σ L_k·i_k²/2 among
 those that Kirchhoff's current law allows. The tests compare them with runs from rest (two in
-parallel, one parallel to two in series, a triangle, two equal sources that feed one load). What
-the graph does not see, the output of a dependent source across an inductor, makes the matrix
-singular (E206). Rarely, the rounding of the elimination hides this in some orders of the
-components: the equations do not contradict each other, so the refinement below settles too, and
-the run starts with an arbitrary current round that loop, without a warning (one of 27 447 random
-circuits).
+parallel, one parallel to two in series, a triangle, two equal sources that feed one load).
+
+A loop that closes through the output of a `vcvs` or a `ccvs` is taken as one whose sources
+cancel, since the voltage of the output is not known before the solution: it gets the flux
+linkage 0. After the solution its inductor is checked: a voltage v_a − v_b above 1e-9 of the
+largest voltage of its connected set means that the current of the loop was not free, but decided
+by the sense port of a dependent source in the loop or around it, and the flux linkage 0
+contradicts that. The forest is then made again without that output, so that its loops have the
+equations they had up to v0.27.0, and the system is solved again; only where that solution fails
+too (singular or not settling), the output holds the loop at a dc voltage and the solution fails
+(E206, naming the inductors and the source). The test has 53 random circuits of this kind that
+v0.27.0 solved and the flux linkage 0 alone stopped; they start where v0.27.0 did, in two orders
+with both solvers, and the circuit of #144 with a `ccvs` in place of the `vcvs` at −10 A in every
+order. Up to v0.27.0 a loop through an output was not
+in the graph, its current was free and the matrix singular; the rounding of the elimination hid
+this in some orders of the components, and the run started with an arbitrary current round the
+loop, without a warning (21 of 40 orders of the circuit of issue #144 with the dense LU, −10 A in
+place of 0; one of 27 447 random circuits). Now all 80 orders and solvers of that circuit start at
+0 A (within 7.3e-22).
+
+The dual of a loop of inductors is a part of the circuit that only capacitors (and open
+switches) join to the rest, such as a filter behind an open breaker. The capacitors are open in
+the dc solution, so the potential of that part is free and the matrix singular. Such islands are
+found in the pattern of the matrix: the node rows are joined through their entries, except
+through unknowns that nothing but their own row reaches, and a group whose columns of the node
+rows sum to 0 (to 64ε of the largest entry: no conductance to the rest, no source) is an island.
+The node equations of an island add up to the direct current into it, which must be 0 (E206
+otherwise, with the current and the nodes); one of them is therefore redundant and is replaced
+by the charge of the capacitors that cross the boundary of the island, Σ C·(v_inside −
+v_outside) = 0, or by v = 0 where none crosses it. A node that only capacitors touch, with no
+other element at it, has no entry in the matrix at all and takes v = 0, as up to v0.27.0: two
+capacitors in series from a bus to gnd start with the node between them at 0 V, a steady state, but
+not their divider. A circuit that starts from rest, with no direct
+current into the island, keeps that charge 0, as a loop keeps its flux linkage: this is where it
+arrives. Only `capacitor` and `controlled_capacitor` (with its initial value) enter the sum.
 
 **Dependent sources.** The equation of the output needs the voltage or the current that controls
 it. Where a dc source reaches the set of those nodes, directly or through other dependent
@@ -2910,7 +2979,9 @@ sources, both sets are solved. Where none does, the set is at rest: its unknowns
 reads, with the current of a sense port, are 0 and leave the system. The phasor solution has the
 diodes of the dc part blocking. Where a dependent source brings a sine to one, the two solutions
 only add up if it blocks throughout, v_dc + √2·|V| ≤ 0 with the phasor V of its voltage;
-otherwise the solution fails (E206), also for a diode that conducts throughout.
+otherwise the solution fails (E206), also for a diode that conducts throughout. The message says
+which: a diode that conducts in the dc solution, which the phasor solution (with the diode
+blocking) cannot carry, or a blocking one that the sine turns on within the period.
 
 The solution is improved by iterative refinement (Moler, "Iterative refinement in floating
 point", J. ACM 14(2), 1967; Demmel et al., "Error bounds from extra-precise iterative
@@ -2946,8 +3017,8 @@ fails (E206).
 Where P_dc can be drawn at two voltages (V(E − V)/R = P_dc from a source E behind R) the
 iteration from the rated voltage ends at the higher one; a voltage at or below a tenth of
 the rated one, where the controls divide by that tenth, is not taken, and the solution
-then fails with E206, as does a direct current into a node that only capacitors reach
-(whose row no element of the dc solution writes). The dc current source starts at
+then fails with E206, as does a direct current into a part that only capacitors reach
+(above). The dc current source starts at
 P_dc/V_dc, so the first step does not ramp it from 0, and when modulation_limit·V_dc/2 is
 below the peak of its source in the phasor solution, W293 says that the source starts at its
 limit.
@@ -2959,8 +3030,28 @@ another one. Where inductors hold a whole set at 0 V dc there is no such value, 
 departure is relative to 1e-3 of the voltage that the largest current of an inductor gives across
 the smallest resistance at a node (5 A into 10 Ω ∥ 1 mH: W220 from 50 µV on; in a set without
 resistances, 1e-3 of the largest L·i/h), and to at least 1e-12 of the largest dc voltage of all
-sets. A set that only capacitors join to another one (the node between the capacitor and the
-resistor of a snubber, a trap, a damping branch) is at 0 V dc too, and the rounding of the voltage
+sets. That value is only for a set without a voltage of its own: a set whose voltage is above
+1e-3 of the largest one of the sets that capacitors join to it, and above 1e-9 of the largest dc
+voltage of all sets, of the voltage that its largest inductor current gives across its smallest
+resistance and of the largest L·i/h of its inductors (below that, it is the rounding of the dc
+solution: it reached 2.5e-8 of the second where a large inductor carries a large current, and
+2.8e-14 of the third), is compared with its own
+voltage, however far below that value it is (400 V of a link whose only resistance is a bleeder
+of 1 MΩ, beside 2e9 V of 2 kA across it). A set that a dependent source drives (a `vcvs` or
+`ccvs` at its output, or a `vccs` or `cccs` into it) is compared with its own voltage, which is
+what the gain gives from what the source reads, and with at least 1e-5 of the gain times the
+scale of the rounding of what it reads: for a voltage, the largest voltage of the sets that
+capacitors join to the read nodes; for a current, the largest inductor current of the sets that
+capacitors join to its sense port; a current across the largest conductance of a node of the set;
+through chains of sources. A source that reads 0 V or 0 A dc (the current of a link capacitor, the
+voltage behind a blocking capacitor) drives its output from that rounding, up to 5e-10 of the
+scale in the circuits of #147 (W220 comes from 1e-8 on). A source that reads a small value beside a
+large one has the same floor: a `ccvs` of 1 kΩ that reads 10 mA beside 2 kA gives 10 V and is
+compared with 20 V, so its output can leave its steady state by up to 0.2 % without W220. A
+set that only capacitors join to another one (the node between the capacitor and the
+resistor of a snubber, a trap, a damping branch) is at 0 V dc too where a resistance holds it
+(without one it starts at the charge 0 of its capacitors where another element joins its nodes,
+and at 0 V where only capacitors touch it, above), and the rounding of the voltage
 on the other side of the capacitor moves it: by up to 8.5e-6 of that voltage in 6000 such
 circuits with up to 5 mF and steps of 1 to 50 µs. The departure of a set is therefore relative to
 at least 1e-2 of the largest dc value or amplitude of the sine of the sets that capacitors join to
@@ -3025,13 +3116,26 @@ state that does not agree with the circuit, and under the trapezoidal rule the r
 its usual small steps of the backward Euler method. A node at which that step finds only
 inductances has no solution in the limit h → 0: the voltage there is L Δi / h. The validation
 looks for it (W187) on a graph of the circuit at t = 0+ in which resistances, capacitances,
-voltage sources, switches closed at t = 0 and converters join their nodes, the ends of lines
+voltage sources, switches closed at t = 0+ and converters join their nodes, the ends of lines
 are joined to gnd, and inductances, transformers, machines, current sources, faults, open
 switches (whatever their off resistance), diodes, controlled switches and thyristors join
-nothing (a switch by its `initially_closed` alone, also where it changes its state at the
-first grid point, issue #179): the two
-ends of every inductance of the component must be in one connected set, or both in the set of
-gnd (a star point that only the component reaches counts with its other ends).
+nothing: the two ends of every inductance of the component must be in one connected set, or
+both in the set of gnd (a star point that only the component reaches counts with its other
+ends). A switch is in the state that its actions at t = 0 give it (`open_time_s` or
+`close_time_s` 0, a `command` from a `constant` block; issue #179), an opening at a current zero
+taken as done and a closing at a voltage zero as not yet done.
+
+The dual is a capacitance of zero state whose voltage steps to 0 while other capacitances,
+voltage sources and closed switches hold it. The limit h → 0 then exists, but its first
+instant is an impulse: the charge C Δv moves at once. The solution at t = 0+ under 2S-DIRK is
+one backward-Euler step over eps = 1e-6 h, which shows the impulse as the current C Δv / eps in
+the row at t = 0; the trapezoidal rule takes it up in the first of its two negligible steps.
+The validation looks for it (W188, under 2S-DIRK) on a graph in which only the capacitances,
+ideal voltage sources (also the outputs of a `vcvs` and a `ccvs`) and switches closed at t = 0+
+without a resistance of the components that do not start from zero state join their nodes, the
+shunt capacitances of a `pi_line` joining its ends to gnd: the two ends of a capacitance of the
+component in one connected set (two of the ends of a star whose point only the component
+reaches) are held.
 
 A synchronous machine with `"initialization": "operating_point"` keeps, in `init_from_phasor`,
 the rotor, the field voltage and the torque it was given from `operating_point` when it was
@@ -3167,6 +3271,22 @@ r2 and x2 of a synchronous machine are per unit in CGMES 2.4.15 and in ohm in CG
 (the resistance r is in ohm and the saturated reactances are per unit in both), by the RDF
 schemas of the two versions. The converter tells the versions apart by the CIM namespace
 of the file.
+
+The OpenDSS converter (`openkeito.opendss`) takes the branches from the engine itself:
+every linear element's primitive admittance matrix Yprim (in siemens, between the
+conductors of its terminals) is the matrix the power flow solved with, and the converter
+writes components whose admittance is that matrix: a transformer of two windings as one
+single-phase transformer per phase on the nodes of its windings (of three windings: per phase
+the star equivalent of the three short-circuit reactances, X_H = (X_HL + X_HT − X_LT)/2 and
+its permutations, as three two-winding transformers around an internal node, which has the
+same Yprim as long as no star branch is negative [Grainger, Stevenson]), and what Yprim adds to the
+transformers (magnetizing and the small anti-float conductance) as the difference of Yprim
+with and without them, split into branches (the off-diagonal entries between conductors,
+the row sums to ground). Loads and injections are the currents of the power flow at its
+voltages, as above. The test drives every converted element with the power-flow node
+voltages and compares its currents with Yprim·V (linear elements) or with the power-flow
+currents (loads and injections): within 2e-7 of max|Y|·max|V| on the IEEE 123-node feeder,
+and the node voltages within 1.6e-9 pu, at the engine's tolerance of 1e-10 [Dugan].
 
 Schedule times are RFC 3339 date-times with an offset, converted to seconds since
 1970-01-01 UTC with the days_from_civil algorithm [Hinnant] to check their order.
@@ -4020,7 +4140,13 @@ solves the step. So each end of a link keeps its own history (the samples at the
 where its part was solved), the reading interpolates in each at the same time, and an
 action gives the second sample of its grid point or instant to the ends in its part only.
 Nothing a part reads during the step is written by another part, and the result does not
-depend on the order of the parts. A step in which no part acts and none has zero
+depend on the order of the parts. The variable `OPENKEITO_PART_ORDER` (`reverse`, or a
+number from which a shuffle is drawn) solves the parts of every step in another order, to
+check that; the tests do the same with `Simulator::with_part_order`. A diode that changes
+its state and changes it back at one instant (at the grid point and again at an instant
+taken at it) changed nothing, and both events are dropped, as over the whole circuit: a
+part looks for such pairs among its own events of the step, so the events of other parts
+solved in between do not decide it. A step in which no part acts and none has zero
 crossings to look for is solved as a step without an action (side by side on the
 threads); the result is the same either way.
 
@@ -4582,6 +4708,10 @@ Harnefors and Francis et al.
   planning, and analysis tools for power systems research and education," IEEE Trans.
   Power Systems, vol. 26, no. 1, pp. 12–19, 2011, doi:10.1109/TPWRS.2010.2051168 (case9,
   case39 and case118).
+- R. C. Dugan, D. Montenegro, *Reference Guide: The Open Distribution System Simulator
+  (OpenDSS)*, EPRI, 2018 (the elements and their primitive admittance matrices); DSS-Python
+  0.15 and DSS C-API, https://dss-extensions.org; W. H. Kersting, "Radial distribution test
+  feeders," IEEE PES Winter Meeting, 2001 (the IEEE 13-, 34- and 123-node feeders).
 - H. Hinnant, "chrono-Compatible Low-Level Date Algorithms,"
   https://howardhinnant.github.io/date_algorithms.html (days_from_civil).
 - G. Klyne, C. Newman, "Date and Time on the Internet: Timestamps," RFC 3339, 2002.

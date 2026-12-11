@@ -9,7 +9,10 @@
 //!   of zero state): the stator current at t = 0 is that of the steady
 //!   state, and the peak of the bus voltage does not depend on the time
 //!   step. Without the capacitances of the line the step of the load current
-//!   has no path (W187).
+//!   has no path (W187), also behind a breaker that opens at t = 0 (#179).
+//! - A capacitive load of zero state beside a capacitance at the bus: the
+//!   charge moves at once, and the row at t = 0 under 2S-DIRK grows as 1/h
+//!   (W188, #181).
 //! - Machines that start from their operating point: the field voltage and
 //!   the mechanical torque at t = 0 are those of the operating point, also
 //!   beside machines that start from the phasor solution.
@@ -236,6 +239,221 @@ fn a_capacitance_behind_an_open_switch_gives_the_step_no_path() {
     );
     assert!(open_fine > 3.0 * open_coarse && open_coarse > 10.0);
     assert!((closed_fine / closed_coarse - 1.0).abs() < 0.02);
+}
+
+/// The circuit of `a_capacitance_behind_an_open_switch_gives_the_step_no_path`
+/// with a breaker of the fields `switch`, commanded by a constant signal
+/// `cmd` of the value `command` where it is given.
+fn behind_a_breaker(switch: &Value, command: Option<f64>, h: f64, end: f64) -> Value {
+    let mut m = prototype(h, end, false, "zero_state");
+    let mut breaker = json!({"type": "three_phase_switch", "name": "S", "buses": ["b2", "b3"]});
+    for (k, v) in switch.as_object().unwrap() {
+        breaker[k] = v.clone();
+    }
+    let comps = m["components"].as_array_mut().unwrap();
+    comps.push(breaker);
+    for ph in ["a", "b", "c"] {
+        comps.push(json!({"type": "capacitor", "name": format!("C{ph}"),
+            "nodes": [format!("b3.{ph}"), "gnd"], "capacitance_f": 2e-6}));
+    }
+    if let Some(value) = command {
+        m["controls"] = json!([{"type": "constant", "name": "cmd", "value": value}]);
+    }
+    m
+}
+
+#[test]
+fn a_switch_is_taken_in_its_state_at_t_0_plus() {
+    // #179: the actions at t = 0 are in effect when the steps of zero state
+    // are taken. Each case: the fields of the breaker, the value of a
+    // constant command, whether W187 is given, and whether the voltage at
+    // t = 0+ grows as 1/h (`None`: not checked).
+    let cases = [
+        (json!({"close_time_s": 0.0}), None, false, Some(false)),
+        (json!({"command": "cmd"}), Some(1.0), false, Some(false)),
+        (
+            json!({"initially_closed": true, "command": "cmd", "open_at_current_zero": false}),
+            Some(0.0),
+            true,
+            Some(true),
+        ),
+        (
+            json!({"initially_closed": true, "open_time_s": 0.0, "open_at_current_zero": false}),
+            None,
+            true,
+            Some(true),
+        ),
+        // An opening at a current zero is taken as done: the current of
+        // phase a is near its zero at t = 0, and the step of the load turns
+        // it. Whether the phase opens at t = 0 then rests on the last bits
+        // (in the circuit of the issue it did, and the bus reached 43 and
+        // 217 times its amplitude at 50 and 10 us).
+        (
+            json!({"initially_closed": true, "command": "cmd"}),
+            Some(0.0),
+            true,
+            None,
+        ),
+        (
+            json!({"initially_closed": true, "open_time_s": 0.0}),
+            None,
+            true,
+            None,
+        ),
+        // A closing at a voltage zero waits for it.
+        (
+            json!({"close_time_s": 0.0, "close_at_voltage_zero": true}),
+            None,
+            true,
+            Some(true),
+        ),
+        // Actions after t = 0 do not count.
+        (
+            json!({"initially_closed": true, "open_time_s": 1e-3}),
+            None,
+            false,
+            Some(false),
+        ),
+    ];
+    for (switch, command, warned, grows) in cases {
+        let m = behind_a_breaker(&switch, command, 5e-5, 0.002);
+        let w187 = diagnostics(&m).iter().any(|d| d.code == "W187");
+        assert_eq!(w187, warned, "{switch} {command:?}");
+        let peak = |h: f64| {
+            let run = run_model(&behind_a_breaker(&switch, command, h, 0.002));
+            column(&run, "V(b2.a)")
+                .iter()
+                .fold(0.0_f64, |a, v| a.max(v.abs()))
+                / V_PEAK
+        };
+        let (coarse, fine) = (peak(5e-5), peak(1e-5));
+        eprintln!("#179 {switch} {command:?}: {coarse:.3e} (50 us), {fine:.3e} (10 us)");
+        match grows {
+            Some(true) => assert!(
+                fine > 3.0 * coarse && coarse > 10.0,
+                "{switch} {coarse} {fine}"
+            ),
+            Some(false) => assert!(
+                fine < 1.1 * coarse && fine < 20.0,
+                "{switch} {coarse} {fine}"
+            ),
+            None => {}
+        }
+    }
+}
+
+/// The circuit of #181: the source and the line without capacitances of
+/// `prototype`, a load of `include` that is nearly a resistance at b2, the
+/// component `zero`, and capacitances of 0.1 uF from b2 to gnd where `shunt`.
+fn beside_a_capacitance(zero: Value, shunt: bool, method: &str, h: f64) -> Value {
+    let mut m = prototype(h, 0.002, false, "include");
+    m["simulation"]["method"] = method.into();
+    let name = zero["name"].clone();
+    let comps = m["components"].as_array_mut().unwrap();
+    comps.pop();
+    comps.push(rl("LD", "b2", "gnd", Z_BASE, 1e-4 * Z_BASE));
+    comps.push(zero);
+    if shunt {
+        for ph in ["a", "b", "c"] {
+            comps.push(json!({"type": "capacitor", "name": format!("CS{ph}"),
+                "nodes": [format!("b2.{ph}"), "gnd"], "capacitance_f": 1e-7}));
+        }
+    }
+    let outputs = m["outputs"].as_array_mut().unwrap();
+    outputs.push(json!({"type": "branch_current", "component": name}));
+    m
+}
+
+#[test]
+fn a_capacitance_of_zero_state_held_by_capacitances_takes_an_impulse() {
+    // #181: the voltage of a capacitive load of zero state steps to 0 at
+    // t = 0, and a capacitance at the bus holds it. The charge moves at
+    // once: the row at t = 0 (2S-DIRK) shows C dv / (1e-6 h). W188.
+    let loads = [
+        json!({"type": "three_phase_load", "name": "Q", "bus": "b2", "rated_voltage_kv": 20.0,
+            "rated_frequency_hz": F, "active_power_mw": 10.0, "reactive_power_mvar": -30.0,
+            "initialization": "zero_state"}),
+        json!({"type": "voltage_dependent_load", "name": "Q", "bus": "b2",
+            "rated_voltage_kv": 20.0, "rated_frequency_hz": F, "active_power_mw": 10.0,
+            "reactive_power_mvar": -30.0,
+            "voltage_dependence": {"type": "exponential", "active_exponent": 2.0,
+                                   "reactive_exponent": 2.0},
+            "initialization": "zero_state"}),
+        json!({"type": "capacitor", "name": "Q", "nodes": ["b2.a", "gnd"],
+            "capacitance_f": 2e-4, "initialization": "zero_state"}),
+    ];
+    for load in loads {
+        let kind = load["type"].as_str().unwrap().to_string();
+        let column_name = if kind == "capacitor" {
+            "I(Q)"
+        } else {
+            "I(Q.a)"
+        };
+        for shunt in [false, true] {
+            let w188 = |method: &str| {
+                let m = beside_a_capacitance(load.clone(), shunt, method, 5e-5);
+                diagnostics(&m).iter().any(|d| d.code == "W188")
+            };
+            assert_eq!(w188("2s-dirk"), shunt, "{kind} {shunt}");
+            // The trapezoidal rule takes up the step in its first negligible
+            // step at t = 0+, and the row at t = 0 is the solution after it.
+            assert!(!w188("trapezoidal"), "{kind} {shunt}");
+            let rows = |method: &str, h: f64| {
+                let run = run_model(&beside_a_capacitance(load.clone(), shunt, method, h));
+                let i = column(&run, column_name);
+                let rest = i[1..].iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+                (i[0].abs(), rest)
+            };
+            let (coarse, rest) = rows("2s-dirk", 5e-5);
+            let (fine, _) = rows("2s-dirk", 1e-5);
+            let (trapezoidal, _) = rows("trapezoidal", 5e-5);
+            eprintln!(
+                "#181 {kind} shunt {shunt}: I(t = 0) {coarse:.3e} (50 us), {fine:.3e} (10 us), \
+                 {trapezoidal:.3e} (trapezoidal); later rows up to {rest:.3e}"
+            );
+            if shunt {
+                assert!(coarse > 1e3 * rest && fine > 4.0 * coarse, "{kind}");
+            } else {
+                assert!(coarse < rest && fine < 1.01 * coarse, "{kind}");
+            }
+            assert!(trapezoidal < rest, "{kind}");
+        }
+    }
+}
+
+#[test]
+fn a_capacitance_of_zero_state_on_an_ideal_source_is_held() {
+    // The dual of W187: a capacitor of zero state at
+    // the terminals of an ideal source.
+    let circuit = |between: Option<Value>| {
+        let mut comps = vec![
+            json!({"type": "voltage_source", "name": "E", "nodes": ["e", "gnd"],
+                "waveform": {"type": "sine", "amplitude": 100.0, "frequency_hz": F}}),
+            json!({"type": "capacitor", "name": "C", "nodes": ["b", "gnd"], "capacitance_f": 2e-6,
+                "initialization": "zero_state"}),
+            json!({"type": "resistor", "name": "R", "nodes": ["b", "gnd"], "resistance_ohm": 100.0}),
+        ];
+        comps.push(between.unwrap_or_else(|| {
+            json!({"type": "switch", "name": "S", "nodes": ["e", "b"], "initially_closed": true})
+        }));
+        json!({"format": "openkeito-model", "version": "0.19",
+            "simulation": {"time_step_s": 5e-5, "end_time_s": 0.002,
+                           "initialization": "steady_state"},
+            "components": comps, "outputs": [{"type": "branch_current", "component": "E"}]})
+    };
+    let codes =
+        |m: &Value| -> Vec<&'static str> { diagnostics(m).iter().map(|d| d.code).collect() };
+    assert!(codes(&circuit(None)).contains(&"W188"));
+    // A resistance between them lets the voltage step; an open switch, too.
+    let resistor =
+        json!({"type": "resistor", "name": "S", "nodes": ["e", "b"], "resistance_ohm": 1.0});
+    assert!(!codes(&circuit(Some(resistor))).contains(&"W188"));
+    let opened = json!({"type": "switch", "name": "S", "nodes": ["e", "b"], "initially_closed": true,
+        "open_time_s": 0.0, "open_at_current_zero": false});
+    assert!(!codes(&circuit(Some(opened))).contains(&"W188"));
+    let resistive = json!({"type": "switch", "name": "S", "nodes": ["e", "b"],
+        "initially_closed": true, "on_resistance_ohm": 1.0});
+    assert!(!codes(&circuit(Some(resistive))).contains(&"W188"));
 }
 
 #[test]

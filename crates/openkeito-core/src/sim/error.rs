@@ -153,9 +153,9 @@ impl SimError {
                     "E206",
                     path,
                     format!("the dc solution of the steady state failed: {detail}"),
-                    "A node of the dc part that only capacitors reach has no dc voltage, and a \
-                     direct current into it has no steady state: add a resistance across it, or \
-                     exclude the components there. The current of an inductor across a dc \
+                    "A part of the dc part that only capacitors reach starts without their \
+                     charge, but a direct current into it has no steady state: add a resistance \
+                     across it, or exclude the components there. The current of an inductor across a dc \
                      voltage source, or between two sources of different voltages, grows \
                      without end: add the resistance of its winding in series. A converter cannot draw its power from a dc \
                      side that cannot give it (P above E^2/(4R) from a source E behind R): lower \
@@ -163,7 +163,10 @@ impl SimError {
                      converter is solved by Newton's method from its rated dc voltage \
                      (dc_voltage_kv): far below the operating point, the iteration may not \
                      reach it, so give dc_voltage_kv near it. A diode that a sine reaches through a \
-                     dependent source must block through the whole period. Set \
+                     dependent source must block through the whole period: one that conducts \
+                     cannot start from the steady state, even if it would conduct through the \
+                     whole period. The output of a vcvs or ccvs in a loop of inductors must be \
+                     at 0 V dc: give the inductors their winding resistances. Set \
                      \"initialization\": \"none\" to start from the initial values instead.",
                 )
                 .about_components(components.clone())

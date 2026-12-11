@@ -14,7 +14,12 @@ component as it is written in a model (a mapping with the fields of
 - :func:`stack_current` the current at a voltage (the inverse);
 - :func:`power_to_voltage_table` the voltages at which the stack takes given
   powers, as the points ``x`` and ``y`` of a ``piecewise_linear`` block that
-  turns a power reference into a dc voltage reference.
+  turns a power reference into a dc voltage reference;
+- :func:`stack_at_power` the current, voltage, current density and hydrogen
+  of the stack at a power;
+- :func:`size_stack` a stack of given coefficients sized for a power: the
+  electrode area for a current density at that power and a number of cells
+  (or a dc voltage).
 
 Ulleberg, O. (2003). Modeling of advanced alkaline electrolyzers: a system
 simulation approach. Int. J. Hydrogen Energy 28(1), 21-33.
@@ -27,15 +32,22 @@ from typing import Any, Mapping, Sequence
 
 __all__ = [
     "FARADAY_C_PER_MOL",
+    "HYDROGEN_KG_PER_MOL",
     "stack_voltage",
     "stack_current",
     "stack_power",
     "hydrogen_mol_per_s",
+    "hydrogen_kg_per_h",
     "power_to_voltage_table",
+    "stack_at_power",
+    "size_stack",
 ]
 
 #: The Faraday constant in C/mol (CODATA 2018, exact).
 FARADAY_C_PER_MOL = 96485.33212
+#: The molar mass of H2 in kg/mol (twice the standard atomic weight of
+#: hydrogen, 1.00794 g/mol).
+HYDROGEN_KG_PER_MOL = 2.01588e-3
 
 
 def _parts(stack: Mapping[str, Any]) -> tuple[float, float, float, float]:
@@ -93,6 +105,32 @@ def hydrogen_mol_per_s(stack: Mapping[str, Any], current_a: float) -> float:
     return eta * float(stack["cells_in_series"]) * float(current_a) / (2.0 * FARADAY_C_PER_MOL)
 
 
+def hydrogen_kg_per_h(stack: Mapping[str, Any], current_a: float) -> float:
+    """Hydrogen made in kg/h: :func:`hydrogen_mol_per_s` times the molar mass
+    of H2 and 3600 s/h. The signal ``<name>.h2_mol_per_s`` of a run converts
+    the same way."""
+    return hydrogen_mol_per_s(stack, current_a) * HYDROGEN_KG_PER_MOL * 3600.0
+
+
+def _current_at_power(stack: Mapping[str, Any], power_w: float) -> float:
+    """The current >= 0 at which the stack takes ``power_w`` >= 0 W."""
+    if power_w == 0.0:
+        return 0.0
+    # P(I) = V(I) I increases from 0; bracket the current and bisect.
+    lo, hi = 0.0, 1.0
+    while stack_power(stack, hi) < power_w:
+        hi *= 2.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if stack_power(stack, mid) < power_w:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-15 * hi:
+            break
+    return 0.5 * (lo + hi)
+
+
 def power_to_voltage_table(
     stack: Mapping[str, Any], powers_mw: Sequence[float]
 ) -> tuple[list[float], list[float]]:
@@ -106,23 +144,63 @@ def power_to_voltage_table(
         raise ValueError("powers_mw must be one or more powers >= 0")
     if any(q <= p for p, q in zip(powers, powers[1:])):
         raise ValueError("powers_mw must not repeat a power")
-    volts = []
-    for p in powers:
-        w = p * 1e6
-        if w == 0.0:
-            volts.append(stack_voltage(stack, 0.0))
-            continue
-        # P(I) = V(I) I increases from 0; bracket the current and bisect.
-        lo, hi = 0.0, 1.0
-        while stack_power(stack, hi) < w:
-            hi *= 2.0
-        for _ in range(200):
-            mid = 0.5 * (lo + hi)
-            if stack_power(stack, mid) < w:
-                lo = mid
-            else:
-                hi = mid
-            if hi - lo <= 1e-15 * hi:
-                break
-        volts.append(stack_voltage(stack, 0.5 * (lo + hi)))
+    volts = [stack_voltage(stack, _current_at_power(stack, p * 1e6)) for p in powers]
     return powers, volts
+
+
+def stack_at_power(stack: Mapping[str, Any], power_mw: float) -> dict[str, float]:
+    """The steady state of the stack when it takes ``power_mw`` (>= 0, MW):
+    ``current_a``, ``voltage_v``, ``current_density_a_per_cm2``,
+    ``cell_voltage_v``, ``hydrogen_kg_per_h`` and ``energy_kwh_per_kg`` (the
+    electric energy per kilogram of hydrogen at the terminals of the stack;
+    nan at zero power)."""
+    p = float(power_mw)
+    if not p >= 0.0:
+        raise ValueError("power_mw must be >= 0")
+    i = _current_at_power(stack, p * 1e6)
+    v = stack_voltage(stack, i)
+    h2 = hydrogen_kg_per_h(stack, i)
+    return {
+        "current_a": i,
+        "voltage_v": v,
+        "current_density_a_per_cm2": i / float(stack["electrode_area_m2"]) / 1e4,
+        "cell_voltage_v": v / float(stack["cells_in_series"]),
+        "hydrogen_kg_per_h": h2,
+        "energy_kwh_per_kg": 1e3 * p / h2 if h2 > 0.0 else math.nan,
+    }
+
+
+def size_stack(
+    like: Mapping[str, Any],
+    power_mw: float,
+    current_density_a_per_cm2: float,
+    *,
+    cells_in_series: int | None = None,
+    dc_voltage_v: float | None = None,
+) -> dict[str, Any]:
+    """A copy of the stack ``like`` (its coefficients, temperature and other
+    fields) sized to take ``power_mw`` (MW) at the current density
+    ``current_density_a_per_cm2``: with ``cells_in_series`` given, the
+    electrode area that does so exactly; with ``dc_voltage_v`` instead, the
+    number of cells that comes nearest to that voltage at that current
+    density, and then the area. Give one of the two.
+
+    The cell voltage at a current density does not depend on the area or the
+    number of cells, so N cells of area A take N u(j) j A at the density j:
+    the area is P / (N u(j) j). The stack returned takes ``power_mw`` at the
+    voltage :func:`stack_at_power` gives (within 1e-12 of the density)."""
+    p = float(power_mw) * 1e6
+    j = float(current_density_a_per_cm2) * 1e4  # A/m2
+    if not p > 0.0 or not j > 0.0:
+        raise ValueError("power_mw and current_density_a_per_cm2 must be > 0")
+    if (cells_in_series is None) == (dc_voltage_v is None):
+        raise ValueError("give one of cells_in_series and dc_voltage_v")
+    unit = dict(like, cells_in_series=1, electrode_area_m2=1.0)
+    u = stack_voltage(unit, j)  # the cell voltage at j
+    if cells_in_series is None:
+        n = max(1, round(float(dc_voltage_v) / u))
+    else:
+        n = int(cells_in_series)
+        if n < 1 or n != cells_in_series:
+            raise ValueError("cells_in_series must be a whole number >= 1")
+    return dict(like, cells_in_series=n, electrode_area_m2=p / (n * u * j))

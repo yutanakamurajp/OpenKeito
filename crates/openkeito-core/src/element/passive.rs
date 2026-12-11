@@ -278,8 +278,8 @@ impl Element for Capacitor {
     fn stamp_dc(&self, _m: &mut dyn Stamp) {
         // Open: no direct current.
     }
-    fn dc_open(&self) -> Option<(Node, Node)> {
-        Some((self.a, self.b))
+    fn dc_open(&self) -> Option<(Node, Node, f64)> {
+        Some((self.a, self.b, self.c))
     }
     fn init_from_dc(&mut self, x: &[f64]) {
         self.v_start += volt(x, self.a) - volt(x, self.b);
@@ -739,8 +739,8 @@ impl Element for ControlledCapacitor {
     fn stamp_dc(&self, _m: &mut dyn Stamp) {
         // Open: no direct current.
     }
-    fn dc_open(&self) -> Option<(Node, Node)> {
-        Some((self.a, self.b))
+    fn dc_open(&self) -> Option<(Node, Node, f64)> {
+        Some((self.a, self.b, self.value.initial))
     }
     fn init_from_dc(&mut self, x: &[f64]) {
         let v = volt(x, self.a) - volt(x, self.b);

@@ -306,17 +306,13 @@ impl Layout {
     }
 
     /// The entries the links write into the matrix of part `p` for the
-    /// stage coefficient `alpha`.
-    pub fn boundary_of_part(
-        &self,
-        elements: &[Box<dyn Element>],
-        p: usize,
-        alpha: f64,
-    ) -> Vec<Entry> {
+    /// stage coefficient `alpha`; `links` are the elements of the links, in
+    /// their order.
+    pub fn boundary_of_part(&self, links: &[Box<dyn Element>], p: usize, alpha: f64) -> Vec<Entry> {
         let mut entries = Vec::new();
         let mut collect = Collect(Vec::new());
         let first = self.first[p];
-        for link in &self.links {
+        for (l, link) in self.links.iter().enumerate() {
             if !link
                 .ports
                 .iter()
@@ -325,7 +321,7 @@ impl Layout {
                 continue;
             }
             collect.0.clear();
-            elements[link.element].stamp(alpha, &mut collect);
+            links[l].stamp(alpha, &mut collect);
             for &(row, col, value) in &collect.0 {
                 let (row, col) = (link.ports[row], link.ports[col]);
                 if self.part_of_unknown[row] as usize == p {
@@ -364,6 +360,18 @@ pub(super) struct PartLu {
     use_other: bool,
     /// Those of the second solution at t = 0+ (`start.rs`).
     pub start: Option<Slot>,
+    /// Under the trapezoidal rule, what the first stage at t = 0+ gave
+    /// (`start.rs`): its node voltages and currents, then what the currents
+    /// of the capacitances move their voltages by over the stage. The second
+    /// stage compares its own with them.
+    pub first: Option<Vec<f64>>,
+    /// The two stages at t = 0+ differ: the first one took up a jump.
+    pub jumped: bool,
+    /// The first stage takes the second solution.
+    pub take_second: bool,
+    /// A singular matrix of the second solution is an error: the interval at
+    /// t = 0+ is being widened, and a wider one may make it regular.
+    pub second_needed: bool,
 }
 
 impl PartLu {
@@ -504,6 +512,10 @@ pub(super) struct PartRun<'a> {
     pub boundary: &'a [Entry],
     /// The stage coefficient of the regular stages.
     pub alpha_regular: f64,
+    /// The ports of links in the part: the unknown within the part and the
+    /// place of the port in the `port_b` given to `stage` (`Part::ports`,
+    /// or the places of a buffer of the part's own).
+    pub ports: &'a [(usize, usize)],
 }
 
 impl PartRun<'_> {
@@ -542,7 +554,7 @@ impl PartRun<'_> {
         x: &mut [f64],
     ) -> Result<(), PartError> {
         b.fill(0.0);
-        for &(unknown, port) in &self.part.ports {
+        for &(unknown, port) in self.ports {
             b[unknown] += port_b[port];
         }
         solve_and_check(self.lu.active(), self.elements, stage, t, b, x)
@@ -885,6 +897,7 @@ impl PartGroup<'_> {
                 version: &mut self.versions[i],
                 boundary: &s.boundary[p],
                 alpha_regular: s.alpha_regular,
+                ports: &part.ports,
             };
             let b = &mut self.b[unknowns.clone()];
             for (k, stage) in s.stages.iter().enumerate() {

@@ -8,7 +8,7 @@
 //! current lies in the node equations of the output, its row (or the
 //! entries of a source of current) at the nodes that control it.
 
-use super::{add, phasor, stamp_branch_current, volt, DcBranch, Element, Node, Port, Stage};
+use super::{add, phasor, stamp_branch_current, volt, DcBranch, Drive, Element, Node, Port, Stage};
 use crate::linalg::{Complex64, Stamp};
 
 /// V(p) - V(q) = gain (V(cp) - V(cq)). Unknown: the output current from p
@@ -38,6 +38,18 @@ impl Element for Vcvs {
     }
     fn separate_ports(&self) -> Option<Vec<Port>> {
         Some(vec![(self.p, self.q, Some(self.k))])
+    }
+    fn dc_output(&self) -> Option<(Node, Node)> {
+        Some((self.p, self.q))
+    }
+    fn drive(&self) -> Option<Drive> {
+        Some(Drive {
+            read: (self.cp, self.cq),
+            reads_current: false,
+            output: (self.p, self.q),
+            drives_current: false,
+            gain: self.gain,
+        })
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         stamp_branch_current(m, self.p, self.q, self.k, true);
@@ -73,6 +85,15 @@ impl Element for Vccs {
     }
     fn separate_ports(&self) -> Option<Vec<Port>> {
         Some(vec![(self.p, self.q, None)])
+    }
+    fn drive(&self) -> Option<Drive> {
+        Some(Drive {
+            read: (self.cp, self.cq),
+            reads_current: false,
+            output: (self.p, self.q),
+            drives_current: true,
+            gain: self.gain,
+        })
     }
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         let g = self.gain;
@@ -122,6 +143,15 @@ impl Element for Cccs {
             (self.sp, self.sq, Some(self.k)),
             (self.p, self.q, None),
         ])
+    }
+    fn drive(&self) -> Option<Drive> {
+        Some(Drive {
+            read: (self.sp, self.sq),
+            reads_current: true,
+            output: (self.p, self.q),
+            drives_current: true,
+            gain: self.gain,
+        })
     }
     fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
         Some((self.sp, self.sq, DcBranch::Voltage(0.0)))
@@ -186,6 +216,18 @@ impl Element for Ccvs {
             (self.sp, self.sq, Some(self.k)),
             (self.p, self.q, Some(self.k + 1)),
         ])
+    }
+    fn dc_output(&self) -> Option<(Node, Node)> {
+        Some((self.p, self.q))
+    }
+    fn drive(&self) -> Option<Drive> {
+        Some(Drive {
+            read: (self.sp, self.sq),
+            reads_current: true,
+            output: (self.p, self.q),
+            drives_current: false,
+            gain: self.gain,
+        })
     }
     fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
         Some((self.sp, self.sq, DcBranch::Voltage(0.0)))

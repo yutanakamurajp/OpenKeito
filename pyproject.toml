@@ -38,6 +38,8 @@ Issues = "https://github.com/yutanakamurajp/OpenKeito/issues"
 pandas = ["pandas>=2"]
 pandapower = ["pandapower>=3.0"]
 powsybl = ["pypowsybl>=1.10"]
+# OpenDSS circuits through DSS-Python (the engine of DSS C-API).
+opendss = ["dss-python>=0.15"]
 mcp = ["mcp>=2"]
 test = ["pytest>=8"]
 lint = ["pyflakes>=3"]

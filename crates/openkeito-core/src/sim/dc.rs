@@ -11,12 +11,18 @@
 //! voltage has no steady state, and a loop without one has many, of which
 //! the one without flux linkage is taken.
 //!
+//! A set of nodes that only capacitors (and open switches) join to the rest
+//! has no dc voltage of its own: its node equations add up to 0. It takes
+//! the voltage at which the charge of its capacitors to the rest is 0
+//! (`Island`), where it arrives from rest when the sources rise, the dual of
+//! the loops of inductors (#145).
+//!
 //! What the solution of the linear system leaves open by rounding is closed
 //! by iterative refinement (`linalg::refine`), which also tells a system
 //! that cannot be solved from one that can.
 
 use super::{RunStats, SimError, Simulator, MAX_OPERATING_POINT_ITERATIONS};
-use crate::element::{DcBranch, Node, OperatingPoint, Tolerance};
+use crate::element::{volt, DcBranch, Node, OperatingPoint, Tolerance};
 use crate::linalg::{refine, Complex64, Scales, Solver, Stamp};
 use crate::sparse::Triplets;
 
@@ -44,8 +50,18 @@ const LEAST_AMPLITUDE: f64 = 1e-3;
 
 /// And relative to at least this fraction of the largest dc voltage of all
 /// sets: a set that a dependent source drives from a difference of 0 V is at
-/// the rounding of the others.
+/// the rounding of the others (and at least at a fraction of what the source
+/// gives from its read side, `steady::LEAST_DRIVEN`).
 const LEAST_OF_ALL: f64 = 1e-12;
+
+/// A dc voltage of a connected set below this fraction of the largest dc
+/// voltage of all sets, of the voltage that its largest inductor current
+/// gives across its smallest resistance (`LEAST_AMPLITUDE`) and of the
+/// largest L·i/h of its inductors is the rounding of the solution: the set has
+/// no voltage of its own. The rounding of the run reached 2.5e-8 of the
+/// second where a large inductor carries a large current, and 2.8e-14 of the
+/// third.
+pub(super) const ROUNDING: f64 = 1e-9;
 
 /// The departure of a connected set of the dc part is relative to at least
 /// this fraction of the largest dc value or amplitude of the sine of the sets
@@ -55,6 +71,19 @@ const LEAST_OF_ALL: f64 = 1e-12;
 /// that voltage (5 mF at steps of 1 us). A circuit of its own voltage that a
 /// capacitor joins to a higher one keeps its own scale down to this fraction.
 pub(super) const LEAST_BESIDE_CAPACITORS: f64 = 1e-2;
+
+/// The column sums of the node equations of a set below this fraction of
+/// their largest entry count as 0: the conductances between its own nodes
+/// cancel there, up to the rounding of their sum.
+const CANCEL: f64 = 64.0 * f64::EPSILON;
+
+/// A set of node voltages that only capacitors join to the rest (#145): the
+/// equation of `row` is that of its charge, sum C (v - v_other) = 0 over the
+/// capacitors to the rest. Without one, `row` is at 0 V.
+struct Island {
+    row: usize,
+    nodes: Vec<usize>,
+}
 
 /// Disjoint sets of 0..n.
 pub(super) struct Sets(Vec<usize>);
@@ -97,6 +126,13 @@ pub(super) struct DcSet {
     pub least_amplitude: f64,
     /// The same number for the sets that capacitors join.
     pub group: usize,
+    /// The voltage below which the set has no voltage of its own
+    /// (`ROUNDING`).
+    pub rounding: f64,
+    /// The largest current of an inductor of the set.
+    pub current: f64,
+    /// The largest conductance of a node of the set.
+    pub conductance: f64,
 }
 
 /// An inductor of the dc part, with its nodes among the unknowns of the run.
@@ -111,6 +147,9 @@ struct Inductor {
     /// flux linkage of the loop is 0; that of any other inductor is that its
     /// voltage is 0.
     flux: Option<Vec<(usize, f64)>>,
+    /// The `vcvs` and `ccvs` whose outputs are in that loop: its voltage is
+    /// known only from the solution (#144).
+    outputs: Vec<usize>,
 }
 
 /// The inductors of the dc part and the equations of their currents.
@@ -120,11 +159,13 @@ struct Inductors {
     first: usize,
 }
 
-/// A branch of a forest: a given voltage (its element and its value) or an
-/// inductor (its place in the list).
+/// A branch of a forest: a given voltage (its element and its value), the
+/// output of a dependent source of voltage (its element) or an inductor (its
+/// place in the list).
 #[derive(Clone, Copy)]
 enum Branch {
     Voltage(usize, f64),
+    Output(usize),
     Inductor(usize),
 }
 
@@ -188,10 +229,11 @@ impl Forest {
 impl Inductors {
     /// Finds the inductors of the dc part and the loops they form with each
     /// other and with the branches of a given voltage (voltage sources,
-    /// closed ideal switches, the sense ports of dependent sources).
+    /// closed ideal switches, the sense ports of dependent sources) and the
+    /// outputs of dependent sources of voltage.
     ///
-    /// The forest of these branches takes the voltages first, so an inductor
-    /// closes every other loop. (Loops of voltages alone are left to the
+    /// The forest of these branches takes the voltages and the outputs first,
+    /// so an inductor closes every other loop. (Loops of voltages alone are left to the
     /// equations, which are singular.) The voltage of such an inductor
     /// follows from the loop: when the sources there do not cancel, there is
     /// no steady state. When they do, every current round the loop is one.
@@ -202,7 +244,17 @@ impl Inductors {
     /// loops of any forest span the same equations, and on the currents that
     /// Kirchhoff's current law leaves free they are the minimum of the energy
     /// sum L i^2 / 2.
-    fn new(sim: &Simulator) -> Result<Inductors, SimError> {
+    ///
+    /// The voltage of an output follows from the solution. A loop with one
+    /// takes the same equation, and the voltage of its closing inductor is
+    /// looked at after the solution (`held_outputs`): before, its current
+    /// was left to the rounding of a singular matrix (#144). Where the
+    /// voltage is not 0, the current of the loop was not free: the sense
+    /// port of a dependent source in the loop or around it decides it. The
+    /// inductors are then found again with that output left out of the
+    /// forest (`without`), as up to v0.27.0, and only where that solution
+    /// fails too has the loop no steady state.
+    fn new(sim: &Simulator, without: &[usize]) -> Result<Inductors, SimError> {
         let ground = sim.labels.len();
         let mut list: Vec<Inductor> = Vec::new();
         let mut branches = Vec::new();
@@ -221,13 +273,27 @@ impl Inductors {
                         b,
                         henries,
                         flux: None,
+                        outputs: Vec::new(),
                     });
                     Branch::Inductor(list.len() - 1)
                 }
             };
             branches.push((a.unwrap_or(ground), b.unwrap_or(ground), branch));
         }
-        branches.sort_by_key(|(_, _, branch)| matches!(branch, Branch::Inductor(_)));
+        for (element, e) in sim.elements.iter().enumerate() {
+            let output =
+                (e.dc_output()).filter(|_| sim.dc_part[element] && !without.contains(&element));
+            if let Some((a, b)) = output {
+                let [a, b] = [a, b].map(|n| n.map(|k| sim.layout.unknown(element, k)));
+                let branch = Branch::Output(element);
+                branches.push((a.unwrap_or(ground), b.unwrap_or(ground), branch));
+            }
+        }
+        branches.sort_by_key(|(_, _, branch)| match branch {
+            Branch::Voltage(..) => 0,
+            Branch::Output(_) => 1,
+            Branch::Inductor(_) => 2,
+        });
         let (forest, closing) = Forest::new(ground + 1, &branches);
         for (a, b, branch) in closing.into_iter().map(|k| branches[k]) {
             let Branch::Inductor(k) = branch else {
@@ -235,6 +301,7 @@ impl Inductors {
             };
             let mut coils = vec![(k, list[k].henries)];
             let mut sources = Vec::new();
+            let mut outputs = Vec::new();
             let (mut volts, mut size) = (0.0, 0.0);
             for (branch, sign) in forest.way(b, a) {
                 match branch {
@@ -244,11 +311,13 @@ impl Inductors {
                         volts += sign * v;
                         size += v.abs();
                     }
+                    Branch::Output(element) => outputs.push(element),
                 }
             }
             // Sources that cancel may leave the rounding of their values and
             // of the sum.
-            if volts.abs() > 2.0 * sources.len() as f64 * f64::EPSILON * size {
+            let cancel = 2.0 * sources.len() as f64 * f64::EPSILON * size;
+            if outputs.is_empty() && volts.abs() > cancel {
                 let name = |element: usize| sim.elements[element].name().to_string();
                 let coils: Vec<String> =
                     coils.iter().map(|&(j, _)| name(list[j].element)).collect();
@@ -267,11 +336,53 @@ impl Inductors {
             }
             let largest = coils.iter().fold(0.0_f64, |m, c| m.max(c.1.abs()));
             list[k].flux = Some(coils.iter().map(|&(j, l)| (j, l / largest)).collect());
+            list[k].outputs = outputs;
         }
         Ok(Inductors {
             list,
             first: ground,
         })
+    }
+
+    /// The closing inductors of the loops with the output of a dependent
+    /// source whose voltage is not 0, the equation of the inductor being the
+    /// flux linkage of the loop.
+    fn held_outputs(&self, x: &[f64], largest: &[f64], set: &[usize]) -> Vec<usize> {
+        let held = |l: &Inductor| {
+            let v = volt(x, l.a) - volt(x, l.b);
+            let scale = [l.a, l.b]
+                .into_iter()
+                .flatten()
+                .fold(0.0_f64, |m, u| m.max(largest[2 * set[u] + 1]));
+            v.abs() > REFINED * scale
+        };
+        (self.list.iter().enumerate())
+            .filter(|(_, l)| !l.outputs.is_empty() && held(l))
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// The error of a loop whose output holds it at a voltage, where the
+    /// equations of the inductors without the flux linkage fail too.
+    fn held(&self, sim: &Simulator, k: usize, x: &[f64]) -> SimError {
+        let l = &self.list[k];
+        let v = volt(x, l.a) - volt(x, l.b);
+        let name = |element: usize| sim.elements[element].name().to_string();
+        let coils: Vec<String> = (l.flux.iter().flatten())
+            .map(|&(j, _)| name(self.list[j].element))
+            .collect();
+        let outputs: Vec<String> = l.outputs.iter().map(|&e| name(e)).collect();
+        SimError::DcOperatingPoint {
+            unknown: None,
+            detail: format!(
+                "{} and the output of {} form a loop without resistance, which the output \
+                 holds at {:e} V dc: the current grows without end",
+                coils.join(", "),
+                outputs.join(", "),
+                v.abs()
+            ),
+            components: coils.into_iter().chain(outputs).collect(),
+        }
     }
 
     fn stamp(&self, m: &mut dyn Stamp) {
@@ -287,13 +398,14 @@ impl Inductors {
 
 impl Simulator {
     /// The entries of the dc solution; the unknowns that nothing of the dc
-    /// part touches are 0.
+    /// part touches are 0, and the islands (`Island`) take the equation of
+    /// their charge.
     fn dc_entries(
         &self,
         inductors: &Inductors,
         at_rest: &[bool],
         touched: &mut [bool],
-    ) -> Triplets<f64> {
+    ) -> (Triplets<f64>, Vec<Island>) {
         let mut t = Triplets {
             entries: Vec::with_capacity(8 * touched.len()),
         };
@@ -315,7 +427,91 @@ impl Simulator {
                 t.entries.push((u, u, 1.0));
             }
         }
-        t
+        let islands = self.islands(&t.entries, touched);
+        for island in &islands {
+            t.entries.retain(|&(row, ..)| row != island.row);
+            let mut charge = Vec::new();
+            for (idx, e) in self.elements.iter().enumerate() {
+                let Some((a, b, c)) = e.dc_open().filter(|_| self.dc_part[idx]) else {
+                    continue;
+                };
+                let [a, b] = [a, b].map(|n| n.map(|k| self.layout.unknown(idx, k)));
+                let inside = |n: Node| n.is_some_and(|u| island.nodes.contains(&u));
+                let (inner, outer) = match (inside(a), inside(b)) {
+                    (true, false) => (a, b),
+                    (false, true) => (b, a),
+                    _ => continue,
+                };
+                charge.extend(inner.map(|u| (island.row, u, c)));
+                charge.extend(outer.map(|u| (island.row, u, -c)));
+            }
+            if charge.is_empty() {
+                charge.push((island.row, island.row, 1.0));
+            }
+            t.entries.extend(charge);
+        }
+        (t, islands)
+    }
+
+    /// The sets of node voltages whose node equations add up to 0 in every
+    /// column (`CANCEL`): no conductance, source or inductor joins them to
+    /// gnd or to the rest. The sets are those of the node equations and the
+    /// unknowns in them: the equation of a voltage (that of a source, or the
+    /// output of a `vcvs`) does not join the nodes it reads. A current that
+    /// its own equation alone fixes (that of an open switch) joins nothing,
+    /// and its column does not count.
+    fn islands(&self, entries: &[(usize, usize, f64)], touched: &[bool]) -> Vec<Island> {
+        let size = touched.len();
+        let mut is_voltage = vec![false; size];
+        for &u in &self.voltage_unknowns {
+            is_voltage[u] = touched[u];
+        }
+        let mut coupled = vec![false; size];
+        for &(row, col, value) in entries {
+            if row != col && value != 0.0 {
+                coupled[row] = true;
+            }
+        }
+        let fixed = |u: usize| !coupled[u] && !is_voltage[u];
+        let mut sets = Sets::new(size);
+        for &(row, col, value) in entries {
+            if value != 0.0 && is_voltage[row] && !fixed(col) {
+                sets.join(row, col);
+            }
+        }
+        let set: Vec<usize> = (0..size).map(|u| sets.find(u)).collect();
+        // The sum and the largest entry of every column over the node
+        // equations of a set.
+        let mut sums: std::collections::HashMap<(usize, usize), (f64, f64)> =
+            std::collections::HashMap::new();
+        for &(row, col, value) in entries {
+            if is_voltage[row] && !fixed(col) {
+                let s = sums.entry((set[row], col)).or_default();
+                s.0 += value;
+                s.1 = s.1.max(value.abs());
+            }
+        }
+        let mut grounded = vec![false; size];
+        for (&(s, _), &(sum, largest)) in &sums {
+            if sum.abs() > CANCEL * largest {
+                grounded[s] = true;
+            }
+        }
+        let mut islands: Vec<Island> = Vec::new();
+        let mut index: Vec<Option<usize>> = vec![None; size];
+        for u in (0..size).filter(|&u| is_voltage[u] && !grounded[set[u]]) {
+            match index[set[u]] {
+                Some(k) => islands[k].nodes.push(u),
+                None => {
+                    index[set[u]] = Some(islands.len());
+                    islands.push(Island {
+                        row: u,
+                        nodes: vec![u],
+                    });
+                }
+            }
+        }
+        islands
     }
 
     /// True for the unknowns that are 0 in the dc solution because no dc source
@@ -384,7 +580,7 @@ impl Simulator {
         }
         let set = (0..size).map(|u| sets.find(u)).collect();
         for (idx, e) in self.elements.iter().enumerate() {
-            if let Some((Some(a), Some(b))) = e.dc_open().filter(|_| self.dc_part[idx]) {
+            if let Some((Some(a), Some(b), _)) = e.dc_open().filter(|_| self.dc_part[idx]) {
                 sets.join(self.layout.unknown(idx, a), self.layout.unknown(idx, b));
             }
         }
@@ -407,23 +603,31 @@ impl Simulator {
                 self.layout.with(i, x_ac, |x| e.take_dc_power(x));
             }
         }
-        let inductors = Inductors::new(self)?;
+        // The outputs left out of the forest of the inductors.
+        let mut without: Vec<usize> = Vec::new();
+        let mut inductors = Inductors::new(self, &without)?;
         let size = n + inductors.list.len();
         // Without an inductor the matrix is that of the resistances alone,
         // which the run solves in the same way: it needs no refinement.
         let refined = !inductors.list.is_empty();
+        let coils: Vec<usize> = inductors.list.iter().map(|l| l.element).collect();
         let label = |sim: &Simulator, k: usize| match k.checked_sub(n) {
             None => sim.labels[k].clone(),
-            Some(l) => format!("I({})", sim.elements[inductors.list[l].element].name()),
+            Some(l) => format!("I({})", sim.elements[coils[l]].name()),
         };
         let mut touched = vec![false; size];
         let at_rest = self.dc_unknowns_at_rest(size);
-        let pattern = self.dc_entries(&inductors, &at_rest, &mut touched);
-        let solver = Solver::new(self.linear_solver.is_sparse(size), size, |s| {
-            for &(row, col, value) in &pattern.entries {
-                s.add(row, col, value);
-            }
-        });
+        let (pattern, _) = self.dc_entries(&inductors, &at_rest, &mut touched);
+        let new_solver = |pattern: &Triplets<f64>| {
+            Solver::new(self.linear_solver.is_sparse(size), size, |s| {
+                for &(row, col, value) in &pattern.entries {
+                    s.add(row, col, value);
+                }
+            })
+        };
+        let mut solver = new_solver(&pattern);
+        // The error of the loops released, where their release fails too.
+        let mut released: Option<SimError> = None;
         let (set, unknown_of, group) = self.dc_sets(&inductors, size);
         let mut is_voltage = vec![false; size];
         for &i in &self.voltage_unknowns {
@@ -448,7 +652,7 @@ impl Simulator {
                 }
             }
             solution += 1;
-            let matrix = self.dc_entries(&inductors, &at_rest, &mut touched);
+            let (matrix, islands) = self.dc_entries(&inductors, &at_rest, &mut touched);
             let singular = |sim: &Simulator, k: usize| SimError::DcOperatingPoint {
                 unknown: Some(label(sim, k)),
                 components: Vec::new(),
@@ -457,13 +661,15 @@ impl Simulator {
                     label(sim, k)
                 ),
             };
-            let lu = solver
-                .factor(|m| {
-                    for &(row, col, value) in &matrix.entries {
-                        m.add(row, col, value);
-                    }
-                })
-                .map_err(|k| singular(self, k))?;
+            let lu = solver.factor(|m| {
+                for &(row, col, value) in &matrix.entries {
+                    m.add(row, col, value);
+                }
+            });
+            let lu = match lu {
+                Ok(lu) => lu,
+                Err(k) => return Err(released.take().unwrap_or_else(|| singular(self, k))),
+            };
             stats.factorizations += 1;
             let mut b = vec![0.0; size];
             for part in &self.layout.parts {
@@ -473,6 +679,30 @@ impl Simulator {
                         self.elements[idx].rhs_dc(b);
                     }
                 }
+            }
+            // An island has a steady state only without a direct current into
+            // it; the equation of its charge has no source.
+            for island in &islands {
+                let into: f64 = island.nodes.iter().map(|&u| b[u]).sum();
+                let size: f64 = island.nodes.iter().map(|&u| b[u].abs()).sum();
+                if into.abs() > CANCEL * size {
+                    let names: Vec<&str> = island
+                        .nodes
+                        .iter()
+                        .map(|&u| self.labels[u].as_str())
+                        .collect();
+                    return Err(SimError::DcOperatingPoint {
+                        unknown: Some(self.labels[island.row].clone()),
+                        components: Vec::new(),
+                        detail: format!(
+                            "a direct current of {:e} A flows into {}, which only capacitors \
+                             join to the rest",
+                            into.abs(),
+                            names.join(", ")
+                        ),
+                    });
+                }
+                b[island.row] = 0.0;
             }
             // A node that only capacitors reach has no dc voltage; a direct
             // current into it has no steady state.
@@ -493,7 +723,7 @@ impl Simulator {
                 stats.solves += r.solves;
                 if let Some((k, correction)) = r.stopped {
                     if correction.is_nan() || correction > REFINED {
-                        return Err(singular(self, k));
+                        return Err(released.take().unwrap_or_else(|| singular(self, k)));
                     }
                 }
             }
@@ -543,13 +773,45 @@ impl Simulator {
                 }
                 continue;
             }
+            let held = inductors.held_outputs(&x, &largest, &scales.set);
+            if let Some(&k) = held.first() {
+                // The error of the first loop held, should its solution
+                // without those outputs fail too.
+                let error = released
+                    .take()
+                    .unwrap_or_else(|| inductors.held(self, k, &x));
+                for &k in &held {
+                    without.extend(inductors.list[k].outputs.iter().copied());
+                }
+                match Inductors::new(self, &without) {
+                    Ok(found) => inductors = found,
+                    Err(_) => return Err(error),
+                }
+                released = Some(error);
+                let (pattern, _) = self.dc_entries(&inductors, &at_rest, &mut touched);
+                solver = new_solver(&pattern);
+                continue;
+            }
             if let Some(i) = switching {
                 let name = self.elements[i].name().to_string();
+                // The phasor solution has the diode blocking: a conducting
+                // one cannot take the sine, whether or not it would switch
+                // (#150).
+                let detail = if self.elements[i].conducting() == Some(true) {
+                    format!(
+                        "the diode {name} conducts, and a dependent source brings a sine to it, \
+                         which the phasor solution (with the diode blocking) cannot carry, \
+                         also where the diode would conduct through the whole period"
+                    )
+                } else {
+                    format!(
+                        "the sine that a dependent source brings to the blocking diode {name} \
+                         turns it on within the period"
+                    )
+                };
                 return Err(SimError::DcOperatingPoint {
                     unknown: None,
-                    detail: format!(
-                        "the sine that a dependent source brings to the diode {name} switches it"
-                    ),
+                    detail,
                     components: vec![name],
                 });
             }
@@ -565,7 +827,15 @@ impl Simulator {
             for (l, &i) in inductors.list.iter().zip(&x[n..]) {
                 self.elements[l.element].add_dc_current(i);
             }
-            let sets = self.dc_voltage_sets(&inductors, &matrix, &scales.set, &group, &x, &touched);
+            let sets = self.dc_voltage_sets(
+                &inductors,
+                &matrix,
+                &islands,
+                &scales.set,
+                &group,
+                &x,
+                &touched,
+            );
             x.truncate(n);
             touched.truncate(n);
             return Ok(DcSolution { x, touched, sets });
@@ -586,10 +856,12 @@ impl Simulator {
     }
 
     /// The node voltages of the dc part by connected sets.
+    #[allow(clippy::too_many_arguments)]
     fn dc_voltage_sets(
         &self,
         inductors: &Inductors,
         matrix: &Triplets<f64>,
+        islands: &[Island],
         set_of: &[usize],
         group_of: &[usize],
         x: &[f64],
@@ -597,8 +869,10 @@ impl Simulator {
     ) -> Vec<DcSet> {
         let n = self.labels.len();
         let mut conductance = vec![0.0; n];
+        // The equation of the charge of an island is no conductance.
+        let charge = |row: usize| islands.iter().any(|i| i.row == row);
         for &(row, col, g) in &matrix.entries {
-            if row == col && row < n {
+            if row == col && row < n && !charge(row) {
                 conductance[row] += g;
             }
         }
@@ -640,6 +914,9 @@ impl Simulator {
                     group: group_of[set.unknowns[0]],
                     unknowns: set.unknowns,
                     least_amplitude: (LEAST_AMPLITUDE * drop).max(LEAST_OF_ALL * largest),
+                    rounding: ROUNDING * drop.max(set.flux / self.h).max(largest),
+                    current: set.current,
+                    conductance: set.conductance,
                 }
             })
             .collect()

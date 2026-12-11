@@ -145,29 +145,27 @@ code {
   top: 8px;
 }
 
-/* ---- header and footer ---- */
+/* ---- the bar at the top ---- */
 
-.page-header {
+/* Always in view: the model to work on, the file, the run and its state. */
+.app-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
   display: flex;
   flex-wrap: wrap;
-  gap: 12px 32px;
-  justify-content: space-between;
-  align-items: flex-start;
-  padding: 18px 20px 6px;
-  max-width: 1600px;
-  margin: 0 auto;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
 }
 
-.intro {
-  flex: 1 1 min(420px, 100%);
-  max-width: 760px;
-  min-width: 0;
-}
-
-h1 {
-  margin: 0 0 4px;
-  font-size: 1.6rem;
+.brand {
+  margin: 0;
+  font-size: 1.1rem;
   line-height: 1.2;
+  white-space: nowrap;
 }
 
 .h1-sub {
@@ -175,31 +173,72 @@ h1 {
   color: var(--text-2);
 }
 
-.intro p {
-  margin: 0;
-  color: var(--text-2);
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
-.header-side {
+.bar-example {
+  flex: 0 1 320px;
+  min-width: 170px;
+}
+
+.bar-example select {
+  padding: 5px 8px;
+}
+
+.bar-group {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px 20px;
-  align-items: center;
+  gap: 6px;
   min-width: 0;
+}
+
+.app-bar button {
+  padding: 5px 12px;
+}
+
+.bar-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.bar-state .status {
+  margin: 0;
+  min-width: 0;
+  font-size: 0.87rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bar-side {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-left: auto;
 }
 
 .facts {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 20px;
+  gap: 2px 14px;
   margin: 0;
-  font-size: 0.87rem;
+  font-size: 0.82rem;
   min-width: 0;
 }
 
 .facts dt {
   color: var(--text-2);
-  font-size: 0.75rem;
+  font-size: 0.68rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
@@ -210,16 +249,17 @@ h1 {
 }
 
 .page-footer {
-  max-width: 1600px;
-  margin: 0 auto;
-  padding: 8px 20px 28px;
+  padding: 2px 16px 12px;
   color: var(--text-2);
-  font-size: 0.87rem;
+  font-size: 0.8rem;
+}
+
+.page-footer p {
+  margin: 0;
 }
 
 .banner {
-  max-width: 1560px;
-  margin: 8px auto;
+  margin: 8px 12px;
   padding: 10px 14px;
   border-radius: 8px;
 }
@@ -230,44 +270,262 @@ h1 {
   border: 1px solid currentColor;
 }
 
-/* ---- layout ---- */
+/* ---- layout: the model | the diagram over the tabs of the results ---- */
 
-main {
+/* The two borders move: --model-fraction is the share of the width the
+   model has, --diagram-fraction the share of the height of the results the
+   diagram has (src/splitter.js). The bar's height is --bar-height. */
+.workspace {
+  --model-fraction: 0.36;
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  padding: 10px 20px 20px;
-  max-width: 1600px;
-  margin: 0 auto;
-}
-
-@media (min-width: 1040px) {
-  main {
-    grid-template-columns: minmax(380px, 5fr) minmax(0, 7fr);
-    align-items: start;
-  }
-}
-
-@media (max-width: 560px) {
-  main,
-  .page-header,
-  .page-footer {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
+  grid-template-columns: minmax(280px, calc((100% - 10px) * var(--model-fraction))) 10px minmax(0, 1fr);
+  height: calc(100vh - var(--bar-height, 58px) - 8px);
+  min-height: 480px;
+  padding: 8px 12px 0;
 }
 
 .pane {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 14px 16px 16px;
+  padding: 10px 12px;
   min-width: 0;
+  min-height: 0;
 }
 
-h2 {
-  margin: 0 0 10px;
-  font-size: 1.05rem;
+.model-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.model-pane .description,
+.model-pane .drafts-line {
+  margin: 0 0 6px;
+}
+
+.model-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.model-json {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.model-json .editor {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 8rem;
+  max-height: none;
+  resize: none;
+}
+
+.model-json .hint {
+  margin: 6px 0 0;
+}
+
+.model-tabs [role="tab"].has-error {
+  color: var(--error);
+}
+
+.model-tabs [role="tab"].has-warning {
+  color: var(--warning);
+}
+
+.results-pane {
+  --diagram-fraction: 0.66;
+  display: grid;
+  grid-template-rows: minmax(120px, calc((100% - 10px) * var(--diagram-fraction))) 10px minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.diagram-area,
+.results-area {
+  min-height: 0;
+  overflow: auto;
+}
+
+.diagram-area {
+  display: flex;
+  flex-direction: column;
+}
+
+.diagram-area #diagram {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.diagram-area .diagram-view {
+  --diagram-fit: contain;
+  flex: 1 1 auto;
+  min-height: 80px;
+  max-height: none;
+}
+
+/* One row of controls above the diagram, one row of time below it. */
+.diagram-area .diagram-bar {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.diagram-area .diagram-bar button,
+.diagram-area .diagram-bar .quiet-button,
+.diagram-area .diagram-time button,
+.diagram-area .diagram-time select {
+  padding: 2px 8px;
+  font-size: 0.82rem;
+}
+
+.diagram-area .zoom-buttons button {
+  min-width: 2em;
+}
+
+.diagram-area .face-buttons,
+.diagram-area .zoom-buttons,
+.diagram-area .layout-buttons {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.diagram-area .diagram-time {
+  order: 10;
+  flex-wrap: nowrap;
+  margin: 4px 0 0;
+}
+
+.diagram-area .diagram-time .time-slider {
+  flex: 1 1 auto;
+  min-width: 60px;
+}
+
+.diagram-area .time-readout {
+  flex: 0 1 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diagram-area .diagram-view {
+  order: 5;
+}
+
+.diagram-area .diagram-status {
+  order: 11;
+  margin: 2px 0 0;
+}
+
+.diagram-area .diagram-overview,
+.diagram-area .note,
+.diagram-area .diagram-stale-note {
+  order: 4;
+}
+
+.splitter {
+  position: relative;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.splitter::after {
+  content: "";
+  position: absolute;
+  background: var(--border);
+  border-radius: 2px;
+}
+
+.splitter-x {
+  cursor: col-resize;
+}
+
+.splitter-x::after {
+  top: 45%;
+  bottom: 45%;
+  left: 3px;
+  width: 4px;
+}
+
+.splitter-y {
+  cursor: row-resize;
+}
+
+.splitter-y::after {
+  left: 45%;
+  right: 45%;
+  top: 3px;
+  height: 4px;
+}
+
+.splitter:hover::after,
+.splitter:focus-visible::after,
+.splitter.dragging::after {
+  background: var(--accent);
+}
+
+.splitter:focus-visible {
+  outline-offset: -2px;
+}
+
+/* A narrow screen: the parts one below the other, the page scrolls. */
+@media (max-width: 1199px) {
+  .app-bar {
+    position: static;
+  }
+
+  .bar-state {
+    flex-basis: 100%;
+  }
+
+  .workspace {
+    display: block;
+    height: auto;
+    min-height: 0;
+    padding: 8px;
+  }
+
+  .pane {
+    margin-bottom: 10px;
+  }
+
+  .model-pane,
+  .results-pane {
+    display: block;
+    overflow: visible;
+  }
+
+  .splitter {
+    display: none;
+  }
+
+  .model-json .editor {
+    height: 22rem;
+  }
+
+  .diagram-area,
+  .results-area {
+    overflow: visible;
+  }
+
+  .diagram-area .diagram-view {
+    --diagram-fit: width;
+    max-height: 60vh;
+  }
+
+  .diagram-area .diagram-bar,
+  .diagram-area .face-buttons,
+  .diagram-area .zoom-buttons,
+  .diagram-area .layout-buttons,
+  .diagram-area .diagram-time {
+    flex-wrap: wrap;
+  }
 }
 
 h3 {
@@ -1210,31 +1468,6 @@ details summary {
   padding: 3px 6px;
 }
 
-.split-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 8px 0;
-  font-size: 0.85rem;
-  color: var(--text-2);
-}
-
-.split-toggle input {
-  margin: 0;
-  accent-color: var(--accent);
-}
-
-/* The waveforms below the diagram: both in view on a tall screen. */
-.split .diagram-view {
-  max-height: min(48vh, 520px);
-}
-
-.split #panel-waveforms {
-  margin-top: 6px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-
 .diagram-overview {
   height: 60px;
   min-width: 0;
@@ -1450,6 +1683,12 @@ details summary {
   font-weight: 600;
 }
 
+/* The face chosen is filled: its text in the ink of the accent (the rule
+   above would make it the colour of its own background). */
+.diagram-bar .face-button[aria-pressed="true"] {
+  color: var(--accent-ink);
+}
+
 .inspector-panel {
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -1597,4 +1836,135 @@ details summary {
 
 .batch-compare-chart {
   min-height: 240px;
+}
+
+/* The last diagram, kept while the text cannot be read. */
+.diagram-view.diagram-stale {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.diagram-stale-note {
+  background: var(--warning-wash);
+  color: var(--warning);
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+
+/* New, Open and Save of the model. */
+.file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* The number of errors and warnings beside the buttons; a press goes to them. */
+.diagnostics-jump.error {
+  border-color: var(--error);
+  color: var(--error);
+  background: var(--error-wash);
+}
+
+.diagnostics-jump.warning {
+  border-color: var(--warning);
+  color: var(--warning);
+  background: var(--warning-wash);
+}
+
+.drafts-line {
+  margin: 4px 0 8px;
+  font-size: 0.85rem;
+  color: var(--text-2);
+}
+
+.drafts-line button {
+  margin-left: 6px;
+}
+
+.editor.drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+}
+
+/* The files of the layout, in a menu of the row of the diagram. */
+.layout-menu {
+  position: relative;
+}
+
+.layout-menu > summary {
+  list-style: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.layout-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.layout-menu > summary::after {
+  content: " ▾";
+}
+
+.layout-menu-items {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 18%);
+}
+
+.layout-menu-items > * {
+  white-space: nowrap;
+}
+
+/* "?": About the diagram, opened over the diagram. */
+.about-diagram {
+  position: relative;
+  margin: 0;
+}
+
+.about-diagram > summary {
+  list-style: none;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  width: 1.6em;
+  height: 1.6em;
+  line-height: 1.5em;
+  text-align: center;
+  font-size: 0.82rem;
+}
+
+.about-diagram > summary::-webkit-details-marker {
+  display: none;
+}
+
+.about-diagram-text {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  right: 0;
+  width: min(28rem, 80vw);
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 18%);
+  white-space: normal;
 }

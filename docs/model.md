@@ -779,6 +779,20 @@ frequencies ([Python](python.md#frequency-dependent-line)):
   frequency scan) is the two-port of the fitted functions.
 - Without losses (Yc = 1/Zc, P = 1, no poles) it is a `bergeron_line` without resistance to
   rounding (`crates/openkeito-core/tests/fd_line.rs`).
+- **The dc resistance is not the true one (#160).** The fit of `fit_line` holds the band of
+  its table (from 0.1 Hz with `fit_frequencies()`), not 0 Hz, so a dc current through the
+  line meets a resistance that the fit makes up. The one conductor of
+  `python/tests/test_fd_line.py` (50 km, 0.12 Ω/km: 6 Ω), fed with 100 V at one end and
+  shorted at the other, from rest (`"initialization": "none"`, 300 s), showed 6.04 Ω after
+  1 s, 8.22 Ω after 10 s, 12.07 Ω after 30 s and 12.29 Ω from 100 s on (2.05 times the
+  true value); the three phases of that file 11.4 to 11.5 Ω per phase after 30 s, and
+  15.3 to 16.2 Ω with the ground wire as a fourth conductor (true 6 Ω). The error builds
+  up over seconds (the rise is around 10 s), so transients above about 0.1 Hz and the
+  steady state at 50 Hz do not see it. For dc transmission, or a run in which a dc
+  component lasts for seconds, use a [`phase_domain_line`](#phase-domain-line) fitted with
+  the point at 0 Hz (`fit_frequencies(dc=True)`,
+  [Python](python.md#line-in-the-phase-domain)): the same line gives 6.00 Ω after 300 s
+  (5.71 Ω after 30 s, where the leakage of its `leakage_time_constant_s` still shows).
 - `examples/frequency_dependent_line.json` puts a steep front on such a line and on the same
   line with its constant parameters at 50 Hz.
 
@@ -1079,7 +1093,12 @@ signals in MW and Mvar: a load step or a ramp is written as a signal.
   of them), the run stops with E207: there is no operating point, or the iteration did not
   reach one that is close to the largest power the network can bring or below
   `minimum_voltage_pu`. Without a steady state, u before t = 0 is taken as that of the first
-  solution.
+  solution. A load whose `neutral` is a node joined to gnd by a large resistance can fail to
+  settle on an unbalanced bus (E207), depending on the unbalance: at 1 MW and 6.6 kV with a
+  resistor of 50 Ω to 5 kΩ from one phase to gnd, a constant power or current with 3 kΩ to 1 MΩ in
+  the neutral; with 50 kΩ from that phase, only some neutral resistances in that range. A
+  constant impedance settles, and so does the same load on a balanced bus, from 1 Ω to 1 MΩ
+  ([numerical-method.md](numerical-method.md#voltage-dependent-loads)).
 - **Frequency scan.** In a [frequency scan](#frequency-scan) the load is the impedance of its
   P0 and Q0 at the rated voltage. For a power that is a signal they are those of
   `operating_point`, also without a steady state; a signal without a value there is 0 (W312), so
@@ -1173,7 +1192,9 @@ through a dependent source, adds its phasor solution there; a nonlinear resistor
 (the phasor solution takes the segment through the origin). A diode on the same set as a sine
 source is E182. A diode that a sine reaches only through a dependent source must block through
 the whole period, under the dc voltage and the sine together; otherwise the run stops with E206,
-also where the diode conducts through the whole period and a small sine does not switch it.
+also where the diode conducts through the whole period and a small sine does not switch it. The
+message says which of the two it is: a diode that conducts, which the phasor solution (with the
+diode blocking) cannot carry, or a blocking diode that the sine turns on (#150).
 Controlled sources are not on the dc part: their value at t = 0 comes from the controls, after
 the steady state. Before `"0.16"` a dc source is E180 and dc components on the dc nodes of a
 converter are W294, as before.
@@ -1198,12 +1219,22 @@ Inductors on the dc part:
   ([numerical-method.md](numerical-method.md#start-of-the-run)):
   some mV at t = 0 on a node whose only way to gnd is an inductor, beside a loop of 17 kA; and in
   the later rows 4e-6 of the largest voltage of the circuit for LC/h² of 1e9, and some µA in the
-  current of a light load beside 1 F at steps of 1 µs. Under the trapezoidal rule a small capacitor
-  from such a link to gnd is a case of its own (at the end of this part).
-- A part that only capacitors and open switches join to the rest of the circuit is E206, although
-  it has a steady state: a bus with an open breaker, an inductor and a capacitor to gnd in series,
-  or a bus with a capacitor, an inductor and an open switch in series. Start such a model with
-  `"initialization": "none"`.
+  current of a light load beside 1 F at steps of 1 µs.
+- A part that only capacitors and open switches join to the rest of the circuit has no dc voltage
+  of its own. It starts where the charge of the capacitors that join it to the rest is 0, Σ C·(v −
+  v_other) = 0 (at 0 V where no capacitor joins it): where it arrives from rest when the sources
+  rise, the dual of the loops of inductors above. A filter behind an open breaker starts at 0 V,
+  a part that one capacitor hangs from a bus at the voltage of the bus (the capacitor without
+  charge), and one with an inductor or a resistor between a capacitor to the bus and one to gnd
+  at their divider: in the test 250 V with 1e-4 F to a bus of 1000 V and 3e-4 F to gnd, in every
+  order of the components, with both methods and both solvers. Up to v0.27.0 these were E206
+  (#145). A node that only capacitors touch, with no other component at it (the node between two
+  capacitors in series), is not such a part: it starts at 0 V, as up to v0.27.0, also between a
+  capacitor to the bus and one to gnd. That is a steady state too and gives no warning, but not
+  the one the circuit arrives at from rest (250 V in that divider). A direct current into such
+  a part (a current source) has no steady state and is E206. Only capacitors and controlled
+  capacitors count in the sum; a part that other capacitances (lines, loads, converters) hold is
+  taken as if those were open.
 - The dc side of a converter needs a capacitor when an inductor is at its dc node: the
   converter is there a current source one time step behind its power, and the run leaves the
   dc solution, which it starts from, at once (W220).
@@ -1214,29 +1245,45 @@ Dependent sources on the dc part:
   that control it, also where the value read is 0 V dc because a capacitor blocks the direct
   current. A component without a dc model there, such as a transformer, is E184.
 - An inductor between the output of a `vcvs` or `ccvs` and nodes of a given voltage is a loop
-  without resistance whose voltage the gain decides. It is E206, also where that voltage is 0 and
-  the circuit has a steady state (an inductor from the input to the output of a follower of gain
-  1). Rarely, the rounding hides that the equations are singular, and the run starts with an
-  arbitrary share of the current of the loop, without a warning: one of 27 447 random circuits
-  did, with −322 A in place of −8.9 A, and whether it does depends on the order of the components.
-  Give the inductors of such a loop their winding resistances.
-- The output of a `vccs` or `cccs` into nodes that only capacitors hold (an integrator) is E206,
-  also where the source reads 0 V or 0 A dc and the circuit has a steady state. So is the output of
-  a `vcvs` or `ccvs` whose circuit only capacitors join to the rest (an isolated output with a Y
-  capacitor to gnd). A resistor of 1 MΩ from that circuit to gnd gives it a solution.
-- A capacitor in parallel with the output of a `vcvs` can have a large current in the row of t = 0,
-  without W220: 1334 A in place of 0 A in one random circuit, in 3 of 24 orders of its components
-  (all 24 gave W222). Under 2S-DIRK it was 0 A one step later; under the trapezoidal rule it can go
-  on. A circuit with a `ccvs` and 4.4 mF that had 7.1e6 A up to v0.24.0 now has 0 A in all 24 orders.
+  without resistance whose voltage the gain decides. Where the solution puts the output at 0 V
+  dc, the loop has a steady state and takes the one without flux linkage, as a loop of inductors
+  does: in the circuit of issue #144 (an inductor across the output of a `vcvs` and the sense port
+  of a `cccs`, a current source across it) its current is 0 in 40 orders of the components with
+  both solvers; up to v0.27.0 the matrix was singular there (E206), and the rounding hid it in 21
+  of the 40 orders with the dense solver, which started at −10 A without a warning. Where the
+  flux linkage 0 leaves the output at a dc voltage, the current of the loop is not free: the sense
+  port of a dependent source decides it (the circuit of #144 with a `ccvs` that reads the current
+  of the other inductor in place of the `vcvs`: −10 A). The loop is then solved as up to v0.27.0,
+  with the output left out of the loops: in the test, that circuit in every order and 53 random
+  circuits that v0.27.0 solved (the same values in every order with both solvers) start where
+  v0.27.0 did. Where that fails too, the output holds the loop at a dc voltage, the current grows
+  without end, and the run stops with E206, which names the inductors and the source. Give the
+  inductors their winding resistances where those decide the shares.
+- An inductor from the input to the output of a follower (a `vcvs` of gain 1 that reads the node
+  the inductor starts from, which no voltage source holds) is E206, also where the circuit has a
+  steady state: the control of the `vcvs` is no branch of the loop, so the loop is not found and
+  its current is not determined (`its equations are singular`). Give the inductor its winding
+  resistance.
+- The output of a `vccs` or `cccs` into nodes that only capacitors hold (an integrator) is E206
+  where the source drives a direct current into them (a gain that reads a voltage or a current
+  that is not 0 dc), and starts at 0 V where it does not. The circuit of the output of a `vcvs` or
+  `ccvs` that only capacitors join to the rest (an isolated output with a Y capacitor to gnd)
+  starts where the charge of those capacitors is 0, as above.
+- A capacitor in parallel with the output of a `vcvs`, where only inductors join it to gnd, needs
+  a widened interval at t = 0+ (W222). Up to v0.27.0 the row of t = 0 could keep a large current
+  there: 1334 A in place of 0 A in one random circuit, in 10 of 24 orders of its components with the
+  dense solver. The interval is now widened until the solution without the rounding of the
+  capacitances can be found, and all 24 orders have 0 A with both solvers. A circuit with a `ccvs`
+  and 4.4 mF that had 7.1e6 A up to v0.24.0 has 0 A in all 24 orders. Under the trapezoidal rule,
+  with a sine in such a circuit, the current of that capacitor stays wrong by orders of magnitude
+  over the whole run (1 to 7e5 times the largest current of the circuit, also with a step 50 times
+  shorter, since the rule does not damp what the widened interval leaves), and with the interval
+  widened further W220 no longer comes in 46 of 232 such random circuits, so that only W222 tells
+  of it (#194).
 - A diode that conducts is E206 as soon as a sine reaches it through a dependent source, also
   with a sine of 1 mV. The rounding of the current in the neutral of a balanced three-phase circuit
   can count as such a sine: 10 of 600 circuits with currents of the size of a fault, read by a `ccvs`
   of 100 Ω, stopped for this reason, and none of 720 with ordinary loads.
-- Where a dependent source reads 0 V or 0 A dc, W220 can come although the waveforms are right: its
-  output holds a circuit at 0 V, and the rounding there is compared with next to nothing. A `ccvs`
-  of 0.1 Ω that reads the current of the link capacitor at 1500 V gave W220 in 35 of 60 runs, with
-  voltages within 2e-7 V of the solution. Look at `max_dc_voltage_deviation_v` in `summary.json`:
-  where it is negligible, so is the warning.
 
 **W220 on the dc part.** The departure of each connected set is compared with its own largest
 voltage, but with at least 1e-2 of the largest voltage of the sets that capacitors join to it (the
@@ -1249,31 +1296,35 @@ exact rule is in [numerical-method.md](numerical-method.md#the-dc-part)). Two li
   circuits (1.5 to 500 kV and 5 to 400 V) the low side was wrong by more than 1e-3 without W220, all
   three with 5 V beside 500 kV, by up to 1.0 % at t = 0 and by up to 0.12 % for the rest of the run.
   Check the voltages of the low side against a calculation by hand.
-- A circuit without a small resistance can leave its steady state far without W220. Where 1e-3 of
-  the voltage that its largest inductor current gives across its smallest resistance is above its
-  own voltages, the departure is compared with that. At 400 V, with two reactors of 0.1 mH, 0.1 mF
-  and a load of 2 kA as a current source, a further load of 100 A left out of the steady state took
-  the link from 400 to 329 V without the warning when the only resistance was a bleeder of 1 MΩ.
-  With a bleeder of 1 kΩ, or none, W220 came. Look at `max_dc_voltage_deviation_v` there.
+- A circuit whose voltage is below 1e-9 of the voltage that its largest inductor current gives
+  across its smallest resistance counts as one without a voltage of its own, and its departure is
+  compared with 1e-3 of that voltage. At 400 V, with two reactors of 0.1 mH, 0.1 mF and a load of
+  2 kA as a current source, a further load of 100 A left out of the steady state takes the link from
+  400 to 329 V: with a bleeder of 100 MΩ or less, or none, W220 comes (0.18 of the 400 V), with one
+  of 200 MΩ or more it does not. Look at `max_dc_voltage_deviation_v` there.
+- The output of a dependent source is compared with at least 1e-5 of its gain times the largest
+  voltage on the side it reads (for a current, the largest inductor current there). A source that
+  reads a small value beside a large one can leave its steady state by up to 1e-8 of the gain times
+  that value without W220: a `ccvs` of 1 kΩ that reads 10 mA beside 2 kA gives 10 V and can be off
+  by up to 0.02 V (0.2 %).
 
 Without the steady state (`"initialization": "none"`) the row of t = 0 is solved in the same way.
 
-**The start under the trapezoidal rule.** Two cases are left with `"method": "trapezoidal"`, mostly
-without a warning. 2S-DIRK, the default, has neither: use it for such models.
+**The start under the trapezoidal rule.** It takes the derivatives of the run from t = 0+, and two
+cases gave wrong waveforms without a warning up to v0.27.0; 2S-DIRK, the default, had neither.
 
 - A small capacitor from a pole of a large dc link to gnd (1 to 100 nF: a Y capacitor, the
   capacitance of a cable), where a large resistance or inductance earths the circuit, started from
-  the steady state. The row of t = 0 is right, and the voltages to gnd jump in the next one; with a
-  resistance the error then decays with its time constant with the small capacitors. At 400 V, with
-  two reactors of 0.1 mH, 10 mF, 5 kA, 1 nF at each pole, 1 MΩ and steps of 50 µs, the pole at 0 V
-  went to −2.7 V and was at −1.0 V 2 ms after the start. With links of 1 and 10 mF, 7 of 1296 circuits
-  were off by more than 1e-3 of the source voltage, by up to 0.67 %; with 30 mF to 10 F, 67 of 864, by
-  up to 4.0 %.
+  the steady state: at 400 V, with two reactors of 0.1 mH, 10 mF, 5 kA, 1 nF at each pole, 1 MΩ and
+  steps of 50 µs, the pole at 0 V went to −2.7 V in the first step (#157). It now stays within 1.2e-5 V;
+  of 2160 such links (1 mF to 10 F) none is off by more than 1e-3 of the source voltage.
 - Initial values that the sources contradict, with `"initialization": "none"` (a capacitor at 0 V
   across a source of 1 kV, an inductor at 0 A in series with a current source). The jump at t = 0
-  becomes the state, its rounding is then multiplied by C/ε or L/ε, and the error alternates in sign
-  to the end of the run: −40 kA in place of 420 A through 1.7 mF between a dc source and a sine source
-  at steps of 1 µs. Initial values that fit the sources avoid it too.
+  became the state with the rounding of its large numbers, and the error alternated in sign to the
+  end of the run: −40 kA and +41 kA in place of 420 A through 1.7 mF between a dc source and a sine
+  source at steps of 1 µs (#156). Where the first stage at t = 0+ takes up a jump, it is now solved
+  without that rounding ([numerical-method.md](numerical-method.md#start-of-the-run)); a start that
+  fits the sources is solved as before.
 
 Control blocks are not part of
 the phasor solution: they start from their own initial values on the circuit's steady state
@@ -1311,8 +1362,9 @@ node of the same connected set, the largest ratio of all sets; written only for 
 dc part; at least relative to 1e-2 of the largest one of the sets that capacitors join to it, as
 the node between the capacitor and the resistor of a snubber has no voltage of its own; where
 inductors hold a whole set at 0 V dc without a sine, relative to 1e-3 of the voltage that the
-largest current of an inductor gives across the smallest resistance of a node), and the currents
-of its components are left out of the comparison of the currents; W220 looks at both.
+largest current of an inductor gives across the smallest resistance of a node; where a dependent
+source drives the set, relative to at least 1e-3 of what its gain gives from what it reads), and
+the currents of its components are left out of the comparison of the currents; W220 looks at both.
 
 ### Partial initialization
 
@@ -1363,13 +1415,32 @@ times its amplitude at 50 µs and 5.7e7 times at 10 µs, and as much with a capa
 `three_phase_switch` that is open at t = 0 (closed, 8.50 and 8.59 times). Give the bus a
 capacitance to gnd (the shunt capacitances of a `pi_line`, a `capacitor`) or a resistance, or
 use `"exclude"`. The check takes a `switch` or `three_phase_switch` as a path only when it is
-closed at t = 0 (`initially_closed`; its off resistance is no path), diodes, controlled switches
-and thyristors as open, converters as paths and faults as open, so it does not see a missing
-path through a converter. It reads only `initially_closed`: a switch that changes its state at
-the first grid point (`close_time_s` 0, or a `command` that is a constant) is taken as it is
-before that, so the warning can be missing or wrong there (issue #179). Nor does it look for the dual: a capacitor of zero state that only
-voltage sources and switches join to gnd takes a step of its voltage, and the current of the
-source at t = 0+ grows as 1/time_step_s.
+closed at t = 0+ (its off resistance is no path), diodes, controlled switches and thyristors as
+open, converters as paths and faults as open, so it does not see a missing path through a
+converter. A switch is closed at t = 0+ in the state that its actions at t = 0 give it: an
+opening or a closing at `open_time_s` or `close_time_s` 0, or a `command` that a `constant`
+block gives (closed from 0.5). A closing that waits for a voltage zero is taken as not yet done,
+and an opening that waits for a current zero as done: the step of a current of zero state can
+turn the current through the switch at t = 0. In the test below, a breaker closed before t = 0
+and opened at t = 0 without waiting for a current zero gave 1.1e7 and 5.7e7 times, and one open
+before t = 0 and closed at t = 0 gave 8.28 and 8.58 times; waiting for a current zero, the bus
+reached 8.50 and 8.53 times there, and 43 and 217 times in the circuit of issue #179, in which
+one phase, whose current was near its zero, opened at t = 0. A `command` that another block
+gives is known only in the run, and the switch is then taken in `initially_closed`.
+
+The dual: the voltage of a capacitance of zero state (a `capacitor`, a `controlled_capacitor`,
+a `three_phase_load` or a `voltage_dependent_load` with a negative reactive power) steps from
+its steady value to 0 at t = 0. Where other capacitances, ideal voltage sources and closed
+switches without a resistance alone join its two ends (a capacitor at the same bus, the shunt
+capacitances of a `pi_line`, a source without impedance), they hold that voltage: the charge
+moves between them at once, an impulse of current. Under 2S-DIRK the row at t = 0, solved over
+1e-6 time_step_s, shows it as a current that grows as 1/time_step_s, and W188 names the nodes:
+a load of −30 Mvar of zero state beside 0.1 µF at a 20 kV bus took 3.9e7 A at 50 µs and 1.9e8 A
+at 10 µs in that row (7.8e2 A without the 0.1 µF), and at most 5.4e3 A in the rows after it
+(5.6e3 A without the 0.1 µF). Under the trapezoidal rule the first of the two negligible steps at t = 0+
+takes up the step and the row at t = 0 is the solution after it (7.8e2 A), so W188 is not
+given. Capacitances that also start from zero state, ideal transformers, converters and
+machines are not taken to hold a voltage.
 
 The `initialization` block of `summary.json` lists the components of zero state
 (`zero_state_components`), the machines that start from their operating point
@@ -2591,7 +2662,7 @@ errors, with W warnings.
 
 | Codes | Found by | About |
 |---|---|---|
-| E001 | reading | the text is not a model: JSON syntax, duplicate keys, an unknown field or value, a missing field, a number without its exponent letter. The hint is made from the text itself: `Write "capacitance_f" in place of "capacitance"`, `Write 4.7e-9, not 4.7-9`; `path` points at `"line X column Y"`, and `json_path` (when valid JSON syntax) at the JSON path such as `components[1]`. Syntax errors stop at the first error; duplicate keys and per-section / per-component schema errors are reported together |
+| E001 | reading | the text is not a model: JSON syntax, duplicate keys, an unknown field or value, a missing field, a number without its exponent letter. The hint is made from the text itself: `Write "capacitance_f" in place of "capacitance"`, `Write 4.7e-9, not 4.7-9`; `path` points at `"line X column Y"`, and `json_path` (when valid JSON syntax) at the JSON path such as `components[1]`. Syntax errors stop at the first error; duplicate keys and per-section / per-component schema errors are reported together. A misspelled field whose hint names the field meant is one error: that field is not also reported missing (`"resistance"` for `"resistance_ohm"` gives the unknown field alone; an unknown field like no field of the object, such as `"zzz"`, leaves a required field missing, and both are reported) |
 | E100–E102 | validation | `format` and `version`; a model that uses what its version does not have |
 | E110, E111, E113, W112, W114 | validation | `time_step_s`, `end_time_s`, the number of steps and of recorded rows |
 | E120–E126 | validation | names of components, nodes and buses; the ends of a component of N conductors (E126: both `buses` and `nodes`, neither, or ends of different lengths or of more than 12 nodes) |
@@ -2601,7 +2672,7 @@ errors, with W warnings.
 | E150–E155 | validation | outputs: nodes, components and buses that do not exist, quantities that are not defined, an output listed twice |
 | E160 | validation | a model without components |
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
-| E180–E185, W183–W187 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`) |
+| E180–E185, W183–W188 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`); the voltage of a capacitance of zero state is held at t = 0 by other capacitances, voltage sources and closed switches, under 2S-DIRK (W188, `"0.19"`) |
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular |
 | E200–E207 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207) |
 | E210 | run | writing the result failed |

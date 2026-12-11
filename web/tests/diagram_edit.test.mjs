@@ -652,3 +652,75 @@ test("InspectorPanel preserves focus across Tab field edits, setModelText, setDi
     assert.equal(dom.activeElement, rebuiltTypeSelect);
   });
 });
+
+test("InspectorPanel + Component gives the new component nodes of its own, not those of the model", async () => {
+  const wasm = await loadWasm();
+  const catalog = JSON.parse(wasm.components());
+  const schema = JSON.parse(wasm.schema());
+
+  await withMockDom(async (dom) => {
+    const root = dom.document.createElement("div");
+    const changes = [];
+    const panel = new InspectorPanel(root, { onChange: (text) => changes.push(text) });
+    panel.setCatalog(catalog, schema);
+    panel.setModelText(rlcText);
+
+    panel.addComponentSelect.value = "resistor";
+    panel.addComponentButton.click();
+    const model = JSON.parse(changes.at(-1));
+    const added = model.components[4];
+    assert.equal(added.name, "R2");
+    // rlc.json uses n1, n2 and n3; the example of the catalog is between n1 and n2.
+    assert.deepEqual(added.nodes, ["n4", "n5"]);
+    // The rest of the model is as it was: R1 still alone between n1 and n2.
+    assert.deepEqual(model.components.slice(0, 4), JSON.parse(rlcText).components);
+    // The diagram draws the new resistor apart, on nodes of its own.
+    const topology = JSON.parse(wasm.topology(changes.at(-1)));
+    const r2 = topology.components.find((c) => c.name === "R2");
+    assert.ok(r2);
+    assert.deepEqual(r2.terminals.flatMap((t) => t.nodes).sort(), ["n4", "n5"]);
+  });
+});
+
+test("Diagram keeps the last diagram, faded, while the text cannot be read", async () => {
+  const wasm = await loadWasm();
+  const topology = JSON.parse(wasm.topology(rlcText));
+  const broken = JSON.parse(wasm.topology(rlcText.slice(0, -20)));
+  assert.ok((broken.errors ?? []).length > 0);
+  assert.equal(Array.isArray(broken.components), false);
+
+  await withMockDom(async (dom) => {
+    const root = dom.document.createElement("div");
+    const selected = [];
+    const diagram = new Diagram(root, { onSelect: (path) => selected.push(path) });
+    diagram.setTopology(topology);
+    assert.equal(diagram.view.hidden, false);
+    assert.equal(diagram.staleNote.hidden, true);
+
+    diagram.setTopology(broken, "The model cannot be read: x.", null, { keepLast: true });
+    assert.equal(diagram.view.hidden, false);
+    assert.equal(diagram.view.classList.contains("diagram-stale"), true);
+    assert.equal(diagram.staleNote.hidden, false);
+    assert.match(diagram.staleNote.textContent, /^The model cannot be read: x\. The diagram below is the last one/);
+    assert.equal(diagram.topology, topology);
+    // Not pressable: its paths belong to the older text.
+    diagram.element.querySelector('[data-item="component:R1"]').click();
+    assert.deepEqual(selected, []);
+
+    // Readable again: the new diagram, not faded.
+    diagram.setTopology(topology);
+    assert.equal(diagram.view.classList.contains("diagram-stale"), false);
+    assert.equal(diagram.staleNote.hidden, true);
+    diagram.element.querySelector('[data-item="component:R1"]').click();
+    assert.deepEqual(selected, ["components[1]"]);
+
+    // Without keepLast (another model is coming), the message takes its place.
+    diagram.setTopology(broken, "No model.");
+    assert.equal(diagram.view.hidden, true);
+    assert.equal(diagram.staleNote.hidden, true);
+    // And with nothing drawn before, keepLast has nothing to keep.
+    diagram.setTopology(broken, "Still no model.", null, { keepLast: true });
+    assert.equal(diagram.view.hidden, true);
+    assert.equal(diagram.empty.textContent, "Still no model.");
+  });
+});

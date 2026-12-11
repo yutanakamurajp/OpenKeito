@@ -5,6 +5,9 @@ import { BatchView } from "./batch_view.js";
 import { Chart } from "./chart.js";
 import { Diagram } from "./diagram.js";
 import { fill, h } from "./dom.js";
+import { DraftStore, OWN, draftsLine } from "./drafts.js";
+import { Splitter } from "./splitter.js";
+import { NEW_MODEL, modelFileName, openProblem, openedKind } from "./model_file.js";
 import { formatBytes, formatDuration, formatValue } from "./format.js";
 import { InspectorPanel } from "./inspector_panel.js";
 import { parseLayoutSidecar } from "./layout_sidecar.js";
@@ -94,6 +97,12 @@ class Engine {
 const state = {
   manifest: null,
   example: null, // the entry of the manifest the text came from
+  source: null, // where edits are kept: the file of the example, OWN, or null (a batch case)
+  own: null, // the reader's own model while storage is missing: { name, original, text }
+  ownName: "model.json", // the file name of the reader's own model
+  draftTimer: 0,
+  notKept: false, // the last draft could not be kept in the browser
+  loads: 0, // counts the models shown: an older load that ends late is dropped
   original: "", // its text, to undo edits
   busy: null, // { kind, started, timer } while a run or scan is under way
   runGen: 0,
@@ -103,8 +112,8 @@ const state = {
   resultText: null, // the text the shown results were computed from
   result: null, // the run for the diagram: { text, table, columns, events, model }
   topologyText: null, // the text the diagram was drawn from
-  tab: "diagram",
-  split: true, // the waveforms also below the diagram
+  tab: "waveforms", // the tab below the diagram
+  modelTab: "json", // the tab of the model: json, form or diagnostics
   visible: new Map(), // column name -> shown, kept over runs of one example
   marks: new Map(), // line number -> "error" | "warning"
   lineCount: 0,
@@ -141,9 +150,175 @@ const engine = new Engine((s) => {
   if (!state.ready) {
     state.ready = true;
     updateButtons();
-    if (!state.busy) setStatus("Ready.");
+    // Only in place of "Loading…": an example may have said something meanwhile.
+    if (!state.busy && statusLine.textContent.startsWith("Loading")) setStatus("Ready.");
   }
   loadMetadata();
+});
+
+// ---- edits kept in this browser ----
+
+function browserStorage() {
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null; // storage blocked: edits last for this visit
+  }
+}
+
+const drafts = new DraftStore(browserStorage());
+
+/// Keeps the text in the editor as the draft of where it came from.
+function saveDraft() {
+  clearTimeout(state.draftTimer);
+  const text = editor.value;
+  let kept;
+  if (state.source === OWN) {
+    state.own = { name: state.ownName, original: state.original, text };
+    kept = drafts.setOwn(state.own);
+  } else if (state.example && state.source === state.example.file) {
+    kept = drafts.set(state.source, text, state.original);
+  } else {
+    return;
+  }
+  // Not kept (too large for the storage, or none): an older draft of the
+  // same model would come back on reload as if it were this one.
+  if (!kept) drafts.remove(state.source);
+  // Said only when there is something to keep: the own model, or edits.
+  state.notKept = !kept && (state.source === OWN || text !== state.original);
+  refreshDrafts();
+}
+
+function scheduleDraftSave() {
+  clearTimeout(state.draftTimer);
+  state.draftTimer = setTimeout(saveDraft, 400);
+}
+
+/// The marks of the edited examples in the list, the entry of the reader's
+/// own model, and the line that says what is kept.
+function refreshDrafts() {
+  const sources = drafts.list();
+  for (const option of exampleSelect.querySelectorAll("option[data-title]")) {
+    const edited = sources.includes(option.value);
+    option.textContent = edited ? `${option.dataset.title} (edited)` : option.dataset.title;
+  }
+  const own = drafts.getOwn() ?? state.own;
+  let group = exampleSelect.querySelector("optgroup.own-group");
+  if (own) {
+    if (!group) {
+      group = h("optgroup", { label: "Your model", class: "own-group" }, h("option", { value: OWN }));
+      exampleSelect.prepend(group);
+    }
+    const kept = drafts.getOwn() !== null;
+    group.firstElementChild.textContent = `${own.name} (${kept ? "kept in this browser" : "not kept: use Save model"})`;
+  } else if (group) {
+    group.remove();
+  }
+  if (state.source === OWN) exampleSelect.value = OWN;
+  let line = draftsLine(sources);
+  if (state.notKept) {
+    const what = state.source === OWN ? "Your model" : "Your edits of this example";
+    line = `${what} cannot be kept in this browser (too large, or it keeps nothing): “Save model” writes it to a file.${line ? ` ${line}` : ""}`;
+  }
+  $("drafts-text").textContent = line;
+  $("drafts-line").hidden = line === "";
+  if (state.source === OWN) $("example-description").textContent = ownDescription(state.ownName, !state.notKept);
+  $("forget-drafts").hidden = sources.length === 0;
+}
+
+$("forget-drafts").addEventListener("click", () => {
+  if (!confirm("Forget the edits kept in this browser? The examples come back as they are, and your own model is gone unless you saved it with “Save model”.")) {
+    return;
+  }
+  clearTimeout(state.draftTimer);
+  drafts.clear();
+  state.own = null;
+  const ownOpen = state.source === OWN;
+  if (ownOpen) state.source = null; // stays in the editor for this visit
+  refreshDrafts();
+  if (ownOpen) exampleSelect.selectedIndex = -1; // no example is in the editor
+  if (state.example && state.source === state.example.file && editor.value !== state.original) setText(state.original);
+  setStatus("The edits kept in this browser are forgotten.");
+});
+
+window.addEventListener("pagehide", saveDraft);
+
+// ---- the model as a file ----
+
+$("save-model").addEventListener("click", () => {
+  const preferred = state.source === OWN ? state.ownName : (state.example?.file ?? "");
+  const name = modelFileName(editor.value, preferred);
+  const url = URL.createObjectURL(new Blob([editor.value], { type: "application/json" }));
+  const link = h("a", { href: url, download: name, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setStatus(`Saved the model as ${name} (in the downloads of the browser).`, "good");
+});
+
+/// Asks before the reader's own model, edited, is replaced by another.
+function mayReplaceOwn() {
+  const own = drafts.getOwn() ?? state.own;
+  if (!own || own.text === own.original) return true;
+  return confirm(`Replace “${own.name}”, kept in this browser with your edits? Save it first with “Save model” to keep it.`);
+}
+
+function openOwn(name, text) {
+  saveDraft(); // the last 0.4 s of edits too
+  if (!mayReplaceOwn()) return;
+  state.own = { name, original: text, text };
+  const kept = drafts.setOwn(state.own);
+  if (!kept) drafts.remove(OWN);
+  loadOwn(state.own);
+  state.notKept = !kept;
+  refreshDrafts();
+  if (!kept) setStatus(`Opened ${name}. It is too large to keep in this browser: “Save model” writes it to a file. Press Run (Ctrl+Enter) to compute it.`);
+}
+
+async function openModelFile(file) {
+  const problem = openProblem(file);
+  if (problem) {
+    setStatus(problem, "error");
+    return;
+  }
+  let text;
+  try {
+    text = await file.text();
+  } catch (e) {
+    setStatus(`${file.name} could not be read: ${e.message}`, "error");
+    return;
+  }
+  if (openedKind(text) === "layout") {
+    setStatus(`${file.name} is a layout of the diagram: open it with “Import layout” above the diagram.`, "error");
+    return;
+  }
+  openOwn(file.name, text);
+}
+
+$("open-model").addEventListener("click", () => $("open-file").click());
+$("open-file").addEventListener("change", () => {
+  const file = $("open-file").files?.[0];
+  $("open-file").value = "";
+  if (file) void openModelFile(file);
+});
+$("new-model").addEventListener("click", () => openOwn("new_model.json", NEW_MODEL));
+
+// A model file dropped on the editor opens like "Open…".
+const editorBox = $("editor-box");
+const hasFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes("Files");
+editorBox.addEventListener("dragover", (event) => {
+  if (!hasFiles(event)) return;
+  event.preventDefault();
+  editorBox.classList.add("drop-target");
+});
+editorBox.addEventListener("dragleave", () => editorBox.classList.remove("drop-target"));
+editorBox.addEventListener("drop", (event) => {
+  if (!hasFiles(event)) return;
+  event.preventDefault();
+  editorBox.classList.remove("drop-target");
+  const file = event.dataTransfer.files?.[0];
+  if (file) void openModelFile(file);
 });
 
 function sidecarStorageKey() {
@@ -175,6 +350,8 @@ function loadSidecarForExample(file) {
 const waveforms = new Chart($("waveforms-chart"));
 const diagram = new Diagram($("diagram"), {
   onSelect: (path) => {
+    // From the diagnostics back to the JSON or the form, where the part is.
+    if (state.modelTab === "diagnostics") selectModelMode(state.modelMode);
     inspector.setSelection(path);
     const range = locate(editor.value, path);
     if (!range) return;
@@ -189,6 +366,8 @@ const diagram = new Diagram($("diagram"), {
   onColumns: (names) => waveforms.show(names),
   onSidecarChange: (sidecar) => saveSidecarForCurrent(sidecar),
 });
+// "About the diagram" is a "?" in the row of its controls.
+document.querySelector("#diagram .layout-buttons")?.append($("about-diagram"));
 
 const inspector = new InspectorPanel($("inspector-panel"), {
   onChange: (nextText) => setText(nextText, { fromInspector: true, recordHistory: false }),
@@ -199,18 +378,60 @@ const batchView = new BatchView($("batch-view"), {
   onOpenCase: (caseData) => void openBatchCase(caseData),
 });
 
-function selectModelMode(mode) {
-  state.modelMode = mode === "form" ? "form" : "json";
-  const isForm = state.modelMode === "form";
-  $("mode-json").setAttribute("aria-pressed", String(!isForm));
-  $("mode-form").setAttribute("aria-pressed", String(isForm));
-  $("editor-box").hidden = isForm;
-  $("editor-hint").hidden = isForm;
-  $("inspector-panel").hidden = !isForm;
-  if (isForm) inspector.setModelText(editor.value, { recordHistory: false });
+// ---- the tabs of the model: JSON, Form, Diagnostics ----
+
+const MODEL_TABS = ["json", "form", "diagnostics"];
+const modelTabs = MODEL_TABS.map((name) => $(`mode-${name}`));
+
+function selectModelMode(mode, focus = false) {
+  const tab = MODEL_TABS.includes(mode) ? mode : "json";
+  state.modelTab = tab;
+  if (tab !== "diagnostics") state.modelMode = tab;
+  for (const [k, name] of MODEL_TABS.entries()) {
+    const selected = name === tab;
+    modelTabs[k].setAttribute("aria-selected", String(selected));
+    modelTabs[k].tabIndex = selected ? 0 : -1;
+    $(modelTabs[k].getAttribute("aria-controls")).hidden = !selected;
+    if (selected && focus) modelTabs[k].focus();
+  }
+  if (tab === "form") inspector.setModelText(editor.value, { recordHistory: false });
 }
-$("mode-json").addEventListener("click", () => selectModelMode("json"));
-$("mode-form").addEventListener("click", () => selectModelMode("form"));
+modelTabs.forEach((tab, k) => {
+  tab.addEventListener("click", () => selectModelMode(MODEL_TABS[k]));
+  tab.addEventListener("keydown", (event) => {
+    const to = { ArrowRight: k + 1, ArrowLeft: k - 1, Home: 0, End: MODEL_TABS.length - 1 }[event.key];
+    if (to === undefined) return;
+    event.preventDefault();
+    selectModelMode(MODEL_TABS[(to + MODEL_TABS.length) % MODEL_TABS.length], true);
+  });
+});
+
+// ---- the borders that can be moved ----
+
+const workspace = $("workspace");
+// The workspace fills the window below the bar, whose height depends on how
+// its buttons wrap.
+const appBar = document.querySelector(".app-bar");
+const setBarHeight = () =>
+  document.documentElement.style.setProperty("--bar-height", `${Math.ceil(appBar.getBoundingClientRect().height)}px`);
+setBarHeight();
+if (typeof ResizeObserver === "function") new ResizeObserver(setBarHeight).observe(appBar);
+new Splitter($("split-x"), {
+  container: workspace,
+  property: "--model-fraction",
+  axis: "x",
+  limits: { min: 0.2, max: 0.7, fallback: 0.36 },
+  storage: browserStorage(),
+  storageKey: "openkeito-split-x",
+});
+new Splitter($("split-y"), {
+  container: $("results"),
+  property: "--diagram-fraction",
+  axis: "y",
+  limits: { min: 0.15, max: 0.85, fallback: 0.66 },
+  storage: browserStorage(),
+  storageKey: "openkeito-split-y",
+});
 
 /// The run that the diagram may show on the model of `text`: only the run
 /// of that very text.
@@ -276,9 +497,10 @@ function renderGutter() {
   for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) lines += 1;
   if (lines !== state.lineCount) {
     state.lineCount = lines;
-    const numbers = [];
-    for (let n = 1; n <= lines; n += 1) numbers.push(h("div", { text: String(n) }));
-    gutter.replaceChildren(...numbers);
+    // Into a fragment: spread as arguments, 100 000 lines overflow the stack.
+    const numbers = document.createDocumentFragment();
+    for (let n = 1; n <= lines; n += 1) numbers.append(h("div", { text: String(n) }));
+    gutter.replaceChildren(numbers);
   }
   for (const node of gutter.querySelectorAll(".error, .warning")) node.className = "";
   for (const [line, severity] of state.marks) {
@@ -314,6 +536,7 @@ editor.addEventListener("scroll", () => {
 editor.addEventListener("input", () => {
   renderGutter();
   updateButtons();
+  scheduleDraftSave();
   clearTimeout(state.validateTimer);
   state.validateTimer = setTimeout(validateNow, 300);
 });
@@ -363,7 +586,9 @@ function diagnosticItem(d, range) {
             onclick: () => {
               // The text may have changed since: find the place again.
               const now = locate(editor.value, d.path);
-              if (now) showInEditor(now);
+              if (!now) return;
+              selectModelMode("json");
+              showInEditor(now);
             },
           },
           d.path,
@@ -383,7 +608,7 @@ function diagnosticItem(d, range) {
   );
 }
 
-/// Shows errors and warnings below the editor and marks their lines.
+/// Shows errors and warnings in the tab of the diagnostics and marks their lines.
 function showDiagnostics(errors, warnings, text, headline) {
   const all = [...errors, ...warnings];
   state.marks = new Map();
@@ -400,8 +625,29 @@ function showDiagnostics(errors, warnings, text, headline) {
   const summary = $("diagnostics-summary");
   summary.textContent = headline;
   summary.className = `diagnostics-summary ${errors.length > 0 ? "error" : warnings.length > 0 ? "warning" : "good"}`;
-  $("diagnostics-list").replaceChildren(...items);
+  fill($("diagnostics-list"), items);
+  // Their number beside the buttons, where it is seen without scrolling.
+  const jump = $("diagnostics-jump");
+  jump.hidden = all.length === 0;
+  jump.className = `quiet-button diagnostics-jump ${errors.length > 0 ? "error" : "warning"}`;
+  jump.textContent =
+    errors.length > 0
+      ? `✕ ${plural(errors.length, "error")}` + (warnings.length > 0 ? `, ${plural(warnings.length, "warning")}` : "")
+      : `⚠ ${plural(warnings.length, "warning")}`;
+  $("diagnostics-count").textContent = all.length > 0 ? `(${all.length.toLocaleString("en-US")})` : "";
+  $("mode-diagnostics").classList.toggle("has-error", errors.length > 0);
+  $("mode-diagnostics").classList.toggle("has-warning", errors.length === 0 && warnings.length > 0);
 }
+
+/// Shows the tab of the diagnostics, with the first place to go to focused.
+function showDiagnosticsTab() {
+  selectModelMode("diagnostics");
+  $("model").scrollIntoView({ block: "nearest" });
+  const first = $("diagnostics-list").querySelector("button.diagnostic-path");
+  if (first) first.focus({ preventScroll: true });
+}
+
+$("diagnostics-jump").addEventListener("click", showDiagnosticsTab);
 
 function plural(n, word) {
   return `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" : "s"}`;
@@ -447,7 +693,12 @@ async function validateNow() {
     const first = (topology.errors ?? [])[0];
     state.topologyText = text;
     const restored = resultFor(text);
-    diagram.setTopology(topology, first ? `No diagram: ${first.message}. See the diagnostics below the model.` : "", restored);
+    diagram.setTopology(
+      topology,
+      first ? `No diagram for this text: ${first.message}. See the Diagnostics of the model.` : "",
+      restored,
+      { keepLast: true },
+    );
     if (restored && waveforms.cursor >= 0) diagram.setRow(waveforms.cursor);
   } catch (e) {
     if (e instanceof Unavailable) return;
@@ -556,8 +807,9 @@ function buildTable(caption, head, rows) {
 function showInvalid(summary, text) {
   const errors = summary.errors ?? [];
   showDiagnostics(errors, summary.warnings ?? [], text, invalidHeadline(errors));
-  setStatus("The model is not valid: see the diagnostics below the editor.", "error");
-  $("diagnostics").scrollIntoView({ block: "nearest" });
+  // The editor stays where it is: the count in the bar and on the tab says
+  // how many, the margin marks the lines, and the list is one press away.
+  setStatus("The model is not valid: see its Diagnostics (the count beside the state).", "error");
 }
 
 const UNIT_TITLES = { V: "Voltage (V)", A: "Current (A)", "": "Signals" };
@@ -635,7 +887,6 @@ function showRun(output, text, example = state.example, auto = false) {
   }
   state.result = { text, table, columns: summary.result?.columns ?? [], events, model, summary };
   if (state.topologyText === text) diagram.setResult(state.result);
-  $("split-box").hidden = false;
   const note = $("waveforms-note");
   note.hidden = false;
   note.textContent =
@@ -896,38 +1147,25 @@ function showEvents(summary, files) {
 
 // ---- tabs ----
 
-const tabs = [...document.querySelectorAll('[role="tab"]')];
+// The tabs below the diagram. The diagram itself is always in view above
+// them, so that the cursor of the waveforms can be watched in it.
+const tabs = [...document.querySelectorAll('#results [role="tab"]')];
 
 function selectTab(name, focus = false) {
+  if (name === "diagram") {
+    // On a narrow screen the parts are one below the other.
+    $("panel-diagram").scrollIntoView({ block: "nearest" });
+    return;
+  }
   state.tab = name;
-  // With a run, the waveforms are also below the diagram, so that the
-  // cursor of one can be watched in the other.
-  const split = name === "diagram" && state.split && state.result !== null;
   for (const tab of tabs) {
     const selected = tab.id === `tab-${name}`;
     tab.setAttribute("aria-selected", String(selected));
     tab.tabIndex = selected ? 0 : -1;
-    $(tab.getAttribute("aria-controls")).hidden = !selected && !(split && tab.id === "tab-waveforms");
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
     if (selected && focus) tab.focus();
   }
-  $("results").classList.toggle("split", split);
 }
-
-try {
-  state.split = localStorage.getItem("openkeito-split") !== "off";
-} catch {
-  // No storage (private window): the choice lasts for this visit.
-}
-$("split").checked = state.split;
-$("split").addEventListener("change", () => {
-  state.split = $("split").checked;
-  try {
-    localStorage.setItem("openkeito-split", state.split ? "on" : "off");
-  } catch {
-    // See above.
-  }
-  selectTab(state.tab);
-});
 
 tabs.forEach((tab, k) => {
   tab.addEventListener("click", () => selectTab(tab.id.slice(4)));
@@ -950,12 +1188,25 @@ function setText(text, { fromInspector = false, recordHistory = true } = {}) {
   state.marks = new Map();
   renderGutter();
   updateButtons();
+  scheduleDraftSave();
   if (!fromInspector) inspector.setModelText(text, { recordHistory });
   return validateNow();
 }
 
+/// Before the text of another model comes in: its diagram is not the old one
+/// faded (that is only for the middle of an edit).
+function newSource() {
+  clearTimeout(state.draftTimer);
+  saveDraft();
+  state.notKept = false; // said of the model that comes in, once it is kept or not
+  diagram.setTopology(null, "Drawing the diagram…");
+}
+
 async function openBatchCase({ caseName, summary, table, events, modelText }) {
+  state.loads += 1;
+  newSource();
   if (modelText) {
+    state.source = null; // not kept: the case is in its folder
     state.example = null;
     state.original = modelText;
     state.visible = new Map();
@@ -996,35 +1247,82 @@ async function openBatchCase({ caseName, summary, table, events, modelText }) {
     state.resultText = null;
     updateButtons();
   }
-  selectTab(modelText ? "diagram" : "waveforms");
+  selectTab("waveforms");
   setStatus(`Opened batch case "${caseName}".`, mergedSummary.status === "completed" ? "good" : "error");
 }
 
 async function loadExample(file, run) {
   const entry = state.manifest.examples.find((e) => e.file === file);
   if (!entry) return;
+  const load = ++state.loads;
+  saveDraft();
   exampleSelect.value = file;
   $("example-description").textContent = entry.description + (entry.note ? ` ${entry.note}` : "");
   try {
     const response = await fetch(`examples/${file}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
-    if (exampleSelect.value !== file) return; // another one was chosen meanwhile
+    if (load !== state.loads) return; // another model was chosen meanwhile
     if (state.busy) {
       state.runGen += 1;
       clearBusy();
       engine.restart();
     }
+    newSource();
     state.example = entry;
+    state.source = file;
     state.original = text;
     state.visible = new Map();
     diagram.setSidecar(loadSidecarForExample(file), { tell: false });
     history.replaceState(null, "", `#${file.replace(/\.json$/, "")}`);
-    setText(text);
-    if (run) execute("run", true);
+    const draft = drafts.get(file);
+    const restored = typeof draft === "string" && draft !== "" && draft !== text;
+    setText(restored ? draft : text);
+    refreshDrafts();
+    exampleSelect.value = file;
+    if (restored) {
+      // Not run at once: the edits may be half done.
+      setStatus("Your edits of this example are back (kept in this browser). “Undo my edits” returns to the example.");
+    } else if (run) {
+      execute("run", true);
+    }
   } catch (e) {
+    if (load !== state.loads) return;
     setStatus(`The example ${file} could not be loaded: ${e.message}`, "error");
   }
+}
+
+/// What the description says of the reader's own model: kept in this
+/// browser, or not (too large, or no storage); "Save model" either way.
+function ownDescription(name, kept) {
+  return kept
+    ? `Your model (${name}), kept in this browser only: “Save model” writes it to a file.`
+    : `Your model (${name}), not kept in this browser (too large, or it keeps nothing): “Save model” writes it to a file.`;
+}
+
+/// Shows the reader's own model ({ name, original, text }).
+function loadOwn(own) {
+  if (!own) return;
+  state.loads += 1;
+  if (state.busy) {
+    state.runGen += 1;
+    clearBusy();
+    engine.restart();
+  }
+  newSource();
+  state.example = null;
+  state.source = OWN;
+  state.ownName = own.name;
+  state.original = own.original;
+  state.visible = new Map();
+  diagram.setSidecar(null, { tell: false });
+  history.replaceState(null, "", "#own");
+  $("example-description").textContent =
+    ownDescription(own.name, true);
+  setText(own.text);
+  refreshDrafts();
+  exampleSelect.value = OWN;
+  setStatus(`Opened ${own.name}. Press Run (Ctrl+Enter) to compute it.`);
 }
 
 function exampleFromHash() {
@@ -1062,15 +1360,28 @@ async function start() {
       h(
         "optgroup",
         { label: group.title },
-        entries.map((e) => h("option", { value: e.file, text: e.title })),
+        entries.map((e) => h("option", { value: e.file, text: e.title, "data-title": e.title })),
       ),
     );
   }
-  exampleSelect.addEventListener("change", () => loadExample(exampleSelect.value, true));
+  refreshDrafts();
+  exampleSelect.addEventListener("change", () => {
+    if (exampleSelect.value === OWN) loadOwn(drafts.getOwn() ?? state.own);
+    else loadExample(exampleSelect.value, true);
+  });
   window.addEventListener("hashchange", () => {
+    if (location.hash === "#own") {
+      if (state.source !== OWN) loadOwn(drafts.getOwn() ?? state.own);
+      return;
+    }
     const next = exampleFromHash();
     if (next && next !== state.example?.file) loadExample(next, true);
   });
+  const own = location.hash === "#own" ? drafts.getOwn() : null;
+  if (own) {
+    loadOwn(own);
+    return;
+  }
   const first = exampleFromHash() ?? state.manifest.default;
   loadExample(first, true);
 }

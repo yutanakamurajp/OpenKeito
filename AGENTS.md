@@ -34,16 +34,21 @@ contributors.
   `openkeito-cli` without `native`); `openkeito-test-dll` (not published) is the control DLL of
   the tests of the feature `dll` of `openkeito-core` (control DLLs, Windows x64, off by default).
   The Python package is `python/openkeito`: the run API,
-  `schedule`, the converters `pandapower` and `powsybl` (with `convert` in common),
+  `schedule`, the converters `pandapower`, `powsybl` and `opendss` (with `convert` in common),
   `transition` (from one schedule time to the next, or through several), the grid-connection
   tests `gridtest`, `metrics` and `requirements` (requirement files run and judged as a batch),
   the impedance of a device with its controls by perturbation in the time domain `impedance`,
   the line constants from the arrangement of the conductors and the fit of
   frequency-dependent lines, in modes and in the phase domain, `line_constants` (with vector
   fitting in `rational`), the RL
-  ladders of impedances that depend on the frequency `ladder`, the governors, excitation
+  ladders of impedances that depend on the frequency `ladder`, the steady state and size of
+  electrolyzer stacks `electrolyzer`, the operating point of a converter from the Thevenin
+  equivalent at its bus `power_flow`, the governors, excitation
   systems and stabilizers of machines as control blocks `dynamics`
   and the MCP server `mcp_server` (command `openkeito-mcp`).
+- `docs/tutorial/` holds the tutorials: a page, a script that makes its figures and prints
+  its numbers, and the figures; `python/tests/test_tutorial.py` checks every number of the
+  pages against the scripts, so a change that moves one updates the page in the same commit.
 - `web/` is the browser page on `openkeito-wasm` (plain HTML, CSS and ES modules, no
   dependencies; [web/README.md](web/README.md)). `paper/` holds the scripts that reproduce
   figures and tables (`python paper/make.py`; [paper/README.md](paper/README.md)).
@@ -52,8 +57,8 @@ contributors.
   `cargo clippy --workspace --all-targets --features openkeito-cli/dll -- -D warnings` and
   `cargo test -p openkeito-core -p openkeito-cli --features openkeito-cli/dll`. When Python code or the bindings change, also build the package
   into a virtual environment (`maturin develop --release`, or
-  `pip install ".[test,lint,pandapower,powsybl,mcp,paper]"`) and run
-  `python -m pyflakes python paper` and `python -m pytest`. Keep the virtual environment in
+  `pip install ".[test,lint,pandapower,powsybl,opendss,mcp,paper]"`) and run
+  `python -m pyflakes python paper docs/tutorial` and `python -m pytest`. Keep the virtual environment in
   `.venv` (not in Git); build artifacts such as `_native.pyd` and `.pdb` stay out of Git
   (`.gitignore`).
 - When `openkeito-wasm`, the library of `openkeito-cli`, the solver or an example changes,

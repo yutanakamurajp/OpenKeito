@@ -8,7 +8,11 @@
 //!   one of them writes, so there is nothing for the order to change. This
 //!   holds with the parts taking their own switching actions (the default,
 //!   issue #51) and with the steps with actions solved over the whole
-//!   circuit (`Simulator::with_whole_switching`).
+//!   circuit (`Simulator::with_whole_switching`). With the parts on their
+//!   own, solving the parts of a step in the reverse or a shuffled order
+//!   (`Simulator::with_part_order`) changes nothing either: this checks,
+//!   without relying on the threads to meet in a rare order, that a part
+//!   reads nothing another part writes in the step.
 //! - Solved over the whole circuit at actions, divided and undivided runs
 //!   agree to rounding. The equations are the same; the matrix of the
 //!   undivided run is block diagonal with the matrices of the parts as
@@ -221,7 +225,13 @@ fn simulator(model: &Value, partitioning: Option<&str>) -> Simulator {
 /// Runs `model` not divided ("off") or divided ("every_line", "auto") on exactly
 /// `threads` threads (fewer when the parts are fewer).
 fn run(model: &Value, partitioning: &str, threads: usize) -> Run {
-    let mut sim = simulator(model, Some(partitioning));
+    run_in_order(model, partitioning, threads, 0)
+}
+
+/// `run` with the parts of a step solved in another order
+/// (`Simulator::with_part_order`: 1 the reverse, more a shuffle).
+fn run_in_order(model: &Value, partitioning: &str, threads: usize, order: u64) -> Run {
+    let mut sim = simulator(model, Some(partitioning)).with_part_order(order);
     sim.use_threads(threads);
     let h = model["simulation"]["time_step_s"].as_f64().unwrap();
     run_sim(sim, h)
@@ -249,7 +259,7 @@ fn fingerprint(r: &Run) -> (Vec<Vec<u64>>, String) {
             .collect();
     let s = &r.stats;
     let counts = format!(
-        "{:?} {} {} {} {} {} {} {} {} {} {} {:?} {:?} {:?}",
+        "{:?} {} {} {} {} {} {} {} {} {} {} {} {} {} {:?} {:?} {:?}",
         s.events
             .iter()
             .map(|e| (
@@ -268,6 +278,9 @@ fn fingerprint(r: &Run) -> (Vec<Vec<u64>>, String) {
         s.max_operating_point_iterations,
         s.instants_within_steps,
         s.split_steps,
+        s.max_resolves_per_step,
+        s.cycle_fallbacks,
+        s.instant_limit_steps,
         s.max_condition_estimate.to_bits(),
         s.initialization.as_ref().map(|i| (
             i.max_voltage_deviation_v.to_bits(),
@@ -347,6 +360,19 @@ fn check(model: &Value, parts: usize, allowed: Option<f64>, by_parts: f64) -> (R
                 reference.1
             );
             assert!(found.0 == reference.0, "{threads} threads: rows differ");
+        }
+        if !joined {
+            // Nor on the order in which the parts of a step are solved.
+            for (order, threads) in [(1, 1), (5, 1), (11, 3)] {
+                let found = fingerprint(&run_in_order(model, "every_line", threads, order));
+                assert!(
+                    found.1 == reference.1,
+                    "order {order}: {} / {}",
+                    found.1,
+                    reference.1
+                );
+                assert!(found.0 == reference.0, "order {order}: rows differ");
+            }
         }
     }
     let bound = whole.stats.max_condition_estimate * f64::EPSILON;
@@ -701,4 +727,60 @@ fn threads_do_not_change_the_rows_of_a_model_that_asks_for_them() {
     let asked = run_sim(sim, h);
     assert!((1..=4).contains(&asked.stats.threads));
     assert!(fingerprint(&asked).0 == fingerprint(&one).0);
+}
+
+#[test]
+fn a_reversal_at_the_start_of_a_step_is_cancelled_whatever_the_order_of_the_parts() {
+    // In part b a gate closes S at the grid point t0, and D closes with it;
+    // the gate opens S again 1e-12 s later, within the shortest part of a
+    // step, so part b takes that instant at t0 and D opens again. Part a,
+    // solved first, has an event (SA) within the same step. The two changes
+    // of D at one instant are none (`cancel_reversals`): with the parts on
+    // their own as over the whole circuit, in either order of the parts.
+    let (h, t0) = (10e-6, 1e-3);
+    let model = json!({
+        "format": "openkeito-model", "version": "0.20",
+        "simulation": {"time_step_s": h, "end_time_s": 1.2e-3, "switching": "interpolated"},
+        "components": [
+            {"type": "three_phase_source", "name": "G", "bus": "a", "line_voltage_rms_v": 6600.0,
+             "frequency_hz": 50.0},
+            {"type": "switch", "name": "SA", "nodes": ["a.a", "xa"], "close_time_s": t0 + h / 2.0},
+            {"type": "resistor", "name": "RSA", "nodes": ["xa", "gnd"], "resistance_ohm": 100.0},
+            {"type": "bergeron_line", "name": "L1", "buses": ["a", "b"], "length_km": 20.0,
+             "per_km": per_km()},
+            {"type": "coupled_rl", "name": "LD", "buses": ["b", "gnd"],
+             "impedance": {"type": "sequence", "r1_ohm": 100.0, "l1_h": 0.05, "r0_ohm": 100.0, "l0_h": 0.05}},
+            {"type": "controlled_switch", "name": "S", "nodes": ["b.a", "n"], "gate": "g"},
+            {"type": "resistor", "name": "RN", "nodes": ["n", "gnd"], "resistance_ohm": 1000.0},
+            {"type": "diode", "name": "D", "nodes": ["n", "m"]},
+            {"type": "resistor", "name": "RD", "nodes": ["m", "vb"], "resistance_ohm": 50.0},
+            {"type": "voltage_source", "name": "EB", "nodes": ["vb", "gnd"],
+             "waveform": {"type": "sine", "amplitude": 0.0, "frequency_hz": 50.0, "offset": 100.0,
+                          "phase_deg": 0.0}},
+        ],
+        "controls": [
+            {"type": "ramp", "name": "r", "slope_per_s": 1.0},
+            {"type": "constant", "name": "ca", "value": t0 - 1e-12},
+            {"type": "constant", "name": "cb", "value": t0 + 1e-12},
+            {"type": "comparator", "name": "g1", "inputs": ["r", "ca"]},
+            {"type": "comparator", "name": "g2", "inputs": ["cb", "r"]},
+            {"type": "product", "name": "g", "inputs": ["g1", "g2"]},
+        ],
+        "outputs": [{"type": "branch_current", "component": "D"}],
+    });
+    let events = |r: &Run| -> Vec<(String, &'static str)> {
+        r.stats
+            .events
+            .iter()
+            .map(|e| (e.component.clone(), e.action))
+            .collect()
+    };
+    let expected = [("S", "close"), ("S", "open"), ("SA", "close")];
+    let expected: Vec<(String, &str)> = expected.iter().map(|(c, a)| (c.to_string(), *a)).collect();
+    let divided = run(&model, "every_line", 1);
+    assert_eq!(divided.stats.parts, 2);
+    assert!(divided.stats.switching_by_parts);
+    assert_eq!(events(&divided), expected);
+    assert_eq!(events(&run_in_order(&model, "every_line", 1, 1)), expected);
+    assert_eq!(events(&run_joint(&model, "every_line", 1)), expected);
 }

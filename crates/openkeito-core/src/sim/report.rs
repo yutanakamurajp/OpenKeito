@@ -186,13 +186,30 @@ pub struct SteadyStateReport {
     pub phasors: Vec<PhasorValue>,
 }
 
-pub(super) fn push_event(stats: &mut RunStats, time_s: f64, component: &str, action: SwitchAction) {
+/// Something that keeps the events of a run, or of a part in a step.
+pub(super) trait Events {
+    fn events(&mut self) -> &mut Vec<SwitchEvent>;
+}
+
+impl Events for RunStats {
+    #[inline]
+    fn events(&mut self) -> &mut Vec<SwitchEvent> {
+        &mut self.events
+    }
+}
+
+pub(super) fn push_event(
+    stats: &mut impl Events,
+    time_s: f64,
+    component: &str,
+    action: SwitchAction,
+) {
     let (action, interrupted_current_a) = match action {
         SwitchAction::Close => ("close", None),
         SwitchAction::Open(i) => ("open", Some(i)),
         SwitchAction::Step => ("step", None),
     };
-    stats.events.push(SwitchEvent {
+    stats.events().push(SwitchEvent {
         time_s,
         component: component.to_string(),
         action,
@@ -212,23 +229,23 @@ pub(super) fn push_event(stats: &mut RunStats, time_s: f64, component: &str, act
 /// conduction). A gap that conducts the other way afterwards has changed:
 /// its first open and the close after it are left.
 pub(super) fn cancel_reversals(
-    stats: &mut RunStats,
+    stats: &mut impl Events,
     time_s: f64,
     names: &[&str],
     before: &[i8],
     after: &[i8],
 ) {
-    let first = stats
-        .events
+    let events = stats.events();
+    let first = events
         .iter()
         .rposition(|e| e.time_s != time_s)
         .map_or(0, |k| k + 1);
-    if stats.events.len() - first < 2 {
+    if events.len() - first < 2 {
         return;
     }
     for (k, name) in names.iter().enumerate() {
         let of_name = |e: &SwitchEvent| e.component == *name && e.action != "step";
-        let count = stats.events[first..].iter().filter(|e| of_name(e)).count();
+        let count = events[first..].iter().filter(|e| of_name(e)).count();
         if count < 2 {
             continue;
         }
@@ -243,7 +260,7 @@ pub(super) fn cancel_reversals(
             0
         };
         let mut index = 0;
-        stats.events.retain(|e| {
+        events.retain(|e| {
             index += 1;
             if index <= first || !of_name(e) {
                 return true;

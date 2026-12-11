@@ -10,22 +10,36 @@
   <link rel="stylesheet" href="style.css">
   <script type="module" src="src/main.js"></script>
 </head>
-<body>
+<body class="app">
   <a class="skip-link" href="#results">Skip to the results</a>
 
-  <header class="page-header">
-    <div class="intro">
-      <h1>OpenKeito <span class="h1-sub">in the browser</span></h1>
-      <p>
-        OpenKeito is an open simulator of electromagnetic transients (EMT) in power systems.
-        This page runs its solver in your browser as WebAssembly: choose an example or edit the
-        model, and run it. Nothing is sent to a server.
-      </p>
+  <!-- Always in view: the model to work on, the file, the run and its state. -->
+  <header class="app-bar">
+    <h1 class="brand" title="OpenKeito is an open simulator of electromagnetic transients (EMT) in power systems. This page runs its solver in your browser as WebAssembly; nothing is sent to a server.">OpenKeito <span class="h1-sub">in the browser</span></h1>
+    <div class="bar-example">
+      <label for="example" class="visually-hidden">Example or your model</label>
+      <select id="example" title="Example, or your own model"></select>
     </div>
-    <div class="header-side">
+    <div class="bar-group file-actions" role="group" aria-label="The model as a file">
+      <button type="button" id="new-model" class="quiet-button" title="Start from a small model of your own">New</button>
+      <button type="button" id="open-model" class="quiet-button" title="Open a model file (or drop one on the editor)">Open…</button>
+      <input type="file" id="open-file" class="file-input" accept=".json,application/json" tabindex="-1" aria-hidden="true">
+      <button type="button" id="save-model" class="quiet-button" title="Save the model as a JSON file">Save model</button>
+    </div>
+    <div class="bar-group actions" role="group" aria-label="Running">
+      <button type="button" id="run" class="primary" disabled title="Run the model (Ctrl+Enter)">Run</button>
+      <button type="button" id="scan" disabled>Frequency scan</button>
+      <button type="button" id="stop" disabled>Stop</button>
+      <button type="button" id="reset" class="quiet-button" disabled>Undo my edits</button>
+    </div>
+    <div class="bar-state">
+      <button type="button" id="diagnostics-jump" class="quiet-button diagnostics-jump" title="Show the diagnostics" hidden></button>
+      <p id="status" class="status" role="status" aria-live="polite">Loading the solver…</p>
+    </div>
+    <div class="bar-side">
       <dl class="facts">
         <div><dt>Version</dt><dd id="version">loading…</dd></div>
-        <div><dt>Threads</dt><dd>1 (single-threaded WebAssembly)</dd></div>
+        <div><dt>Threads</dt><dd title="single-threaded WebAssembly">1</dd></div>
         <div id="source-fact" hidden><dt>Source</dt><dd><a id="source-link" rel="noopener">repository</a></dd></div>
       </dl>
       <button type="button" id="theme" class="quiet-button" aria-label="Color scheme">Theme: auto</button>
@@ -35,105 +49,101 @@
   <noscript><p class="banner error">This page needs JavaScript and WebAssembly to run the solver.</p></noscript>
   <p id="load-error" class="banner error" role="alert" hidden></p>
 
-  <main>
-    <section class="pane" id="model" aria-labelledby="model-title">
-      <h2 id="model-title">Model</h2>
-
-      <div class="field">
-        <label for="example">Example</label>
-        <select id="example"></select>
-      </div>
+  <main class="workspace" id="workspace">
+    <section class="pane model-pane" id="model" aria-label="Model">
       <p id="example-description" class="description"></p>
+      <p id="drafts-line" class="drafts-line" hidden><span id="drafts-text"></span><button type="button" id="forget-drafts" class="link-button">Forget them</button></p>
 
-      <div class="actions">
-        <button type="button" id="run" class="primary" disabled>Run</button>
-        <button type="button" id="scan" disabled>Frequency scan</button>
-        <button type="button" id="stop" disabled>Stop</button>
-        <button type="button" id="reset" class="quiet-button" disabled>Undo my edits</button>
-      </div>
-      <p id="status" class="status" role="status" aria-live="polite">Loading the solver…</p>
-
-      <div class="model-mode-bar" role="group" aria-label="Model editor mode">
-        <button type="button" id="mode-json" class="quiet-button" aria-pressed="true">JSON</button>
-        <button type="button" id="mode-form" class="quiet-button" aria-pressed="false">Form</button>
+      <div class="tabs model-tabs" role="tablist" aria-label="Model">
+        <button type="button" role="tab" id="mode-json" aria-controls="model-json" aria-selected="true">JSON</button>
+        <button type="button" role="tab" id="mode-form" aria-controls="inspector-panel" aria-selected="false" tabindex="-1">Form</button>
+        <button type="button" role="tab" id="mode-diagnostics" aria-controls="diagnostics" aria-selected="false" tabindex="-1">Diagnostics <span id="diagnostics-count" class="count"></span></button>
       </div>
 
-      <div class="editor" id="editor-box">
-        <div class="gutter" id="gutter" aria-hidden="true"></div>
-        <textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"
-          aria-label="Model as JSON" aria-describedby="editor-hint"></textarea>
+      <div role="tabpanel" id="model-json" class="model-panel model-json" aria-labelledby="mode-json">
+        <div class="editor" id="editor-box">
+          <div class="gutter" id="gutter" aria-hidden="true"></div>
+          <textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"
+            aria-label="Model as JSON" aria-describedby="editor-hint"></textarea>
+        </div>
+        <p id="editor-hint" class="hint">
+          Checked as you type; Ctrl+Enter (⌘+Enter) runs. Your edits are kept in this browser;
+          drop a model file here to open it.
+        </p>
       </div>
-      <div id="inspector-panel" class="inspector-panel" hidden></div>
-      <p id="editor-hint" class="hint">
-        The model is checked as you type. Ctrl+Enter (⌘+Enter) runs it. Try a mistake: misspell a
-        field, make a resistance negative, or name a node that does not exist.
-      </p>
-
-      <section id="diagnostics" class="diagnostics" aria-labelledby="diagnostics-title">
-        <h3 id="diagnostics-title">Diagnostics</h3>
+      <div role="tabpanel" id="inspector-panel" class="model-panel inspector-panel" aria-labelledby="mode-form" hidden></div>
+      <section role="tabpanel" id="diagnostics" class="model-panel diagnostics" aria-labelledby="mode-diagnostics" hidden>
+        <h3 id="diagnostics-title" class="visually-hidden">Diagnostics</h3>
         <p id="diagnostics-summary" class="diagnostics-summary" role="status" aria-live="polite"></p>
         <ul id="diagnostics-list" class="diagnostic-list"></ul>
+        <p class="hint">
+          Every diagnostic says what to change. A path goes to its place in the JSON. Try a mistake:
+          misspell a field, make a resistance negative, or name a node that does not exist.
+        </p>
       </section>
     </section>
 
-    <section class="pane" id="results" aria-labelledby="results-title" tabindex="-1">
-      <h2 id="results-title">Diagram and results</h2>
-      <div class="tabs" role="tablist" aria-label="Diagram and results">
-        <button type="button" role="tab" id="tab-diagram" aria-controls="panel-diagram" aria-selected="true">Diagram</button>
-        <button type="button" role="tab" id="tab-waveforms" aria-controls="panel-waveforms" aria-selected="false" tabindex="-1">Waveforms</button>
-        <button type="button" role="tab" id="tab-scan" aria-controls="panel-scan" aria-selected="false" tabindex="-1">Frequency scan</button>
-        <button type="button" role="tab" id="tab-summary" aria-controls="panel-summary" aria-selected="false" tabindex="-1">Summary</button>
-        <button type="button" role="tab" id="tab-events" aria-controls="panel-events" aria-selected="false" tabindex="-1">Events <span id="event-count" class="count"></span></button>
-        <button type="button" role="tab" id="tab-batch" aria-controls="panel-batch" aria-selected="false" tabindex="-1">Batch</button>
-      </div>
-      <p id="stale" class="note" hidden>The model was edited after these results were computed. Run it again to update them.</p>
+    <div class="splitter splitter-x" id="split-x" aria-label="Width of the model" aria-controls="model"></div>
 
-      <div role="tabpanel" id="panel-diagram" aria-labelledby="tab-diagram" tabindex="0">
+    <section class="pane results-pane" id="results" aria-label="Diagram and results" tabindex="-1">
+      <div class="diagram-area" id="panel-diagram">
         <div id="diagram"></div>
-        <details class="hint about-diagram">
-          <summary>About the diagram</summary>
-          Drawn from the model as you type; positions are not stored. Press a component to select
-          it in the model, or put the cursor into a component in the model to find it here. A bus
-          is a bar, with one line for the three phases; a link such as “← pwm” leads to the control
-          blocks and back. Errors and warnings are marked with ! at what they are about.
+        <details class="hint about-diagram" id="about-diagram">
+          <summary title="About the diagram" aria-label="About the diagram">?</summary>
+          <div class="about-diagram-text">
+          Drawn from the model as you type; positions are not stored in the model. Press a component
+          to select it in the model, or put the cursor into a component in the model to find it here.
+          A bus is a bar, with one line for the three phases; a link such as “← pwm” leads to the
+          control blocks and back. Errors and warnings are marked with ! at what they are about.
           After a run, the diagram shows what the model records at the time of the cursor of the
-          waveforms, and whether a switch, a diode or a fault conducts there; a press on a
-          component also switches its columns on in the waveforms.
+          waveforms, and whether a switch, a diode or a fault conducts there; a press on a component
+          also switches its columns on in the waveforms.
+          </div>
         </details>
-        <label class="split-toggle" id="split-box" hidden>
-          <input type="checkbox" id="split" checked> Show the waveforms below the diagram
-        </label>
       </div>
 
-      <div role="tabpanel" id="panel-waveforms" aria-labelledby="tab-waveforms" tabindex="0" hidden>
-        <p id="waveforms-empty" class="empty">Run a model to see its waveforms.</p>
-        <div id="waveforms-chart" hidden></div>
-        <p id="waveforms-note" class="hint" hidden></p>
-      </div>
+      <div class="splitter splitter-y" id="split-y" aria-label="Height of the diagram" aria-controls="panel-diagram"></div>
 
-      <div role="tabpanel" id="panel-scan" aria-labelledby="tab-scan" tabindex="0" hidden>
-        <p id="scan-empty" class="empty">
-          A frequency scan computes the impedances seen from the nodes and buses that the model
-          lists under <code>frequency_scan</code>, with all sources set to zero. Choose an example
-          that has one (the fault behind a transformer, the line energization) and press
-          “Frequency scan”.
-        </p>
-        <div id="scan-chart" hidden></div>
-        <div id="scan-info"></div>
-      </div>
+      <div class="results-area">
+        <div class="tabs" role="tablist" aria-label="Results">
+          <button type="button" role="tab" id="tab-waveforms" aria-controls="panel-waveforms" aria-selected="true">Waveforms</button>
+          <button type="button" role="tab" id="tab-scan" aria-controls="panel-scan" aria-selected="false" tabindex="-1">Frequency scan</button>
+          <button type="button" role="tab" id="tab-summary" aria-controls="panel-summary" aria-selected="false" tabindex="-1">Summary</button>
+          <button type="button" role="tab" id="tab-events" aria-controls="panel-events" aria-selected="false" tabindex="-1">Events <span id="event-count" class="count"></span></button>
+          <button type="button" role="tab" id="tab-batch" aria-controls="panel-batch" aria-selected="false" tabindex="-1">Batch</button>
+        </div>
+        <p id="stale" class="note" hidden>The model was edited after these results were computed. Run it again to update them.</p>
 
-      <div role="tabpanel" id="panel-summary" aria-labelledby="tab-summary" tabindex="0" hidden>
-        <p id="summary-empty" class="empty">Run a model to see its summary: status, warnings, solver counts and computing time.</p>
-        <div id="summary-content"></div>
-      </div>
+        <div role="tabpanel" id="panel-waveforms" aria-labelledby="tab-waveforms" tabindex="0">
+          <p id="waveforms-empty" class="empty">Run a model to see its waveforms.</p>
+          <div id="waveforms-chart" hidden></div>
+          <p id="waveforms-note" class="hint" hidden></p>
+        </div>
 
-      <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" tabindex="0" hidden>
-        <p id="events-empty" class="empty">Run a model to see its switching events.</p>
-        <div id="events-content"></div>
-      </div>
+        <div role="tabpanel" id="panel-scan" aria-labelledby="tab-scan" tabindex="0" hidden>
+          <p id="scan-empty" class="empty">
+            A frequency scan computes the impedances seen from the nodes and buses that the model
+            lists under <code>frequency_scan</code>, with all sources set to zero. Choose an example
+            that has one (the fault behind a transformer, the line energization) and press
+            “Frequency scan”.
+          </p>
+          <div id="scan-chart" hidden></div>
+          <div id="scan-info"></div>
+        </div>
 
-      <div role="tabpanel" id="panel-batch" aria-labelledby="tab-batch" tabindex="0" hidden>
-        <div id="batch-view"></div>
+        <div role="tabpanel" id="panel-summary" aria-labelledby="tab-summary" tabindex="0" hidden>
+          <p id="summary-empty" class="empty">Run a model to see its summary: status, warnings, solver counts and computing time.</p>
+          <div id="summary-content"></div>
+        </div>
+
+        <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" tabindex="0" hidden>
+          <p id="events-empty" class="empty">Run a model to see its switching events.</p>
+          <div id="events-content"></div>
+        </div>
+
+        <div role="tabpanel" id="panel-batch" aria-labelledby="tab-batch" tabindex="0" hidden>
+          <div id="batch-view"></div>
+        </div>
       </div>
     </section>
   </main>

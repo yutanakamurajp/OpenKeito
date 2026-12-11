@@ -517,9 +517,98 @@ function lookupCatalogType(catalogIndex, typeName) {
   return null;
 }
 
+/// The fields of a circuit component that name nodes or buses (a string, or
+/// an array of them, nested for `windings`). Signals are not among them.
+export const CONNECTION_FIELDS = [
+  "nodes",
+  "bus",
+  "buses",
+  "neutral",
+  "hv_neutral",
+  "lv_neutral",
+  "dc_nodes",
+  "windings",
+  "control",
+  "output",
+  "sense",
+];
+
+/// The node of a terminal: `b2.a` is a phase of the bus `b2`.
+function connectionBase(name) {
+  const dot = name.indexOf(".");
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+function mapConnection(value, map) {
+  if (typeof value === "string") return map(value);
+  if (Array.isArray(value)) return value.map((v) => mapConnection(v, map));
+  return value;
+}
+
+/// The names of the nodes and buses that the components of `model` connect
+/// to (`gnd` is not one of them).
+export function connectionNames(model) {
+  const names = new Set();
+  for (const item of Array.isArray(model?.components) ? model.components : []) {
+    if (!isPlainObject(item)) continue;
+    for (const field of CONNECTION_FIELDS) {
+      mapConnection(item[field], (name) => {
+        const base = connectionBase(name);
+        if (base !== "gnd" && base !== "") names.add(base);
+        return name;
+      });
+    }
+  }
+  return names;
+}
+
+function nextFreeName(base, taken) {
+  const match = /^(.*?)(\d+)$/.exec(base);
+  const prefix = match ? match[1] : base;
+  let counter = match ? Number(match[2]) + 1 : 2;
+  while (taken.has(`${prefix}${counter}`)) counter += 1;
+  return `${prefix}${counter}`;
+}
+
+/// `item` with every node or bus that is already in use (`taken`) renamed to
+/// one that is not, the same new name for the same old one (`n1` → `n4`), so
+/// that an added component is connected to nothing until it is told where.
+/// `gnd` stays, and so does a name not in use; no new name is one of those
+/// (`n1` in use and `n2` not: `["n1", "n2"]` gives `["n3", "n2"]`, not two
+/// `n2`). `taken` gets the names of the item.
+export function withFreshConnections(item, taken) {
+  const renamed = new Map();
+  const used = new Set(taken);
+  for (const field of CONNECTION_FIELDS) {
+    mapConnection(item?.[field], (name) => {
+      const base = connectionBase(name);
+      if (base !== "gnd") taken.add(base);
+      return name;
+    });
+  }
+  const fresh = (name) => {
+    const base = connectionBase(name);
+    if (base === "gnd" || !used.has(base)) return name;
+    if (!renamed.has(base)) {
+      const next = nextFreeName(base, taken);
+      taken.add(next);
+      renamed.set(base, next);
+    }
+    return renamed.get(base) + name.slice(base.length);
+  };
+  const out = cloneJson(item);
+  for (const field of CONNECTION_FIELDS) {
+    if (out[field] !== undefined) out[field] = mapConnection(out[field], fresh);
+  }
+  return out;
+}
+
 /// Adds an item to `"components"`, `"controls"`, or `"outputs"`.
 /// When `typeOrItem` is a catalog type name, its example is cloned and given a
 /// unique sequential name (e.g. `R2`, `PI2`) if that name is already in use.
+/// `options.freshConnections` (components): nodes and buses of the example
+/// that the model already uses are renamed (`withFreshConnections`), so that
+/// the new component does not silently join the circuit.
 export function addItem(text, section, typeOrItem, catalogIndex, options = {}) {
   if (!EDITABLE_SECTIONS.has(section)) {
     return { ok: false, error: `invalid section: ${String(section)}` };
@@ -551,6 +640,10 @@ export function addItem(text, section, typeOrItem, catalogIndex, options = {}) {
       item = cloneJson(typeOrItem);
     } else {
       return { ok: false, error: "typeOrItem must be a type name or an item object" };
+    }
+
+    if (section === "components" && options?.freshConnections) {
+      item = withFreshConnections(item, connectionNames(model));
     }
 
     if (isPlainObject(options?.patch)) {

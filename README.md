@@ -75,7 +75,8 @@ Validate a model, then run it into a new directory:
 `run` writes `result.csv`, `events.csv` (every switching action) and `summary.json`. A run
 is good when the summary's `status` is `"completed"`; then read its `warnings` and `events`
 before the CSV. Exit codes: 0 success, 1 the simulation failed, 2 the model or the request
-is invalid.
+is invalid. The [tutorials](docs/tutorial/README.md) go on from here step by step
+(`python -m pip install ".[paper]"` adds matplotlib for their figures).
 
 | Command | Does |
 |---|---|
@@ -141,6 +142,7 @@ hosted yet: [web/README.md](web/README.md) says how to build and open it locally
 
 | Document | Content |
 |---|---|
+| [docs/tutorial/](docs/tutorial/README.md) | tutorials: the first run, then an electrolyzer behind a rectifier, each with a script and figures |
 | [docs/capabilities.md](docs/capabilities.md) | what OpenKeito can do, with the test or example for each, and what it cannot do yet |
 | [docs/model.md](docs/model.md) | the model format: conventions, settings, components, results, batch files, diagnostics |
 | [docs/python.md](docs/python.md) | the Python package: runs, conversion from pandapower and PowSyBl, schedules, transitions, grid-connection tests, impedance by perturbation |
