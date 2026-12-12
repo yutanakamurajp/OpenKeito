@@ -11,6 +11,7 @@ use crate::catalog::{self, p, ComponentInfo, BUS};
 use crate::check::{positive, range_error};
 use crate::diagnostic::Diagnostic;
 use crate::model::Simulation;
+use crate::version::FormatVersion;
 
 /// A balanced constant-impedance load (or shunt compensator) in star: at its
 /// rated line-to-line voltage it takes `active_power_mw` and
@@ -52,8 +53,8 @@ impl ComponentSpec for ThreePhaseLoad {
     fn type_name(&self) -> &'static str {
         "three_phase_load"
     }
-    fn since(&self) -> &'static str {
-        "0.4"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_4
     }
     fn node_names(&self) -> Vec<String> {
         bus_and_neutral(&self.bus, &self.neutral)
@@ -423,8 +424,8 @@ impl ComponentSpec for VoltageDependentLoad {
     fn type_name(&self) -> &'static str {
         "voltage_dependent_load"
     }
-    fn since(&self) -> &'static str {
-        "0.17"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_17
     }
     fn node_names(&self) -> Vec<String> {
         bus_and_neutral(&self.bus, &self.neutral)
@@ -699,8 +700,8 @@ impl ComponentSpec for ThreePhaseCurrentSource {
     fn type_name(&self) -> &'static str {
         "three_phase_current_source"
     }
-    fn since(&self) -> &'static str {
-        "0.4"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_4
     }
     fn node_names(&self) -> Vec<String> {
         bus_and_neutral(&self.bus, &self.neutral)

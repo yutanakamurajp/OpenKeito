@@ -12,6 +12,7 @@ use crate::catalog::{p, with, ComponentInfo, COMMON_SIGN};
 use crate::check::{positive, range_error};
 use crate::controls::{Control, Gain, Measurement, Product, Quantity};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// The Faraday constant in C/mol (CODATA 2018, exact).
 pub const FARADAY_C_PER_MOL: f64 = 96485.33212;
@@ -172,8 +173,8 @@ impl ComponentSpec for ElectrolyzerStack {
     fn type_name(&self) -> &'static str {
         "electrolyzer_stack"
     }
-    fn since(&self) -> &'static str {
-        "0.16"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_16
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)

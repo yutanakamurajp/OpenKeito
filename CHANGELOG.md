@@ -3,6 +3,40 @@
 OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもとに書き、バージョンは SemVer 2.0.0 に従う。
 バージョンの正は `Cargo.toml` の `[workspace.package]` の `version`。手順は `AGENTS.md` の「Versions and releases」を参照。
 
+## 0.30.0 (2026-12-12)
+
+モデル形式は `"0.21"` のまま。丸め誤差だけで解が決まる（一意でない）回路を新しい E208 で止め（#2）、構造化された出力に `format` と `format_version` を付けて結果の記録を atomic に置き（#6）、形式の版を `FormatVersion` で値として比べ、版による既定値と `migrate` を一か所にまとめる（#3）。分けた回路を解くスレッドのプールの安全の前提を型と不変条件にし（#1）、`openkeito-core` と `openkeito-test-dll` の `unsafe` の lint を強めた（#5）。**丸め誤差だけで解が決まる回路は `completed` にならず E208 で止まり、出力に 2 つの欄が加わる**（次の節）。ほかのモデルの結果は変わらない（例の CSV は v0.29.0 とバイトまで同じ）。
+
+### 結果が変わるモデル
+
+* **丸め誤差だけで解が決まる回路（#2）。** 抵抗のコンダクタンスとそれを帰還する従属電源の負のコンダクタンスが打ち消し合う回路（ループ利得がちょうど 1）や、解く周波数でちょうど共振する無損失の L-C は、今までは警告なしに `completed` になり、部品の順序と dense/sparse で符号まで変わる任意の値（1 ノードで 3.6e16 V など）を返していた。この版では E208 で止まる（E200 になる順序もある）。周波数スキャンのその周波数は空の行と W193 になる。乱数で作った特異な回路の 11 族（8 順序 × dense/sparse、17,600 実行）で今まで `completed` だった 3,324 実行はすべて止まり、利得を特異な値から 1e-6〜1e-12 ずらした回路 6,400 実行は今までどおりバイトまで同じ結果で完走する。例 47 件と `examples/grid_test` の機器モデル 3 件（単独では E203 のまま）の CSV・警告・要約の回数、スキャンの例 2 件の `scan.csv` は v0.29.0 とバイトまで同じ。
+* **構造化された出力（#6）。** `summary.json`（run と scan）・`batch-summary.json`・`topology.json`・`validate` の出力など（CLI・Python・WebAssembly・MCP）の最上位に `format` と `format_version`（`"1"`）が加わる。既存のフィールドと CSV は変わらない。`format` の無い文書は 0.29.0 までの版が書いたもので、版 `"1"` の形。
+* **Rust の API。** `SimError` に `NotUnique` と `Equations` が加わり（網羅的に `match` するコードは直す必要がある）、`openkeito_cli::failed` と `RunOutput::invalid` は `format` を引数に取る。
+
+### Features
+
+* **cli:** 構造化された出力にソフトウェアの版と独立な `format` と `format_version`（`"1"`）を付け、`summary.json`・`batch-summary.json`・`topology.json` などは同じディレクトリの一時ファイルに書いて sync してから名前を変えて置く（#6）。既存のフィールドは変えない。一覧と互換性の決まりは `docs/model.md` の「Output formats」。Rust の `openkeito_cli::failed` と `RunOutput::invalid` は `format` を引数に取る。
+* **model:** 形式の版を一か所で扱う（#3）。`openkeito_model::version` の `FormatVersion`（`major`・`minor`、`Ord`、`parse`・`Display`、`V0_1`〜`V0_21`、`CURRENT`、`SUPPORTED`）で版を値として比べ、`"0.10"` と `"0.9"` を文字列で比べない。版によって意味が変わる決まり（`switching` の既定、`expression` の予約名、定常状態の初期化の直流部分、`priority` の信号、仮想インピーダンスの `threshold_pu`）は `VersionRule` にまとめた。読み込みは `migrate::normalize` を通り、宣言した版の既定値をモデルに書き込む（今までは `read.rs` にあった）。`migrate(model, to)` は版を上げ、意味を保つ既定値を書き込み（`"0.10"` より前のモデルには `"switching": "grid"`）、どのフィールドでも保てない変化（`"0.10"` が予約する名前を使う `expression`、`"0.16"` が始めに解く直流部分、`"0.16"` からはブロックの名前とも読める固定の `priority`）は断る。将来の `openkeito migrate` の土台。`"0.1"`〜`"0.21"` の 21 版それぞれのモデルを `crates/openkeito-model/tests/data/compat/` に置き、どれもそのまま読め、一つ前の版では E102 になり、`migrate` で `"0.21"` にしたモデルの結果ファイルが元とバイトまで同じことをテストする。`openkeito-core` は版の文字列を見ない。JSON の表現、JSON Schema、診断と結果は変わらず、`VERSION`・`SUPPORTED_VERSIONS`・`version_at_least` などの公開 API はそのまま残す。
+* **py:** `openkeito._native.format_version()` と `supported_format_versions()`。パッケージの版の比較は `openkeito._version` 一つにまとめた（`convert.version_rank` はそれを指す）。
+* **wasm:** `formatVersion()` と `supportedFormatVersions()`。web のテストは `New` の版をこれと比べる。
+* **core:** 丸め誤差だけで解が決まる（一意でない）連立方程式を新しい E208 で止める（#2）。分解に成功した行列ごとに、ピボット |u_kk| を、その行に要素が書き込んだ値の最大で割った p を見る（dense は書き込みを受ける `Stamp` で行ごとの最大を記録し、行列の値と加算順は変えない。sparse は三つ組から読む）。p がどれも 1e-6 以上なら一意（通常はここで終わる）。そうでなければ、p が 1e-6 未満のピボットを含む連結成分について、要素が書いた値の絶対値の和 E に対する Skeel の成分条件数 ‖|A⁻¹|E1‖∞ を Higham の 1 ノルム推定（A と Aᵀ の求解。dense の LU に転置の前進・後退代入を足し、sparse は faer の `solve_transpose_in_place_with_conj`）で見積もる。推定は下界なので、1/(8ε) ≈ 5.6e14 の 1/10 以下のときだけ一意とする。超えれば Bauer の成分条件数 ρ(|A⁻¹|E) を成分ごとに冪乗法（Collatz–Wielandt の上下界で打ち切り）で求め、5.6e14 を超えるか NaN なら E208（ρ がそれを超えると、各成分を E の約 47nε 倍以内で動かした中に特異な行列がある。Rump 1999）。検査するのは刻みの行列（分割した部分、動作点の再分解を含む）、`t = 0+` の 2 次解の行列（落ちたら節点方程式の解へ黙って戻らない。既定の ε で 2 次解の行列が特異なときも、拡大中と同じく ε を広げる（W222）。`t = 0+` でだけ C/ε を打ち消す `vccs` で、今までは行 0 が 1e16〜1e32 V のまま完走していた）、直流の定常状態（従属電源の出力を通るインダクタのループで、その出力を外して解き直す経路を含む）とフェーザの定常状態。`t = 0+` の節点方程式の行列と、t = 0 でダイオードの状態を決める試しの分解は検査しない（C/ε と ε/L が並び、正常な回路でも ρ が大きい）。刻みの行列は `t = 0+` のあと、最初の行を書く前に分解・検査する（分解の回数は変わらない）。E208 のメッセージはどの解か（`the solution at t = ...`、`the dc solution of the steady state`、`the steady-state (phasor) solution at 50 Hz`）、未知数と成分条件数を書き、hint は打ち消し合う部品の名前（打ち消す要素がなければその未知数の式に書く部品）と直し方を書く。回避のオプションは設けない。1 つの P コアで変更前と交互に 9 回走らせた最良で、例と輪の実行時間の変化は +0.1〜+4.8 %（`two_level_bridge` +0.1 %、`buck_interpolated` +1.9 %、最大は `three_phase_fault` の解の時間。検査が足す仕事は分解 1 回あたり約 40 ns。輪の解の時間の差はコードの配置によるもので、両方を codegen-units 1 で作ると +0.3〜+1.1 %。`docs/performance.md`）。Rust の `SimError` に `NotUnique` と `Equations` を足した（`SimError` を網羅的に `match` するコードは直す必要がある）。
+
+### Bug Fixes
+
+* **core:** 周波数スキャンで、解く周波数でちょうど共振する無損失の L-C の行は、丸め誤差だけで決まる巨大なインピーダンスを書いていた（#2）。その周波数は特異な周波数と同じく空の行にし、W193 の文面に理由を足した。
+* **py:** `transition.add_machine_controls` が、機械の制御を足したモデルの版を `"0.5"` に下げていた（`"0.5"` より新しい版のモデルでも）。上げるだけにした。
+* **cli:** `openkeito batch --force`（Python の `run_batch` も）で、今回は無効で走らなかった case のディレクトリに、前の batch の結果（`completed` の `summary.json` など）と `model.json` が残っていた（#6）。消すようにした。case の入力がそのファイル自身のときは残す。
+* **core:** 分けた回路の部分を解くスレッドのプールで、タスクが panic すると、元の panic の中身を捨てて「a part of the circuit panicked while it was solved」で panic し直していた（#1）。最初に panic したタスクの中身（payload）を残し、呼び出しのタスクがすべて終わってから `resume_unwind` でそのまま投げ直す。
+
+### Code Refactoring
+
+* **core:** スレッドプール（`sim/pool.rs`）の安全の前提を型と不変条件にした（#1）。`run`・`run_on`・`run_fixed` は `&mut self` を取り、同じプールへの同時の呼び出しとタスクの中からの呼び出しは借用の検査でコンパイルできない。タスクの数は `MAX_TASKS`（64 bit で `u32::MAX`、`isize::MAX` 以下）までと assert し、`run_fixed` の呼び出しの番号は 2^32 で回ることを明示した。呼び出しは共有の `job` を必ず null に戻し（呼び出したスレッドが巻き戻るときもガードが待ってから戻す）、始めと終わりの不変条件（`job` が null、`pending` が 0 など）を `debug_assert!` で確かめる。`SeqCst` は変えず、正常の経路で増えたのは `job` を null に戻す store 1 回だけ（panic を見る `swap` は `load` になった）。8 つの P コアに固定し、スレッド数を 8・4・2 に固定した 7 回の中央値（µs/刻み、変更前 → 変更後）で、1000 母線の輪 `auto` 81.75 → 80.71（8 スレッド）、インバータ 8 台 20 µs `every_line` 27.10 → 27.40、IEEE 39 母線 `every_line` 22.82 → 22.94、`line_areas` 2.93 → 2.75（2 スレッド）。比は 0.94〜1.02 で、ばらつきの大きいインバータ 8 台 10 µs `grid` の 8 スレッド（どちらも 1 回ごとに 13〜37 µs）を除く。`result.csv`・`events.csv` はバイトまで同じ。
+* **core:** `openkeito-core` と `openkeito-test-dll` の `unsafe` の lint を強めた（#5）。`unsafe_op_in_unsafe_fn` と `clippy::undocumented_unsafe_blocks` を `deny` にし、`unsafe fn` の中の unsafe な操作（DLL の文字列とバッファの読み書き、線路の端の型の付け替え、テスト用 DLL の `Model_*`）をそれぞれ小さい `unsafe` ブロックに分けて、すべての `unsafe` ブロックと `unsafe impl` に何が健全さを保つかを `// SAFETY:` で書いた。夜間の Miri はプールのテストに加えて線路の端を分ける `LineEnd::into_view` のテストも走らせる。
+
+### Documentation
+
+* 新しい形式の版を足す手順（`supported_versions!`、`VERSION_ADDITIONS`・`since()`、`VersionRule` と `migrate`、互換の fixture、web・README・wasm README の版、CHANGELOG）を `AGENTS.md` と `CONTRIBUTING.md` に書いた（#3）。`docs/model.md` に「Output formats」（#6）と、書き出した JSON を読み直すと桁の多い数が 1 ulp ずれうることを書いた。`docs/numerical-method.md` と `docs/performance.md` に E208 の検査とその計算時間を書いた（#2）。
+
 ## 0.29.0 (2026-12-11)
 
 モデル形式を `"0.21"` に上げた（`simulation.threads` の `"auto"`。`"0.20"` までのモデルはそのまま読む）。線路で分けた回路の動作のある刻みもスレッドで部分ごとに並列に解き（#51）、PEM のセルの Tafel の係数と手引き 2、MCP の実行系の tool の resource budget、読み込みの fuzz を足し、台形則の始まりと読み込みの不具合を直す。**線路で分けた回路の一部の結果と、要約の `solver.threads` の意味が v0.28.0 と変わる**（次の節）。

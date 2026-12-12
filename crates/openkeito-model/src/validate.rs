@@ -16,6 +16,7 @@ use crate::components::{
 use crate::controls::{evaluation_plan, signal_names, Scope};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::model::*;
+use crate::version::SUPPORTED;
 
 /// How far end_time_s / time_step_s may be from a whole number and still
 /// count as one (the two are decimal numbers, their quotient is rounded).
@@ -57,7 +58,9 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
             format!("Set \"format\": \"{FORMAT}\"."),
         ));
     }
-    if !SUPPORTED_VERSIONS.contains(&model.version.as_str()) {
+    if let Some(declared) = model.format_version() {
+        check_version_additions(model, declared, &mut d);
+    } else {
         d.push(Diagnostic::error(
             "E101",
             "version",
@@ -67,8 +70,6 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
                 SUPPORTED_VERSIONS.join(", ")
             ),
         ));
-    } else {
-        check_version_additions(model, &mut d);
     }
 
     let sim = &model.simulation;
@@ -203,7 +204,7 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
         component_names: &component_names,
         components: &model.components,
         time_step_s: sim.time_step_s,
-        version: &model.version,
+        version: model.effective_version(),
     };
     for (i, c) in model.controls.iter().enumerate() {
         let p = format!("controls[{i}]");
@@ -326,38 +327,53 @@ fn output_columns(o: &Output, model: &Model) -> Vec<String> {
 
 /// The format version that added the controls; a block type of that version
 /// is covered by the entry "controls".
-const CONTROLS_SINCE: &str = "0.2";
+const CONTROLS_SINCE: FormatVersion = FormatVersion::V0_2;
 
 /// What each format version adds, as (version, path) of every use in the
 /// model.
-fn additions(model: &Model) -> Vec<(&'static str, String)> {
+fn additions(model: &Model) -> Vec<(FormatVersion, String)> {
     let mut v = Vec::new();
     if model.simulation.output_interval_steps.is_some() {
-        v.push(("0.2", "simulation.output_interval_steps".to_string()));
+        v.push((
+            FormatVersion::V0_2,
+            "simulation.output_interval_steps".to_string(),
+        ));
     }
     for (i, c) in model.components.iter().enumerate() {
         let version = c.spec().since();
-        if version != SUPPORTED_VERSIONS[0] {
+        if version != FormatVersion::FIRST {
             v.push((version, format!("components[{i}] ({})", c.type_name())));
         }
         match c.initialization() {
             ComponentInitialization::Include => {}
             ComponentInitialization::Exclude => {
-                v.push(("0.7", format!("components[{i}].initialization")));
+                v.push((
+                    FormatVersion::V0_7,
+                    format!("components[{i}].initialization"),
+                ));
             }
             ComponentInitialization::ZeroState | ComponentInitialization::OperatingPoint => {
-                v.push(("0.19", format!("components[{i}].initialization")));
+                v.push((
+                    FormatVersion::V0_19,
+                    format!("components[{i}].initialization"),
+                ));
             }
         }
         if let Component::GridFormingConverter(g) = c {
             if g.filter.is_some() {
-                v.push(("0.13", format!("components[{i}].filter")));
+                v.push((FormatVersion::V0_13, format!("components[{i}].filter")));
             }
             if g.current_limit_method != CurrentLimitMethod::Saturation {
-                v.push(("0.13", format!("components[{i}].current_limit_method")));
+                v.push((
+                    FormatVersion::V0_13,
+                    format!("components[{i}].current_limit_method"),
+                ));
             }
             if g.limit_gain_scaling != LimitGainScaling::CurrentShare {
-                v.push(("0.18", format!("components[{i}].limit_gain_scaling")));
+                v.push((
+                    FormatVersion::V0_18,
+                    format!("components[{i}].limit_gain_scaling"),
+                ));
             }
             if let ActivePowerControl::VirtualSynchronousMachine {
                 damping_reference,
@@ -373,7 +389,7 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
                     || pll_damping.is_some()
                 {
                     v.push((
-                        "0.13",
+                        FormatVersion::V0_13,
                         format!("components[{i}].active_power_control.damping_reference"),
                     ));
                 }
@@ -381,39 +397,57 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
         }
         if let Component::Thyristor(t) = c {
             if t.turn_off_time_s.is_some() {
-                v.push(("0.14", format!("components[{i}].turn_off_time_s")));
+                v.push((
+                    FormatVersion::V0_14,
+                    format!("components[{i}].turn_off_time_s"),
+                ));
             }
         }
         if let Component::NonlinearResistor(r) = c {
             if r.sparkover_voltage_v.is_some() {
-                v.push(("0.15", format!("components[{i}].sparkover_voltage_v")));
+                v.push((
+                    FormatVersion::V0_15,
+                    format!("components[{i}].sparkover_voltage_v"),
+                ));
             }
         }
         if let Component::SynchronousMachine(m) = c {
             if m.shaft.is_some() {
-                v.push(("0.20", format!("components[{i}].shaft")));
+                v.push((FormatVersion::V0_20, format!("components[{i}].shaft")));
             }
             if m.saturation.is_some() {
-                v.push(("0.20", format!("components[{i}].saturation")));
+                v.push((FormatVersion::V0_20, format!("components[{i}].saturation")));
             }
         }
         if let Component::VoltageDependentLoad(l) = c {
             if l.frequency_dependence.is_some() {
-                v.push(("0.19", format!("components[{i}].frequency_dependence")));
+                v.push((
+                    FormatVersion::V0_19,
+                    format!("components[{i}].frequency_dependence"),
+                ));
             }
         }
         if let Component::Switch(s) = c {
             if s.command.is_some() {
-                v.push(("0.16", format!("components[{i}].command")));
+                v.push((FormatVersion::V0_16, format!("components[{i}].command")));
             }
             if s.close_at_voltage_zero {
-                v.push(("0.16", format!("components[{i}].close_at_voltage_zero")));
+                v.push((
+                    FormatVersion::V0_16,
+                    format!("components[{i}].close_at_voltage_zero"),
+                ));
             }
             if s.on_resistance_ohm.is_some() {
-                v.push(("0.13", format!("components[{i}].on_resistance_ohm")));
+                v.push((
+                    FormatVersion::V0_13,
+                    format!("components[{i}].on_resistance_ohm"),
+                ));
             }
             if s.off_resistance_ohm.is_some() {
-                v.push(("0.13", format!("components[{i}].off_resistance_ohm")));
+                v.push((
+                    FormatVersion::V0_13,
+                    format!("components[{i}].off_resistance_ohm"),
+                ));
             }
         }
     }
@@ -428,12 +462,12 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
         // Operators and functions that a later version added to expression.
         if let Control::Expression(e) = c {
             if let Some(a) = e
-                .compile_for(&model.version)
+                .compile_in(model.effective_version())
                 .ok()
                 .and_then(|c| c.additions().first().cloned())
             {
                 v.push((
-                    a.version,
+                    a.format_version(),
                     format!(
                         "controls[{i}].expression ({} at character {})",
                         a.what, a.column
@@ -445,30 +479,34 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
     if let Some(outputs) = &model.outputs {
         for (i, o) in outputs.iter().enumerate() {
             match o {
-                Output::Signal { .. } => v.push(("0.2", format!("outputs[{i}] (signal)"))),
-                Output::BusVoltage { .. } => v.push(("0.3", format!("outputs[{i}] (bus_voltage)"))),
+                Output::Signal { .. } => {
+                    v.push((FormatVersion::V0_2, format!("outputs[{i}] (signal)")))
+                }
+                Output::BusVoltage { .. } => {
+                    v.push((FormatVersion::V0_3, format!("outputs[{i}] (bus_voltage)")))
+                }
                 _ => {}
             }
         }
     }
     if !model.simulation.initialization.is_none() {
-        v.push(("0.3", "simulation.initialization".to_string()));
+        v.push((FormatVersion::V0_3, "simulation.initialization".to_string()));
     }
     if model.frequency_scan.is_some() {
-        v.push(("0.3", "frequency_scan".to_string()));
+        v.push((FormatVersion::V0_3, "frequency_scan".to_string()));
     }
     if !model.simulation.linear_solver.is_auto() {
-        v.push(("0.3", "simulation.linear_solver".to_string()));
+        v.push((FormatVersion::V0_3, "simulation.linear_solver".to_string()));
     }
     if model.simulation.switching.is_some() {
-        v.push(("0.5", "simulation.switching".to_string()));
+        v.push((FormatVersion::V0_5, "simulation.switching".to_string()));
     }
     if model.simulation.partitioning.is_some() {
-        v.push(("0.5", "simulation.partitioning".to_string()));
+        v.push((FormatVersion::V0_5, "simulation.partitioning".to_string()));
     }
     match model.simulation.threads {
-        Some(Threads::Word(_)) => v.push(("0.21", "simulation.threads".to_string())),
-        Some(Threads::Count(_)) => v.push(("0.5", "simulation.threads".to_string())),
+        Some(Threads::Word(_)) => v.push((FormatVersion::V0_21, "simulation.threads".to_string())),
+        Some(Threads::Count(_)) => v.push((FormatVersion::V0_5, "simulation.threads".to_string())),
         None => {}
     }
     v
@@ -481,9 +519,9 @@ fn additions(model: &Model) -> Vec<(&'static str, String)> {
 /// in the last list (and that version as `since` in its `ComponentSpec` or
 /// `ControlSpec`); a test keeps the two in step. A model that declares an
 /// older version and uses the addition then gets E102.
-const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
+const VERSION_ADDITIONS: [(FormatVersion, &[&str]); SUPPORTED.len() - 1] = [
     (
-        "0.2",
+        FormatVersion::V0_2,
         &[
             "diode",
             "controlled_switch",
@@ -493,7 +531,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.3",
+        FormatVersion::V0_3,
         &[
             "three_phase_source",
             "coupled_rl",
@@ -508,7 +546,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.4",
+        FormatVersion::V0_4,
         &[
             "three_phase_load",
             "three_phase_current_source",
@@ -516,7 +554,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.5",
+        FormatVersion::V0_5,
         &[
             // One line per addition of 0.5.
             "nonlinear_resistor",
@@ -559,7 +597,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.6",
+        FormatVersion::V0_6,
         &[
             "zero_sequence_inverted on three_phase_ideal_transformer",
             "tap_changes on transformers",
@@ -567,7 +605,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.7",
+        FormatVersion::V0_7,
         &[
             "piecewise_linear",
             "signal limits on lag, pi, integrator and limiter",
@@ -575,10 +613,10 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
             "initialization on components",
         ],
     ),
-    ("0.8", &["expression"]),
-    ("0.9", &["thyristor"]),
+    (FormatVersion::V0_8, &["expression"]),
+    (FormatVersion::V0_9, &["thyristor"]),
     (
-        "0.10",
+        FormatVersion::V0_10,
         &[
             "vcvs",
             "vccs",
@@ -589,16 +627,16 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.11",
+        FormatVersion::V0_11,
         &[
             "dc_nodes on grid_following_converter",
             "a signal as output_max of pi_dq",
             "dll",
         ],
     ),
-    ("0.12", &["grid_forming_converter"]),
+    (FormatVersion::V0_12, &["grid_forming_converter"]),
     (
-        "0.13",
+        FormatVersion::V0_13,
         &[
             "on_resistance_ohm and off_resistance_ohm on switch",
             "filter, current_limit_method and the damping against a phase-locked loop on \
@@ -606,7 +644,7 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.14",
+        FormatVersion::V0_14,
         &[
             "controlled_resistor",
             "turn_off_time_s on thyristor",
@@ -619,14 +657,14 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.15",
+        FormatVersion::V0_15,
         &[
             "frequency_dependent_line",
             "sparkover_voltage_v on nonlinear_resistor",
         ],
     ),
     (
-        "0.16",
+        FormatVersion::V0_16,
         &[
             "two_level_bridge",
             "three_phase_switch",
@@ -637,21 +675,21 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.17",
+        FormatVersion::V0_17,
         &[
             "voltage_dependent_load",
             "the waveforms table, ramp, double_exponential and heidler",
         ],
     ),
     (
-        "0.18",
+        FormatVersion::V0_18,
         &[
             "phase_domain_line",
             "limit_gain_scaling on grid_forming_converter",
         ],
     ),
     (
-        "0.19",
+        FormatVersion::V0_19,
         &[
             "controlled_inductor",
             "controlled_capacitor",
@@ -661,14 +699,14 @@ const VERSION_ADDITIONS: [(&str, &[&str]); 20] = [
         ],
     ),
     (
-        "0.20",
+        FormatVersion::V0_20,
         &[
             "shaft on synchronous_machine",
             "saturation on synchronous_machine",
             "induction_machine",
         ],
     ),
-    ("0.21", &["\"auto\" as simulation.threads"]),
+    (FormatVersion::V0_21, &["\"auto\" as simulation.threads"]),
 ];
 
 /// "a", "a and b" or "a, b and c".
@@ -680,17 +718,12 @@ fn in_words(items: &[&str]) -> String {
     }
 }
 
-fn version_rank(v: &str) -> usize {
-    SUPPORTED_VERSIONS.iter().position(|s| *s == v).unwrap_or(0)
-}
-
 /// A model that declares an older version must not use what later versions
 /// add.
-fn check_version_additions(model: &Model, d: &mut Vec<Diagnostic>) {
-    let declared = version_rank(&model.version);
-    let newer: Vec<(&str, String)> = additions(model)
+fn check_version_additions(model: &Model, declared: FormatVersion, d: &mut Vec<Diagnostic>) {
+    let newer: Vec<(FormatVersion, String)> = additions(model)
         .into_iter()
-        .filter(|(v, _)| version_rank(v) > declared)
+        .filter(|(v, _)| *v > declared)
         .collect();
     let Some(first) = newer.first() else {
         return;
@@ -698,15 +731,11 @@ fn check_version_additions(model: &Model, d: &mut Vec<Diagnostic>) {
     let needed = newer
         .iter()
         .map(|(v, _)| *v)
-        .max_by_key(|v| version_rank(v))
-        .unwrap_or(VERSION);
+        .max()
+        .unwrap_or(FormatVersion::CURRENT);
     let added: Vec<String> = VERSION_ADDITIONS
         .iter()
-        .filter(|(v, what)| {
-            !what.is_empty()
-                && version_rank(v) > declared
-                && version_rank(v) <= version_rank(needed)
-        })
+        .filter(|(v, what)| !what.is_empty() && *v > declared && *v <= needed)
         .map(|(v, what)| format!("Version {v} adds {}.", in_words(what)))
         .collect();
     d.push(Diagnostic::error(
@@ -918,7 +947,7 @@ fn check_signal_names(model: &Model, d: &mut Vec<Diagnostic>) {
 /// are the fixed priorities: a control block of either name could not be
 /// meant there (E292).
 fn check_priority_words(model: &Model, d: &mut Vec<Diagnostic>) {
-    let signals_allowed = version_at_least(&model.version, "0.16");
+    let signals_allowed = model.follows(VersionRule::SignalAsPriority);
     for (i, c) in model.components.iter().enumerate() {
         let Component::GridFollowingConverter(g) = c else {
             continue;
@@ -2236,13 +2265,14 @@ mod tests {
 
     #[test]
     fn every_supported_version_after_the_first_has_its_additions() {
-        let listed: Vec<&str> = VERSION_ADDITIONS.iter().map(|(v, _)| *v).collect();
-        assert_eq!(listed, SUPPORTED_VERSIONS[1..]);
+        let listed: Vec<FormatVersion> = VERSION_ADDITIONS.iter().map(|(v, _)| *v).collect();
+        assert_eq!(listed, SUPPORTED[1..]);
         assert_eq!(VERSION, SUPPORTED_VERSIONS[SUPPORTED_VERSIONS.len() - 1]);
+        assert_eq!(FormatVersion::CURRENT.as_str(), Some(VERSION));
     }
 
     /// The version that added a type, by the example of its catalog entry.
-    fn since(info: &crate::catalog::ComponentInfo) -> &'static str {
+    fn since(info: &crate::catalog::ComponentInfo) -> FormatVersion {
         match info.category {
             "circuit" => {
                 // A field that a later version added to the type is left
@@ -2273,13 +2303,13 @@ mod tests {
         for info in component_catalog() {
             let version = since(&info);
             assert!(
-                SUPPORTED_VERSIONS.contains(&version),
+                version.is_supported(),
                 "{}: since {version}",
                 info.type_name
             );
             // The first version needs no entry, and the blocks of the
             // version that added the controls are covered by "controls".
-            if version == SUPPORTED_VERSIONS[0]
+            if version == FormatVersion::FIRST
                 || (info.category == "control" && version == CONTROLS_SINCE)
             {
                 continue;

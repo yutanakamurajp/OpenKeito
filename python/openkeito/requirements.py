@@ -49,7 +49,7 @@ from typing import Any
 import numpy as np
 
 import openkeito
-from openkeito import impedance, metrics
+from openkeito import _output, impedance, metrics
 from openkeito.gridtest import (Fault, FrequencyRamp, FrequencyStep, GridEquivalent, PhaseJump, VoltageStep,
                                 attach)
 
@@ -67,7 +67,7 @@ __all__ = [
 
 FORMAT = "openkeito-requirements"
 VERSION = "0.1"
-RESULT_FORMAT = "openkeito-suite-result"
+RESULT_FORMAT = _output.SUITE_RESULT
 
 _NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 _CODE = re.compile(r"^[EW][0-9]{3}$")
@@ -732,7 +732,8 @@ class SuiteResult:
         return buf.getvalue()
 
     def to_json(self) -> str:
-        doc = {"format": RESULT_FORMAT, "version": VERSION, "requirements": self.requirements.name,
+        doc = {"format": RESULT_FORMAT, "format_version": _output.FORMAT_VERSION, "version": VERSION,
+               "requirements": self.requirements.name,
                "passed": self.passed, "counts": self.counts,
                "cases": [{**c, "values": {k: _json_value(v) for k, v in c["values"].items()},
                           "failures": [{**f, "value": _json_value(f.get("value"))} for f in c["failures"]]}
@@ -1066,5 +1067,5 @@ def run_suite(requirements: Any, *, jobs: int | None = None, out: str | os.PathL
     suite = SuiteResult(requirements=req, cases=judged, rows=rows, batch=batch)
     if out is not None:
         (Path(out) / "suite.csv").write_text(suite.table_csv(), encoding="utf-8", newline="\n")
-        (Path(out) / "suite.json").write_text(suite.to_json(), encoding="utf-8", newline="\n")
+        _output.write_atomic(Path(out) / "suite.json", suite.to_json())
     return suite

@@ -155,8 +155,14 @@ struct Static {
     _parameters: Box<[Parameter]>,
 }
 
-// SAFETY: written once, then only read.
+// SAFETY: the raw pointers of `info` point into the boxed arrays that
+// `Static` owns (which do not move when it does) and to string literals,
+// none of which is ever written: moving a `Static` to another thread moves
+// no data that a pointer of another thread might reach.
 unsafe impl Send for Static {}
+// SAFETY: a `Static` is written once, in `OnceLock::get_or_init`, before any
+// reference to it exists, and only read afterwards; reading the same
+// immutable data from several threads is free of races.
 unsafe impl Sync for Static {}
 
 fn c(s: &'static CStr) -> *const c_char {
@@ -270,19 +276,43 @@ pub extern "C" fn Model_GetInfo() -> *const ModelInfo {
 }
 
 /// # Safety
-/// `instance` is an instance of the host with the buffers of this model.
+/// `instance` points to an `Instance` that the host made for this model and
+/// that nothing else reads or writes during the call. In it, `parameters`,
+/// `external_inputs` and `external_outputs` point to buffers laid out, and
+/// aligned, as `ParameterValues`, `InputValues` and `OutputValues` (the ports
+/// and parameters that `Model_GetInfo` describes, in this order); `label` in
+/// the parameters is null or points to a string that ends with 0; and
+/// `int_states`, `float_states` and `double_states` point to `INT_STATES`, 1
+/// and `DOUBLE_STATES` values that the call may write. (This one reads
+/// nothing.)
 #[no_mangle]
 pub unsafe extern "C" fn Model_FirstCall(_instance: *mut Instance) -> i32 {
     OK
+}
+
+/// The instance of a call and its parameters.
+///
+/// # Safety
+/// As for `Model_FirstCall`; the references do not outlive the call.
+unsafe fn instance<'a>(instance: *mut Instance) -> (&'a mut Instance, &'a ParameterValues) {
+    // SAFETY: `instance` points to an `Instance` that only this call uses
+    // (the contract of the function).
+    let s = unsafe { &mut *instance };
+    // SAFETY: `parameters` points to a `ParameterValues` that this call only
+    // reads, apart from the `Instance` itself.
+    let p = unsafe { &*(s.parameters as *const ParameterValues) };
+    (s, p)
 }
 
 /// # Safety
 /// As for `Model_FirstCall`.
 #[no_mangle]
 pub unsafe extern "C" fn Model_CheckParameters(instance: *mut Instance) -> i32 {
-    let s = &mut *instance;
-    let p = &*(s.parameters as *const ParameterValues);
-    if p.label.is_null() || CStr::from_ptr(p.label) != c"test" {
+    // SAFETY: the contract of this function is that of `instance`.
+    let (s, p) = unsafe { self::instance(instance) };
+    // SAFETY: `label` is not null here, so it points to a string that ends
+    // with 0 (the contract of this function).
+    if p.label.is_null() || unsafe { CStr::from_ptr(p.label) } != c"test" {
         s.last_error_message = c(c"Label is not the default that the DLL gave");
         return ERROR;
     }
@@ -299,19 +329,36 @@ pub unsafe extern "C" fn Model_CheckParameters(instance: *mut Instance) -> i32 {
     }
 }
 
+/// The states of an instance.
+///
+/// # Safety
+/// As for `Model_FirstCall`; the slices do not outlive the call.
+unsafe fn states<'a>(s: &Instance) -> (&'a mut [f64], &'a mut [i32]) {
+    // SAFETY: `double_states` points to `DOUBLE_STATES` values of the
+    // instance that only this call uses, apart from the `Instance` itself.
+    let d = unsafe { std::slice::from_raw_parts_mut(s.double_states, DOUBLE_STATES) };
+    // SAFETY: as above, `INT_STATES` values in a buffer of their own.
+    let n = unsafe { std::slice::from_raw_parts_mut(s.int_states, INT_STATES) };
+    (d, n)
+}
+
 /// # Safety
 /// As for `Model_FirstCall`.
 #[no_mangle]
 pub unsafe extern "C" fn Model_Initialize(instance: *mut Instance) -> i32 {
-    let s = &mut *instance;
-    let p = &*(s.parameters as *const ParameterValues);
+    // SAFETY: the contract of this function is that of `instance`.
+    let (s, p) = unsafe { self::instance(instance) };
     if p.fail_mode == 2 {
         s.last_error_message = c(c"FailMode 2: the initialization fails");
         return ERROR;
     }
-    std::slice::from_raw_parts_mut(s.double_states, DOUBLE_STATES).fill(0.0);
-    std::slice::from_raw_parts_mut(s.int_states, INT_STATES).fill(0);
-    *s.float_states = 0.0;
+    // SAFETY: the contract of this function is that of `states`.
+    let (d, n) = unsafe { states(s) };
+    d.fill(0.0);
+    n.fill(0);
+    // SAFETY: `float_states` points to one value of the instance that this
+    // call may write.
+    unsafe { *s.float_states = 0.0 };
     OK
 }
 
@@ -320,13 +367,15 @@ pub unsafe extern "C" fn Model_Initialize(instance: *mut Instance) -> i32 {
 #[cfg(not(openkeito_test_dll_without_outputs))]
 #[no_mangle]
 pub unsafe extern "C" fn Model_Outputs(instance: *mut Instance) -> i32 {
-    let s = &mut *instance;
-    let p = &*(s.parameters as *const ParameterValues);
+    // SAFETY: the contract of this function is that of `instance`.
+    let (s, p) = unsafe { self::instance(instance) };
     if p.fail_at >= 0.0 && s.time >= p.fail_at {
         s.last_error_message = c(c"FailAt: the control fails at this time");
         return ERROR;
     }
-    let x = &*(s.external_inputs as *const InputValues);
+    // SAFETY: `external_inputs` points to an `InputValues` that this call
+    // only reads.
+    let x = unsafe { &*(s.external_inputs as *const InputValues) };
     let g = control::Gains {
         vpk: p.vpk,
         f0: p.f0,
@@ -342,11 +391,13 @@ pub unsafe extern "C" fn Model_Outputs(instance: *mut Instance) -> i32 {
         i_ref: x.iref_dq,
         enable: x.enable != 0,
     };
-    let d = std::slice::from_raw_parts_mut(s.double_states, DOUBLE_STATES);
-    let n = std::slice::from_raw_parts_mut(s.int_states, INT_STATES);
+    // SAFETY: the contract of this function is that of `states`.
+    let (d, n) = unsafe { states(s) };
     let dt = info().info.fixed_step_base_sample_time;
     let y = control::step(&g, dt, s.time, &inputs, d, n);
-    let o = &mut *(s.external_outputs as *mut OutputValues);
+    // SAFETY: `external_outputs` points to an `OutputValues` that only this
+    // call uses.
+    let o = unsafe { &mut *(s.external_outputs as *mut OutputValues) };
     o.eabc = y.e;
     o.theta = y.theta;
     o.calls = y.calls;

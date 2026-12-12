@@ -83,16 +83,35 @@ contributors.
 - The workflow `.github/workflows/ci.yml` runs on pushes and pull requests (Windows, macOS,
   Linux, wasm, Python, licenses and the oldest Rust, 1.85.0), and can also be started by hand
   (`gh workflow run CI --ref <branch>`). `.github/workflows/security-nightly.yml` runs once a
-  day and by hand: the advisories of the Rust and Python dependencies, and Miri and
-  ThreadSanitizer on the tests of the thread pool.
+  day and by hand: the advisories of the Rust and Python dependencies, Miri on the tests
+  of the thread pool and of the line ends taken apart, and ThreadSanitizer on those of the
+  thread pool.
 - The actions of the workflows are pinned to commit SHAs with the tag or branch in a
   comment (`.github/dependabot.yml` proposes updates); pin a new one the same way. A crate
-  that needs no `unsafe` forbids it at its root.
+  that needs no `unsafe` forbids it at its root. In the others (`openkeito-core`,
+  `openkeito-test-dll`) every unsafe operation of an `unsafe fn` is in an `unsafe` block of
+  its own, and every `unsafe` block and `unsafe impl` says why it is sound in a
+  `// SAFETY:` comment (the lints `unsafe_op_in_unsafe_fn` and
+  `clippy::undocumented_unsafe_blocks`, denied in `Cargo.toml`).
 - A new component needs: the model structure with units in the field names and doc
   comments, validation, a catalog entry with an example, the element in `openkeito-core`, and a
   test against a closed-form solution.
 - A new diagnostic needs a new code and a hint that says what to change; add its range to
   the table in [docs/model.md](docs/model.md#diagnostics).
+- Versions of the model format are compared only as `FormatVersion`
+  (`crates/openkeito-model/src/version.rs`), never as text. A new format version needs: a
+  line in `supported_versions!` there (the last is the current version; `VERSION`,
+  `SUPPORTED_VERSIONS`, `openkeito._native.format_version()` and `formatVersion()` of the
+  WebAssembly module follow it); what it adds in `VERSION_ADDITIONS` and `additions`
+  (`validate.rs`) and as `since()` of the types and fields it adds; the doc comment of
+  `Model::version`; when it changes what a model that leaves something out means, a
+  `VersionRule` and its step in `normalize` or `migrate` (`migrate.rs`), and the table of
+  [docs/model.md](docs/model.md#format-versions); a fixture
+  `crates/openkeito-model/tests/data/compat/v0_<minor>.json` that uses what it adds
+  (`tests/version_compat.rs` fails without one); `FORMAT_VERSION` in `web/src/model_file.js`
+  and the current version in docs/model.md (`python/tests/test_version.py` and the web tests
+  compare them); the current version in README.md, in "Versions and releases" below and in
+  the table of `crates/openkeito-wasm/README.md`; a line in the CHANGELOG.
 - Keep the documents true: numbers in them come from tests or recorded measurements, and a
   change of behaviour changes the page that describes it in the same commit.
 - Follow [docs/clean-room.md](docs/clean-room.md): published literature only; no code,

@@ -1,0 +1,44 @@
+{
+  "format": "openkeito-model",
+  "version": "0.4",
+  "name": "compat 0.4",
+  "description": "0.4 adds three_phase_load.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "three_phase_source",
+      "name": "G1",
+      "bus": "b3",
+      "neutral": "gnd",
+      "line_voltage_rms_v": 6600.0,
+      "frequency_hz": 50.0,
+      "angle_deg": 0.0,
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.05,
+        "l1_h": 0.001,
+        "r0_ohm": 0.1,
+        "l0_h": 0.003
+      }
+    },
+    {
+      "type": "three_phase_load",
+      "name": "LD1",
+      "bus": "b3",
+      "neutral": "gnd",
+      "rated_voltage_kv": 6.6,
+      "rated_frequency_hz": 50.0,
+      "active_power_mw": 5.0,
+      "reactive_power_mvar": 1.5
+    }
+  ],
+  "outputs": [
+    {
+      "type": "bus_voltage",
+      "bus": "b3"
+    }
+  ]
+}

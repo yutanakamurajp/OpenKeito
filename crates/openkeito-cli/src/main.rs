@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use openkeito_cli::output::{RUN_SUMMARY, SCAN_SUMMARY};
 use openkeito_cli::{
     batch, clear_stale_results, failed, load_file, load_text, run_loaded, scan_loaded,
     validate_report, validate_report_in, validate_schedule_report, RunOptions, EXIT_FAILED,
@@ -149,7 +150,8 @@ fn file_command(
                     errors.extend(io_errors);
                 }
             }
-            (failed(&label, errors), EXIT_INVALID)
+            let format = if scan { SCAN_SUMMARY } else { RUN_SUMMARY };
+            (failed(format, &label, errors), EXIT_INVALID)
         }
     }
 }

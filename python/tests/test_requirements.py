@@ -48,6 +48,8 @@ def test_the_example_runs_18_cases_and_the_table_does_not_depend_on_the_jobs(tmp
     assert "user value" in f["source"] and "at the end of the run" in f["reason"]
     doc = json.loads((tmp_path / "jobs8" / "suite.json").read_text(encoding="utf-8"))
     assert doc["counts"] == {"cases": 18, "passed": 17, "failed": 1}
+    assert (doc["format"], doc["format_version"], doc["version"]) == ("openkeito-suite-result", "1", "0.1")
+    assert not list((tmp_path / "jobs8").glob("*.tmp.*"))
     assert doc["cases"][-1]["failures"][0]["value"] is None  # inf is not JSON
     header = (tmp_path / "jobs8" / "suite.csv").read_text(encoding="utf-8").splitlines()[0]
     assert header == "case,scr,disturbance,criterion,metric,quantity,value,min,max,result,reason,source"

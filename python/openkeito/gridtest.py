@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 import openkeito
+from openkeito import _version
 
 __all__ = [
     "Fault",
@@ -202,14 +203,6 @@ def _load(model: Any) -> dict[str, Any]:
     return json.loads(openkeito._model_text(model))
 
 
-def _version(version: Any) -> tuple[int, ...]:
-    """The rank of a format version "0.5" (a version that is not one ranks
-    lowest)."""
-    try:
-        return tuple(int(x) for x in str(version).split("."))
-    except ValueError:
-        return ()
-
 
 def _names(model: Mapping[str, Any]) -> set[str]:
     names = {c.get("name") for c in model.get("components", [])}
@@ -331,7 +324,7 @@ def attach(
     disturbances = list(disturbances)
     needed = "0.5" if any(d.kind != "fault" for d in disturbances) else "0.3"
     version = device.get("version")
-    if _version(version) < _version(needed):
+    if not _version.at_least(version, needed):
         what = ("the three_phase_controlled_source and the control blocks of the disturbances" if needed == "0.5"
                 else "the three_phase_source, the coupled_rl, the faults and the steady-state initialization")
         raise ValueError(f"the device model has version {version!r}, and {what} need format {needed}; "

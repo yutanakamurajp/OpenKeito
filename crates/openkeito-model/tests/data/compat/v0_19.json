@@ -1,0 +1,68 @@
+{
+  "format": "openkeito-model",
+  "version": "0.19",
+  "name": "compat 0.19",
+  "description": "0.19 adds controlled_inductor.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    },
+    {
+      "type": "controlled_inductor",
+      "name": "Lx",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "signal": "l_set",
+      "initial_inductance_h": 0.05,
+      "minimum_inductance_h": 0.0001,
+      "maximum_inductance_h": 1.0,
+      "keep": "flux"
+    }
+  ],
+  "controls": [
+    {
+      "type": "constant",
+      "name": "l_set",
+      "value": 0.05
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    }
+  ]
+}

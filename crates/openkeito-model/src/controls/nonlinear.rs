@@ -10,6 +10,7 @@ use super::{check_limit_values, input_list, one_input, ControlSpec, LimitValue, 
 use crate::catalog::{control, p, ComponentInfo, SIGNAL};
 use crate::check::{finite, positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 const INPUT: &str = "Name of the input signal.";
 
@@ -46,13 +47,13 @@ impl ControlSpec for Limiter {
     fn type_name(&self) -> &'static str {
         "limiter"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.minimum.as_ref().and_then(LimitValue::signal).is_some()
             || self.maximum.as_ref().and_then(LimitValue::signal).is_some()
         {
-            "0.7"
+            FormatVersion::V0_7
         } else {
-            "0.5"
+            FormatVersion::V0_5
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -124,8 +125,8 @@ impl ControlSpec for RateLimiter {
     fn type_name(&self) -> &'static str {
         "rate_limiter"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)
@@ -188,8 +189,8 @@ impl ControlSpec for DeadBand {
     fn type_name(&self) -> &'static str {
         "dead_band"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)
@@ -242,8 +243,8 @@ impl ControlSpec for Product {
     fn type_name(&self) -> &'static str {
         "product"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)
@@ -295,8 +296,8 @@ impl ControlSpec for Quotient {
     fn type_name(&self) -> &'static str {
         "quotient"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)
@@ -411,8 +412,8 @@ impl ControlSpec for Function {
     fn type_name(&self) -> &'static str {
         "function"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)
@@ -469,8 +470,8 @@ impl ControlSpec for Selector {
     fn type_name(&self) -> &'static str {
         "selector"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         let mut v = vec![("condition".to_string(), self.condition.as_str())];
@@ -511,8 +512,8 @@ impl ControlSpec for InitialValue {
     fn type_name(&self) -> &'static str {
         "initial_value"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)
@@ -551,8 +552,8 @@ impl ControlSpec for PiecewiseLinear {
     fn type_name(&self) -> &'static str {
         "piecewise_linear"
     }
-    fn since(&self) -> &'static str {
-        "0.7"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_7
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)
@@ -649,8 +650,8 @@ impl ControlSpec for Table2d {
     fn type_name(&self) -> &'static str {
         "table_2d"
     }
-    fn since(&self) -> &'static str {
-        "0.16"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_16
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         vec![

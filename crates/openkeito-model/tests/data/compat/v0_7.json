@@ -1,0 +1,77 @@
+{
+  "format": "openkeito-model",
+  "version": "0.7",
+  "name": "compat 0.7",
+  "description": "0.7 adds piecewise_linear.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    }
+  ],
+  "controls": [
+    {
+      "type": "measurement",
+      "name": "v_meas",
+      "quantity": {
+        "type": "node_voltage",
+        "node": "n2"
+      }
+    },
+    {
+      "type": "piecewise_linear",
+      "name": "gain_sched",
+      "input": "v_meas",
+      "x": [
+        0.0,
+        0.5,
+        1.0
+      ],
+      "y": [
+        0.0,
+        0.25,
+        1.0
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    },
+    {
+      "type": "signal",
+      "signal": "gain_sched"
+    }
+  ]
+}

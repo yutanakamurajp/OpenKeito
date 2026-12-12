@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use openkeito_model::{self as model, Diagnostic, Method, Model, Severity};
 
-pub use error::SimError;
+pub use error::{Equations, SimError};
 pub use operating_point::MAX_OPERATING_POINT_ITERATIONS;
 use parts::{
     eval_terms, solve_and_check, AfterParts, Counts, Entry, Layout, LinkGroup, Lu, Magnitudes,
@@ -482,8 +482,13 @@ impl Simulator {
             unknown.dedup_by(|a, b| a.path == b.path);
             return Err(unknown);
         }
-        let controls =
-            Controls::with_dlls(&m.controls, h, &m.version, |i| measurement_slot[i], dlls);
+        let controls = Controls::with_dlls(
+            &m.controls,
+            h,
+            m.effective_version(),
+            |i| measurement_slot[i],
+            dlls,
+        );
         let signal_names = written;
         let grid_forming_limits: Vec<(String, usize)> = m
             .components
@@ -981,8 +986,8 @@ impl Simulator {
                 alpha_regular: self.alpha_regular,
                 ports: &part.ports,
             };
-            if let Err(k) = run.refresh(alpha, &mut counts) {
-                failed = Some((p, PartError::Singular(k)));
+            if let Err(e) = run.refresh(alpha, &mut counts) {
+                failed = Some((p, e));
                 break;
             }
         }
@@ -1216,7 +1221,7 @@ impl Simulator {
                 }
             }
             let run = |g: usize| groups[g].lock().expect("no other thread").run(&plain);
-            match &self.pool {
+            match &mut self.pool {
                 Some(pool) if groups.len() > 1 && on_threads > 1 => {
                     let threads = self.plain_pool_threads.min(on_threads);
                     self.threads_used.set(self.threads_used.get().max(threads));
@@ -1279,7 +1284,7 @@ impl Simulator {
                     }));
                 }
                 let run = |g: usize| groups[g].lock().expect("no other thread").run(&after);
-                match &self.pool {
+                match &mut self.pool {
                     Some(pool) if groups.len() > 1 && on_threads > 1 => {
                         let threads = self.plain_pool_threads.min(on_threads);
                         self.threads_used.set(self.threads_used.get().max(threads));
@@ -2011,13 +2016,14 @@ impl Simulator {
     {
         let h = self.h;
         self.start(stages, w, steady, controller, stats)?;
-        self.emit(0.0, w, sink, stats)?;
-
         let mut matrix = Matrix {
             lu: Lu::new(self.layout.parts.len()),
             alpha: stages.alpha(),
         };
+        // The matrix of the steps must be regular, and its solution unique to
+        // working precision (E200, E208), before a row is written.
         self.refresh(&mut matrix.lu, stages.alpha(), 0.0, stats)?;
+        self.emit(0.0, w, sink, stats)?;
         let divided = !self.layout.is_whole();
         for step in 0..self.steps {
             let call_controller = C::ENABLED && (step + 1) % interval_steps == 0;
@@ -2099,7 +2105,7 @@ impl Simulator {
             e.save();
         }
         let no_current = vec![0.0; self.diodes.len()];
-        let mut lu = Lu::new(self.layout.parts.len());
+        let mut lu = Lu::nodal_start(self.layout.parts.len());
         let mut widened_initial_eps = None;
         for pass in 0..2 {
             if pass == 1 {
@@ -2147,7 +2153,9 @@ impl Simulator {
                      ({ratio:.0}x the default 1e-6*time_step_s){trap_note}"
                 ),
                 "The default t = 0+ interval was singular (for example, a large capacitor \
-                 connected to ground only through a very large resistance). Use method \
+                 connected to ground only through a very large resistance), or its second \
+                 solution was (a dependent source whose gain cancels C/eps of a capacitor \
+                 there). Use method \
                  \"2s-dirk\" to avoid shifting committed initial states, or adjust the \
                  grounding resistance or time_step_s if an exact t = 0+ jump is needed.",
             ));
@@ -2220,11 +2228,12 @@ impl Simulator {
     /// `stages.initial_interval` (1e-6 h). If that matrix is singular (for
     /// example, a large capacitor whose ends reach ground only through large
     /// resistances has alpha*C inflated at `t = 0+`), checks that the regular
-    /// matrix (`stages.alpha()`) is nonsingular and, if so, widens the initial
-    /// interval by powers of ten up to `1 / stages.alpha()` until the matrix is
-    /// factorizable with a well-behaved condition estimate (#72). Returns
-    /// `Ok(None)` when the default interval succeeded, or `Ok(Some(eps))` when
-    /// a widened interval `eps` was used.
+    /// matrix (`stages.alpha()`) is nonsingular and its solution unique (E200,
+    /// E208) and, if so, widens the initial interval by powers of ten up to
+    /// `1 / stages.alpha()` until the matrix is factorizable with a
+    /// well-behaved condition estimate (#72). Returns `Ok(None)` when the
+    /// default interval succeeded, or `Ok(Some(eps))` when a widened interval
+    /// `eps` was used.
     fn solve_initial(
         &mut self,
         lu: &mut Lu,
@@ -2232,6 +2241,13 @@ impl Simulator {
         w: &mut Work,
         stats: &mut RunStats,
     ) -> Result<Option<f64>, SimError> {
+        // A singular matrix of the second solution widens the interval too:
+        // the nodal equations, whose matrix is not examined, would otherwise
+        // keep a solution that rounding alone can fix (a dependent source
+        // that cancels C / eps only at the default interval).
+        for p in lu.parts.iter_mut() {
+            p.second_needed = true;
+        }
         match self.refresh(lu, stages.initial[0].alpha, 0.0, stats) {
             Ok(()) => {
                 match self.attempt_initial(lu, &stages.initial, stages.initial_interval, w, stats) {
@@ -2249,7 +2265,8 @@ impl Simulator {
         }
 
         // Confirm that the circuit itself is nonsingular at the regular stage
-        // coefficient; if not, report E200 immediately.
+        // coefficient, and its solution unique; if not, report E200 or E208
+        // immediately.
         let regular_alpha = stages.alpha();
         let mut regular_lu = Lu::new(self.layout.parts.len());
         let mut probe_stats = RunStats::default();
@@ -2276,7 +2293,7 @@ impl Simulator {
                 Err(_) if !is_last => continue,
                 Err(e) => return Err(e),
             }
-            let mut trial_lu = Lu::new(self.layout.parts.len());
+            let mut trial_lu = Lu::nodal_start(self.layout.parts.len());
             let mut trial_stats = RunStats::default();
             let refresh_res = self.refresh(&mut trial_lu, alpha, 0.0, &mut trial_stats);
             stats.factorizations += trial_stats.factorizations;
@@ -2965,6 +2982,13 @@ pub(in crate::sim) fn part_error_in(
         PartError::NonFinite(k) => SimError::NonFinite {
             time_s: t,
             unknown: label(k),
+        },
+        PartError::NotUnique(e) => SimError::NotUnique {
+            equations: Equations::Run { time_s: t },
+            unknown: e.name.unwrap_or_else(|| label(e.unknown)),
+            condition: e.condition,
+            components: e.components,
+            cancelled: e.cancelled,
         },
         PartError::NotConverged {
             components,

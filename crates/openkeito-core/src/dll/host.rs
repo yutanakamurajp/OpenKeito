@@ -31,7 +31,9 @@ pub(crate) struct Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
-        // SAFETY: the module was loaded by `load` and is released once.
+        // SAFETY: `module` is the handle that `LoadLibraryExW` returned in
+        // `load`, not null; it is released only here, once, after the last
+        // use of the functions of the DLL (they live in `self`).
         unsafe {
             ffi::FreeLibrary(self.module);
         }
@@ -41,12 +43,15 @@ impl Drop for Library {
 /// The text of a C string that may be null.
 ///
 /// # Safety
-/// A pointer that is not null points to a string that ends with 0.
+/// A pointer that is not null points to a string that ends with 0 and is
+/// not written during the call.
 unsafe fn text(p: *const c_char) -> String {
     if p.is_null() {
         String::new()
     } else {
-        CStr::from_ptr(p).to_string_lossy().into_owned()
+        // SAFETY: `p` is not null, so it points to a string that ends with 0
+        // and stays as it is during the call (the contract of the function).
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
 }
 
@@ -69,7 +74,11 @@ impl Library {
             return Err("the file does not exist".to_string());
         }
         let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: `wide` ends with 0; no dialog box is shown while loading.
+        // SAFETY: `wide` is a path that ends with 0 and outlives the calls;
+        // `old` is a value that `SetThreadErrorMode` may write, and a null
+        // pointer is allowed for the one it returns the second time; a null
+        // file handle is what `LoadLibraryExW` asks for. No dialog box is
+        // shown while loading.
         let module = unsafe {
             let mut old = 0;
             ffi::SetThreadErrorMode(
@@ -90,7 +99,8 @@ impl Library {
         };
         let find = |name: &str| -> *mut c_void {
             let c: Vec<u8> = name.bytes().chain([0]).collect();
-            // SAFETY: the module is loaded and `c` ends with 0.
+            // SAFETY: `module` is a loaded module (not null) and `c` a name
+            // that ends with 0 and outlives the call.
             unsafe { ffi::GetProcAddress(module, c.as_ptr().cast()) }
         };
         let missing: Vec<&str> = REQUIRED
@@ -99,7 +109,8 @@ impl Library {
             .filter(|n| find(n).is_null())
             .collect();
         if !missing.is_empty() {
-            // SAFETY: loaded above, released once.
+            // SAFETY: `module` was loaded above and is released once; no
+            // `Library` owns it yet and nothing of it is used after this.
             unsafe {
                 ffi::FreeLibrary(module);
             }
@@ -108,8 +119,12 @@ impl Library {
                 missing.join(", ")
             ));
         }
-        // SAFETY: the functions exist; their types are those of the
-        // interface (x64 has one C calling convention).
+        // SAFETY: the required functions exist (`missing` is empty) and
+        // `first_call` is used only when not null; their signatures are those
+        // of the interface (`ffi::GetInfo`, `ffi::Call`; x64 has one C calling
+        // convention), so a function pointer and the code pointer that
+        // `GetProcAddress` returned are the same. They are called only while
+        // `module` is loaded (`Library` owns both).
         unsafe {
             let call = |name: &str| std::mem::transmute::<*mut c_void, Call>(find(name));
             let first = find("Model_FirstCall");
@@ -128,9 +143,13 @@ impl Library {
 
     /// The model information, or why it cannot be read.
     fn info(&self) -> Result<(Info, *const ffi::ModelInfo), String> {
-        // SAFETY: a function of the interface without arguments; what it
-        // returns is read as the structure of the interface, and every
-        // pointer is checked before it is read.
+        // SAFETY: `get_info` is a function of the interface without
+        // arguments. What it returns is a structure of the interface that
+        // lives as long as the DLL (the interface says so): it is read only
+        // when not null, its counts are checked to be between 0 and 10^6 and
+        // its arrays not null when their counts are above 0 before they are
+        // indexed below their counts, and its strings are null or end with 0
+        // (`text`).
         unsafe {
             let p = (self.get_info)();
             if p.is_null() {
@@ -266,8 +285,10 @@ fn resolve(dir: &Path, path: &str) -> PathBuf {
 
 /// A minimum or a maximum as a number.
 fn bound(t: i32, v: ffi::Bound) -> f64 {
-    // SAFETY: the member of the data type is read; every member is plain
-    // data of at most 8 bytes.
+    // SAFETY: `v` is a copy of a bound of the DLL, all of whose 8 bytes are
+    // initialized; every member is plain data (integers and floats, valid
+    // for every bit pattern) of at most 8 bytes, so reading any member is
+    // defined; the member of the data type `t` is the one read.
     unsafe {
         match t {
             1 => f64::from(v.int8),
@@ -288,37 +309,55 @@ fn bound(t: i32, v: ffi::Bound) -> f64 {
 /// nearest integer and clamped to the range of an integer type.
 ///
 /// # Safety
-/// `offset` plus the size of `t` lies within the buffer.
+/// `buf` points to a buffer that this call may write, and the bytes from
+/// `offset` on that a value of type `t` takes (8 for a type above 8) lie
+/// within it.
 unsafe fn put(buf: *mut u8, offset: usize, t: i32, v: f64) {
-    let p = buf.add(offset);
+    // SAFETY: `offset` lies within the buffer (the contract of the
+    // function), so the pointer stays in it.
+    let p = unsafe { buf.add(offset) };
     let r = v.round();
-    match t {
-        1 | 2 => p.cast::<i8>().write_unaligned(r as i8),
-        3 => p.write(r as u8),
-        4 => p.cast::<i16>().write_unaligned(r as i16),
-        5 => p.cast::<u16>().write_unaligned(r as u16),
-        6 => p.cast::<i32>().write_unaligned(r as i32),
-        7 => p.cast::<u32>().write_unaligned(r as u32),
-        8 => p.cast::<f32>().write_unaligned(v as f32),
-        _ => p.cast::<f64>().write_unaligned(v),
+    // SAFETY: the bytes of a value of type `t` at `p` lie within the buffer,
+    // which this call may write (the contract of the function); the writes
+    // of more than one byte do not need `p` aligned.
+    unsafe {
+        match t {
+            1 | 2 => p.cast::<i8>().write_unaligned(r as i8),
+            3 => p.write(r as u8),
+            4 => p.cast::<i16>().write_unaligned(r as i16),
+            5 => p.cast::<u16>().write_unaligned(r as u16),
+            6 => p.cast::<i32>().write_unaligned(r as i32),
+            7 => p.cast::<u32>().write_unaligned(r as u32),
+            8 => p.cast::<f32>().write_unaligned(v as f32),
+            _ => p.cast::<f64>().write_unaligned(v),
+        }
     }
 }
 
 /// Reads the value of type `t` at `offset` of `buf`.
 ///
 /// # Safety
-/// As for `put`.
+/// As for `put`, with a buffer that this call may read; the bytes it reads
+/// are initialized.
 unsafe fn get(buf: *const u8, offset: usize, t: i32) -> f64 {
-    let p = buf.add(offset);
-    match t {
-        1 | 2 => f64::from(p.cast::<i8>().read_unaligned()),
-        3 => f64::from(p.read()),
-        4 => f64::from(p.cast::<i16>().read_unaligned()),
-        5 => f64::from(p.cast::<u16>().read_unaligned()),
-        6 => f64::from(p.cast::<i32>().read_unaligned()),
-        7 => f64::from(p.cast::<u32>().read_unaligned()),
-        8 => f64::from(p.cast::<f32>().read_unaligned()),
-        _ => p.cast::<f64>().read_unaligned(),
+    // SAFETY: `offset` lies within the buffer (the contract of the
+    // function), so the pointer stays in it.
+    let p = unsafe { buf.add(offset) };
+    // SAFETY: the bytes of a value of type `t` at `p` lie within the buffer
+    // and are initialized (the contract of the function); every bit pattern
+    // is a value of these types, and the reads of more than one byte do not
+    // need `p` aligned.
+    unsafe {
+        match t {
+            1 | 2 => f64::from(p.cast::<i8>().read_unaligned()),
+            3 => f64::from(p.read()),
+            4 => f64::from(p.cast::<i16>().read_unaligned()),
+            5 => f64::from(p.cast::<u16>().read_unaligned()),
+            6 => f64::from(p.cast::<i32>().read_unaligned()),
+            7 => f64::from(p.cast::<u32>().read_unaligned()),
+            8 => f64::from(p.cast::<f32>().read_unaligned()),
+            _ => p.cast::<f64>().read_unaligned(),
+        }
     }
 }
 
@@ -416,7 +455,8 @@ impl Instance {
         }
         for (k, (offset, t)) in slots.iter().enumerate() {
             if let Some(&v) = b.parameters.get(&info.parameters[k].name) {
-                // SAFETY: as above; `compare` let only numbers through.
+                // SAFETY: as above (the slot lies within the buffer); `compare`
+                // let only parameters of number types through.
                 unsafe { put(base, *offset, *t, v) };
             }
         }
@@ -538,7 +578,9 @@ impl Instance {
     pub fn call(&mut self, t: f64, inputs: &[f64], out: &mut [f64]) -> Result<(), String> {
         let base = self.inputs.ptr();
         for (&(offset, ty), &v) in self.inputs.slots.iter().zip(inputs) {
-            // SAFETY: the slots lie within the buffer.
+            // SAFETY: `layout` placed every slot with the bytes of its type
+            // within the buffer of the inputs, which `self` owns and nothing
+            // else uses during the call.
             unsafe { put(base, offset, ty, v) };
         }
         self.raw.time = t;
@@ -546,7 +588,8 @@ impl Instance {
         self.invoke(self.lib.outputs)?;
         let base = self.outputs.ptr();
         for (&(offset, ty), o) in self.outputs.slots.iter().zip(out.iter_mut()) {
-            // SAFETY: as above.
+            // SAFETY: as above, in the buffer of the outputs, which is
+            // initialized (zeros, then what the DLL wrote).
             *o = unsafe { get(base, offset, ty) };
         }
         Ok(())

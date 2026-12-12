@@ -39,6 +39,7 @@ use crate::catalog::ComponentInfo;
 use crate::check::{finite, order_error};
 use crate::components::Component;
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// What a block may refer to in the circuit, and the time step of the run.
 pub(crate) struct Scope<'a> {
@@ -49,8 +50,8 @@ pub(crate) struct Scope<'a> {
     /// `simulation.time_step_s`; not finite or not positive when that field
     /// is wrong (reported on its own).
     pub time_step_s: f64,
-    /// The `version` that the model declares.
-    pub version: &'a str,
+    /// The version whose rules the model follows (`Model::effective_version`).
+    pub version: FormatVersion,
 }
 
 /// What validation and the catalog need to know about a block type.
@@ -64,7 +65,7 @@ pub(crate) trait ControlSpec {
     /// Format version this block needs ("0.2" added the controls): the
     /// version that added the type, or a later one when it uses a field that
     /// was added later.
-    fn since(&self) -> &'static str;
+    fn since(&self) -> FormatVersion;
 
     /// Input signals, each with the field it is written in.
     fn inputs(&self) -> Vec<(String, &str)> {

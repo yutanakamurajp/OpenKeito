@@ -13,6 +13,7 @@ use crate::catalog::{self, p, resistances, with, ComponentInfo, BUS, COMMON_SIGN
 use crate::check::{bus_ref as bus, order_error, positive, range_error, same_node as same};
 use crate::diagnostic::Diagnostic;
 use crate::model::GROUND;
+use crate::version::FormatVersion;
 
 /// Switch commanded by times or by a control signal (`command`, format
 /// `"0.16"`): ideal by default (0 ohm closed, open circuit when open), or
@@ -100,8 +101,8 @@ impl ComponentSpec for Switch {
     fn type_name(&self) -> &'static str {
         "switch"
     }
-    fn since(&self) -> &'static str {
-        "0.1"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_1
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -346,8 +347,8 @@ impl ComponentSpec for ThreePhaseSwitch {
     fn type_name(&self) -> &'static str {
         "three_phase_switch"
     }
-    fn since(&self) -> &'static str {
-        "0.16"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_16
     }
     fn node_names(&self) -> Vec<String> {
         self.buses.iter().flat_map(BusRef::nodes).collect()
@@ -516,8 +517,8 @@ impl ComponentSpec for Diode {
     fn type_name(&self) -> &'static str {
         "diode"
     }
-    fn since(&self) -> &'static str {
-        "0.2"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_2
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -580,8 +581,8 @@ impl ComponentSpec for ControlledSwitch {
     fn type_name(&self) -> &'static str {
         "controlled_switch"
     }
-    fn since(&self) -> &'static str {
-        "0.2"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_2
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -676,8 +677,8 @@ impl ComponentSpec for Thyristor {
     fn type_name(&self) -> &'static str {
         "thyristor"
     }
-    fn since(&self) -> &'static str {
-        "0.9"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_9
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -817,8 +818,8 @@ impl ComponentSpec for Fault {
     fn type_name(&self) -> &'static str {
         "fault"
     }
-    fn since(&self) -> &'static str {
-        "0.3"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_3
     }
     fn node_names(&self) -> Vec<String> {
         let nodes = self.bus.nodes();

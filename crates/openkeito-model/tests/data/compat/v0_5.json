@@ -1,0 +1,68 @@
+{
+  "format": "openkeito-model",
+  "version": "0.5",
+  "name": "compat 0.5",
+  "description": "0.5 adds the control blocks step and lag (and leaves switching at grid).",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    }
+  ],
+  "controls": [
+    {
+      "type": "step",
+      "name": "p_ref",
+      "before": 0.5,
+      "after": 0.8,
+      "time_s": 0.0005
+    },
+    {
+      "type": "lag",
+      "name": "p_lag",
+      "input": "p_ref",
+      "gain": 1.0,
+      "time_constant_s": 0.0002
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    },
+    {
+      "type": "signal",
+      "signal": "p_lag"
+    }
+  ]
+}

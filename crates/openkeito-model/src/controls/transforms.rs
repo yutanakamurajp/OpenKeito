@@ -22,6 +22,7 @@ use super::{input_list, ControlSpec, Scope};
 use crate::catalog::{control, p, ComponentInfo};
 use crate::check::{finite, positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 const DQ_SIGN: &str = "The block's name is the prefix of its output signals. theta is the angle of the d axis ahead of the axis of phase a, in radians; the q axis is 90 degrees ahead of the d axis; amplitudes are kept (factor 2/3). For balanced phases with phasor X (rms, cosine reference, sequence a, b, c) and theta = w t + theta0: d + j q = sqrt(2) X e^(-j theta0). Blocks are evaluated at every grid point; their outputs act on the circuit over the next time step.";
 
@@ -44,8 +45,8 @@ impl ControlSpec for AbcToDq0 {
     fn type_name(&self) -> &'static str {
         "abc_to_dq0"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         let mut v = input_list(&self.inputs);
@@ -95,8 +96,8 @@ impl ControlSpec for Dq0ToAbc {
     fn type_name(&self) -> &'static str {
         "dq0_to_abc"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         let mut v = vec![
@@ -179,8 +180,8 @@ impl ControlSpec for FrequencyMeter {
     fn type_name(&self) -> &'static str {
         "frequency_meter"
     }
-    fn since(&self) -> &'static str {
-        "0.19"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_19
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)
@@ -299,11 +300,11 @@ impl ControlSpec for Pll {
     fn type_name(&self) -> &'static str {
         "pll"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.hold.is_some() {
-            "0.16"
+            FormatVersion::V0_16
         } else {
-            "0.5"
+            FormatVersion::V0_5
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {

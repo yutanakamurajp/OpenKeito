@@ -153,4 +153,4 @@ def test_networks_without_the_attributes_convert_as_before(tmp_path):
             json.dumps(plain.model))
         assert conv["warnings"] == plain.warnings
         assert json.loads((tmp_path / f"{name}.mapping.json").read_text(encoding="utf-8")) == json.loads(
-            json.dumps(plain.mapping))
+            json.dumps({"format": "openkeito-mapping", "format_version": "1", **plain.mapping}))

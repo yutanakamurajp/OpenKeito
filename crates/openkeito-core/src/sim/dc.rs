@@ -21,9 +21,9 @@
 //! by iterative refinement (`linalg::refine`), which also tells a system
 //! that cannot be solved from one that can.
 
-use super::{RunStats, SimError, Simulator, MAX_OPERATING_POINT_ITERATIONS};
+use super::{Equations, RunStats, SimError, Simulator, MAX_OPERATING_POINT_ITERATIONS};
 use crate::element::{volt, DcBranch, Node, OperatingPoint, Tolerance};
-use crate::linalg::{refine, Complex64, Scales, Solver, Stamp};
+use crate::linalg::{refine, Complex64, FactorError, Scales, Solver, Stamp};
 use crate::sparse::Triplets;
 
 /// The refinement of the linear solution must end with a correction below
@@ -588,6 +588,47 @@ impl Simulator {
         (set, unknown_of, group)
     }
 
+    /// E208 for the dc solution: `e.unknown` is named `unknown`, and the
+    /// elements that write the entries of `e` (the inductors `coils` for the
+    /// rows of their currents) are named in it.
+    fn dc_not_unique(
+        &self,
+        e: crate::unique::NotUnique,
+        unknown: String,
+        coils: &[usize],
+    ) -> SimError {
+        let n = self.labels.len();
+        let element = std::cell::Cell::new(0);
+        let mut writers = crate::unique::Writers::new(&e.positions, &element);
+        self.layout
+            .assemble_indexed(&self.elements, &mut writers, |idx, el, m| {
+                if self.dc_part[idx] {
+                    element.set(idx);
+                    el.stamp_dc(m);
+                }
+            });
+        let mut found = writers.elements();
+        for &(row, col) in &e.positions {
+            for u in [row, col] {
+                if let Some(&k) = u.checked_sub(n).and_then(|l| coils.get(l)) {
+                    if !found.contains(&k) {
+                        found.push(k);
+                    }
+                }
+            }
+        }
+        SimError::NotUnique {
+            equations: Equations::Dc,
+            unknown,
+            condition: e.condition,
+            components: found
+                .into_iter()
+                .map(|k| self.elements[k].name().to_string())
+                .collect(),
+            cancelled: e.cancelled,
+        }
+    }
+
     /// The dc solution of the dc part, from the phasor solution `x_ac` (the
     /// power the converters deliver): every element of the dc part adds it
     /// to its state at t = 0.
@@ -661,14 +702,23 @@ impl Simulator {
                     label(sim, k)
                 ),
             };
-            let lu = solver.factor(|m| {
+            let lu = solver.factor_unique(|m| {
                 for &(row, col, value) in &matrix.entries {
                     m.add(row, col, value);
                 }
             });
+            // Where the loops released fail too, their error stays (#144).
             let lu = match lu {
                 Ok(lu) => lu,
-                Err(k) => return Err(released.take().unwrap_or_else(|| singular(self, k))),
+                Err(FactorError::Singular(k)) => {
+                    return Err(released.take().unwrap_or_else(|| singular(self, k)))
+                }
+                Err(FactorError::NotUnique(e)) => {
+                    return Err(released.take().unwrap_or_else(|| {
+                        let unknown = label(self, e.unknown);
+                        self.dc_not_unique(e, unknown, &coils)
+                    }))
+                }
             };
             stats.factorizations += 1;
             let mut b = vec![0.0; size];

@@ -28,7 +28,7 @@ use openkeito_model::LinearSolver;
 
 use super::operating_point::MAX_OPERATING_POINT_ITERATIONS;
 use crate::element::{Element, OperatingPoint, Stage};
-use crate::linalg::{Factors, Scalar, Solver, Stamp};
+use crate::linalg::{FactorError, Factors, Scalar, Solver, Stamp};
 use crate::netlist::{Netlist, Term};
 
 /// A matrix entry: row, column, value.
@@ -379,9 +379,16 @@ pub(super) struct PartLu {
     pub jumped: bool,
     /// The first stage takes the second solution.
     pub take_second: bool,
-    /// A singular matrix of the second solution is an error: the interval at
-    /// t = 0+ is being widened, and a wider one may make it regular.
+    /// A singular matrix of the second solution is an error: a wider interval
+    /// at t = 0+ may make it regular (`Simulator::solve_initial` sets it for
+    /// every interval but the widest, where the nodal equations stay).
     pub second_needed: bool,
+    /// The factors of the nodal equations at t = 0+ (`Simulator::start`):
+    /// the uniqueness of their solution is not examined. There C / eps and
+    /// eps / L stand side by side, and the componentwise condition of a
+    /// sound circuit reaches 7e16; the second solution (`start.rs`), whose
+    /// matrix is examined, settles what the rounding leaves.
+    pub nodal_start: bool,
 }
 
 impl PartLu {
@@ -422,6 +429,16 @@ impl Lu {
         Lu {
             parts: (0..parts).map(|_| PartLu::default()).collect(),
         }
+    }
+
+    /// For the nodal equations at t = 0+: factors whose uniqueness is not
+    /// examined (`PartLu::nodal_start`).
+    pub fn nodal_start(parts: usize) -> Lu {
+        let mut lu = Lu::new(parts);
+        for p in lu.parts.iter_mut() {
+            p.nodal_start = true;
+        }
+        lu
     }
 
     /// The largest condition estimate of the factors in use.
@@ -484,6 +501,9 @@ impl Counts {
 #[derive(Debug)]
 pub(super) enum PartError {
     Singular(usize),
+    /// Rounding errors alone fix the solution (E208). Boxed: the error is
+    /// returned by every stage, and stays as small as before.
+    NotUnique(Box<NotUnique>),
     NonFinite(usize),
     NotConverged {
         components: Vec<String>,
@@ -491,22 +511,75 @@ pub(super) enum PartError {
     },
 }
 
+/// E208 of a part (`PartError::NotUnique`).
+#[derive(Debug)]
+pub(super) struct NotUnique {
+    pub unknown: usize,
+    /// The name of `unknown` where it is not one of the part (the current of
+    /// a capacitance in the second solution at t = 0+).
+    pub name: Option<String>,
+    pub condition: f64,
+    /// The elements that wrote the entries of `crate::unique::NotUnique`.
+    pub components: Vec<String>,
+    pub cancelled: bool,
+}
+
 /// Factorizes the matrix of a part for `alpha`; `boundary` holds the entries
-/// of the links.
+/// of the links. With `examine`, the factors are also examined for the
+/// uniqueness of the solution they give (`crate::unique`).
 pub(super) fn factor_part(
     part: &Part,
     elements: &[Box<dyn Element>],
     boundary: &[Entry],
     alpha: f64,
-) -> Result<Factors<f64>, usize> {
-    part.solver.factor(|m| {
+    examine: bool,
+) -> Result<Factors<f64>, PartError> {
+    let assemble = |m: &mut dyn Stamp| {
         for e in elements {
             e.stamp(alpha, m);
         }
         for &(row, col, value) in boundary {
             m.add(row, col, value);
         }
-    })
+    };
+    let factors = if examine {
+        part.solver.factor_unique(assemble)
+    } else {
+        part.solver.factor(assemble).map_err(FactorError::Singular)
+    };
+    factors.map_err(|e| factor_error(e, elements, |_, e, m| e.stamp(alpha, m)))
+}
+
+/// A failed factorization of the matrix that `elements` write with `stamp`
+/// as an error of the part.
+#[cold]
+pub(super) fn factor_error(
+    error: FactorError,
+    elements: &[Box<dyn Element>],
+    stamp: impl Fn(usize, &dyn Element, &mut dyn Stamp),
+) -> PartError {
+    match error {
+        FactorError::Singular(k) => PartError::Singular(k),
+        FactorError::NotUnique(e) => {
+            let element = std::cell::Cell::new(0);
+            let mut writers = crate::unique::Writers::new(&e.positions, &element);
+            for (k, el) in elements.iter().enumerate() {
+                element.set(k);
+                stamp(k, el.as_ref(), &mut writers);
+            }
+            PartError::NotUnique(Box::new(NotUnique {
+                unknown: e.unknown,
+                name: None,
+                condition: e.condition,
+                components: writers
+                    .elements()
+                    .into_iter()
+                    .map(|k| elements[k].name().to_string())
+                    .collect(),
+                cancelled: e.cancelled,
+            }))
+        }
+    }
 }
 
 /// A part with what the solution of its stages reads and writes. Nothing in
@@ -531,10 +604,11 @@ pub(super) struct PartRun<'a> {
 impl PartRun<'_> {
     /// Makes the factors for `alpha` those of the present states of the
     /// part, and the ones in use.
-    pub fn refresh(&mut self, alpha: f64, counts: &mut Counts) -> Result<(), usize> {
+    pub fn refresh(&mut self, alpha: f64, counts: &mut Counts) -> Result<(), PartError> {
         let other = alpha != self.alpha_regular;
         if !self.lu.holds(other, alpha, *self.version) {
-            let factors = factor_part(self.part, self.elements, self.boundary, alpha);
+            let examine = !self.lu.nodal_start;
+            let factors = factor_part(self.part, self.elements, self.boundary, alpha, examine);
             counts.factorizations += 1;
             if let Ok(f) = &factors {
                 counts.factorized(f, !other);
@@ -662,8 +736,7 @@ impl PartRun<'_> {
                 // The factors kept for the other stage coefficient are
                 // those of the operating points before.
                 *self.version += 1;
-                self.refresh(stage.alpha, counts)
-                    .map_err(PartError::Singular)?;
+                self.refresh(stage.alpha, counts)?;
             }
             self.solve(stage, t, port_b, b, x)?;
             counts.solves += 1;

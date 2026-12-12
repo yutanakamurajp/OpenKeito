@@ -27,6 +27,7 @@ use crate::controls::{
 };
 use crate::diagnostic::Diagnostic;
 use crate::model::{Initialization, Model, Simulation, GROUND};
+use crate::version::FormatVersion;
 
 /// Zero-sequence impedance of the reactor as a multiple of its
 /// positive-sequence impedance: a converter with three wires carries no
@@ -1030,13 +1031,13 @@ impl ComponentSpec for GridFollowingConverter {
     fn type_name(&self) -> &'static str {
         "grid_following_converter"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.uses_frt_fields() {
-            "0.16"
+            FormatVersion::V0_16
         } else if self.dc_nodes.is_some() {
-            "0.11"
+            FormatVersion::V0_11
         } else {
-            "0.5"
+            FormatVersion::V0_5
         }
     }
     fn node_names(&self) -> Vec<String> {

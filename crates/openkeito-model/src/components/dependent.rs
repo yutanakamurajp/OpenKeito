@@ -22,6 +22,7 @@ use super::{Branch, ComponentInitialization, ComponentSpec, Terminal};
 use crate::catalog::{self, p, ComponentInfo};
 use crate::check::{node_name, range_error, same_node};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// The kind of a dependent source, for the checks of its equations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,8 +221,8 @@ macro_rules! dependent_spec {
             fn type_name(&self) -> &'static str {
                 $type_name
             }
-            fn since(&self) -> &'static str {
-                "0.10"
+            fn since(&self) -> FormatVersion {
+                FormatVersion::V0_10
             }
             fn node_names(&self) -> Vec<String> {
                 self.ports().node_names()

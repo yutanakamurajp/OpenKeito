@@ -11,13 +11,15 @@ use serde_json::json;
 use super::{input_list, ControlSpec, Scope};
 use crate::catalog::{control, p, ComponentInfo, SIGNAL};
 use crate::diagnostic::Diagnostic;
+use crate::version::{FormatVersion, VersionRule};
 
 const MAX_PARSE_DEPTH: usize = 256;
 
 /// The format version that added the comparison operators (`<`, `<=`, `>`,
 /// `>=`, `==`, `!=`), the logical operators (`!`, `&&`, `||`) and the
-/// functions of [`FUNCTIONS_ADDED_IN_0_10`] to `expression`.
-pub const EXPRESSION_LOGIC_SINCE: &str = "0.10";
+/// functions of [`FUNCTIONS_ADDED_IN_0_10`] to `expression`, as text
+/// ([`VersionRule::ExpressionLogic`]).
+pub const EXPRESSION_LOGIC_SINCE: &str = VersionRule::ExpressionLogic.since().name();
 
 /// The functions of `expression` since format 0.8.
 const FUNCTIONS_SINCE_0_8: &[&str] = &[
@@ -113,12 +115,20 @@ pub enum ExprOp {
 /// the 1-based character column where it is used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExprAddition {
-    /// The format version that added it.
+    /// The format version that added it, as text
+    /// ([`ExprAddition::format_version`]).
     pub version: &'static str,
     /// The operator in quotes (`'&&'`) or the function name (`floor`).
     pub what: String,
     /// 1-based character column in `expression`.
     pub column: usize,
+}
+
+impl ExprAddition {
+    /// The format version that added it.
+    pub fn format_version(&self) -> FormatVersion {
+        FormatVersion::supported(self.version).expect("a supported version")
+    }
 }
 
 /// Compiled bytecode representation of an [`Expression`].
@@ -372,7 +382,7 @@ impl Expression {
     /// Validates bindings and parses `self.expression` into a
     /// [`CompiledExpression`], for a model of the current format version.
     pub fn compile(&self) -> Result<CompiledExpression, ExprError> {
-        self.compile_for(crate::VERSION)
+        self.compile_in(FormatVersion::CURRENT)
     }
 
     /// Like [`Expression::compile`], for a model that declares the format
@@ -384,9 +394,17 @@ impl Expression {
     /// all the same and listed in [`CompiledExpression::additions`] (for
     /// E102), unless the name of such a function is a signal or variable of
     /// the block (then the call is an unknown function, as before).
+    ///
+    /// `version` is text; one that is not a supported version is read as the
+    /// first one ([`Expression::compile_in`] takes the value).
     pub fn compile_for(&self, version: &str) -> Result<CompiledExpression, ExprError> {
+        self.compile_in(FormatVersion::supported(version).unwrap_or(FormatVersion::FIRST))
+    }
+
+    /// Like [`Expression::compile_for`], for the version `version`.
+    pub fn compile_in(&self, version: FormatVersion) -> Result<CompiledExpression, ExprError> {
         let names = Names {
-            logic: crate::version_at_least(version, EXPRESSION_LOGIC_SINCE),
+            logic: version.follows(VersionRule::ExpressionLogic),
         };
         let mut seen_inputs: HashSet<&str> = HashSet::with_capacity(self.inputs.len());
         let mut input_idents: HashMap<&str, usize> = HashMap::with_capacity(self.inputs.len());
@@ -486,8 +504,8 @@ impl ControlSpec for Expression {
         "expression"
     }
 
-    fn since(&self) -> &'static str {
-        "0.8"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_8
     }
 
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -503,7 +521,7 @@ impl ControlSpec for Expression {
     }
 
     fn check(&self, p: &str, scope: &Scope, d: &mut Vec<Diagnostic>) {
-        if let Err(err) = self.compile_for(scope.version) {
+        if let Err(err) = self.compile_in(scope.version) {
             d.push(Diagnostic::error(
                 "E243",
                 format!("{p}.{}", err.field_path()),

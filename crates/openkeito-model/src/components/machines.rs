@@ -11,6 +11,7 @@ use crate::catalog::{self, p, ComponentInfo, BUS};
 use crate::check::{self, positive, range_error};
 use crate::diagnostic::Diagnostic;
 use crate::model::{Simulation, GROUND};
+use crate::version::FormatVersion;
 
 /// Connection of the star point of the stator winding.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -939,8 +940,8 @@ impl ComponentSpec for SynchronousMachine {
     fn type_name(&self) -> &'static str {
         "synchronous_machine"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn current_suffixes(&self) -> Option<Vec<String>> {
         Some(super::phase_suffixes(&[""]))
@@ -1381,8 +1382,8 @@ impl ComponentSpec for InductionMachine {
     fn type_name(&self) -> &'static str {
         "induction_machine"
     }
-    fn since(&self) -> &'static str {
-        "0.20"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_20
     }
     fn current_suffixes(&self) -> Option<Vec<String>> {
         Some(super::phase_suffixes(&[""]))

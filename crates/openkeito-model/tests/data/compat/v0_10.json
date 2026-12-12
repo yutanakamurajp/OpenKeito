@@ -1,0 +1,91 @@
+{
+  "format": "openkeito-model",
+  "version": "0.10",
+  "name": "compat 0.10",
+  "description": "0.10 adds vcvs and the logic of expression; switching defaults to interpolated.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "thyristor",
+      "name": "T1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "gate": "fire"
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "vcvs",
+      "name": "E2",
+      "control": [
+        "n2",
+        "gnd"
+      ],
+      "output": [
+        "n3",
+        "gnd"
+      ],
+      "gain_v_per_v": 10.0
+    },
+    {
+      "type": "resistor",
+      "name": "R2",
+      "nodes": [
+        "n3",
+        "gnd"
+      ],
+      "resistance_ohm": 100.0
+    }
+  ],
+  "controls": [
+    {
+      "type": "step",
+      "name": "go",
+      "before": 0.0,
+      "after": 1.0,
+      "time_s": 0.000205
+    },
+    {
+      "type": "expression",
+      "name": "fire",
+      "inputs": [
+        "go"
+      ],
+      "expression": "go >= 0.5"
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    },
+    {
+      "type": "node_voltage",
+      "node": "n3"
+    }
+  ]
+}

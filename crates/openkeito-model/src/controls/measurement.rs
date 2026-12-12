@@ -9,6 +9,7 @@ use crate::catalog::{control, p, ComponentInfo, SIGNAL};
 use crate::check::{check_bus, check_component, check_node, join};
 use crate::components::{Component, PHASES};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// A circuit quantity read into the controls (volt or ampere), taken from
 /// the circuit solution at the grid point at which the controls are
@@ -158,14 +159,14 @@ impl ControlSpec for Measurement {
     fn type_name(&self) -> &'static str {
         "measurement"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         match &self.quantity {
-            Quantity::NodeVoltage { .. } => "0.2",
+            Quantity::NodeVoltage { .. } => FormatVersion::V0_2,
             Quantity::BranchCurrent {
                 terminal, phase, ..
-            } if terminal.is_none() && phase.is_none() => "0.2",
-            Quantity::BranchVoltage { phase, .. } if phase.is_none() => "0.2",
-            _ => "0.5",
+            } if terminal.is_none() && phase.is_none() => FormatVersion::V0_2,
+            Quantity::BranchVoltage { phase, .. } if phase.is_none() => FormatVersion::V0_2,
+            _ => FormatVersion::V0_5,
         }
     }
     fn check(&self, p: &str, scope: &Scope, d: &mut Vec<Diagnostic>) {
@@ -301,8 +302,8 @@ impl ControlSpec for ThreePhaseMeasurement {
     fn type_name(&self) -> &'static str {
         "three_phase_measurement"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn outputs(&self) -> Vec<&str> {
         vec!["a", "b", "c"]

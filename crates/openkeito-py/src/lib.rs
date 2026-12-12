@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use numpy::{PyArray1, PyArray2};
+use openkeito_cli::output::{RUN_SUMMARY, SCAN_SUMMARY};
 use openkeito_cli::{
     batch, clear_stale_results, load_text, request_error, run_loaded, run_loaded_with_controller,
     scan_loaded, validate_report, validate_report_in, RunOptions, RunOutput,
@@ -23,6 +24,19 @@ use pyo3::types::{PyDict, PyList, PyString};
 #[pyfunction]
 fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// The current version of the model format ("0.21"): what a new model
+/// declares.
+#[pyfunction]
+fn format_version() -> &'static str {
+    openkeito_model::VERSION
+}
+
+/// Every version of the model format that this build reads, oldest first.
+#[pyfunction]
+fn supported_format_versions() -> Vec<&'static str> {
+    openkeito_model::SUPPORTED_VERSIONS.to_vec()
 }
 
 /// The document of `openkeito validate` for a model given as JSON text.
@@ -155,7 +169,8 @@ fn run_or_scan<'py>(
                     }
                 }
             }
-            RunOutput::invalid("<inline>", errors)
+            let format = if scan { SCAN_SUMMARY } else { RUN_SUMMARY };
+            RunOutput::invalid(format, "<inline>", errors)
         }
     });
     to_dict(py, output)
@@ -387,7 +402,7 @@ fn run_with_controller<'py>(
                         }
                     }
                 }
-                Ok((RunOutput::invalid("<inline>", errors), None))
+                Ok((RunOutput::invalid(RUN_SUMMARY, "<inline>", errors), None))
             }
         }
     })?;
@@ -444,6 +459,8 @@ fn run_batch<'py>(
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(format_version, m)?)?;
+    m.add_function(wrap_pyfunction!(supported_format_versions, m)?)?;
     m.add_function(wrap_pyfunction!(validate, m)?)?;
     m.add_function(wrap_pyfunction!(validate_schedule, m)?)?;
     m.add_function(wrap_pyfunction!(topology, m)?)?;

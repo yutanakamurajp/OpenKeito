@@ -13,9 +13,10 @@ use openkeito_model::{Batch, Diagnostic, Loaded, ModelRef};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
+use crate::output::{self, FORMAT_VERSION};
 use crate::{
-    failed_batch, load_file, load_text, number, request_error, run_loaded, RunOptions, RunOutput,
-    EXIT_FAILED, EXIT_INVALID,
+    clear_stale_results, failed_batch, load_file, load_text, number, request_error, run_loaded,
+    RunOptions, RunOutput, EXIT_FAILED, EXIT_INVALID,
 };
 
 const SUMMARY_FILE: &str = "batch-summary.json";
@@ -86,7 +87,7 @@ pub fn load_cases(batch: &Batch, base: &Path, label: &str) -> Vec<CaseInput> {
 
 fn write_case_model(dir: &Path, model_json: &str, summary: &mut Value) {
     let model_path = dir.join("model.json");
-    if let Err(e) = fs::write(&model_path, model_json) {
+    if let Err(e) = output::write_atomic(&model_path, model_json.as_bytes()) {
         let diag = Diagnostic::warning(
             "W300",
             model_path.display().to_string(),
@@ -100,6 +101,29 @@ fn write_case_model(dir: &Path, model_json: &str, summary: &mut Value) {
     }
 }
 
+/// Removes the `model.json` that an earlier batch left in the directory of a
+/// case that did not run now, so that it does not pass for the model of the
+/// case. `label` is that of the case: a model that is read from this very
+/// file is the input and stays.
+fn clear_stale_model(dir: &Path, label: &str) -> Result<(), Vec<Diagnostic>> {
+    let path = dir.join("model.json");
+    if !path.exists() {
+        return Ok(());
+    }
+    if let (Ok(old), Ok(input)) = (fs::canonicalize(&path), fs::canonicalize(label)) {
+        if old == input {
+            return Ok(());
+        }
+    }
+    fs::remove_file(&path).map_err(|e| {
+        request_error(
+            path.display().to_string(),
+            format!("the old model.json cannot be removed: {e}"),
+            "Close programs that hold the file open, or use a new output directory.",
+        )
+    })
+}
+
 /// Runs the cases on `jobs` threads. With `out`, each case writes into
 /// `out/<name>`. Returns one output per case, in the order of `cases`.
 pub fn run_cases(
@@ -109,7 +133,7 @@ pub fn run_cases(
     jobs: usize,
     keep_rows: bool,
 ) -> Vec<RunOutput> {
-    let run_one = |c: &CaseInput| -> RunOutput {
+    let run_case = |c: &CaseInput| -> RunOutput {
         match &c.loaded {
             Ok((loaded, sha256)) => {
                 let case_out = out.map(|o| o.join(&c.name));
@@ -134,8 +158,30 @@ pub fn run_cases(
                 }
                 output
             }
-            Err(errors) => RunOutput::invalid(&c.label, errors.clone()),
+            Err(errors) => {
+                let mut errors = errors.clone();
+                // As `run --force`: the result of an earlier batch must not
+                // stay as that of a case that did not run.
+                if let (true, Some(out)) = (force, out) {
+                    if let Err(io_errors) = clear_stale_results(&out.join(&c.name)) {
+                        errors.extend(io_errors);
+                    }
+                }
+                RunOutput::invalid(output::RUN_SUMMARY, &c.label, errors)
+            }
         }
+    };
+    let run_one = |c: &CaseInput| -> RunOutput {
+        let mut output = run_case(c);
+        if let (true, EXIT_INVALID, Some(out)) = (force, output.code, out) {
+            if let Err(errors) = clear_stale_model(&out.join(&c.name), &c.label) {
+                output.summary["errors"]
+                    .as_array_mut()
+                    .expect("summary errors is an array")
+                    .extend(errors.iter().map(|d| json!(d)));
+            }
+        }
+        output
     };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs.max(1))
@@ -200,6 +246,8 @@ pub fn batch_summary(info: &BatchInfo, cases: &[CaseInput], outputs: &[RunOutput
     };
     (
         json!({
+            "format": output::BATCH_SUMMARY,
+            "format_version": FORMAT_VERSION,
             "tool": "openkeito",
             "version": env!("CARGO_PKG_VERSION"),
             "command": "batch",
@@ -271,10 +319,9 @@ fn run_and_report(
     };
     let (mut summary, mut code) = batch_summary(&info, cases, &outputs);
     if let Some(dir) = info.out {
-        let written = write_metrics(&dir.join(METRICS_FILE), cases, &outputs).and_then(|_| {
-            let text = serde_json::to_string_pretty(&summary).expect("summary serializes");
-            fs::write(dir.join(SUMMARY_FILE), text + "\n")
-        });
+        // The summary comes last: with it, the batch has ended.
+        let written = write_metrics(&dir.join(METRICS_FILE), cases, &outputs)
+            .and_then(|_| output::write_json_atomic(&dir.join(SUMMARY_FILE), &summary));
         if let Err(e) = written {
             summary["status"] = json!("failed");
             summary["errors"] = json!(request_error(
@@ -391,6 +438,8 @@ pub fn validate_batch_report(path: &Path) -> (Value, u8) {
     }
     (
         json!({
+            "format": output::VALIDATE,
+            "format_version": FORMAT_VERSION,
             "tool": "openkeito",
             "version": env!("CARGO_PKG_VERSION"),
             "valid": true,

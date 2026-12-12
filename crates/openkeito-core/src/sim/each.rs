@@ -1010,8 +1010,8 @@ impl Simulator {
             groups,
             ..
         } = each.as_mut().expect("switching steps part by part");
-        let pool = pool.as_ref().filter(|_| choice.threads > 1);
-        if let Some(pool) = pool {
+        let pool = pool.as_mut().filter(|_| choice.threads > 1);
+        if let Some(pool) = &pool {
             let threads = choice.threads.min(pool.threads());
             if groups.len() != threads {
                 let work: Vec<usize> = layout.parts.iter().map(super::parts::work).collect();
@@ -1799,7 +1799,7 @@ impl PartCtx<'_> {
         let result = run.refresh(alpha, &mut self.tally.counts);
         s.alpha = alpha;
         self.tally.factorize_s += started.elapsed_s();
-        result.map_err(|k| self.error(sh, PartError::Singular(k), t))
+        result.map_err(|e| self.error(sh, e, t))
     }
 
     /// Writes the currents of the link ends of the part for `stage` into

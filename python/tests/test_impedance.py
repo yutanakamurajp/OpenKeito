@@ -406,6 +406,8 @@ def test_the_outputs_and_the_refusals(tmp_path):
     assert [row.split(",")[0] for row in dq[1:]] == ["40.0", "50.0", "60.0", "150.0"]
     doc = json.loads((tmp_path / "z" / "impedance.json").read_text(encoding="utf-8"))
     assert doc["format"] == "openkeito-impedance" and doc["settings"]["runs"] == 9
+    assert doc["format_version"] == "1" and doc["version"] == "0.1"
+    assert not list((tmp_path / "z").glob("*.tmp.*"))
     assert max(doc["drift"]) < 1e-9
     with pytest.raises(FileExistsError):
         z.write(tmp_path / "z")

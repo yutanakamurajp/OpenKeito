@@ -1,0 +1,49 @@
+{
+  "format": "openkeito-model",
+  "version": "0.21",
+  "name": "compat 0.21",
+  "description": "0.21 adds \"auto\" as simulation.threads.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001,
+    "threads": "auto"
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    }
+  ]
+}

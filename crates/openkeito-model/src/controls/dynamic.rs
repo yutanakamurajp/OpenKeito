@@ -10,6 +10,7 @@ use super::{check_limit_values, one_input, ControlSpec, LimitValue, Scope, Start
 use crate::catalog::{control, p, ComponentInfo, SIGNAL};
 use crate::check::{finite, positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 const INPUT: &str = "Name of the input signal.";
 
@@ -70,8 +71,8 @@ impl ControlSpec for TransferFunction {
     fn type_name(&self) -> &'static str {
         "transfer_function"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)
@@ -207,13 +208,13 @@ impl ControlSpec for Integrator {
     fn type_name(&self) -> &'static str {
         "integrator"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.minimum.as_ref().and_then(LimitValue::signal).is_some()
             || self.maximum.as_ref().and_then(LimitValue::signal).is_some()
         {
-            "0.7"
+            FormatVersion::V0_7
         } else {
-            "0.5"
+            FormatVersion::V0_5
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -342,13 +343,13 @@ impl ControlSpec for Lag {
     fn type_name(&self) -> &'static str {
         "lag"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.minimum.as_ref().and_then(LimitValue::signal).is_some()
             || self.maximum.as_ref().and_then(LimitValue::signal).is_some()
         {
-            "0.7"
+            FormatVersion::V0_7
         } else {
-            "0.5"
+            FormatVersion::V0_5
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -431,8 +432,8 @@ impl ControlSpec for LeadLag {
     fn type_name(&self) -> &'static str {
         "lead_lag"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)
@@ -506,8 +507,8 @@ impl ControlSpec for Delay {
     fn type_name(&self) -> &'static str {
         "delay"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         one_input(&self.input)

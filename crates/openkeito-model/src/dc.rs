@@ -22,11 +22,12 @@
 use std::collections::HashMap;
 
 use crate::components::{converter_dc_nodes, Component, ComponentInitialization, Waveform};
-use crate::model::{version_at_least, Initialization, Model, GROUND};
+use crate::model::{Initialization, Model, GROUND};
+use crate::version::VersionRule;
 
 /// The first format version whose steady-state initialization solves the
-/// dc part.
-pub const DC_INITIALIZATION_SINCE: &str = "0.16";
+/// dc part, as text ([`VersionRule::DcInitialization`]).
+pub const DC_INITIALIZATION_SINCE: &str = VersionRule::DcInitialization.since().name();
 
 /// What every component of a model is to the dc part.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -111,7 +112,7 @@ pub(crate) fn has_dc_model(c: &Component) -> bool {
 /// True when the model solves a dc part in its steady-state initialization.
 pub fn solves_dc_part(model: &Model) -> bool {
     model.simulation.initialization == Initialization::SteadyState
-        && version_at_least(&model.version, DC_INITIALIZATION_SINCE)
+        && model.follows(VersionRule::DcInitialization)
 }
 
 /// The dc part of a model (empty without a steady-state initialization or

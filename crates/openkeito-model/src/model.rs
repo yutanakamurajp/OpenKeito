@@ -3,30 +3,35 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::components::*;
 pub use crate::controls::*;
+use crate::version::SUPPORTED;
+pub use crate::version::{FormatVersion, ParseVersionError, VersionRule};
 
 /// Value of the `format` field.
 pub const FORMAT: &str = "openkeito-model";
-/// Current value of the `version` field. What a model of this version may
-/// use beyond the previous one is listed in `VERSION_ADDITIONS` (validation).
-pub const VERSION: &str = "0.21";
-/// Every `version` this crate reads. A model of an older version is also a
-/// valid model of every newer one.
-pub const SUPPORTED_VERSIONS: [&str; 21] = [
-    "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13",
-    "0.14", "0.15", "0.16", "0.17", "0.18", "0.19", "0.20", "0.21",
-];
+/// Current value of the `version` field ([`FormatVersion::CURRENT`]). What a
+/// model of this version may use beyond the previous one is listed in
+/// `VERSION_ADDITIONS` (validation).
+pub const VERSION: &str = FormatVersion::CURRENT.name();
+/// Every `version` this crate reads, as text ([`crate::version::SUPPORTED`]).
+/// A model of an older version is also a valid model of every newer one.
+pub const SUPPORTED_VERSIONS: [&str; SUPPORTED.len()] = crate::version::NAMES;
 /// The first version whose models have "switching": "interpolated" when
-/// `simulation.switching` is not given.
-pub const INTERPOLATED_BY_DEFAULT: &str = "0.10";
+/// `simulation.switching` is not given ([`VersionRule::InterpolatedSwitching`]).
+pub const INTERPOLATED_BY_DEFAULT: &str = VersionRule::InterpolatedSwitching.since().name();
 /// The first version whose grid-forming converters take max(1, the current
 /// of the operating point) as the threshold of the virtual impedance of
-/// their current limit when `threshold_pu` is not given (1 before it).
-pub const THRESHOLD_FROM_OPERATING_POINT: &str = "0.18";
+/// their current limit when `threshold_pu` is not given (1 before it;
+/// [`VersionRule::ThresholdFromOperatingPoint`]).
+pub const THRESHOLD_FROM_OPERATING_POINT: &str =
+    VersionRule::ThresholdFromOperatingPoint.since().name();
 
-/// True when `version` is a supported version not older than `min`.
+/// True when `version` is a supported version not older than `min` (both
+/// as text; [`FormatVersion`] compares the values).
 pub fn version_at_least(version: &str, min: &str) -> bool {
-    let rank = |v: &str| SUPPORTED_VERSIONS.iter().position(|s| *s == v);
-    matches!((rank(version), rank(min)), (Some(v), Some(m)) if v >= m)
+    matches!(
+        (FormatVersion::supported(version), FormatVersion::supported(min)),
+        (Some(v), Some(m)) if v >= m
+    )
 }
 
 /// Name of the reference node (0 V).
@@ -364,6 +369,26 @@ impl FrequencyScan {
 /// that to a grid point, or to the instant before it, is moved there.
 pub const SHORTEST_STEP_PART: f64 = 1e-6;
 
+impl Model {
+    /// The version the model declares, when it is a supported one.
+    pub fn format_version(&self) -> Option<FormatVersion> {
+        FormatVersion::supported(&self.version)
+    }
+
+    /// The version whose rules the model is read by: the one it declares, or
+    /// the first one for a version that is not supported (such a model gets
+    /// E101).
+    pub fn effective_version(&self) -> FormatVersion {
+        self.format_version().unwrap_or(FormatVersion::FIRST)
+    }
+
+    /// True when the model follows `rule` ([`FormatVersion::follows`] of
+    /// [`Model::effective_version`]).
+    pub fn follows(&self, rule: VersionRule) -> bool {
+        self.effective_version().follows(rule)
+    }
+}
+
 impl Simulation {
     /// The stage coefficients alpha (1/s) of the run. In a stage, the
     /// derivative of a state x is alpha (x - x_start) minus a term of the
@@ -410,8 +435,8 @@ impl Simulation {
     /// Where the switching instants lie: the field, and `Switching::Grid`
     /// when it is `None`. This does not know the version of the model: the
     /// default by version ("interpolated" from `INTERPOLATED_BY_DEFAULT` on)
-    /// is put into the field by `read_model` (behind `parse_str` and
-    /// `load_str`), so a `Simulation` made in code without the field gives
+    /// is put into the field by `crate::migrate::normalize` (behind
+    /// `parse_str` and `load_str`), so a `Simulation` made in code without the field gives
     /// "grid" whatever the version of its model.
     pub fn switching(&self) -> Switching {
         self.switching.unwrap_or_default()

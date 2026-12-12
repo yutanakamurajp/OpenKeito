@@ -7,6 +7,7 @@ use super::three_phase::{check_series_buses, series_terminals, BusRef, Terminal,
 use crate::check::{node_name, same_node};
 use crate::diagnostic::Diagnostic;
 use crate::model::GROUND;
+use crate::version::FormatVersion;
 
 /// The largest number of conductors of a component written with `nodes`.
 pub const MAX_CONDUCTORS: usize = 12;
@@ -85,9 +86,16 @@ impl Ends<'_> {
         from.into_iter().zip(to).collect()
     }
 
-    /// The version of the format that has this way of writing the ends.
+    /// The version of the format that has this way of writing the ends, as
+    /// text ([`Ends::format_version`]).
     pub fn since(&self) -> Option<&'static str> {
-        self.by_nodes().then_some("0.14")
+        self.format_version().map(FormatVersion::name)
+    }
+
+    /// The version of the format that has this way of writing the ends:
+    /// 0.14 for N conductors (`nodes`), none for three phases (`buses`).
+    pub fn format_version(&self) -> Option<FormatVersion> {
+        self.by_nodes().then_some(FormatVersion::V0_14)
     }
 
     /// E126 for ends that are not given once, or nodes that are not two

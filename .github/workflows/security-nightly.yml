@@ -49,8 +49,11 @@ jobs:
       - run: pip-audit -r "$RUNNER_TEMP/requirements.txt"
 
   miri:
-    # Undefined behaviour in the `unsafe` of the thread pool of openkeito-core
-    # (sim/pool.rs), interpreted by Miri.
+    # Undefined behaviour in the `unsafe` of openkeito-core, interpreted by
+    # Miri: the thread pool (sim/pool.rs, all its tests, panics of tasks
+    # included) and the ends of a line taken apart (element/lines.rs,
+    # `LineEnd::into_view`). The control DLLs (dll/host.rs) are Windows only
+    # and call foreign code, which Miri cannot run.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -62,12 +65,14 @@ jobs:
       # A filter that matches no test passes, so a run without one fails here.
       - shell: bash
         run: |
-          cargo +nightly miri test --locked -p openkeito-core --lib sim::pool::tests \
+          cargo +nightly miri test --locked -p openkeito-core --lib -- \
+            sim::pool::tests element::lines::tests::ends_solved_apart \
             | tee "$RUNNER_TEMP/test.log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/test.log"
 
   thread-sanitizer:
-    # Data races in the same tests. The standard library is built with the
+    # Data races in the tests of the thread pool (the tests of the line ends
+    # run on one thread). The standard library is built with the
     # sanitizer too (-Zbuild-std), or it would not see its synchronization.
     runs-on: ubuntu-latest
     timeout-minutes: 30

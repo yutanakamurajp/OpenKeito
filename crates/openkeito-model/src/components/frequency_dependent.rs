@@ -17,9 +17,10 @@ use crate::diagnostic::Diagnostic;
 use crate::model::{Method, Simulation, GROUND};
 
 use super::lines::{short_travel_time_warning, TRAVEL_TIME_TOLERANCE};
+use crate::version::FormatVersion;
 
 /// The format version that added the component.
-const SINCE: &str = "0.15";
+const SINCE: FormatVersion = FormatVersion::V0_15;
 
 /// The largest recorded error of a fit that is accepted without a warning
 /// (W232): relative for the characteristic admittance, absolute for the
@@ -313,7 +314,7 @@ impl ComponentSpec for FrequencyDependentLine {
     fn type_name(&self) -> &'static str {
         "frequency_dependent_line"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         SINCE
     }
     fn node_names(&self) -> Vec<String> {

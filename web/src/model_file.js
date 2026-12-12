@@ -1,7 +1,9 @@
 // The model as a file: the name it is saved under, the model that "New"
 // starts from, and the reading of an opened file.
 
-/// The newest version of the model format (docs/model.md).
+/// The newest version of the model format (docs/model.md): `formatVersion()`
+/// of the WebAssembly module, which the tests compare it with. It is written
+/// out here so that "New" needs no module.
 export const FORMAT_VERSION = "0.21";
 
 /// The model that "New" starts from: a source, a resistor and a capacitor,

@@ -1,0 +1,71 @@
+{
+  "format": "openkeito-model",
+  "version": "0.15",
+  "name": "compat 0.15",
+  "description": "0.15 adds sparkover_voltage_v on nonlinear_resistor.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    },
+    {
+      "type": "nonlinear_resistor",
+      "name": "MOV1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "sparkover_voltage_v": 300.0,
+      "characteristic": {
+        "type": "table",
+        "symmetric": true,
+        "current_a": [
+          1.0,
+          1000.0,
+          20000.0
+        ],
+        "voltage_v": [
+          200.0,
+          250.0,
+          300.0
+        ]
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    }
+  ]
+}

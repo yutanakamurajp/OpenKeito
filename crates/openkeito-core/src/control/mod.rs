@@ -150,8 +150,9 @@ pub(crate) struct Build<'a> {
     pub slot: usize,
     /// The time step.
     pub h: f64,
-    /// The `version` that the model declares.
-    pub version: &'a str,
+    /// The version whose rules the model follows
+    /// (`Model::effective_version`).
+    pub version: model::FormatVersion,
 }
 
 impl Build<'_> {
@@ -310,12 +311,12 @@ impl Controls {
     /// Builds the blocks of a validated model for the time step `h`.
     /// `measurement` maps the index of a measuring block to the index of its
     /// first value in the slice that `evaluate` receives. `version` is the
-    /// one the model declares.
+    /// one whose rules the model follows (`Model::effective_version`).
     #[cfg(test)]
     pub fn new(
         controls: &[model::Control],
         h: f64,
-        version: &str,
+        version: model::FormatVersion,
         measurement: impl Fn(usize) -> usize,
     ) -> Controls {
         Controls::with_dlls(controls, h, version, measurement, Vec::new())
@@ -326,7 +327,7 @@ impl Controls {
     pub fn with_dlls(
         controls: &[model::Control],
         h: f64,
-        version: &str,
+        version: model::FormatVersion,
         measurement: impl Fn(usize) -> usize,
         mut dlls: Vec<(String, crate::dll::Instance)>,
     ) -> Controls {
@@ -637,7 +638,7 @@ mod tests {
 
     /// The controls for a time step `h`, with every measurement in slot 0.
     fn controls(h: f64, json: serde_json::Value) -> Controls {
-        Controls::new(&blocks(json), h, model::VERSION, |_| 0)
+        Controls::new(&blocks(json), h, model::FormatVersion::CURRENT, |_| 0)
     }
 
     #[test]
@@ -812,7 +813,7 @@ mod tests {
                 {"type": "table_2d", "name": "t", "input_x": "u", "input_y": "v", "x": gx, "y": gy, "z": z},
             ])),
             1e-3,
-            model::VERSION,
+            model::FormatVersion::CURRENT,
             |i| i,
         );
         let mut ahead = vec![0.0; 3];

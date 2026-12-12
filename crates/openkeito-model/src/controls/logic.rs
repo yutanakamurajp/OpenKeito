@@ -13,8 +13,9 @@ use super::{one_input, ControlSpec, Scope};
 use crate::catalog::{control, p, ComponentInfo, SIGNAL};
 use crate::check::{finite, order_error, positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
-const SINCE: &str = "0.14";
+const SINCE: FormatVersion = FormatVersion::V0_14;
 
 const LOGICAL: &str = "Name of the input signal; true while it is >= 0.5.";
 
@@ -93,11 +94,11 @@ impl ControlSpec for Timer {
     fn type_name(&self) -> &'static str {
         "timer"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.count_from.is_grid() {
             SINCE
         } else {
-            "0.16"
+            FormatVersion::V0_16
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -178,7 +179,7 @@ impl ControlSpec for FlipFlop {
     fn type_name(&self) -> &'static str {
         "flip_flop"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         SINCE
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -234,7 +235,7 @@ impl ControlSpec for Hysteresis {
     fn type_name(&self) -> &'static str {
         "hysteresis"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         SINCE
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -300,7 +301,7 @@ impl ControlSpec for SampleHold {
     fn type_name(&self) -> &'static str {
         "sample_hold"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         SINCE
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -358,7 +359,7 @@ impl ControlSpec for Sampler {
     fn type_name(&self) -> &'static str {
         "sampler"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         SINCE
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -427,7 +428,7 @@ impl ControlSpec for Derivative {
     fn type_name(&self) -> &'static str {
         "derivative"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         SINCE
     }
     fn inputs(&self) -> Vec<(String, &str)> {

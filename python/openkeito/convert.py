@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from collections.abc import Callable
 from typing import Any
 
+from . import _version
+
 __all__ = [
     "Conversion", "ConversionError", "TimeSlice", "TimeSliceRun", "fault", "make_time_slices", "phasors",
     "place", "run_slices", "schedule_slices", "INVERTER_MODELS", "grid_following_converter", "model_version",
@@ -163,20 +165,15 @@ def _needs_0_6(component: dict[str, Any]) -> bool:
     )
 
 
+#: The rank of a format version (``_version.rank``), for the converters.
+version_rank = _version.rank
+
+
 def model_version(components: list[dict[str, Any]]) -> str:
     """The model format version that the components need."""
     if any(_needs_0_6(c) for c in components):
         return "0.6"
     return "0.5" if any(c["type"] in FORMAT_0_5_TYPES for c in components) else "0.4"
-
-
-def version_rank(version: Any) -> tuple[int, ...]:
-    """The rank of a format version: "0.10" is later than "0.5" and "0.9" (a
-    version that is not one ranks lowest)."""
-    try:
-        return tuple(int(x) for x in str(version).split("."))
-    except ValueError:
-        return ()
 
 
 def model_document(

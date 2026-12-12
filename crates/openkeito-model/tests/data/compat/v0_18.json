@@ -1,0 +1,80 @@
+{
+  "format": "openkeito-model",
+  "version": "0.18",
+  "name": "compat 0.18",
+  "description": "0.18 adds limit_gain_scaling; threshold_pu left out of the virtual impedance follows the operating point.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {
+      "type": "three_phase_source",
+      "name": "G1",
+      "bus": "b3",
+      "neutral": "gnd",
+      "line_voltage_rms_v": 6600.0,
+      "frequency_hz": 50.0,
+      "angle_deg": 0.0,
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.05,
+        "l1_h": 0.001,
+        "r0_ohm": 0.1,
+        "l0_h": 0.003
+      }
+    },
+    {
+      "type": "grid_forming_converter",
+      "name": "BESS1",
+      "bus": "b3",
+      "neutral": "gnd",
+      "rated_power_mva": 2.0,
+      "rated_voltage_kv": 6.6,
+      "rated_frequency_hz": 50.0,
+      "active_power_control": {
+        "type": "virtual_synchronous_machine",
+        "inertia_constant_s": 2.0,
+        "damping_pu": 20.0
+      },
+      "current_limit_pu": 1.1,
+      "current_time_constant_s": 0.001,
+      "dc_voltage_kv": 12.0,
+      "modulation_limit": 1.155,
+      "priority": "reactive",
+      "operating_point": {
+        "active_power_mw": 1.5,
+        "reactive_power_mvar": 0.2,
+        "voltage_kv": 6.55,
+        "angle_deg": -3.2
+      },
+      "reference": {
+        "active_power_mw": 1.5,
+        "reactive_power_mvar": 0.2,
+        "frequency_hz": 50.0,
+        "voltage_kv": 6.6
+      },
+      "reactive_power_droop_pu": 0.05,
+      "reactive_power_filter_time_constant_s": 0.02,
+      "reactor_reactance_pu": 0.15,
+      "reactor_resistance_pu": 0.005,
+      "virtual_reactance_pu": 0.05,
+      "virtual_resistance_pu": 0.0,
+      "voltage_integral_gain_per_s": 0.0,
+      "filter": {
+        "type": "lc"
+      },
+      "current_limit_method": {
+        "type": "virtual_impedance"
+      },
+      "limit_gain_scaling": "voltage_reference"
+    }
+  ],
+  "outputs": [
+    {
+      "type": "bus_voltage",
+      "bus": "b3"
+    }
+  ]
+}

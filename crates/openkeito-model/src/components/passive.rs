@@ -12,6 +12,7 @@ use crate::catalog::{self, p, with, ComponentInfo, COMMON_SIGN, IMPEDANCE};
 use crate::check::{check_impedance, order_error, positive, range_error};
 use crate::diagnostic::Diagnostic;
 use crate::model::Simulation;
+use crate::version::FormatVersion;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -32,8 +33,8 @@ impl ComponentSpec for Resistor {
     fn type_name(&self) -> &'static str {
         "resistor"
     }
-    fn since(&self) -> &'static str {
-        "0.1"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_1
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -126,8 +127,8 @@ impl ComponentSpec for ControlledResistor {
     fn type_name(&self) -> &'static str {
         "controlled_resistor"
     }
-    fn since(&self) -> &'static str {
-        "0.14"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_14
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -226,8 +227,8 @@ impl ComponentSpec for Inductor {
     fn type_name(&self) -> &'static str {
         "inductor"
     }
-    fn since(&self) -> &'static str {
-        "0.1"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_1
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -317,8 +318,8 @@ impl ComponentSpec for Capacitor {
     fn type_name(&self) -> &'static str {
         "capacitor"
     }
-    fn since(&self) -> &'static str {
-        "0.1"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_1
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -536,8 +537,8 @@ impl ComponentSpec for ControlledInductor {
     fn type_name(&self) -> &'static str {
         "controlled_inductor"
     }
-    fn since(&self) -> &'static str {
-        "0.19"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_19
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -646,8 +647,8 @@ impl ComponentSpec for ControlledCapacitor {
     fn type_name(&self) -> &'static str {
         "controlled_capacitor"
     }
-    fn since(&self) -> &'static str {
-        "0.19"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_19
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -771,13 +772,13 @@ impl ComponentSpec for CoupledRl {
     fn type_name(&self) -> &'static str {
         "coupled_rl"
     }
-    fn since(&self) -> &'static str {
-        if let Some(v) = self.ends().since() {
+    fn since(&self) -> FormatVersion {
+        if let Some(v) = self.ends().format_version() {
             v
         } else if self.impedance_changes.is_empty() {
-            "0.3"
+            FormatVersion::V0_3
         } else {
-            "0.6"
+            FormatVersion::V0_6
         }
     }
     fn node_names(&self) -> Vec<String> {

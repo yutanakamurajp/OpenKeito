@@ -57,6 +57,7 @@ output.free();                                    // releases the memory of the 
 | Function | Returns |
 |---|---|
 | `version()` | The version of OpenKeito (`openkeito --version`) |
+| `formatVersion()`, `supportedFormatVersions()` | The current version of the model format (`"0.21"`), and every version the module reads, oldest first |
 | `schema()`, `scheduleSchema()` | The JSON Schema of the model format and of schedule files, as JSON text |
 | `components()` | The component catalog, as JSON text |
 | `validate(text, label?)` | The document of `openkeito validate` as JSON text. A model or a schedule file, by its `format`; a batch file is refused with E600 (there are no files to read the models of its cases from and no threads to run them on) |

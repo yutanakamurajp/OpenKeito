@@ -19,9 +19,10 @@ use crate::diagnostic::Diagnostic;
 use crate::model::{Method, Simulation, GROUND};
 
 use super::lines::{short_travel_time_warning, TRAVEL_TIME_TOLERANCE};
+use crate::version::FormatVersion;
 
 /// The format version that added the component.
-const SINCE: &str = "0.18";
+const SINCE: FormatVersion = FormatVersion::V0_18;
 
 /// The largest recorded error of the characteristic admittance (relative)
 /// and of the propagation function (absolute) without a warning (W236).
@@ -675,7 +676,7 @@ impl ComponentSpec for PhaseDomainLine {
     fn type_name(&self) -> &'static str {
         "phase_domain_line"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         SINCE
     }
     fn node_names(&self) -> Vec<String> {

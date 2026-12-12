@@ -1,0 +1,61 @@
+{
+  "format": "openkeito-model",
+  "version": "0.9",
+  "name": "compat 0.9",
+  "description": "0.9 adds thyristor. Without simulation.switching the gate acts at grid points.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "thyristor",
+      "name": "T1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "gate": "fire"
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "resistance_ohm": 10.0
+    }
+  ],
+  "controls": [
+    {
+      "type": "step",
+      "name": "fire",
+      "before": 0.0,
+      "after": 1.0,
+      "time_s": 0.000205
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    },
+    {
+      "type": "branch_current",
+      "component": "R1"
+    }
+  ]
+}

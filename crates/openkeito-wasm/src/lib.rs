@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+use openkeito_cli::output::{RUN_SUMMARY, SCAN_SUMMARY};
 use openkeito_cli::{load_text, run_texts, scan_texts, validate_report, RunOutput};
 use openkeito_model::{Diagnostic, BATCH_FORMAT, SCHEDULE_FORMAT};
 use serde_json::{json, Value};
@@ -35,6 +36,22 @@ fn label_of(label: &Option<String>) -> &str {
 #[wasm_bindgen]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// The current version of the model format ("0.21"): what a new model
+/// declares.
+#[wasm_bindgen(js_name = formatVersion)]
+pub fn format_version() -> String {
+    openkeito_model::VERSION.to_string()
+}
+
+/// Every version of the model format that this build reads, oldest first.
+#[wasm_bindgen(js_name = supportedFormatVersions)]
+pub fn supported_format_versions() -> Vec<String> {
+    openkeito_model::SUPPORTED_VERSIONS
+        .iter()
+        .map(|v| v.to_string())
+        .collect()
 }
 
 /// `openkeito schema`: the JSON Schema of the model format.
@@ -176,7 +193,7 @@ pub fn run(text: &str, label: Option<String>) -> Output {
     match load_model_for_wasm(text) {
         // One thread, whatever `simulation.threads` asks for.
         Ok((loaded, sha256)) => run_texts(label, &loaded, &sha256, Some(1)),
-        Err(errors) => RunOutput::invalid(label, errors),
+        Err(errors) => RunOutput::invalid(RUN_SUMMARY, label, errors),
     }
     .into()
 }
@@ -187,7 +204,7 @@ pub fn scan(text: &str, label: Option<String>) -> Output {
     let label = label_of(&label);
     match load_model_for_wasm(text) {
         Ok((loaded, sha256)) => scan_texts(label, &loaded, &sha256),
-        Err(errors) => RunOutput::invalid(label, errors),
+        Err(errors) => RunOutput::invalid(SCAN_SUMMARY, label, errors),
     }
     .into()
 }
@@ -415,6 +432,27 @@ mod tests {
         }
         assert_eq!(json_of(&topology(RLC))["components"][0]["name"], "E1");
         assert_eq!(json_of(&topology("{ not JSON"))["valid"], false);
+    }
+
+    /// The documents name their format as those of the command do
+    /// (docs/model.md, "Output formats").
+    #[test]
+    fn every_document_names_its_format() {
+        let of = |document: String, format: &str| {
+            let document = json_of(&document);
+            assert_eq!(document["format"], format, "{document}");
+            assert_eq!(document["format_version"], "1", "{document}");
+            assert_eq!(document["tool"], "openkeito");
+            assert_eq!(document["version"], version());
+        };
+        of(validate(RLC, None), "openkeito-validate");
+        of(validate("{", None), "openkeito-validate");
+        of(topology(RLC), "openkeito-topology");
+        of(run(RLC, None).summary(), "openkeito-run-summary");
+        of(run("{", None).summary(), "openkeito-run-summary");
+        of(scan(FAULT, None).summary(), "openkeito-scan-summary");
+        of(scan(RLC, None).summary(), "openkeito-scan-summary");
+        of(scan("{", None).summary(), "openkeito-scan-summary");
     }
 
     #[test]

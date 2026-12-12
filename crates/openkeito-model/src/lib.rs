@@ -17,12 +17,14 @@ mod controls;
 mod dc;
 mod diagnostic;
 mod matrix;
+pub mod migrate;
 mod model;
 mod partial_init;
 mod read;
 mod schedule;
 mod topology;
 mod validate;
+pub mod version;
 
 pub use batch::{
     check_case_names, validate_batch, Batch, BatchCase, ModelRef, BATCH_FORMAT, BATCH_VERSION,
@@ -31,6 +33,9 @@ pub use catalog::{component_catalog, ComponentInfo, ParameterInfo};
 pub use dc::{dc_part, solves_dc_part, DcPart, DC_INITIALIZATION_SINCE};
 use diagnostic::DocumentKind;
 pub use diagnostic::{Diagnostic, Severity, Subject};
+pub use migrate::{
+    migrate, normalize, MigrateError, Migrated, MigrationBlocker, MigrationStep, Normalized,
+};
 pub use model::*;
 pub use schedule::{
     parse_date_time, validate_schedule, Interpolation, Schedule, ScheduledQuantity, Series,
@@ -84,9 +89,16 @@ fn load_document<T: serde::de::DeserializeOwned>(
     Ok((document, diagnostics))
 }
 
+/// Reads a model and writes into it what its declared version leaves out
+/// ([`normalize`]): every model that `load_str` and `parse_str` give back
+/// has been through it.
+fn read_normalized(text: &str) -> Result<Model, Vec<Diagnostic>> {
+    read::read_model(text).map(|m| normalize(m).model)
+}
+
 /// Parses and validates a model. Returns every error found, not only the first.
 pub fn load_str(text: &str) -> Result<Loaded, Vec<Diagnostic>> {
-    let model = read::read_model(text)?;
+    let model = read_normalized(text)?;
     let diagnostics = validate(&model);
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(diagnostics);
@@ -103,7 +115,7 @@ pub fn load_str(text: &str) -> Result<Loaded, Vec<Diagnostic>> {
 /// connections, for a diagram). The error is the one of a text that is not a
 /// model (E001).
 pub fn parse_str(text: &str) -> Result<(Model, Vec<Diagnostic>), Vec<Diagnostic>> {
-    let model = read::read_model(text)?;
+    let model = read_normalized(text)?;
     let diagnostics = validate(&model);
     Ok((model, diagnostics))
 }

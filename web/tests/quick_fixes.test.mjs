@@ -142,6 +142,12 @@ test("New starts from a valid model of the newest format that runs", async () =>
   const wasm = await loadWasm();
   const model = JSON.parse(NEW_MODEL);
   assert.equal(model.version, FORMAT_VERSION);
+  // The page writes the version that the module calls current, the newest
+  // of those it reads.
+  assert.equal(FORMAT_VERSION, wasm.formatVersion());
+  const supported = wasm.supportedFormatVersions();
+  assert.equal(supported[0], "0.1");
+  assert.equal(supported.at(-1), FORMAT_VERSION);
   // The newest version the module reads is the one written in docs/model.md.
   const docs = readFileSync(new URL("docs/model.md", root), "utf8");
   assert.ok(docs.includes(`"${FORMAT_VERSION}"`), `docs/model.md names the format version ${FORMAT_VERSION}`);

@@ -226,6 +226,67 @@ impl<T: Scalar> Lu<T> {
             x[i] = s / self.lu[i * n + i];
         }
     }
+
+    /// Solves A^T*x = b (the transpose, not conjugated). With P A = L U,
+    /// A^T = U^T L^T P: U^T w = b forward, L^T v = w backward, x = P^T v.
+    pub fn solve_transpose(&self, b: &[T], x: &mut [T]) {
+        let n = self.n;
+        let mut v = b[..n].to_vec();
+        for i in 0..n {
+            let mut s = v[i];
+            for j in 0..i {
+                s = s - self.lu[j * n + i] * v[j];
+            }
+            v[i] = s / self.lu[i * n + i];
+        }
+        for i in (0..n).rev() {
+            let mut s = v[i];
+            for j in i + 1..n {
+                s = s - self.lu[j * n + i] * v[j];
+            }
+            v[i] = s;
+        }
+        for (i, v) in v.into_iter().enumerate() {
+            x[self.perm[i]] = v;
+        }
+    }
+
+    /// True when a pivot is below `trigger` times the largest entry that an
+    /// element wrote into its row (`largest`), or is NaN.
+    fn low_pivot(&self, largest: &[f64], trigger: f64) -> bool {
+        (0..self.n).any(|k| {
+            let u = self.lu[k * self.n + k].magnitude();
+            u.is_nan() || u < trigger * largest[self.perm[k]]
+        })
+    }
+
+    /// The column of pivot `k` and the pivot relative to the largest entry
+    /// that an element wrote into its row (`largest`, of the rows of the
+    /// matrix as assembled).
+    fn stamped_pivot(&self, largest: &[f64], k: usize) -> (usize, f64) {
+        (
+            k,
+            self.lu[k * self.n + k].magnitude() / largest[self.perm[k]],
+        )
+    }
+}
+
+/// Writes into a dense matrix and keeps the largest magnitude written into
+/// each row. The matrix is the same as without it, to the last bit.
+struct Largest<'a, T> {
+    m: &'a mut DenseMatrix<T>,
+    largest: &'a mut [f64],
+}
+
+impl<T: Scalar> Stamp<T> for Largest<'_, T> {
+    #[inline]
+    fn add(&mut self, row: usize, col: usize, value: T) {
+        self.m.add(row, col, value);
+        let a = value.magnitude();
+        if a > self.largest[row] {
+            self.largest[row] = a;
+        }
+    }
 }
 
 /// LU factors from either solver.
@@ -248,6 +309,33 @@ impl<T: Scalar + faer::traits::ComplexField> Factors<T> {
         match self {
             Factors::Dense(lu) => lu.condition_estimate(),
             Factors::Sparse(lu) => lu.condition_estimate(),
+        }
+    }
+
+    /// Solves A^T*x = b (the transpose, not conjugated).
+    pub fn solve_transpose(&self, b: &[T], x: &mut [T]) {
+        match self {
+            Factors::Dense(lu) => lu.solve_transpose(b, x),
+            Factors::Sparse(lu) => lu.solve_transpose(b, x),
+        }
+    }
+
+    /// True when a pivot is below `trigger` times the largest entry that an
+    /// element wrote into its row (`largest`), or is NaN: `stamped_pivot`
+    /// without the divisions.
+    pub(crate) fn low_pivot(&self, largest: &[f64], trigger: f64) -> bool {
+        match self {
+            Factors::Dense(lu) => lu.low_pivot(largest, trigger),
+            Factors::Sparse(lu) => lu.low_pivot(largest, trigger),
+        }
+    }
+
+    /// The column of pivot `k` and the pivot relative to the largest entry
+    /// that an element wrote into its row (`largest`).
+    pub(crate) fn stamped_pivot(&self, largest: &[f64], k: usize) -> (usize, f64) {
+        match self {
+            Factors::Dense(lu) => lu.stamped_pivot(largest, k),
+            Factors::Sparse(lu) => lu.stamped_pivot(largest, k),
         }
     }
 }
@@ -303,6 +391,95 @@ impl Solver {
             }
         }
     }
+
+    /// `factor`, and the factors only where the solution they give is unique
+    /// to working precision (`unique::examine`, E208). `assemble` writes the
+    /// matrix as `factor` takes it; it is called a second time only where
+    /// the pivots ask for the examination and the solver is dense. The
+    /// factors are those of `factor`, to the last bit.
+    pub(crate) fn factor_unique<T: Scalar + faer::traits::ComplexField>(
+        &self,
+        assemble: impl Fn(&mut dyn Stamp<T>),
+    ) -> Result<Factors<T>, FactorError> {
+        // The largest magnitude written into every row, in a buffer of the
+        // thread that the factorizations share.
+        let mut largest = Buffer(LARGEST.with(|c| std::mem::take(&mut *c.borrow_mut())));
+        let (factors, entries) = match self {
+            Solver::Dense(n) => {
+                largest.0.clear();
+                largest.0.resize(*n, 0.0);
+                let mut m = DenseMatrix::<T>::zeros(*n);
+                let mut s = Largest {
+                    m: &mut m,
+                    largest: &mut largest.0,
+                };
+                assemble(&mut s);
+                let lu = Lu::factor(&m).map_err(FactorError::Singular)?;
+                (Factors::Dense(lu), None)
+            }
+            Solver::Sparse(symbolic) => {
+                let mut t = crate::sparse::Triplets {
+                    entries: Vec::with_capacity(8 * symbolic.n()),
+                };
+                assemble(&mut t);
+                let lu = crate::sparse::SparseLu::factor(symbolic, &t.entries)
+                    .map_err(FactorError::Singular)?;
+                largest.0.clear();
+                largest.0.resize(symbolic.n(), 0.0);
+                for &(row, _, v) in &t.entries {
+                    let a = v.magnitude();
+                    if a > largest.0[row] {
+                        largest.0[row] = a;
+                    }
+                }
+                (Factors::Sparse(Box::new(lu)), Some(t.entries))
+            }
+        };
+        let largest = &largest.0;
+        let n = largest.len();
+        if !factors.low_pivot(largest, crate::unique::TRIGGER) {
+            return Ok(factors);
+        }
+        let entries = entries.unwrap_or_else(|| {
+            let mut t = crate::sparse::Triplets {
+                entries: Vec::with_capacity(8 * n),
+            };
+            assemble(&mut t);
+            t.entries
+        });
+        let pivots: Vec<(usize, f64)> = (0..n).map(|k| factors.stamped_pivot(largest, k)).collect();
+        match crate::unique::examine(&factors, &entries, &pivots) {
+            Ok(()) => Ok(factors),
+            Err(e) => Err(FactorError::NotUnique(e)),
+        }
+    }
+}
+
+thread_local! {
+    /// The buffer of `Solver::factor_unique` for the largest magnitude
+    /// written into every row: no allocation per factorization.
+    static LARGEST: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Gives the buffer back to `LARGEST` on every way out.
+struct Buffer(Vec<f64>);
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        LARGEST.with(|c| *c.borrow_mut() = v);
+    }
+}
+
+/// Why `Solver::factor_unique` gave no factors.
+#[derive(Debug, Clone)]
+pub(crate) enum FactorError {
+    /// The matrix is singular: the unknown (column) that cannot be
+    /// determined.
+    Singular(usize),
+    /// The matrix can be factorized, but rounding errors alone fix its
+    /// solution.
+    NotUnique(crate::unique::NotUnique),
 }
 
 /// How the refinement of a solution ended.

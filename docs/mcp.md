@@ -27,6 +27,14 @@ with code, path, message and hint). No tool overwrites a file or a result withou
 and no answer is larger than the limits in the table: what is left out is named in the
 answer, with where to read it.
 
+Every answer names its kind and the version of its layout (`format`, `format_version`; the
+list and the rule for changes are in [model.md](model.md#output-formats)), except that of
+`get_schema`, which is a JSON Schema. The summary of `run_model` or `scan_frequency` is
+that of the command: `summary.json` in the output directory is written last and as a whole,
+so it is there only for a run that has ended
+([model.md](model.md#what-a-summaryjson-means)). The model, mapping and schedule files that
+the tools write are replaced as a whole too.
+
 | Tool | Does |
 |---|---|
 | `get_schema`, `list_components` | the JSON Schema of models, batches or schedules; the component catalog |

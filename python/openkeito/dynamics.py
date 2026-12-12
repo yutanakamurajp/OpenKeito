@@ -45,6 +45,8 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Mapping, MutableMapping
 
+from . import _version
+
 import numpy as np
 
 __all__ = [
@@ -65,7 +67,7 @@ Block = dict[str, Any]
 
 #: The format version with every block and field that the functions use
 #: (``expression``; signals as limits are older).
-_VERSION = (0, 8)
+_VERSION = "0.8"
 #: Points of the table that inverts V (KE + SE(V)) for the limit VFEMAX.
 _CEILING_POINTS = 401
 
@@ -714,5 +716,4 @@ def add_controls(model: MutableMapping[str, Any], machine: str, *groups: Iterabl
         if output in names:
             component[field] = output
     model["controls"] = list(model.get("controls", [])) + new
-    if tuple(int(x) for x in str(model["version"]).split(".")) < _VERSION:
-        model["version"] = ".".join(str(x) for x in _VERSION)
+    _version.raise_to(model, _VERSION)

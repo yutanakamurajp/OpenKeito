@@ -17,9 +17,9 @@ use crate::clock::Stopwatch;
 use openkeito_model::Diagnostic;
 
 use super::dc::{DcSet, LEAST_BESIDE_CAPACITORS};
-use super::{PhasorValue, Probe, RunStats, SimError, Simulator, SteadyStateReport};
+use super::{Equations, PhasorValue, Probe, RunStats, SimError, Simulator, SteadyStateReport};
 use crate::element::{Drive, Node};
-use crate::linalg::{Complex64, Solver, Stamp};
+use crate::linalg::{Complex64, FactorError, Solver, Stamp};
 use crate::netlist::Term;
 
 /// Records which rows and columns a stamp touches, and passes it on.
@@ -223,7 +223,7 @@ impl Simulator {
                 Some(factors) => factors,
                 None => {
                     let factors = solver
-                        .factor(|m| {
+                        .factor_unique(|m| {
                             layout.assemble_indexed(elements, m, |idx, e, m| {
                                 if !excluded[idx] {
                                     e.stamp_phasor(omega, m);
@@ -235,7 +235,31 @@ impl Simulator {
                                 }
                             }
                         })
-                        .map_err(singular)?;
+                        .map_err(|e| match e {
+                            FactorError::Singular(k) => singular(k),
+                            FactorError::NotUnique(e) => {
+                                let element = std::cell::Cell::new(0);
+                                let mut writers =
+                                    crate::unique::Writers::new(&e.positions, &element);
+                                layout.assemble_indexed(elements, &mut writers, |idx, el, m| {
+                                    if !excluded[idx] {
+                                        element.set(idx);
+                                        el.stamp_phasor(omega, m);
+                                    }
+                                });
+                                SimError::NotUnique {
+                                    equations: Equations::Phasor { frequency_hz },
+                                    unknown: self.labels[e.unknown].clone(),
+                                    condition: e.condition,
+                                    components: writers
+                                        .elements()
+                                        .into_iter()
+                                        .map(|k| elements[k].name().to_string())
+                                        .collect(),
+                                    cancelled: e.cancelled,
+                                }
+                            }
+                        })?;
                     stats.max_condition_estimate = stats
                         .max_condition_estimate
                         .max(factors.condition_estimate());

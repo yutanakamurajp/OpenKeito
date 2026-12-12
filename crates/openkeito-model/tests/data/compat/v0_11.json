@@ -1,0 +1,78 @@
+{
+  "format": "openkeito-model",
+  "version": "0.11",
+  "name": "compat 0.11",
+  "description": "0.11 adds a signal as output_max of pi_dq.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    }
+  ],
+  "controls": [
+    {
+      "type": "measurement",
+      "name": "v_meas",
+      "quantity": {
+        "type": "node_voltage",
+        "node": "n2"
+      }
+    },
+    {
+      "type": "constant",
+      "name": "lim",
+      "value": 1.2
+    },
+    {
+      "type": "pi_dq",
+      "name": "e_ref",
+      "inputs": [
+        "v_meas",
+        "v_meas"
+      ],
+      "proportional_gain": 0.48,
+      "integral_gain_per_s": 5.0,
+      "output_max": "lim"
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    },
+    {
+      "type": "signal",
+      "signal": "e_ref.d"
+    }
+  ]
+}

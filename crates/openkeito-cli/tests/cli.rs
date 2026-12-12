@@ -1717,3 +1717,256 @@ fn expression_block_validates_maps_topology_runs_and_reports_e251() {
     assert_eq!(bad_summary["errors"][0]["code"], "E251");
     assert_eq!(bad_summary["errors"][0]["path"], "inv_zero");
 }
+
+/// What every structured document carries (docs/model.md, "Output formats").
+fn assert_header(document: &Value, format: &str) {
+    assert_eq!(document["format"], format, "{document}");
+    assert_eq!(document["format_version"], "1", "{document}");
+    assert_eq!(document["tool"], "openkeito", "{document}");
+    assert_eq!(document["version"], env!("CARGO_PKG_VERSION"), "{document}");
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn every_document_of_the_command_names_its_format() {
+    let dir = scratch("formats");
+    let rlc = example("rlc.json");
+    let scan_model = example("three_phase_fault.json");
+    let batch = write_batch(&dir);
+    let batch = batch.to_str().unwrap();
+    let schedule = dir.join("day.json");
+    std::fs::write(
+        &schedule,
+        r#"{"format": "openkeito-schedule", "version": "0.1",
+            "times": ["2026-11-21T00:00:00+09:00"],
+            "series": [{"target": "gen/0", "quantity": "active_power_mw", "values": [250.0]}]}"#,
+    )
+    .unwrap();
+    let schedule = schedule.to_str().unwrap();
+    let broken = dir.join("broken.json");
+    std::fs::write(&broken, "{").unwrap();
+    let broken = broken.to_str().unwrap();
+    let out = |name: &str| dir.join(name).display().to_string();
+
+    // validate: a model, a schedule, a batch, and what is not valid.
+    for (file, valid) in [(rlc.as_str(), true), (schedule, true), (broken, false)] {
+        let (report, _) = openkeito(&["validate", file]);
+        assert_header(&report, "openkeito-validate");
+        assert_eq!(report["valid"], valid);
+    }
+    // The batch has an invalid case.
+    let (report, code) = openkeito(&["validate", batch]);
+    assert_eq!(code, 2);
+    assert_header(&report, "openkeito-validate");
+
+    // run and scan: completed (printed and written alike) and refused.
+    for (command, model, format) in [
+        ("run", rlc.as_str(), "openkeito-run-summary"),
+        ("scan", scan_model.as_str(), "openkeito-scan-summary"),
+    ] {
+        let (summary, code) = openkeito(&[command, model, "--out", &out(command)]);
+        assert_eq!(code, 0, "{summary}");
+        assert_header(&summary, format);
+        assert_eq!(read_json(&dir.join(command).join("summary.json")), summary);
+        // The fields from before are there.
+        for field in ["model", "result", "status", "errors", "warnings"] {
+            assert!(!summary[field].is_null(), "{field}: {summary}");
+        }
+        // Refused: an unreadable model, and a directory that holds a result.
+        for (model, to) in [(broken, out("new")), (model, out(command))] {
+            let (summary, code) = openkeito(&[command, model, "--out", &to]);
+            assert_eq!(code, 2);
+            assert_header(&summary, format);
+            assert_eq!(summary["status"], "failed");
+        }
+    }
+    // A model without frequency_scan.
+    let (summary, code) = openkeito(&["scan", &rlc, "--out", &out("no_scan")]);
+    assert_eq!(code, 2);
+    assert_header(&summary, "openkeito-scan-summary");
+
+    // batch: the summary, the cases' summaries, and a refused request.
+    let (summary, code) = openkeito(&["batch", batch, "--out", &out("batch")]);
+    assert_eq!(code, 1);
+    assert_header(&summary, "openkeito-batch-summary");
+    assert_eq!(summary["command"], "batch");
+    let written = read_json(&dir.join("batch/batch-summary.json"));
+    assert_eq!(written, summary);
+    assert_header(
+        &read_json(&dir.join("batch/from_file/summary.json")),
+        "openkeito-run-summary",
+    );
+    let (refused, code) = openkeito(&["batch", batch, "--out", &out("batch")]);
+    assert_eq!(code, 2);
+    assert_header(&refused, "openkeito-batch-summary");
+
+    // topology: printed, written, and of a text that is not a model.
+    let (document, code) = openkeito(&["topology", &rlc, "--out", &out("topology")]);
+    assert_eq!(code, 0);
+    assert_header(&document, "openkeito-topology");
+    assert_eq!(document["command"], "topology");
+    assert_eq!(read_json(&dir.join("topology/topology.json")), document);
+    for file in [broken, batch] {
+        let (document, code) = openkeito(&["topology", file]);
+        assert_eq!(code, 2);
+        assert_header(&document, "openkeito-topology");
+    }
+}
+
+#[test]
+fn force_puts_new_records_in_place_and_leaves_no_temporary_file() {
+    let dir = scratch("atomic");
+    let rlc = example("rlc.json");
+    let out = dir.join("out");
+    let out_arg = out.to_str().unwrap();
+    for force in [false, true] {
+        let mut args = vec!["run", &rlc, "--out", out_arg];
+        if force {
+            args.push("--force");
+        }
+        let (summary, code) = openkeito(&args);
+        assert_eq!(code, 0, "{summary}");
+        assert_eq!(read_json(&out.join("summary.json")), summary);
+        assert_eq!(
+            file_names(&out),
+            ["events.csv", "result.csv", "summary.json"]
+        );
+    }
+
+    // topology.json is replaced in place: it is not removed first.
+    let topology = dir.join("topology");
+    let topology_arg = topology.to_str().unwrap();
+    std::fs::create_dir_all(&topology).unwrap();
+    std::fs::write(topology.join("topology.json"), "an old file").unwrap();
+    let (document, code) = openkeito(&["topology", &rlc, "--out", topology_arg, "--force"]);
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(read_json(&topology.join("topology.json")), document);
+    assert_eq!(file_names(&topology), ["topology.json"]);
+
+    let batch = write_batch(&dir);
+    let batch = batch.to_str().unwrap();
+    let cases = dir.join("batch");
+    let cases_arg = cases.to_str().unwrap();
+    for _ in 0..2 {
+        let (summary, code) = openkeito(&["batch", batch, "--out", cases_arg, "--force"]);
+        assert_eq!(code, 1, "{summary}");
+        assert_eq!(read_json(&cases.join("batch-summary.json")), summary);
+        assert_eq!(
+            file_names(&cases),
+            [
+                "batch-metrics.csv",
+                "batch-summary.json",
+                "from_file",
+                "inline"
+            ]
+        );
+        assert_eq!(
+            file_names(&cases.join("inline")),
+            ["events.csv", "model.json", "result.csv", "summary.json"]
+        );
+    }
+
+    // A case that is invalid now does not keep the result it had before.
+    std::fs::create_dir_all(cases.join("broken")).unwrap();
+    std::fs::write(cases.join("broken/summary.json"), "an old result").unwrap();
+    let (summary, code) = openkeito(&["batch", batch, "--out", cases_arg, "--force"]);
+    assert_eq!(code, 1, "{summary}");
+    assert!(file_names(&cases.join("broken")).is_empty());
+
+    // A run that fails over a completed result: the rows up to the failure
+    // stay, and the new summary says that it failed.
+    let model = dir.join("opens.json");
+    std::fs::write(
+        &model,
+        r#"{"format": "openkeito-model", "version": "0.1",
+            "simulation": {"time_step_s": 1e-4, "end_time_s": 2e-3},
+            "components": [
+              {"type": "current_source", "name": "J1", "nodes": ["gnd", "n1"], "waveform": {"type": "dc", "value": 1.0}},
+              {"type": "switch", "name": "SW1", "nodes": ["n1", "n2"], "initially_closed": true,
+               "open_time_s": 5e-4, "open_at_current_zero": false},
+              {"type": "resistor", "name": "R1", "nodes": ["n2", "gnd"], "resistance_ohm": 1.0}
+            ]}"#,
+    )
+    .unwrap();
+    let (summary, code) = openkeito(&["run", model.to_str().unwrap(), "--out", out_arg, "--force"]);
+    assert_eq!(code, 1, "{summary}");
+    assert_header(&summary, "openkeito-run-summary");
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(read_json(&out.join("summary.json")), summary);
+    let rows = summary["result"]["rows"].as_u64().unwrap();
+    assert!(rows > 0 && rows < 21, "{rows}");
+    let csv = std::fs::read_to_string(out.join("result.csv")).unwrap();
+    assert_eq!(csv.lines().count() as u64, rows + 1);
+    assert_eq!(
+        file_names(&out),
+        ["events.csv", "result.csv", "summary.json"]
+    );
+}
+
+#[test]
+fn a_topology_that_cannot_be_written_is_refused() {
+    let dir = scratch("unwritable_summary");
+    let out = dir.join("out");
+    // A directory in the place of the file: the rename fails.
+    std::fs::create_dir_all(out.join("topology.json")).unwrap();
+    let (document, code) = openkeito(&[
+        "topology",
+        &example("rlc.json"),
+        "--out",
+        out.to_str().unwrap(),
+        "--force",
+    ]);
+    assert_eq!(code, 2, "{document}");
+    assert_header(&document, "openkeito-topology");
+    assert_eq!(document["errors"][0]["code"], "E300");
+    assert_eq!(file_names(&out), ["topology.json"]);
+}
+
+#[test]
+fn a_forced_batch_keeps_no_old_model_of_a_case_that_did_not_run() {
+    let dir = scratch("stale_model");
+    let rlc: Value =
+        serde_json::from_str(&std::fs::read_to_string(example("rlc.json")).unwrap()).unwrap();
+    // Not valid when it is read, and not when the circuit is built (a DLL
+    // that cannot be loaded).
+    let mut unreadable = rlc.clone();
+    unreadable["components"][1]["resistance_ohm"] = serde_json::json!(-1.0);
+    let mut unbuildable = rlc.clone();
+    unbuildable["version"] = serde_json::json!("0.11");
+    unbuildable["controls"] = serde_json::json!([
+        {"type": "constant", "name": "one", "value": 1.0},
+        {"type": "dll", "name": "ctl", "path": "no-such.dll", "inputs": ["one"], "outputs": ["y"]}
+    ]);
+    // A case whose model is the file in its own directory: the input stays.
+    let out = dir.join("out");
+    for case in ["unreadable", "unbuildable", "own"] {
+        std::fs::create_dir_all(out.join(case)).unwrap();
+        std::fs::write(out.join(case).join("model.json"), "an old model").unwrap();
+    }
+    std::fs::write(out.join("own/model.json"), unreadable.to_string()).unwrap();
+    let batch = serde_json::json!({
+        "format": "openkeito-batch", "version": "0.1",
+        "cases": [
+            {"name": "unreadable", "model": unreadable},
+            {"name": "unbuildable", "model": unbuildable},
+            {"name": "own", "model": "out/own/model.json"}
+        ]
+    });
+    let path = dir.join("batch.json");
+    std::fs::write(&path, batch.to_string()).unwrap();
+    let (summary, code) = openkeito(&[
+        "batch",
+        path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--force",
+    ]);
+    assert_eq!(code, 1, "{summary}");
+    assert_eq!(summary["counts"]["invalid"], 3, "{summary}");
+    assert!(!out.join("unreadable/model.json").exists());
+    assert!(!out.join("unbuildable/model.json").exists());
+    assert!(out.join("own/model.json").exists());
+}

@@ -1,0 +1,103 @@
+{
+  "format": "openkeito-model",
+  "version": "0.16",
+  "name": "compat 0.16",
+  "description": "0.16 adds table_2d.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    }
+  ],
+  "controls": [
+    {
+      "type": "measurement",
+      "name": "v_meas",
+      "quantity": {
+        "type": "node_voltage",
+        "node": "n2"
+      }
+    },
+    {
+      "type": "measurement",
+      "name": "v_in",
+      "quantity": {
+        "type": "node_voltage",
+        "node": "n1"
+      }
+    },
+    {
+      "type": "table_2d",
+      "name": "alpha_ff",
+      "input_x": "v_meas",
+      "input_y": "v_in",
+      "x": [
+        0.0,
+        0.5,
+        1.0
+      ],
+      "y": [
+        0.9,
+        1.0,
+        1.1
+      ],
+      "z": [
+        [
+          0.3,
+          0.38,
+          0.45
+        ],
+        [
+          0.25,
+          0.33,
+          0.4
+        ],
+        [
+          0.2,
+          0.28,
+          0.36
+        ]
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    },
+    {
+      "type": "signal",
+      "signal": "alpha_ff"
+    }
+  ]
+}

@@ -50,6 +50,7 @@ use crate::catalog::ComponentInfo;
 use crate::check;
 use crate::diagnostic::Diagnostic;
 use crate::model::Simulation;
+use crate::version::FormatVersion;
 
 /// Whether a component participates in the t = 0 steady-state phasor solution
 /// when `simulation.initialization` is `"steady_state"`.
@@ -153,7 +154,7 @@ pub(crate) trait ComponentSpec {
 
     /// Format version this component needs: the version that added the type,
     /// or a later one when it uses a field that was added later.
-    fn since(&self) -> &'static str;
+    fn since(&self) -> FormatVersion;
 
     /// `nodes` of a single-phase component with two terminals.
     fn two_nodes(&self) -> Option<&[String; 2]> {

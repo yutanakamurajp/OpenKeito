@@ -20,6 +20,7 @@ use crate::catalog::{name, p, ComponentInfo};
 use crate::check::{self, range_error};
 use crate::controls::{Comparator, Constant, Control, Timer, TimerMode, TimerStart};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// The four elements of a phase leg, in the order of the columns: the
 /// switch and the diode of the upper arm, then those of the lower arm.
@@ -189,8 +190,8 @@ impl ComponentSpec for TwoLevelBridge {
     fn type_name(&self) -> &'static str {
         "two_level_bridge"
     }
-    fn since(&self) -> &'static str {
-        "0.16"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_16
     }
     // The order in which the elements ask for them: dc_nodes[0], the
     // phases, dc_nodes[1].

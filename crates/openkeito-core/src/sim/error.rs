@@ -14,6 +14,20 @@ pub enum SimError {
     },
     /// The phasor equations (steady state) have no unique solution.
     PhasorSingular { frequency_hz: f64, unknown: String },
+    /// The equations can be solved, but their solution is not unique to
+    /// working precision: rounding errors alone fix `unknown` (E208).
+    NotUnique {
+        equations: Equations,
+        unknown: String,
+        /// The componentwise condition of the matrix (NaN where it is not a
+        /// number); above 1 / (8 eps) the solution is not unique.
+        condition: f64,
+        /// The components that wrote the entries of the equations of
+        /// `unknown` that cancel (`cancelled`), or else every entry of
+        /// them.
+        components: Vec<String>,
+        cancelled: bool,
+    },
     /// The dc solution of the steady state (format 0.16 on) failed: its
     /// equations are singular (`unknown`), or the operating points of
     /// `components` did not settle.
@@ -86,6 +100,26 @@ pub enum SimError {
     Output(std::io::Error),
 }
 
+/// The equations whose solution E208 is about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Equations {
+    /// Those of the run at a time.
+    Run { time_s: f64 },
+    /// The dc solution of the steady state.
+    Dc,
+    /// The phasor solution of the steady state at a frequency.
+    Phasor { frequency_hz: f64 },
+}
+
+/// Up to eight names in quotes, and how many more there are.
+fn quoted(names: &[String]) -> String {
+    let mut list: Vec<String> = names.iter().take(8).map(|n| format!("\"{n}\"")).collect();
+    if names.len() > 8 {
+        list.push(format!("{} more", names.len() - 8));
+    }
+    list.join(", ")
+}
+
 /// The hint of E200: the typical causes, and the gains of the dependent
 /// sources when the part of the circuit has some.
 fn singular_hint(dependent_sources: &[String]) -> String {
@@ -140,6 +174,52 @@ impl SimError {
                  (add a small resistance), or a part of the circuit connected only through \
                  capacitors. Set \"initialization\": \"none\" to start from rest instead.",
             ),
+            SimError::NotUnique {
+                equations,
+                unknown,
+                condition,
+                components,
+                cancelled,
+            } => {
+                let solution = match equations {
+                    Equations::Run { time_s } => format!("the solution at t = {time_s:e} s"),
+                    Equations::Dc => "the dc solution of the steady state".to_string(),
+                    Equations::Phasor { frequency_hz } => {
+                        format!("the steady-state (phasor) solution at {frequency_hz} Hz")
+                    }
+                };
+                let around = if components.is_empty() {
+                    String::new()
+                } else if *cancelled {
+                    format!(
+                        "Contributions to the equations of {unknown} cancel: {}. ",
+                        quoted(components)
+                    )
+                } else {
+                    format!(
+                        "The components that write into the equations of {unknown}: {}. ",
+                        quoted(components)
+                    )
+                };
+                Diagnostic::error(
+                    "E208",
+                    unknown.clone(),
+                    format!(
+                        "{solution} is not unique to working precision: {unknown} is fixed only \
+                         by rounding errors (componentwise condition {condition:.1e}, limit {:.1e})",
+                        crate::unique::LIMIT
+                    ),
+                    format!(
+                        "{around}Typical causes: a dependent source whose gain cancels the \
+                         resistances it feeds back to (a loop gain of exactly 1, a negative \
+                         conductance equal to the positive ones), or a lossless L-C resonance at \
+                         exactly the frequency solved. Change the gain or the value, or add a \
+                         small resistance (to gnd or in the loop). The result would depend on the \
+                         order of the components."
+                    ),
+                )
+                .about_components(components.clone())
+            }
             SimError::DcOperatingPoint {
                 unknown,
                 components,
@@ -363,6 +443,27 @@ mod tests {
             SimError::PhasorSingular {
                 frequency_hz: 50.0,
                 unknown: "V(n1)".to_string(),
+            },
+            SimError::NotUnique {
+                equations: Equations::Run { time_s: 1e-4 },
+                unknown: "V(n1)".to_string(),
+                condition: 1.1e16,
+                components: vec!["R1".to_string(), "G1".to_string()],
+                cancelled: true,
+            },
+            SimError::NotUnique {
+                equations: Equations::Dc,
+                unknown: "V(n1)".to_string(),
+                condition: f64::NAN,
+                components: vec!["E1".to_string()],
+                cancelled: false,
+            },
+            SimError::NotUnique {
+                equations: Equations::Phasor { frequency_hz: 50.0 },
+                unknown: "V(n1)".to_string(),
+                condition: 2.0e15,
+                components: Vec::new(),
+                cancelled: true,
             },
             SimError::NonFinite {
                 time_s: 1e-4,

@@ -18,6 +18,9 @@ use openkeito_model::{Diagnostic, Loaded};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub mod output;
+use output::{FORMAT_VERSION, RUN_SUMMARY, SCAN_SUMMARY};
+
 pub const EXIT_FAILED: u8 = 1;
 pub const EXIT_INVALID: u8 = 2;
 
@@ -109,6 +112,8 @@ pub fn validate_report_in(
     match result {
         Ok((loaded, sha256)) => (
             json!({
+                "format": output::VALIDATE,
+                "format_version": FORMAT_VERSION,
                 "tool": "openkeito",
                 "version": env!("CARGO_PKG_VERSION"),
                 "valid": true,
@@ -135,8 +140,10 @@ pub fn by_severity(diagnostics: Vec<Diagnostic>) -> (Vec<Diagnostic>, Vec<Diagno
 }
 
 /// Shared JSON envelope for an invalid `validate` report (`valid: false`) or
-/// a failed request (`status: "failed"`).
+/// a failed request (`status: "failed"`). `format` is that of the document
+/// the request would have given.
 fn diagnostic_envelope(
+    format: &str,
     kind: &str,
     label: &str,
     diagnostics: Vec<Diagnostic>,
@@ -144,6 +151,8 @@ fn diagnostic_envelope(
 ) -> Value {
     let (errors, warnings) = by_severity(diagnostics);
     let mut doc = json!({
+        "format": format,
+        "format_version": FORMAT_VERSION,
         "tool": "openkeito",
         "version": env!("CARGO_PKG_VERSION"),
         kind: {"path": label},
@@ -161,7 +170,13 @@ fn diagnostic_envelope(
 /// (`"model"`, `"schedule"`, or `"batch"`).
 pub fn invalid_document(kind: &str, label: &str, diagnostics: Vec<Diagnostic>) -> (Value, u8) {
     (
-        diagnostic_envelope(kind, label, diagnostics, &[("valid", json!(false))]),
+        diagnostic_envelope(
+            output::VALIDATE,
+            kind,
+            label,
+            diagnostics,
+            &[("valid", json!(false))],
+        ),
         EXIT_INVALID,
     )
 }
@@ -172,6 +187,8 @@ pub fn validate_schedule_report(label: &str, text: &str) -> (Value, u8) {
     match openkeito_model::load_schedule_str(text) {
         Ok(s) => (
             json!({
+                "format": output::VALIDATE,
+                "format_version": FORMAT_VERSION,
                 "tool": "openkeito",
                 "version": env!("CARGO_PKG_VERSION"),
                 "valid": true,
@@ -189,14 +206,22 @@ pub fn validate_schedule_report(label: &str, text: &str) -> (Value, u8) {
 
 /// The document of a request that failed before or while running.
 /// `diagnostics` may hold warnings beside the errors (those of a model that
-/// is not valid): they go to `warnings`.
-pub fn failed(label: &str, diagnostics: Vec<Diagnostic>) -> Value {
-    diagnostic_envelope("model", label, diagnostics, &[("status", json!("failed"))])
+/// is not valid): they go to `warnings`. `format` names the summary the
+/// request was for: [`output::RUN_SUMMARY`] or [`output::SCAN_SUMMARY`].
+pub fn failed(format: &str, label: &str, diagnostics: Vec<Diagnostic>) -> Value {
+    diagnostic_envelope(
+        format,
+        "model",
+        label,
+        diagnostics,
+        &[("status", json!("failed"))],
+    )
 }
 
 /// The document of a failed `batch` request before its cases ran.
 pub fn failed_batch(label: &str, diagnostics: Vec<Diagnostic>) -> Value {
     diagnostic_envelope(
+        output::BATCH_SUMMARY,
         "batch",
         label,
         diagnostics,
@@ -263,6 +288,8 @@ pub fn topology_report(text: &str) -> (Value, u8) {
 fn topology_envelope(valid: bool, diagnostics: Vec<Diagnostic>) -> Value {
     let (errors, warnings) = by_severity(diagnostics);
     json!({
+        "format": output::TOPOLOGY,
+        "format_version": FORMAT_VERSION,
         "tool": "openkeito",
         "version": env!("CARGO_PKG_VERSION"),
         "command": "topology",
@@ -310,10 +337,8 @@ pub fn topology_file(path: &Path, out: Option<&Path>, force: bool) -> (Value, u8
             "Use a new output directory, or pass --force to overwrite.",
         ));
     }
-    let written = fs::create_dir_all(out).and_then(|()| {
-        let text = serde_json::to_string_pretty(&document).expect("document serializes");
-        fs::write(&file, text + "\n")
-    });
+    let written =
+        fs::create_dir_all(out).and_then(|()| output::write_json_atomic(&file, &document));
     match written {
         Ok(()) => (document, code),
         Err(e) => refused(not_writable(&file, "topology.json", &e)),
@@ -627,9 +652,10 @@ pub struct RunOutput {
 
 impl RunOutput {
     /// The model or the request is invalid: nothing ran.
-    pub fn invalid(label: &str, errors: Vec<Diagnostic>) -> RunOutput {
+    /// `format` is [`output::RUN_SUMMARY`] or [`output::SCAN_SUMMARY`].
+    pub fn invalid(format: &str, label: &str, errors: Vec<Diagnostic>) -> RunOutput {
         RunOutput {
-            summary: failed(label, errors),
+            summary: failed(format, label, errors),
             code: EXIT_INVALID,
             rows: None,
             texts: Vec::new(),
@@ -637,9 +663,9 @@ impl RunOutput {
     }
 
     /// The run could not write its result.
-    fn failed(label: &str, errors: Vec<Diagnostic>, rows: Option<Rows>) -> RunOutput {
+    fn failed(format: &str, label: &str, errors: Vec<Diagnostic>, rows: Option<Rows>) -> RunOutput {
         RunOutput {
-            summary: failed(label, errors),
+            summary: failed(format, label, errors),
             code: EXIT_FAILED,
             rows,
             texts: Vec::new(),
@@ -872,7 +898,8 @@ impl Table {
 }
 
 /// Writes `summary.json` (when there is a directory) and returns the output
-/// of the command.
+/// of the command. It is written last and as a whole ([`output::write_atomic`]):
+/// a directory with a `summary.json` holds a result whose end state is known.
 fn finish(
     label: &str,
     dir: Option<&OutDir>,
@@ -883,9 +910,9 @@ fn finish(
 ) -> RunOutput {
     if let Some(d) = dir {
         let path = d.path("summary.json");
-        let text = serde_json::to_string_pretty(&summary).expect("summary serializes");
-        if let Err(e) = fs::write(&path, text + "\n") {
-            return RunOutput::failed(label, not_writable(&path, "summary.json", &e), rows);
+        if let Err(e) = output::write_json_atomic(&path, &summary) {
+            let format = summary["format"].as_str().expect("a summary has a format");
+            return RunOutput::failed(format, label, not_writable(&path, "summary.json", &e), rows);
         }
     }
     RunOutput {
@@ -986,7 +1013,7 @@ where
     if opts.force {
         if let Some(out) = opts.out.as_deref() {
             if let Err(e) = clear_stale_results(out) {
-                return RunOutput::invalid(label, e);
+                return RunOutput::invalid(RUN_SUMMARY, label, e);
             }
         }
     }
@@ -994,7 +1021,7 @@ where
     let dir_of_model = opts.model_dir.as_deref().unwrap_or(Path::new(""));
     let mut simulator = match Simulator::from_model_in(model, dir_of_model) {
         Ok(s) => s,
-        Err(errors) => return RunOutput::invalid(label, errors),
+        Err(errors) => return RunOutput::invalid(RUN_SUMMARY, label, errors),
     };
     if let Some(threads) = opts.threads {
         simulator.set_threads(threads);
@@ -1007,7 +1034,7 @@ where
         .map(|out| OutDir::prepare(out, opts.force))
     {
         Some(Ok(d)) => Some(d),
-        Some(Err(e)) => return RunOutput::invalid(label, e),
+        Some(Err(e)) => return RunOutput::invalid(RUN_SUMMARY, label, e),
         None => None,
     };
     let columns = simulator.columns().to_vec();
@@ -1021,7 +1048,7 @@ where
         keep_text,
     ) {
         Ok(t) => t,
-        Err(e) => return RunOutput::invalid(label, e),
+        Err(e) => return RunOutput::invalid(RUN_SUMMARY, label, e),
     };
     let mut texts = Vec::new();
     let mut last_time = None;
@@ -1075,6 +1102,8 @@ where
             .or_default() += 1;
     }
     let mut summary = json!({
+        "format": RUN_SUMMARY,
+        "format_version": FORMAT_VERSION,
         "tool": "openkeito",
         "version": env!("CARGO_PKG_VERSION"),
         "model": {"path": label, "name": model.name, "sha256": sha256},
@@ -1212,7 +1241,12 @@ where
         if let Some(d) = &dir {
             let path = d.path("phasors.csv");
             if let Err(e) = write_text(Some(&path), |w| write_phasors(w, &init.phasors)) {
-                return RunOutput::failed(label, not_writable(&path, "phasors.csv", &e), rows);
+                return RunOutput::failed(
+                    RUN_SUMMARY,
+                    label,
+                    not_writable(&path, "phasors.csv", &e),
+                    rows,
+                );
             }
             block["phasors_csv_path"] = json!(path.display().to_string());
         } else if keep_text {
@@ -1228,7 +1262,12 @@ where
         Some(d) => {
             let path = d.path("events.csv");
             if let Err(e) = write_text(Some(&path), |w| write_events(w, &stats.events)) {
-                return RunOutput::failed(label, not_writable(&path, "events.csv", &e), rows);
+                return RunOutput::failed(
+                    RUN_SUMMARY,
+                    label,
+                    not_writable(&path, "events.csv", &e),
+                    rows,
+                );
             }
             object.insert("events_csv_path".into(), json!(path.display().to_string()));
         }
@@ -1260,14 +1299,14 @@ fn scan_to(
     if opts.force {
         if let Some(out) = opts.out.as_deref() {
             if let Err(e) = clear_stale_results(out) {
-                return RunOutput::invalid(label, e);
+                return RunOutput::invalid(SCAN_SUMMARY, label, e);
             }
         }
     }
     let build_started = Stopwatch::start();
     let scanner = match FrequencyScanner::from_model(model) {
         Ok(s) => s,
-        Err(diagnostics) => return RunOutput::invalid(label, diagnostics),
+        Err(diagnostics) => return RunOutput::invalid(SCAN_SUMMARY, label, diagnostics),
     };
     let build_s = build_started.elapsed_s();
     let dir = match opts
@@ -1276,7 +1315,7 @@ fn scan_to(
         .map(|out| OutDir::prepare(out, opts.force))
     {
         Some(Ok(d)) => Some(d),
-        Some(Err(e)) => return RunOutput::invalid(label, e),
+        Some(Err(e)) => return RunOutput::invalid(SCAN_SUMMARY, label, e),
         None => None,
     };
     let columns = scanner.columns().to_vec();
@@ -1291,7 +1330,7 @@ fn scan_to(
         keep_text,
     ) {
         Ok(t) => t,
-        Err(e) => return RunOutput::invalid(label, e),
+        Err(e) => return RunOutput::invalid(SCAN_SUMMARY, label, e),
     };
     let mut texts = Vec::new();
     let started = Stopwatch::start();
@@ -1306,6 +1345,8 @@ fn scan_to(
     });
     let elapsed_s = started.elapsed_s();
     let mut summary = json!({
+        "format": SCAN_SUMMARY,
+        "format_version": FORMAT_VERSION,
         "tool": "openkeito",
         "version": env!("CARGO_PKG_VERSION"),
         "command": "scan",

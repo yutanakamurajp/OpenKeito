@@ -21,7 +21,7 @@
 
 use super::dc::Sets;
 use super::operating_point::MAX_OPERATING_POINT_ITERATIONS;
-use super::parts::{Counts, Entry, PartError, PartRun, Slot};
+use super::parts::{factor_error, Counts, Entry, PartError, PartRun, Slot};
 use crate::element::Stage;
 use crate::linalg::{refine, Scales, Solver, Stamp};
 use crate::sparse::Triplets;
@@ -109,11 +109,14 @@ impl PartRun<'_> {
         };
         let (mut y, system) = match self.second_solution(stage, t, port_b, counts) {
             Ok(Some(solution)) => solution,
+            // Rounding errors alone fix the solution (E208): the nodal
+            // equations, whose matrix is not examined, would hide it.
+            Err(e @ PartError::NotUnique(_)) => return Err(e),
             // A wider interval may make the matrix regular
-            // (`Simulator::solve_initial`). The error only says so: it is
-            // not reported, and at the widest interval the nodal equations
+            // (`Simulator::solve_initial`, W222). The error only says so: it
+            // is not reported, and at the widest interval the nodal equations
             // stay.
-            Err(k) if self.lu.second_needed => {
+            Err(PartError::Singular(k)) if self.lu.second_needed => {
                 return Err(PartError::Singular(k.min(x.len().saturating_sub(1))));
             }
             _ => return unsettled.map_or(Ok(None), Err),
@@ -136,11 +139,11 @@ impl PartRun<'_> {
             }
             if matrix_changed {
                 *self.version += 1;
-                self.refresh(stage.alpha, counts)
-                    .map_err(PartError::Singular)?;
+                self.refresh(stage.alpha, counts)?;
             }
             match self.second_solution(stage, t, port_b, counts) {
                 Ok(Some((next, _))) => y = next,
+                Err(e @ PartError::NotUnique(_)) => return Err(e),
                 _ => break,
             }
         }
@@ -216,15 +219,17 @@ impl PartRun<'_> {
 
     /// The refined solution of `stage` with the currents of the capacitances
     /// as unknowns after those of the part, and its system; `None` when the
-    /// refinement does not settle, and the unknown that cannot be determined
-    /// when the matrix is singular to working precision.
+    /// refinement does not settle. The error is `PartError::Singular` with
+    /// the unknown that cannot be determined when the matrix is singular to
+    /// working precision, and `PartError::NotUnique` when rounding errors
+    /// alone fix its solution (`crate::unique`).
     fn second_solution(
         &mut self,
         stage: &Stage,
         t: f64,
         port_b: &[f64],
         counts: &mut Counts,
-    ) -> Result<Option<(Vec<f64>, System)>, usize> {
+    ) -> Result<Option<(Vec<f64>, System)>, PartError> {
         let n = self.part.unknowns.len();
         let mut b = vec![0.0; n];
         for &(unknown, port) in &self.part.ports {
@@ -259,10 +264,13 @@ impl PartRun<'_> {
                 };
                 let sparse = matches!(self.part.solver, Solver::Sparse(_));
                 counts.factorizations += 1;
+                let factors = Solver::new(sparse, b.len(), assemble)
+                    .factor_unique(assemble)
+                    .map_err(|e| self.second_error(e, stage, t))?;
                 Slot {
                     alpha: stage.alpha,
                     version: *self.version,
-                    factors: Solver::new(sparse, b.len(), assemble).factor(assemble)?,
+                    factors,
                 }
             }
         };
@@ -275,6 +283,37 @@ impl PartRun<'_> {
         let settled = refined.stopped.is_none_or(|(_, c)| c <= REFINED);
         Ok((settled && y.iter().all(|v| v.is_finite()))
             .then_some((y, System { entries, b, scales })))
+    }
+
+    /// A failed factorization of the matrix of the second solution as an
+    /// error of the part. An unknown after those of the part is the current
+    /// of a capacitance, named after it.
+    fn second_error(&self, error: crate::linalg::FactorError, stage: &Stage, t: f64) -> PartError {
+        let n = self.part.unknowns.len();
+        // The first unknown of the currents of every element.
+        let mut firsts = Vec::with_capacity(self.elements.len());
+        let mut first = n;
+        for e in self.elements.iter() {
+            firsts.push(first);
+            first += e.capacitances();
+        }
+        let mut error = factor_error(error, self.elements, |k, e, m| {
+            if e.capacitances() == 0 {
+                e.stamp(stage.alpha, m);
+            } else {
+                e.stamp_start(t, stage, firsts[k], m, &mut vec![0.0; first]);
+            }
+        });
+        if let PartError::NotUnique(e) = &mut error {
+            if e.unknown >= n {
+                let u = e.unknown;
+                let of = (0..firsts.len())
+                    .find(|&k| firsts[k] <= u && u < firsts[k] + self.elements[k].capacitances());
+                e.name = of.map(|k| format!("I({})", self.elements[k].name()));
+                e.unknown = 0;
+            }
+        }
+        error
     }
 }
 

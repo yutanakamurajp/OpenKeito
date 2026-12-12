@@ -11,21 +11,22 @@ use openkeito_model::{self as model, BusRef, Diagnostic, Model, Severity};
 use serde::Serialize;
 
 use crate::element::Element;
-use crate::linalg::{Complex64, Factors, Solver};
+use crate::linalg::{Complex64, FactorError, Factors, Solver};
 use crate::netlist;
 use crate::sim::SimError;
 
-/// Factorizes the complex nodal matrix at `omega`. On a singular matrix,
-/// returns the index of the unknown that cannot be determined.
+/// Factorizes the complex nodal matrix at `omega`. Fails on a singular
+/// matrix, and where rounding errors alone fix the solution
+/// (`crate::unique`).
 pub(crate) fn factor(
     solver: &Solver,
     elements: &[Box<dyn Element>],
     omega: f64,
-) -> Result<Factors<Complex64>, usize> {
+) -> Result<Factors<Complex64>, FactorError> {
     if let Some(k) = elements.iter().find_map(|e| e.phasor_singular(omega)) {
-        return Err(k);
+        return Err(FactorError::Singular(k));
     }
-    solver.factor(|m| {
+    solver.factor_unique(|m| {
         for e in elements {
             e.stamp_phasor(omega, m);
         }
@@ -350,13 +351,19 @@ impl FrequencyScanner {
                 "W193",
                 "frequency_scan",
                 format!(
-                    "the network equations are singular at {} frequencies ({} Hz{}); their rows are empty",
+                    "the network equations are singular, or rounding errors alone fix their \
+                     solution, at {} frequencies ({} Hz{}); their rows are empty",
                     stats.singular_frequencies_hz.len(),
                     list.join(", "),
-                    if stats.singular_frequencies_hz.len() > 10 { ", ..." } else { "" }
+                    if stats.singular_frequencies_hz.len() > 10 {
+                        ", ..."
+                    } else {
+                        ""
+                    }
                 ),
-                "A lossless resonance at exactly a scanned frequency has infinite impedance. Add a \
-                 small resistance, or move the frequencies.",
+                "A lossless resonance at exactly a scanned frequency has infinite impedance: its \
+                 admittances cancel to a rounding error, which alone would fix the impedance \
+                 reported. Add a small resistance, or move the frequencies.",
             ));
         }
         stats.total_s = started.elapsed_s();

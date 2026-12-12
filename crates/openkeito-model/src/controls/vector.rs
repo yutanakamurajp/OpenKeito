@@ -11,6 +11,7 @@ use super::{input_list, ControlSpec, LimitValue, Scope, StartValue};
 use crate::catalog::{control, p, ComponentInfo};
 use crate::check::{finite, positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 const VECTOR_SIGN: &str = "The block's name is the prefix of its output signals <name>.d and <name>.q. Blocks are evaluated at every grid point; their outputs act on the circuit over the next time step.";
 
@@ -73,11 +74,11 @@ impl ControlSpec for DqLimiter {
     fn type_name(&self) -> &'static str {
         "dq_limiter"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.maximum.signal().is_some() || self.priority_signal.is_some() {
-            "0.16"
+            FormatVersion::V0_16
         } else {
-            "0.5"
+            FormatVersion::V0_5
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {
@@ -180,18 +181,18 @@ impl ControlSpec for PiDq {
     fn type_name(&self) -> &'static str {
         "pi_dq"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.hold.is_some() {
-            "0.16"
+            FormatVersion::V0_16
         } else if self
             .output_max
             .as_ref()
             .and_then(LimitValue::signal)
             .is_some()
         {
-            "0.11"
+            FormatVersion::V0_11
         } else {
-            "0.5"
+            FormatVersion::V0_5
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {

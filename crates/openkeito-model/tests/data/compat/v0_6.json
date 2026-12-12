@@ -1,0 +1,121 @@
+{
+  "format": "openkeito-model",
+  "version": "0.6",
+  "name": "compat 0.6",
+  "description": "0.6 adds impedance_changes on coupled_rl.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "three_phase_source",
+      "name": "G1",
+      "bus": "src",
+      "neutral": "gnd",
+      "line_voltage_rms_v": 6600.0,
+      "frequency_hz": 50.0,
+      "angle_deg": 0.0,
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.05,
+        "l1_h": 0.001,
+        "r0_ohm": 0.1,
+        "l0_h": 0.003
+      }
+    },
+    {
+      "type": "coupled_rl",
+      "name": "LOAD1",
+      "buses": [
+        "src",
+        "gnd"
+      ],
+      "impedance": {
+        "type": "matrix",
+        "resistance_ohm": [
+          [
+            40.0,
+            0,
+            0
+          ],
+          [
+            0,
+            40.0,
+            0
+          ],
+          [
+            0,
+            0,
+            40.0
+          ]
+        ],
+        "inductance_h": [
+          [
+            0.05,
+            0,
+            0
+          ],
+          [
+            0,
+            0.05,
+            0
+          ],
+          [
+            0,
+            0,
+            0.05
+          ]
+        ]
+      },
+      "impedance_changes": [
+        {
+          "time_s": 0.0005,
+          "impedance": {
+            "type": "matrix",
+            "resistance_ohm": [
+              [
+                50.0,
+                0,
+                0
+              ],
+              [
+                0,
+                50.0,
+                0
+              ],
+              [
+                0,
+                0,
+                50.0
+              ]
+            ],
+            "inductance_h": [
+              [
+                0.05,
+                0,
+                0
+              ],
+              [
+                0,
+                0.05,
+                0
+              ],
+              [
+                0,
+                0,
+                0.05
+              ]
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "type": "bus_voltage",
+      "bus": "src"
+    }
+  ]
+}

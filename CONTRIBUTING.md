@@ -104,6 +104,24 @@ measure as [docs/performance.md](docs/performance.md) says.
   element in `openkeito-core`, and the test above.
 - **A new diagnostic** needs a new code and a hint that says what to change, and its range
   in the table of [docs/model.md](docs/model.md#diagnostics).
+- **A new format version** (the `version` of models) is declared once, in
+  `supported_versions!` of `crates/openkeito-model/src/version.rs`, and compared only as
+  `FormatVersion`, never as text. It also needs: what it adds in `VERSION_ADDITIONS` and
+  `additions` of `validate.rs` and as `since()` of the types and fields it adds; the doc
+  comment of `Model::version`; for a change of what a model means where it leaves something
+  out, a `VersionRule` with its step in `migrate.rs` (`normalize` writes the default of the
+  declared version when a model is read, `migrate` keeps the old meaning when a model is
+  raised) and a row in [docs/model.md](docs/model.md#format-versions); a model
+  `crates/openkeito-model/tests/data/compat/v0_<minor>.json` that uses what it adds (the
+  tests fail without one); `FORMAT_VERSION` in `web/src/model_file.js` and the current
+  version in docs/model.md (the Python and web tests compare them with the native module);
+  the current version in README.md, AGENTS.md ("Versions and releases") and the table of
+  `crates/openkeito-wasm/README.md`; and a line in the CHANGELOG.
+- **`unsafe` only where it is needed, each use justified.** A crate that needs no `unsafe`
+  forbids it at its root. Elsewhere every unsafe operation of an `unsafe fn` sits in an
+  `unsafe` block of its own, and every `unsafe` block and `unsafe impl` has a
+  `// SAFETY:` comment that says why it is sound; `cargo clippy` refuses the code otherwise
+  (`unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks`).
 - **Documents that stay true.** A change of behaviour changes the page that describes it in
   the same pull request. Numbers in the documents come from tests or from recorded
   measurements.

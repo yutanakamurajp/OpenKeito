@@ -55,6 +55,7 @@ from typing import Any
 import numpy as np
 
 import openkeito
+from openkeito import _output, _version
 
 __all__ = [
     "ImpedanceResult",
@@ -69,7 +70,7 @@ __all__ = [
 
 PHASES = ("a", "b", "c")
 SHIFT = {"a": 0.0, "b": -2.0 * math.pi / 3.0, "c": 2.0 * math.pi / 3.0}
-FORMAT = "openkeito-impedance"
+FORMAT = _output.IMPEDANCE
 VERSION = "0.1"
 
 
@@ -338,7 +339,8 @@ class ImpedanceResult:
         return _csv(cols, rows)
 
     def to_json(self) -> str:
-        doc = {"format": FORMAT, "version": VERSION, "fundamental_hz": self.fundamental_hz,
+        doc = {"format": FORMAT, "format_version": _output.FORMAT_VERSION, "version": VERSION,
+               "fundamental_hz": self.fundamental_hz,
                "settings": self.settings, "warnings": self.warnings,
                "frequencies_hz": [float(f) for f in self.frequencies_hz],
                "sequence_frequencies_hz": self.sequence_frequencies_hz,
@@ -413,7 +415,7 @@ class ImpedanceResult:
             raise FileExistsError(f"{out} already holds an impedance result; pass force=True or another out")
         (out / "impedance.csv").write_text(self.sequence_table(), encoding="utf-8", newline="\n")
         (out / "impedance_dq.csv").write_text(self.dq_table(), encoding="utf-8", newline="\n")
-        (out / "impedance.json").write_text(self.to_json(), encoding="utf-8", newline="\n")
+        _output.write_atomic(out / "impedance.json", self.to_json())
         if plot and importlib.util.find_spec("matplotlib") is not None:
             self.plot(out / "impedance.png")
 
@@ -433,12 +435,6 @@ def _csv(cols: list[str], rows: list[Mapping[str, float]]) -> str:
 def _load(model: Any) -> dict[str, Any]:
     return json.loads(openkeito._model_text(model))
 
-
-def _version(version: Any) -> tuple[int, ...]:
-    try:
-        return tuple(int(x) for x in str(version).split("."))
-    except ValueError:
-        return ()
 
 
 def _fundamental(model: Mapping[str, Any]) -> float | None:
@@ -903,7 +899,7 @@ def measure(
                          f"sampling rate ({nyquist!r} Hz); use a smaller time_step_s")
 
     steady = setup.model["simulation"].get("initialization") == "steady_state"
-    if injection == "current" and steady and _version(setup.model.get("version")) < (0, 7):
+    if injection == "current" and steady and not _version.at_least(setup.model.get("version"), "0.7"):
         raise ValueError(f"the current sources of the perturbation are left out of the phasor solution, which needs "
                          f"format 0.7; the model has version {setup.model.get('version')!r}: set \"version\": \"0.7\" "
                          "or later, or use injection=\"voltage\"")

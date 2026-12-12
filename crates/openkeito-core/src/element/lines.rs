@@ -504,17 +504,26 @@ impl<'a, const M: usize> LineEnd<'a, M> {
     fn into_view(self) -> EndView<'a> {
         /// `LineEnd<'a, M>` as `LineEnd<'a, N>` when M == N.
         ///
-        /// SAFETY: the caller checks M == N; the two are then one type. The
-        /// value is not dropped, and not used after it is copied.
+        /// # Safety
+        ///
+        /// `A` and `B` are one type (`LineEnd<'a, M>` and `LineEnd<'a, N>`
+        /// with M == N).
         unsafe fn same<A, B>(a: A) -> B {
             debug_assert_eq!(std::mem::size_of::<A>(), std::mem::size_of::<B>());
             let a = std::mem::ManuallyDrop::new(a);
-            std::mem::transmute_copy(&*a)
+            // SAFETY: `B` is `A` (the contract of the function), so the bytes
+            // of `a` are a valid `B` of the same size and alignment. The
+            // copy takes the value over: `a` is not dropped (`ManuallyDrop`)
+            // nor used again, so nothing it owns is dropped twice.
+            unsafe { std::mem::transmute_copy(&*a) }
         }
-        // SAFETY: each arm is taken only when M is its size.
         match M {
+            // SAFETY: M == 3 in this arm: `LineEnd<'a, M>` is
+            // `LineEnd<'a, 3>`.
             3 => EndView::Three(unsafe { same(self) }),
+            // SAFETY: M == 6 in this arm.
             6 => EndView::Six(unsafe { same(self) }),
+            // SAFETY: M == 12 in this arm.
             12 => EndView::Twelve(unsafe { same(self) }),
             _ => unreachable!("lines have 3, 6 or 12 conductors in their arrays"),
         }

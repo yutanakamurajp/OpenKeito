@@ -15,6 +15,7 @@ use super::{ComponentInitialization, ComponentSpec};
 use crate::catalog::{p, with, ComponentInfo, COMMON_SIGN};
 use crate::check::{positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// Largest number of points of a characteristic, as written or after the
 /// conversion of a power law.
@@ -597,8 +598,8 @@ impl ComponentSpec for NonlinearResistor {
     fn type_name(&self) -> &'static str {
         "nonlinear_resistor"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -695,8 +696,8 @@ impl ComponentSpec for NonlinearInductor {
     fn type_name(&self) -> &'static str {
         "nonlinear_inductor"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn signal_names(&self) -> Vec<&'static str> {
         vec!["flux_wb"]

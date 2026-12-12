@@ -77,6 +77,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import _version
 from .convert import (
     MACHINE_LOADING,
     Conversion,
@@ -84,7 +85,6 @@ from .convert import (
     machine_rating_for,
     model_version,
     summarize,
-    version_rank,
 )
 
 __all__ = [
@@ -253,7 +253,7 @@ def _format_version(model: dict[str, Any]) -> str:
     needed = [model.get("version", "0.4"), model_version(model["components"])]
     if model.get("controls"):
         needed.append("0.5")
-    return max(needed, key=version_rank)
+    return _version.newest(*needed)
 
 
 def add_machine_controls(
@@ -401,7 +401,8 @@ def add_machine_controls(
         controls += blocks
         done[g] = {"exciter": ex, "governor": gov, "pss": stab}
     if done:
-        model["version"] = "0.5"
+        # The blocks need 0.5; a model of a later version keeps its own.
+        _version.raise_to(model, "0.5")
     if unloaded:
         conversion.warnings += summarize({
             f"no stabilizer for machines that deliver less than {PSS_MINIMUM_ACTIVE_POWER_PU:g} of their rating as "

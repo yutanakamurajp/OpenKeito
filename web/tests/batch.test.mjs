@@ -115,6 +115,22 @@ test("parseBatchSummary parses mixed completed/failed/invalid summary and reject
   assert.throws(() => parseBatchSummary(JSON.stringify({ command: "batch", status: "completed" })), /cases array/);
 });
 
+test("parseBatchSummary checks format and format_version, and reads summaries without them", () => {
+  const named = { format: "openkeito-batch-summary", format_version: "1" };
+  const legacy = JSON.parse(makeSampleSummary());
+  for (const raw of [legacy, { ...legacy, ...named, a_later_field: 1 }]) {
+    const summary = parseBatchSummary(JSON.stringify(raw));
+    assert.equal(summary.format, "openkeito-batch-summary");
+    assert.equal(summary.format_version, "1");
+    assert.equal(summary.tool, "openkeito");
+    assert.equal(summary.version, "0.9.0");
+    assert.equal(summary.cases.length, 4);
+  }
+  const read = (extra) => () => parseBatchSummary(JSON.stringify({ ...legacy, ...extra }));
+  assert.throws(read({ ...named, format_version: "2" }), /format_version "2"/);
+  assert.throws(read({ ...named, format: "openkeito-run-summary" }), /expected "openkeito-batch-summary"/);
+});
+
 test("parseBatchMetrics handles CRLF, empty failed/invalid rows, and numeric stats", () => {
   const parsed = parseBatchMetrics(makeSampleMetricsCrlf());
   assert.equal(parsed.rows.length, 6);
@@ -431,4 +447,18 @@ test("buildBatchModel does not attach another case's model.json to an invalid ca
   ]);
   assert.equal(withExternal.cases[1].hasModel, true);
   assert.equal(await withExternal.cases[1].files.model.readText(), badModel);
+});
+
+test("loadCase refuses a case summary of another format version", async () => {
+  const entry = (path, content) => ({ path, name: path.split("/").pop(), readText: async () => content });
+  const caseSummary = (version) =>
+    JSON.stringify({ format: "openkeito-run-summary", format_version: version, status: "completed" });
+  for (const [version, refused] of [["1", false], ["2", true]]) {
+    const model = await buildBatchModel([
+      entry("out/batch-summary.json", makeSampleSummary()),
+      entry("out/c1/summary.json", caseSummary(version)),
+    ]);
+    if (refused) await assert.rejects(() => model.loadCase("c1"), /format_version "2"/);
+    else assert.equal((await model.loadCase("c1")).summary.status, "completed");
+  }
 });

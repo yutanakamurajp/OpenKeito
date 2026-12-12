@@ -56,6 +56,25 @@ function emptyCaseFiles() {
   };
 }
 
+/// The `format_version` of the summaries that this page reads
+/// (docs/model.md, "Output formats").
+export const SUMMARY_FORMAT_VERSION = "1";
+
+/// Refuses a summary of another kind or of another format version. A summary
+/// without `format` was written before the fields existed and has the shape
+/// of version "1"; fields that the page does not know are ignored.
+function checkFormat(raw, format, file) {
+  if (raw.format === undefined && raw.format_version === undefined) return;
+  if (raw.format !== format) {
+    throw new Error(`${file} has format ${JSON.stringify(raw.format)}, expected "${format}"`);
+  }
+  if (raw.format_version !== SUMMARY_FORMAT_VERSION) {
+    throw new Error(
+      `${file} has format_version ${JSON.stringify(raw.format_version)}; this page reads "${SUMMARY_FORMAT_VERSION}"`,
+    );
+  }
+}
+
 /// Parses and validates `batch-summary.json`, returning a normalized object.
 export function parseBatchSummary(text) {
   if (typeof text !== "string" || text.trim() === "") {
@@ -70,6 +89,7 @@ export function parseBatchSummary(text) {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("batch-summary.json root must be a JSON object");
   }
+  checkFormat(raw, "openkeito-batch-summary", "batch-summary.json");
   if (raw.command !== "batch") {
     throw new Error(`batch-summary.json expected command "batch", got ${JSON.stringify(raw.command)}`);
   }
@@ -116,6 +136,8 @@ export function parseBatchSummary(text) {
 
   const rawBatch = raw.batch && typeof raw.batch === "object" && !Array.isArray(raw.batch) ? raw.batch : {};
   return {
+    format: "openkeito-batch-summary",
+    format_version: SUMMARY_FORMAT_VERSION,
     tool: typeof raw.tool === "string" ? raw.tool : "openkeito",
     version: typeof raw.version === "string" ? raw.version : "",
     command: "batch",
@@ -474,6 +496,9 @@ export async function buildBatchModel(entries) {
           caseSummary = JSON.parse(caseSummaryText);
         } catch (err) {
           throw new Error(`Invalid JSON in ${caseName}/summary.json: ${err.message}`);
+        }
+        if (caseSummary !== null && typeof caseSummary === "object") {
+          checkFormat(caseSummary, "openkeito-run-summary", `${caseName}/summary.json`);
         }
       }
       const result = resultText !== null ? parseNumericCsv(resultText) : null;

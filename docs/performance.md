@@ -420,6 +420,54 @@ the spread of 1.2 to 2.9 ms), 0.5 and 1.6 % longer than with 0.24.1; the change 
 code, and the cause (perhaps where the code lies in the executable) is not known. The dc link,
 `two_level_bridge` and `machine_avr_governor` showed no difference there.
 
+### The examination of every factorization (issue #2)
+
+Every factorization of a run is examined for a solution that rounding errors alone fix (E208,
+[numerical-method.md](numerical-method.md#solutions-that-rounding-alone-fixes)): the dense LU
+keeps the largest value written into every row while the elements write, and a pass over the
+pivots compares them with it; only a pivot below 1e-6 of it starts the estimate of the
+componentwise condition. `openkeito run` of 0.29.0 and of the build with the examination, in
+turn, 9 rounds on one P core (2026-12-12), best `timing.run_s` without the output; the rings
+are those of `tests/benchmark.rs` (`ring`, sparse, 50 µs, 1 s up to 30 buses, 0.5 s at 100 and
+0.2 s at 300):
+
+| Model | Factorizations | 0.29.0 | With the examination | Change | Factorization (ms), before / after |
+|---|---|---|---|---|---|
+| ring of 3 buses | 8 | 15.03 ms | 15.07 ms | +0.3 % | 0.182 / 0.192 |
+| ring of 30 buses | 8 | 110.6 ms | 113.9 ms | +3.0 % | 0.914 / 0.865 |
+| ring of 100 buses | 8 | 210.3 ms | 214.7 ms | +2.1 % | 2.603 / 2.520 |
+| ring of 300 buses | 8 | 259.8 ms | 264.7 ms | +1.9 % | 7.135 / 7.593 |
+| `two_level_bridge` | 12 694 | 36.48 ms | 36.68 ms | +0.5 % | 6.460 / 6.958 |
+| `buck_interpolated` | 1 801 | 1.610 ms | 1.623 ms | +0.8 % | 0.409 / 0.438 |
+| `rectifier` | 34 | 14.81 ms | 14.85 ms | +0.2 % | 0.020 / 0.023 |
+| `converter` | 4 | 4.652 ms | 4.720 ms | +1.5 % | 0.040 / 0.043 |
+| `thyristor_rectifier` | 212 | 3.487 ms | 3.536 ms | +1.4 % | 0.168 / 0.176 |
+| `buck` | 812 | 3.246 ms | 3.239 ms | −0.2 % | 0.189 / 0.205 |
+| `rlc` | 3 | 1.003 ms | 1.009 ms | +0.6 % | 0.006 / 0.005 |
+| `rl_breaker` | 5 | 1.141 ms | 1.169 ms | +2.4 % | 0.008 / 0.007 |
+| `three_phase_fault` | 6 | 11.82 ms | 12.25 ms | +3.7 % | 0.147 / 0.226 |
+
+The work the examination adds is in the factorizations: about 40 ns each in `two_level_bridge`
+(13 unknowns, +0.50 ms over 12 694) and 16 ns in `buck_interpolated`. The first build kept the
+largest values in a vector allocated for every factorization and divided every pivot by it; it
+took 67 and 41 ns, and 5.8 % longer for `buck_interpolated`. A buffer of the thread and a
+product in place of the division gave the numbers above. `three_phase_fault` goes beyond the pivots
+five times (its phasor solution, its second solution at `t = 0+` and three factorizations of its
+steps; all unique): +0.08 ms.
+
+The rings take 1.9 to 3.0 % longer in solutions (8 factorizations), and other models move by up to
+4 % in either direction from build to build, where the examination adds nothing to a step. That is
+where the code lies in the executable: the same comparison with both builds made with one
+codegen unit (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, 7 rounds) gave the rings +0.3, +1.0, +0.5
+and +1.1 %, and `buck` −0.4 % but `rlc` +4.0 %. Two copies of the build of 0.29.0 differ by up to
+1.7 % (5 rounds) in the same measurement. The rule of the project (5 %) holds.
+
+After two later changes (a margin of 10 on the estimate of step 2, and a wider `t = 0+`
+where its second solution is singular at the default interval), the same measurement (9 rounds,
+2026-12-12) gave +0.1 % (`two_level_bridge`) to +4.8 % (`three_phase_fault`), the rings +1.6 to
++4.5 %; the time of the factorizations is that of the table above (0.222 ms for
+`three_phase_fault`), and what moved is the time of the solutions again.
+
 ## Phase-domain line (issue #117)
 
 Time per step of a `phase_domain_line` of 6 conductors (an untransposed double circuit of

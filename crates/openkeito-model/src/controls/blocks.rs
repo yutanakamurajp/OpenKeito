@@ -9,6 +9,7 @@ use super::{check_limit_values, input_list, ControlSpec, LimitValue, Scope, Star
 use crate::catalog::{control, p, ComponentInfo, SIGNAL};
 use crate::check::{finite, positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// Constant signal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -25,8 +26,8 @@ impl ControlSpec for Constant {
     fn type_name(&self) -> &'static str {
         "constant"
     }
-    fn since(&self) -> &'static str {
-        "0.2"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_2
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
         finite(d, p, &self.name, "value", self.value);
@@ -59,8 +60,8 @@ impl ControlSpec for Gain {
     fn type_name(&self) -> &'static str {
         "gain"
     }
-    fn since(&self) -> &'static str {
-        "0.2"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_2
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         vec![("input".to_string(), self.input.as_str())]
@@ -99,8 +100,8 @@ impl ControlSpec for Sum {
     fn type_name(&self) -> &'static str {
         "sum"
     }
-    fn since(&self) -> &'static str {
-        "0.2"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_2
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)
@@ -182,8 +183,8 @@ impl ControlSpec for TriangleWave {
     fn type_name(&self) -> &'static str {
         "triangle_wave"
     }
-    fn since(&self) -> &'static str {
-        "0.2"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_2
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
         let (w, name) = (self, self.name.as_str());
@@ -246,8 +247,8 @@ impl ControlSpec for Comparator {
     fn type_name(&self) -> &'static str {
         "comparator"
     }
-    fn since(&self) -> &'static str {
-        "0.2"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_2
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)
@@ -322,7 +323,7 @@ impl ControlSpec for Pi {
     fn type_name(&self) -> &'static str {
         "pi"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.anti_windup == PiAntiWindup::State
             || self
                 .output_min
@@ -335,11 +336,11 @@ impl ControlSpec for Pi {
                 .and_then(LimitValue::signal)
                 .is_some()
         {
-            "0.7"
+            FormatVersion::V0_7
         } else if self.initial_integral.signal().is_some() {
-            "0.5"
+            FormatVersion::V0_5
         } else {
-            "0.2"
+            FormatVersion::V0_2
         }
     }
     fn inputs(&self) -> Vec<(String, &str)> {

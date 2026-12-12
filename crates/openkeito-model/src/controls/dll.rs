@@ -19,6 +19,7 @@ use super::{input_list, ControlSpec, Scope};
 use crate::catalog::{control, p, ComponentInfo};
 use crate::check::finite;
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// A control DLL with the IEEE/Cigre DLL interface (Windows x64).
 ///
@@ -83,8 +84,8 @@ impl ControlSpec for Dll {
     fn type_name(&self) -> &'static str {
         "dll"
     }
-    fn since(&self) -> &'static str {
-        "0.11"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_11
     }
     fn inputs(&self) -> Vec<(String, &str)> {
         input_list(&self.inputs)

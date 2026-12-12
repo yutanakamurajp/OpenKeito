@@ -87,6 +87,15 @@ function check(ok, message) {
   }
 }
 
+/// Whether a document names itself as docs/model.md ("Output formats") says.
+function named(document, format) {
+  check(
+    document.format === format && document.format_version === "1" && document.tool === "openkeito" &&
+      document.version === wasm.version(),
+    `${format}: the document says ${document.format} ${document.format_version} (${document.tool} ${document.version})`,
+  );
+}
+
 /// Runs the command; returns the text it prints (a JSON document).
 function command(...commandArgs) {
   try {
@@ -352,6 +361,10 @@ try {
       ours.status === "completed" && output.code === 0,
       `${name}: status ${ours.status}: ${JSON.stringify(ours.errors)}`,
     );
+    named(ours, "openkeito-run-summary");
+    named(theirs, "openkeito-run-summary");
+    named(report, "openkeito-validate");
+    named(JSON.parse(wasm.topology(text)), "openkeito-topology");
     sameSummaries(name, ours, theirs, exact);
     const expected = ["result.csv", "events.csv"];
     if (theirs.initialization?.phasors_csv_path) expected.push("phasors.csv");
@@ -367,6 +380,8 @@ try {
       const scan = wasm.scan(text);
       const ourScan = JSON.parse(scan.summary);
       check(ourScan.status === "completed", `${name}: scan status ${ourScan.status}`);
+      named(ourScan, "openkeito-scan-summary");
+      named(theirScan, "openkeito-scan-summary");
       sameSummaries(`${name} (scan)`, ourScan, theirScan, false);
       const s = sameFiles(`${name} (scan)`, scan, scanOut, ["scan.csv"], false);
       same = { identical: same.identical && s.identical, largest: Math.max(same.largest, s.largest) };

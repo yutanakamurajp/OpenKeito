@@ -15,6 +15,7 @@ use crate::check::{
     bus_ref as bus, node_name as node, order_error, positive, range_error, same_node as same,
 };
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// A scheduled tap change of a `transformer` or `three_phase_transformer`
 /// (format 0.6).
@@ -168,13 +169,13 @@ impl ComponentSpec for Transformer {
             Vec::new()
         }
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if !self.tap_changes.is_empty() {
-            "0.6"
+            FormatVersion::V0_6
         } else if self.saturation.is_some() {
-            "0.5"
+            FormatVersion::V0_5
         } else {
-            "0.3"
+            FormatVersion::V0_3
         }
     }
     fn node_names(&self) -> Vec<String> {
@@ -405,13 +406,13 @@ impl ComponentSpec for ThreePhaseTransformer {
             Vec::new()
         }
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if !self.tap_changes.is_empty() {
-            "0.6"
+            FormatVersion::V0_6
         } else if self.saturation.is_some() {
-            "0.5"
+            FormatVersion::V0_5
         } else {
-            "0.3"
+            FormatVersion::V0_3
         }
     }
     fn node_names(&self) -> Vec<String> {
@@ -982,11 +983,11 @@ impl ComponentSpec for ThreePhaseIdealTransformer {
     fn type_name(&self) -> &'static str {
         "three_phase_ideal_transformer"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         if self.zero_sequence_inverted || !self.tap_changes.is_empty() {
-            "0.6"
+            FormatVersion::V0_6
         } else {
-            "0.4"
+            FormatVersion::V0_4
         }
     }
     fn node_names(&self) -> Vec<String> {

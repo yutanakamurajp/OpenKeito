@@ -49,6 +49,7 @@ from collections.abc import Mapping
 from typing import Any, Iterator
 
 import openkeito
+from openkeito import _output
 
 __all__ = ["Budget", "server", "main"]
 
@@ -793,8 +794,8 @@ def _target(file: Path, force: bool, argument: str) -> Path:
 def _write_json(file: Path, value: Any, force: bool) -> str:
     try:
         file.parent.mkdir(parents=True, exist_ok=True)
-        with file.open("w" if force else "x", encoding="utf-8") as f:
-            f.write(json.dumps(value, indent=2) + "\n")
+        text = json.dumps(value, indent=2) + "\n"
+        _output.write_atomic(file, text.replace("\n", os.linesep), overwrite=force)
     except FileExistsError as e:
         raise _tool_error(f"{file} already exists and is not overwritten; give another path, or force=true "
                           "to replace the file") from e
@@ -879,6 +880,7 @@ def _query(file: Path, columns: list[str] | None, start: float | None, stop: flo
         notes.append(f"only the first {MAX_COLUMNS} of the {len(names)} columns are returned; choose others "
                      "with columns")
     answer = {
+        **_output.header(_output.QUERY_RESULT),
         "file": str(file), "axis": header[0], "columns": wanted, "columns_total": len(names),
         "rows_in_range": count, "rows_returned": len(rows), "every": step, "truncated": bool(notes),
     }
@@ -979,7 +981,7 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
     @s.tool()
     def list_components() -> dict[str, Any]:
         """Component types with parameters (units in the names), sign conventions and an example each."""
-        return {"components": openkeito.components()}
+        return {**_output.header(_output.COMPONENTS), "components": openkeito.components()}
 
     @s.tool()
     def validate_model(model: dict[str, Any] | None = None, path: str | None = None) -> dict[str, Any]:
@@ -988,7 +990,7 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
         source = _model(model, path, paths, budget)
         refused = _dll_refusal(source)
         if refused:
-            return {"tool": "openkeito", "version": openkeito.__version__, "model": {"path": path or "<inline>"},
+            return {**_output.header(_output.VALIDATE), "model": {"path": path or "<inline>"},
                     "errors": refused, "warnings": [], "valid": False}
         if isinstance(source, str) and not source.lstrip().startswith("{"):
             return json.loads(openkeito._native.validate(source))
@@ -1018,7 +1020,7 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
         source = _model(model, path, paths, budget)
         refused = _dll_refusal(source)
         if refused:
-            return {"tool": "openkeito", "version": openkeito.__version__, "model": {"path": path or "<inline>"},
+            return {**_output.header(_output.RUN_SUMMARY), "model": {"path": path or "<inline>"},
                     "errors": refused, "warnings": [], "status": "failed"}
         document = _document(source)
         if document is not None:
@@ -1111,9 +1113,11 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
             label_cgmes_short_circuit_data(conv, read, given)
         conv.warnings.extend(notes)
         _check_components(conv.model, budget)
+        mapping = {"format": _output.MAPPING, "format_version": _output.FORMAT_VERSION, **conv.mapping}
         return {
+            **_output.header(_output.CONVERSION),
             "model_path": _write_json(model_file, conv.model, force),
-            "mapping_path": _write_json(mapping_file, conv.mapping, force),
+            "mapping_path": _write_json(mapping_file, mapping, force),
             "components": len(conv.model["components"]), "buses": len(conv.mapping["buses"]),
             "warnings": conv.warnings,
         }
@@ -1140,7 +1144,8 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
             plan, notes = schedule_from_opf(net, inputs, opf=opf)
         except Exception as e:
             raise _failure("cannot make the schedule", e) from e
-        return {"schedule_path": _write_json(schedule_file, plan.data, force), "times": len(plan.times),
+        return {**_output.header(_output.SCHEDULE_GENERATION),
+                "schedule_path": _write_json(schedule_file, plan.data, force), "times": len(plan.times),
                 "series": len(plan.series), "warnings": notes}
 
     @s.tool()
@@ -1188,7 +1193,8 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
         seen: list[str] = list(notes)
         for s in result.slices:
             seen += [w for w in s.conversion.warnings if w not in seen]
-        return {"output_directory": str(directory), "status": result.batch.status,
+        return {**_output.header(_output.TIME_SLICES),
+                "output_directory": str(directory), "status": result.batch.status,
                 "counts": result.batch.summary.get("counts"), **_with_warnings(seen), **_cases(result)}
 
     @s.tool()
@@ -1335,6 +1341,7 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
                 if wall_message is not None:
                     exceeded.append(wall_message)
                 return {
+                    **_output.header(_output.TRANSITIONS_ESTIMATE),
                     "estimate_only": True,
                     "steps": total_steps,
                     "estimated_wall_s": total_wall,
@@ -1364,7 +1371,8 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
         for w in result.warnings:
             if w not in seen:
                 seen.append(w)
-        return {"output_directory": str(directory), "status": result.batch.status,
+        return {**_output.header(_output.TRANSITIONS),
+                "output_directory": str(directory), "status": result.batch.status,
                 "counts": result.batch.summary.get("counts"), "warnings": seen[:MAX_WARNINGS],
                 **{k: v for k, v in _with_warnings(seen).items() if k != "warnings"}, **answer}
 

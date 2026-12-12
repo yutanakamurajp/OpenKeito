@@ -56,7 +56,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from .convert import Conversion, ConversionError, model_document, phasors, summarize, version_rank
+from . import _version
+from .convert import Conversion, ConversionError, model_document, phasors, summarize
 
 __all__ = ["Conversion", "ConversionError", "OpenDSSConversion", "from_opendss", "node_name",
            "FROZEN_CONTROLS", "PROTECTION", "METERS", "INJECTIONS"]
@@ -599,8 +600,7 @@ def _convert(dss: Any, *, time_step_s: float, end_time_s: float, method: str, ou
                            "openkeito.opendss.from_opendss; starts from its power flow.", components, outs,
                            time_step_s=time_step_s, end_time_s=end_time_s, method=method,
                            output_interval_steps=output_interval_steps)
-    if version_rank(model["version"]) < version_rank(_MODEL_VERSION):
-        model["version"] = _MODEL_VERSION
+    _version.raise_to(model, _MODEL_VERSION)
 
     power_flow: dict[str, tuple[float, float, float]] = {}
     for bus, m in bus_of.items():

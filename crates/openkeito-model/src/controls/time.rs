@@ -9,6 +9,7 @@ use super::{ControlSpec, Scope};
 use crate::catalog::{control, p, ComponentInfo, SIGNAL};
 use crate::check::{finite, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// Step: `before` while t < time_s, `after` from the first grid point at or
 /// after time_s on. The circuit sees the change one time step later, as every
@@ -33,8 +34,8 @@ impl ControlSpec for Step {
     fn type_name(&self) -> &'static str {
         "step"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
         let name = self.name.as_str();
@@ -81,8 +82,8 @@ impl ControlSpec for Ramp {
     fn type_name(&self) -> &'static str {
         "ramp"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
         let name = self.name.as_str();
@@ -131,8 +132,8 @@ impl ControlSpec for SineWave {
     fn type_name(&self) -> &'static str {
         "sine_wave"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
         let name = self.name.as_str();
@@ -201,8 +202,8 @@ impl ControlSpec for TimeSeries {
     fn type_name(&self) -> &'static str {
         "time_series"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn check(&self, p: &str, _scope: &Scope, d: &mut Vec<Diagnostic>) {
         let name = self.name.as_str();

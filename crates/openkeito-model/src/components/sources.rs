@@ -16,6 +16,7 @@ use crate::catalog::{
 };
 use crate::check::{check_impedance, positive, range_error};
 use crate::diagnostic::Diagnostic;
+use crate::version::FormatVersion;
 
 /// Ideal voltage source: V(nodes[0]) - V(nodes[1]) = waveform(t), in volt.
 /// Its branch current follows the common convention (from nodes[0] to
@@ -40,7 +41,7 @@ impl ComponentSpec for VoltageSource {
     fn type_name(&self) -> &'static str {
         "voltage_source"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         self.waveform.since()
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
@@ -93,7 +94,7 @@ impl ComponentSpec for CurrentSource {
     fn type_name(&self) -> &'static str {
         "current_source"
     }
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         self.waveform.since()
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
@@ -220,10 +221,12 @@ pub struct Corner {
 
 impl Waveform {
     /// The format version that the waveform needs.
-    fn since(&self) -> &'static str {
+    fn since(&self) -> FormatVersion {
         match self {
-            Waveform::Dc { .. } | Waveform::Step { .. } | Waveform::Sine { .. } => "0.1",
-            _ => "0.17",
+            Waveform::Dc { .. } | Waveform::Step { .. } | Waveform::Sine { .. } => {
+                FormatVersion::V0_1
+            }
+            _ => FormatVersion::V0_17,
         }
     }
 
@@ -671,8 +674,8 @@ impl ComponentSpec for ThreePhaseSource {
     fn type_name(&self) -> &'static str {
         "three_phase_source"
     }
-    fn since(&self) -> &'static str {
-        "0.3"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_3
     }
     fn node_names(&self) -> Vec<String> {
         bus_and_neutral(&self.bus, &self.neutral)
@@ -860,8 +863,8 @@ impl ComponentSpec for ControlledVoltageSource {
     fn type_name(&self) -> &'static str {
         "controlled_voltage_source"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -929,8 +932,8 @@ impl ComponentSpec for ControlledCurrentSource {
     fn type_name(&self) -> &'static str {
         "controlled_current_source"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
@@ -1011,8 +1014,8 @@ impl ComponentSpec for ThreePhaseControlledSource {
     fn type_name(&self) -> &'static str {
         "three_phase_controlled_source"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn node_names(&self) -> Vec<String> {
         bus_and_neutral(&self.bus, &self.neutral)
@@ -1117,8 +1120,8 @@ impl ComponentSpec for ThreePhaseControlledCurrentSource {
     fn type_name(&self) -> &'static str {
         "three_phase_controlled_current_source"
     }
-    fn since(&self) -> &'static str {
-        "0.5"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_5
     }
     fn node_names(&self) -> Vec<String> {
         bus_and_neutral(&self.bus, &self.neutral)

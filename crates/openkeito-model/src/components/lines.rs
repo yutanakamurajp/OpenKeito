@@ -14,6 +14,7 @@ use crate::check::{check_matrix, positive, range_error, sequence_of_three, seque
 use crate::diagnostic::Diagnostic;
 use crate::matrix::{cholesky, jacobi, lower_inverse, mat_mul, transposed, zeros};
 use crate::model::{Simulation, GROUND};
+use crate::version::FormatVersion;
 
 /// Parameters of a line per km of length.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -209,8 +210,8 @@ impl ComponentSpec for PiLine {
     fn type_name(&self) -> &'static str {
         "pi_line"
     }
-    fn since(&self) -> &'static str {
-        self.ends().since().unwrap_or("0.3")
+    fn since(&self) -> FormatVersion {
+        self.ends().format_version().unwrap_or(FormatVersion::V0_3)
     }
     fn node_names(&self) -> Vec<String> {
         self.ends().node_lists().concat()
@@ -625,8 +626,8 @@ impl ComponentSpec for BergeronLine {
     fn type_name(&self) -> &'static str {
         "bergeron_line"
     }
-    fn since(&self) -> &'static str {
-        self.ends().since().unwrap_or("0.5")
+    fn since(&self) -> FormatVersion {
+        self.ends().format_version().unwrap_or(FormatVersion::V0_5)
     }
     fn node_names(&self) -> Vec<String> {
         self.ends().node_lists().concat()

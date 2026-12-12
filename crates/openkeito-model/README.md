@@ -10,6 +10,11 @@ from JSON, validation, the component catalog and the JSON Schemas.
 - `load_str` reads and validates a model and returns it with its warnings, or the list of
   diagnostics. Every diagnostic has a code, the path of the place in the model, a message
   and a hint that says what to change.
+- `FormatVersion` (module `version`) is a version of the format as a value ("0.10" is later
+  than "0.9"); `VersionRule` lists what a version changed in the meaning of a model that
+  leaves a field out. `normalize` writes the defaults of the declared version into a model
+  (`load_str` does it), and `migrate` raises a model to a later version with the same
+  meaning, or says what stops it.
 - `json_schema`, `batch_json_schema` and `schedule_json_schema` give the schemas that the
   command `openkeito schema` prints; `component_catalog` gives every component and control
   block with its parameters, units, sign convention and an example.

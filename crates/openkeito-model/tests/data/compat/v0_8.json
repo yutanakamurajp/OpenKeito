@@ -1,0 +1,70 @@
+{
+  "format": "openkeito-model",
+  "version": "0.8",
+  "name": "compat 0.8",
+  "description": "0.8 adds expression.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "n1",
+        "n2"
+      ],
+      "resistance_ohm": 10.0
+    },
+    {
+      "type": "capacitor",
+      "name": "C1",
+      "nodes": [
+        "n2",
+        "gnd"
+      ],
+      "capacitance_f": 1e-05
+    }
+  ],
+  "controls": [
+    {
+      "type": "measurement",
+      "name": "x",
+      "quantity": {
+        "type": "node_voltage",
+        "node": "n2"
+      }
+    },
+    {
+      "type": "expression",
+      "name": "expr_out",
+      "inputs": [
+        "x"
+      ],
+      "expression": "2*x^2 + sin(x)"
+    }
+  ],
+  "outputs": [
+    {
+      "type": "node_voltage",
+      "node": "n2"
+    },
+    {
+      "type": "signal",
+      "signal": "expr_out"
+    }
+  ]
+}

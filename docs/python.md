@@ -803,7 +803,8 @@ suite.cases[-1]["failures"]   # criterion, metric, quantity, value, min, max, re
   limits or cannot be evaluated. `suite.rows` (and `suite.csv`) has one row per case and
   criterion, and one per failed run or failing warning: `case, scr, disturbance, criterion,
   metric, quantity, value, min, max, result, reason, source`; `suite.cases` (and
-  `suite.json`) lists each case with its warnings, values and failures. With `out`, the
+  `suite.json`, `format` `openkeito-suite-result`, [model.md](model.md#output-formats))
+  lists each case with its warnings, values and failures. With `out`, the
   runs are in `out/cases/<case>` as those of a batch. The table does not depend on the number
   of jobs, byte for byte, and has no times or paths in it.
 - **Validation.** `load_requirements` raises `RequirementsError` and
@@ -941,7 +942,8 @@ z.device_admittance[k]                      # the dq admittance matrix at z.freq
   ohm and degrees, as the columns of `scan.csv`), `impedance_dq.csv` (`frequency_hz` in the
   dq frame, the real and imaginary parts of `Ydd` ... `Yqq` of the device and `Zdd` ...
   `Zqq` of the network), `impedance.json` (the settings, the warnings of the runs by code,
-  the frequencies, the condition numbers of the voltage matrices and the drift) and, with
+  the frequencies, the condition numbers of the voltage matrices and the drift; `format`
+  `openkeito-impedance`, [model.md](model.md#output-formats)) and, with
   matplotlib (drawn without pyplot, so the backend of the process stays),
   `impedance.png` (a Bode plot of Z1 and Z2, or of the dq admittance when no sequence
   impedance was asked for). Every run with perturbation has W220 (it departs from the steady

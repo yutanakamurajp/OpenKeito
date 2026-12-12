@@ -139,12 +139,16 @@ leaves. The second solution replaces the first where the two differ:
 
 The operating points then follow the second solution. So they do where they do not settle with the
 first one: the limiter of a link between two reactors was thrown to and fro by the wrong voltage
-(E205 in 25 of 84 runs, and in none now). Elsewhere, and where the matrix of the
-second solution is singular to working precision or its refinement does not settle, the first one
-stays, to the last bit (but while ε is being widened, W222, a singular matrix of the second solution
-widens it further, and only at the widest ε does the first one stay: a capacitor across the output
+(E205 in 25 of 84 runs, and in none now). Where rounding errors alone fix the solution of the
+second system, the run stops with E208 ([Solutions that rounding alone
+fixes](#solutions-that-rounding-alone-fixes)). Elsewhere, and where the refinement of the second
+solution does not settle, the first one stays, to the last bit. A matrix of the second solution that
+is singular to working precision widens ε (W222), at the default ε as while ε is being widened, and
+only at the widest ε does the first one stay (#2: a `vccs` whose gain cancels C/ε of a capacitor at
+the default ε only made both systems singular there, and the first one kept 1e16 to 1e32 V in the
+row of t = 0, which a wider ε solves; #146: a capacitor across the output
 of a `vcvs` that only inductors join to gnd kept 1334 A in place of 0 in the row of t = 0 in 10 of
-24 orders of the components with the dense solver, and keeps none, #146); no example of the repository comes nearer to these limits than a factor
+24 orders of the components with the dense solver, and keeps none); no example of the repository comes nearer to these limits than a factor
 of 10. The first solution still decides whether ε is widened (W222).
 
 This costs one more factorization of every part (the two stages of the trapezoidal rule share it),
@@ -3494,9 +3498,11 @@ each requested node k. The voltages at the requested nodes form the columns of t
 impedance matrix Z_bus = Y⁻¹ restricted to those nodes: self impedances Z_kk and mutual
 impedances Z_jk. For a bus, the 3×3 block of its phase nodes is transformed to symmetrical
 components, Z012 = A⁻¹·Z_abc·A, and the diagonal gives Z0, Z1 and Z2. The matrix is
-factorized once per frequency. A frequency at which it is singular gives an empty row; a
-lossless resonance at exactly a scanned frequency usually is not singular in floating point
-(the admittances cancel within one entry to rounding) and shows a very large impedance.
+factorized once per frequency. A frequency at which it is singular gives an empty row. A
+lossless resonance at exactly a scanned frequency is usually not singular in floating point:
+the admittances cancel within one entry to a rounding error, which alone fixes the impedance
+([Solutions that rounding alone fixes](#solutions-that-rounding-alone-fixes)). Such a
+frequency gives an empty row too, and both are named by W193.
 
 Diodes and controlled switches have no state that a scan could know; they are taken as off
 (their blocking resistance). Validation says so (W192) for every model that has a
@@ -4109,6 +4115,82 @@ force one. The two order their eliminations differently and agree to rounding, w
 condition estimate bounds: rounding errors in a solution are about the condition estimate
 times the machine epsilon (2.2e-16). The run summary reports the solver used and the largest
 condition estimate.
+
+### Solutions that rounding alone fixes
+
+The pivot test sees the matrix after the elements have written into it, and an entry that is
+a sum can cancel to a rounding error: the conductances of resistors and the negative one of a
+dependent source that feeds them back (10 Ω and 5 Ω beside 0.3 S give 5.6e-17 S), or the
+admittances of an inductance and a capacitance at resonance. The row is then scaled by that
+rounding error, the scaled pivot is 1, and the condition estimate as well: the equations are
+singular, but the factorization passes and the solution is the rounding error divided into the
+right-hand side (3.6e16 V in the example), with a sign and a size that change with the order of
+the components and the solver (#2). A cancellation spread over several entries (the
+determinant of a loop gain of exactly 1) does the same with a condition estimate of 1e12; the
+condition estimates of sound circuits reach 1e13, so the estimate cannot tell them apart.
+
+Every factorization of a run (the steps, their parts and the operating points within them,
+the second solution at `t = 0+`), of the dc solution and of the phasor solution of the steady
+state, and of a frequency scan is therefore examined against what the elements wrote before
+the sum. E holds, for every entry, the sum of the magnitudes written into it.
+
+1. p = |u_kk| over the largest magnitude written into the row of the pivot (the dense LU
+   keeps it while the elements write; the sparse one reads it from its entries and divides
+   its row-equilibrated pivot by it). Where no p is below 1e-6, the solution is unique. This
+   is the usual case and costs one pass over the pivots: the solutions that rounding alone
+   fixed in the study of #2 had p below 1.3e-9 (those of the tests below 1.7e-11).
+2. Otherwise the entries are written once more (dense) and summed, the connected sets that
+   hold a pivot below 1e-6 are taken, and Skeel's componentwise condition
+   ‖ |A⁻¹| E 1 ‖∞ over them (Skeel, "Scaling for numerical stability in Gaussian
+   elimination", J. ACM 26(3), 1979) is estimated by Higham's estimator of the 1-norm
+   (Higham, "FORTRAN codes for estimating the one-norm of a real or complex matrix, with
+   applications to condition estimation", ACM Trans. Math. Softw. 14(4), 1988), applied to
+   D_g A⁻ᵀ with g = E 1: its products are solutions with A and with Aᵀ (the transposed
+   solution of the dense LU, and `solve_transpose_in_place_with_conj` of
+   faer for the sparse one), at most 11. The estimate is a lower bound of the norm (0.6 to 1
+   times it in random complex matrices), so only below τ/10, with τ = 1/(8ε) ≈ 5.6e14, is the
+   solution taken as unique here.
+3. Otherwise Bauer's componentwise condition, the spectral radius ρ of |A⁻¹| E (Bauer,
+   "Genauigkeitsfragen bei der Lösung linearer Gleichungssysteme", ZAMM 46(7), 1966),
+   decides, set by set: |A⁻¹| of a set of up to 2000 unknowns is formed from its columns, a
+   larger set solves them again at every iteration. The power iteration from the vector of
+   ones ends as soon as the Collatz–Wielandt bounds, min and max of (|A⁻¹| E x)ᵢ / xᵢ, lie on
+   one side of τ or within 1e-3 of each other. ρ does not change with a scaling of the rows or
+   the columns and is at most Skeel's condition. It measures how near A is to a singular matrix
+   entry by entry: the least d for which some A + D with |D| ≤ d·E is singular lies between
+   1/ρ and (3 + 2√2)·n/ρ (Rump, "Ill-conditioned matrices are componentwise near to
+   singularity", SIAM Review 41(1), 1999). Above τ, a singular matrix lies within about
+   47·n·ε·E of A, a perturbation of the order of n times the rounding of the sums. The run stops with E208,
+   which names the unknown of the largest entry of the eigenvector and the elements whose
+   entries in its row and column cancel (the sum below 1e-3 of the magnitudes written).
+
+The factors are those of the factorization, to the last bit, wherever the solution is unique.
+Before a row is written, the matrix of the regular stages is factorized and examined after the
+solution at `t = 0+` (the steps reuse it), so a run whose steps would be fixed by rounding
+stops before its first row. The matrix of the nodal equations at `t = 0+` itself is not
+examined: C/ε and ε/L stand side by side there, and ρ of a sound circuit reaches 7.4e16. Its
+second solution, whose matrix has no large number, is, and where it is fixed by rounding the run
+stops with E208 instead of keeping the first solution. The trial factorizations that settle the
+states of the diodes at t = 0 share the nodal matrix and are not examined either; the matrix of
+the steps with the states they settle is. A frequency scan leaves the row of such a frequency
+empty (W193).
+
+The thresholds come from the random circuits of the study of #2, run in 8 orders of their
+components with both solvers (`not_unique.rs` keeps one of each family). The examination
+stopped every run of 11 families that used to complete (3,324 of 17,600: one node whose
+conductances a `vccs` cancels, the common mode of two such nodes, through a chain, beside a
+capacitor at `t = 0+`, with the dc steady state, after a switch closes, a `ccvs` whose
+transresistance is the resistance of its loop, a `vcvs` of loop gain 1, parallel L-C
+resonances in the phasor solution), and left the circuits whose gains are 1e-6 to 1e-12 off
+the singular ones as they were, to the last bit (6,400 runs). In the tests of the workspace
+(4.5 million factorizations) and the examples, 0.03 % of the factorizations of the steps went
+beyond step 1, and the largest ρ of a sound circuit was 2.0e13 in a step (a widened `t = 0+`,
+W222), 7.7e12 in a second solution at `t = 0+`, 2.3e10 in a phasor solution, 2.7e8 in a scan and
+4.0e7 in a dc solution, 28 times below τ and more; the circuits of the tests that rounding
+fixes had ρ of 8.0e15 and more (4.9e15 and more in the study). What it does not prove: p is a pivot of partial pivoting, which does
+not reveal the rank, so a matrix singular to rounding whose pivots all stay above 1e-6 of what
+was written into their rows (a matrix of the kind of Kahan's) would pass; no circuit of the
+study came near.
 
 ## Parts of a circuit that are solved on their own
 

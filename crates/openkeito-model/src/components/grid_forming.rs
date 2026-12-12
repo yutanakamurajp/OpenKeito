@@ -57,6 +57,7 @@ use crate::controls::{
 };
 use crate::diagnostic::Diagnostic;
 use crate::model::{Initialization, Simulation, GROUND};
+use crate::version::FormatVersion;
 
 /// How the converter makes its frequency from its active power.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1782,8 +1783,8 @@ impl ComponentSpec for GridFormingConverter {
     fn type_name(&self) -> &'static str {
         "grid_forming_converter"
     }
-    fn since(&self) -> &'static str {
-        "0.12"
+    fn since(&self) -> FormatVersion {
+        FormatVersion::V0_12
     }
     fn node_names(&self) -> Vec<String> {
         let mut v = bus_and_neutral(&self.bus, &self.neutral);
@@ -2507,7 +2508,7 @@ mod tests {
             .to_string()
         };
         let threshold = |version: &str| {
-            let m = crate::read::read_model(&model(version)).unwrap();
+            let m = crate::parse_str(&model(version)).unwrap().0;
             let crate::components::Component::GridFormingConverter(g) = &m.components[0] else {
                 unreachable!()
             };

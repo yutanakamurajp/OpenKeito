@@ -16,6 +16,7 @@ mod netlist;
 mod phasor;
 mod sim;
 mod sparse;
+mod unique;
 
 pub use element::{Element, Node, OperatingPoint, SignalResponse, Stage, SwitchAction, Tolerance};
 pub use linalg::{Complex64, DenseMatrix, Factors, Lu, Scalar, Solver, Stamp};
@@ -24,7 +25,7 @@ pub use phasor::{FrequencyScanner, ScanColumn, ScanStats};
 #[doc(hidden)]
 pub use sim::last_detail_control_s;
 pub use sim::{
-    Column, PhasorValue, RunStats, SimError, Simulator, Stages, SteadyStateReport, SwitchEvent,
-    Timing, MAX_OPERATING_POINT_ITERATIONS,
+    Column, Equations, PhasorValue, RunStats, SimError, Simulator, Stages, SteadyStateReport,
+    SwitchEvent, Timing, MAX_OPERATING_POINT_ITERATIONS,
 };
 pub use sparse::{SparseLu, SparseSymbolic, Triplets};

@@ -14,15 +14,38 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod threads {
+    use std::any::Any;
+    use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{
         AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering::SeqCst,
     };
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::{JoinHandle, Thread};
     use std::time::Duration;
 
     /// The tasks of one call: task `i` is `job(i)`.
     type Job<'a> = &'a (dyn Fn(usize) + Sync);
+
+    /// What a task that panicked left (`std::panic::catch_unwind`).
+    type Payload = Box<dyn Any + Send + 'static>;
+
+    /// Bits of `Shared::call` that hold the number of tasks of a
+    /// `run_fixed` call; the number of the call is in the bits above them.
+    const TASK_BITS: u32 = 32;
+    const TASK_MASK: u64 = (1 << TASK_BITS) - 1;
+    /// The numbers of `run_fixed` calls go round modulo 2^32.
+    const NUMBER_MASK: u64 = u64::MAX >> TASK_BITS;
+
+    /// The most tasks of one call: their number fits in the low bits of
+    /// `Shared::call` (`run_fixed`), and in `Shared::unclaimed`, an `isize`
+    /// (`run_on`), on every target.
+    pub const MAX_TASKS: usize = if (u32::MAX as u64) < (isize::MAX as u64) {
+        u32::MAX as usize
+    } else {
+        isize::MAX as usize
+    };
+    const _: () = assert!(MAX_TASKS as u64 <= TASK_MASK);
+    const _: () = assert!(MAX_TASKS as u64 <= isize::MAX as u64);
 
     /// Rounds of the waiting loop before a thread goes to sleep: some
     /// milliseconds (a round is one pause instruction, 10 to 40 ns), far
@@ -33,24 +56,39 @@ mod threads {
     #[repr(align(128))]
     struct Flag(AtomicBool);
 
+    /// What the threads of a pool share.
+    ///
+    /// Between calls (when no `Call` exists) `job` is null, `pending` is 0,
+    /// `unclaimed` is 0 or below, `panicked` is false and `payload` is
+    /// `None`. A call (`Pool::run_on`, `Pool::run_fixed`, both `&mut self`,
+    /// so never two at once on one pool, nor one inside another) stores
+    /// `job` and `pending` first, and gives the tasks out after that; it
+    /// waits until `pending` is 0 again before `job` is cleared and the
+    /// call returns, also when it unwinds (`Call`).
     struct Shared {
-        /// Points to the `Job` of the call being run. Read only by a thread
-        /// that has claimed a task, which the call waits for.
+        /// Points to the `Job` of the present call; null between calls. Read
+        /// only by a thread that holds a task of the call that counts in
+        /// `pending` (`Shared::job`).
         job: AtomicPtr<()>,
-        /// Tasks of `run` not yet claimed: a thread that takes it from n > 0
-        /// to n - 1 has claimed task n - 1; and the threads that claim them
-        /// (those numbered below it).
+        /// Tasks of `run_on` not yet claimed: a thread that takes it from a
+        /// positive n to n - 1 has claimed task n - 1; and the threads that
+        /// claim them (those numbered below it).
         unclaimed: AtomicIsize,
         active: AtomicUsize,
-        /// Tasks claimed or unclaimed that have not finished.
+        /// Tasks of the present call that have not finished, claimed or not.
         pending: AtomicUsize,
-        /// A task panicked.
+        /// A task of the present call panicked: `payload` holds what the
+        /// first one left.
         panicked: AtomicBool,
+        /// What the first task of the present call that panicked left, to
+        /// resume once the call is over. Locked only when a task panics, and
+        /// by the call when `panicked` is set.
+        payload: Mutex<Option<Payload>>,
         stop: AtomicBool,
-        /// The present call of `run_fixed`: its number (from 1) in the high
-        /// 32 bits and the number of its tasks in the low ones, stored in one
-        /// word so that a thread reads both of the same call; and the number
-        /// of threads, the calling one included.
+        /// The present call of `run_fixed`: its number (from 1, modulo 2^32)
+        /// in the high 32 bits and the number of its tasks in the low ones,
+        /// stored in one word so that a thread reads both of the same call;
+        /// and the number of threads, the calling one included.
         call: AtomicU64,
         threads: AtomicUsize,
         /// Thread k sleeps (is parked) until a call with work for it.
@@ -61,55 +99,96 @@ mod threads {
     }
 
     impl Shared {
-        /// Runs the tasks of a `run_fixed` call of `tasks` tasks that belong
-        /// to thread `k`: k, k + T, k + 2T, ...
-        fn work_fixed(&self, k: usize, tasks: usize) {
-            let threads = self.threads.load(SeqCst).max(1);
-            if k >= tasks {
-                return;
-            }
-            // SAFETY: as in `work`: the call that stored `job` waits until
-            // `pending` is 0, which this thread holds above 0 until its
-            // tasks have finished.
-            let job: Job = unsafe { *(self.job.load(SeqCst) as *const Job) };
-            let mut done = 0;
-            let mut i = k;
-            while i < tasks {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(i)));
-                if result.is_err() {
-                    self.panicked.store(true, SeqCst);
-                }
-                done += 1;
-                i += threads;
-            }
-            if done > 0 {
-                self.pending.fetch_sub(done, SeqCst);
+        /// The `Job` of the present call.
+        ///
+        /// # Safety
+        ///
+        /// The calling thread holds a task of the present call that counts
+        /// in `pending`, and uses the `Job` only until it takes that task out
+        /// of `pending`.
+        #[inline(always)]
+        unsafe fn job(&self) -> Job<'_> {
+            let job = self.job.load(SeqCst) as *const Job;
+            debug_assert!(!job.is_null(), "a task outside of a call");
+            // SAFETY: the call stored `job`, a pointer to its `Job`, before
+            // it gave out any task, and does not clear it nor return (its
+            // `Job` lives until it returns) before `pending` is 0, which the
+            // task the caller holds keeps above 0 (the contract of this
+            // function). `Job` is a shared reference to a `Sync` closure, so
+            // copying it out and calling it from this thread is allowed.
+            unsafe { *job }
+        }
+
+        /// Runs task `i` of `job`; a panic is caught and kept for the call.
+        #[inline(always)]
+        fn task(&self, job: Job, i: usize) {
+            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| job(i))) {
+                self.keep_panic(payload);
             }
         }
 
-        /// Claims and runs tasks of `run` until none is left.
+        /// Keeps what the first task of the call that panicked left; drops
+        /// what later ones left.
+        #[cold]
+        #[inline(never)]
+        fn keep_panic(&self, payload: Payload) {
+            let mut kept = self.payload.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.is_none() {
+                *kept = Some(payload);
+                drop(kept);
+            } else {
+                drop(kept);
+                // A payload whose drop panics is leaked: this thread goes on
+                // and the call ends.
+                let dropped = std::panic::catch_unwind(AssertUnwindSafe(|| drop(payload)));
+                if let Err(again) = dropped {
+                    std::mem::forget(again);
+                }
+            }
+            self.panicked.store(true, SeqCst);
+        }
+
+        /// Runs the tasks of a `run_fixed` call of `tasks` tasks that belong
+        /// to thread `k`: k, k + T, k + 2T, ...
+        fn work_fixed(&self, k: usize, tasks: usize) {
+            if k >= tasks {
+                return;
+            }
+            let threads = self.threads.load(SeqCst).max(1);
+            // SAFETY: tasks k, k + T, ... of the call belong to this thread
+            // alone (k < `tasks`: there is at least one), count in `pending`
+            // until the `fetch_sub` below, and `job` is not used after it.
+            let job = unsafe { self.job() };
+            let mut done = 0;
+            let mut i = k;
+            while i < tasks {
+                self.task(job, i);
+                done += 1;
+                i += threads;
+            }
+            self.pending.fetch_sub(done, SeqCst);
+        }
+
+        /// Claims and runs tasks of `run_on` until none is left.
         fn work(&self) {
             while self.unclaimed.load(SeqCst) > 0 {
                 let left = self.unclaimed.fetch_sub(1, SeqCst);
                 if left <= 0 {
                     break;
                 }
-                // SAFETY: `job` was stored before `unclaimed` became
-                // positive, and the call that stored it does not return
-                // before `pending` is 0, which this task holds above 0 until
-                // it has finished: the `Job` it points to is alive.
-                let job: Job = unsafe { *(self.job.load(SeqCst) as *const Job) };
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job((left - 1) as usize)
-                }));
-                if done.is_err() {
-                    self.panicked.store(true, SeqCst);
-                }
+                // SAFETY: taking `unclaimed` from `left` > 0 claimed task
+                // `left` - 1 of the present call (`unclaimed` becomes
+                // positive only after `job` and `pending` are stored), which
+                // counts in `pending` until the `fetch_sub` below, after the
+                // last use of `job`.
+                let job = unsafe { self.job() };
+                // 0 <= left - 1 < MAX_TASKS: the conversion is exact.
+                self.task(job, (left - 1) as usize);
                 self.pending.fetch_sub(1, SeqCst);
             }
         }
 
-        /// Tasks of `run` that thread `k` may claim.
+        /// Tasks of `run_on` that thread `k` may claim.
         fn claimable(&self, k: usize) -> bool {
             self.unclaimed.load(SeqCst) > 0 && k < self.active.load(SeqCst)
         }
@@ -118,14 +197,18 @@ mod threads {
         fn serve(&self, k: usize) {
             let mut idle = 0;
             // Calls are numbered from 1: a thread that starts after one
-            // began takes its tasks. (A call that has a task for this thread
-            // does not end before the thread has run it.)
+            // began takes its tasks. A call that has a task for this thread
+            // does not end before the thread has run it, so a thread that
+            // has not seen a call has no task in the calls that ended since
+            // it last looked. (Only after missing exactly 2^32 calls would
+            // it take a new call for one it saw: the call would then wait
+            // for ever, but no `job` would be read.)
             let mut seen = 0;
             while !self.stop.load(SeqCst) {
                 let call = self.call.load(SeqCst);
-                if call >> 32 != seen {
-                    seen = call >> 32;
-                    let tasks = (call & 0xffff_ffff) as usize;
+                if call >> TASK_BITS != seen {
+                    seen = call >> TASK_BITS;
+                    let tasks = (call & TASK_MASK) as usize;
                     if k < tasks {
                         self.work_fixed(k, tasks);
                         idle = 0;
@@ -142,7 +225,7 @@ mod threads {
                     // here.
                     self.asleep[k].0.store(true, SeqCst);
                     let fixed = self.call.load(SeqCst);
-                    let mine = fixed >> 32 != seen && k < (fixed & 0xffff_ffff) as usize;
+                    let mine = fixed >> TASK_BITS != seen && k < (fixed & TASK_MASK) as usize;
                     if !mine && !self.claimable(k) && !self.stop.load(SeqCst) {
                         std::thread::park_timeout(Duration::from_millis(50));
                     }
@@ -152,7 +235,96 @@ mod threads {
         }
     }
 
-    /// Threads that run the tasks of `run` together with the calling thread.
+    /// One call of the pool, from the store of its `job` on. It borrows the
+    /// `Job`, which therefore outlives it; `finish` and, when the calling
+    /// thread unwinds before that, its drop wait until no task of the call
+    /// is pending and then clear `job`: no thread reads the `Job` after the
+    /// call.
+    struct Call<'a> {
+        shared: &'a Shared,
+    }
+
+    impl<'a> Call<'a> {
+        /// Starts a call of `tasks` tasks of `job` (more than 0, at most
+        /// `MAX_TASKS`); the caller gives them out after this.
+        fn start(shared: &'a Shared, job: &'a Job<'_>, tasks: usize) -> Call<'a> {
+            debug_assert!((1..=MAX_TASKS).contains(&tasks));
+            debug_assert!(shared.job.load(SeqCst).is_null(), "a call in a call");
+            debug_assert_eq!(shared.pending.load(SeqCst), 0);
+            debug_assert!(shared.unclaimed.load(SeqCst) <= 0);
+            debug_assert!(!shared.panicked.load(SeqCst));
+            shared.job.store(job as *const Job as *mut (), SeqCst);
+            shared.pending.store(tasks, SeqCst);
+            Call { shared }
+        }
+
+        /// Waits until every task has finished and clears `job`.
+        #[inline(always)]
+        fn wait(&self) {
+            let s = self.shared;
+            while s.pending.load(SeqCst) > 0 {
+                std::hint::spin_loop();
+            }
+            // Every task has finished, so every one was claimed: threads
+            // that looked for a task after the last one was claimed left
+            // `unclaimed` below 0; the next call stores it anew.
+            debug_assert!(s.unclaimed.load(SeqCst) <= 0);
+            s.job.store(std::ptr::null_mut(), SeqCst);
+        }
+
+        /// Ends the call when all its tasks are done; resumes the panic of
+        /// the first task that panicked.
+        #[inline(always)]
+        fn finish(self) {
+            self.wait();
+            let s = self.shared;
+            std::mem::forget(self);
+            if s.panicked.load(SeqCst) {
+                resume(s);
+            }
+            debug_assert!(s.job.load(SeqCst).is_null());
+            debug_assert_eq!(s.pending.load(SeqCst), 0);
+        }
+    }
+
+    impl Drop for Call<'_> {
+        /// Only when the calling thread unwinds before `finish`.
+        fn drop(&mut self) {
+            self.wait();
+            let s = self.shared;
+            // That unwinding goes on: what a task left is not resumed (it is
+            // leaked, as its drop might panic too), and the pool is clean
+            // for the next call.
+            if s.panicked.swap(false, SeqCst) {
+                let mut kept = s.payload.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(payload) = kept.take() {
+                    std::mem::forget(payload);
+                }
+            }
+        }
+    }
+
+    /// Resumes the panic of the call that has just ended, with what its
+    /// first panicking task left.
+    #[cold]
+    #[inline(never)]
+    fn resume(s: &Shared) -> ! {
+        s.panicked.store(false, SeqCst);
+        let payload = s
+            .payload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        debug_assert!(payload.is_some());
+        std::panic::resume_unwind(
+            payload
+                .unwrap_or_else(|| Box::new("a part of the circuit panicked while it was solved")),
+        )
+    }
+
+    /// Threads that run the tasks of a call together with the calling
+    /// thread. The calls take `&mut self`: two calls on one pool cannot
+    /// overlap, nor can a task call the pool that runs it.
     pub struct Pool {
         shared: Arc<Shared>,
         workers: Vec<JoinHandle<()>>,
@@ -173,6 +345,7 @@ mod threads {
                 active: AtomicUsize::new(0),
                 pending: AtomicUsize::new(0),
                 panicked: AtomicBool::new(false),
+                payload: Mutex::new(None),
                 stop: AtomicBool::new(false),
                 call: AtomicU64::new(0),
                 threads: AtomicUsize::new(1),
@@ -228,57 +401,62 @@ mod threads {
         /// Runs `job(0)` .. `job(tasks - 1)`, each once, on the threads of
         /// the pool and the calling thread, and returns when all are done.
         #[cfg(test)]
-        pub fn run(&self, tasks: usize, job: Job) {
+        pub fn run(&mut self, tasks: usize, job: Job) {
             self.run_on(self.threads(), tasks, job);
         }
 
         /// `run` on the first `threads` threads of the pool (the calling one
         /// included); the others stay out of the call.
-        pub fn run_on(&self, threads: usize, tasks: usize, job: Job) {
+        ///
+        /// When tasks panic, the call ends when all have finished, and then
+        /// panics with what the first of them left (`resume_unwind`).
+        ///
+        /// # Panics
+        ///
+        /// When `tasks` is above `MAX_TASKS`, or a task panics.
+        pub fn run_on(&mut self, threads: usize, tasks: usize, job: Job) {
             if tasks == 0 {
                 return;
             }
+            assert!(tasks <= MAX_TASKS, "too many tasks");
             let s = &*self.shared;
-            // No task of an earlier call is unclaimed or running: nothing
-            // reads `job` now.
-            s.job.store(&job as *const Job as *mut (), SeqCst);
-            s.pending.store(tasks, SeqCst);
+            let call = Call::start(s, &job, tasks);
             s.active.store(threads, SeqCst);
+            // Exact: tasks <= MAX_TASKS <= isize::MAX.
             s.unclaimed.store(tasks as isize, SeqCst);
             self.wake(threads.min(tasks));
             s.work();
-            while s.pending.load(SeqCst) > 0 {
-                std::hint::spin_loop();
-            }
-            // Threads that looked for a task after the last one was claimed
-            // left `unclaimed` below 0; the next call stores it anew.
-            if s.panicked.swap(false, SeqCst) {
-                panic!("a part of the circuit panicked while it was solved");
-            }
+            call.finish();
         }
 
         /// Like `run`, with task i always on thread i mod T (the calling
         /// thread is 0, T is `threads`): a task of the same number keeps its
         /// data in the caches of one core from call to call. Threads numbered
-        /// `tasks` and above stay out of the call.
-        pub fn run_fixed(&self, tasks: usize, job: Job) {
+        /// `tasks` and above stay out of the call. Panics as `run_on`.
+        pub fn run_fixed(&mut self, tasks: usize, job: Job) {
             if tasks == 0 {
                 return;
             }
+            assert!(tasks <= MAX_TASKS, "too many tasks");
             let s = &*self.shared;
-            assert!(tasks < 1 << 32, "too many tasks");
-            s.job.store(&job as *const Job as *mut (), SeqCst);
-            s.pending.store(tasks, SeqCst);
-            let number = (s.call.load(SeqCst) >> 32) + 1;
-            s.call.store(number << 32 | tasks as u64, SeqCst);
+            let call = Call::start(s, &job, tasks);
+            let number = ((s.call.load(SeqCst) >> TASK_BITS) + 1) & NUMBER_MASK;
+            // Exact: tasks <= MAX_TASKS <= TASK_MASK.
+            s.call.store(number << TASK_BITS | tasks as u64, SeqCst);
             self.wake(tasks);
             s.work_fixed(0, tasks);
-            while s.pending.load(SeqCst) > 0 {
-                std::hint::spin_loop();
-            }
-            if s.panicked.swap(false, SeqCst) {
-                panic!("a part of the circuit panicked while it was solved");
-            }
+            call.finish();
+        }
+
+        /// Whether no call runs and none left anything behind.
+        #[cfg(test)]
+        pub fn is_idle(&self) -> bool {
+            let s = &*self.shared;
+            s.job.load(SeqCst).is_null()
+                && s.pending.load(SeqCst) == 0
+                && s.unclaimed.load(SeqCst) <= 0
+                && !s.panicked.load(SeqCst)
+                && s.payload.lock().unwrap().is_none()
         }
     }
 
@@ -314,11 +492,11 @@ impl Pool {
 
     pub fn keep(&self, _threads: usize) {}
 
-    pub fn run_on(&self, _threads: usize, tasks: usize, job: &(dyn Fn(usize) + Sync)) {
+    pub fn run_on(&mut self, _threads: usize, tasks: usize, job: &(dyn Fn(usize) + Sync)) {
         (0..tasks).for_each(job);
     }
 
-    pub fn run_fixed(&self, tasks: usize, job: &(dyn Fn(usize) + Sync)) {
+    pub fn run_fixed(&mut self, tasks: usize, job: &(dyn Fn(usize) + Sync)) {
         (0..tasks).for_each(job);
     }
 }
@@ -337,15 +515,18 @@ pub(super) fn available_threads() -> usize {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+    use std::time::Duration;
 
+    use super::threads::MAX_TASKS;
     use super::Pool;
 
     #[test]
     fn every_task_runs_once_whatever_the_number_of_threads() {
         for threads in [2, 3, 8] {
-            let pool = Pool::new(threads).expect("threads start");
+            let mut pool = Pool::new(threads).expect("threads start");
             assert_eq!(pool.threads(), threads);
             for tasks in [1, 2, 7, 64] {
                 // Each task has memory of its own, as the parts of a
@@ -370,7 +551,7 @@ mod tests {
     #[test]
     fn fixed_tasks_run_once_on_their_thread() {
         for threads in [2, 3, 8] {
-            let pool = Pool::new(threads).expect("threads start");
+            let mut pool = Pool::new(threads).expect("threads start");
             for tasks in [1, 2, 7, 64] {
                 let seen: Vec<Mutex<Option<std::thread::ThreadId>>> =
                     (0..tasks).map(|_| Mutex::new(None)).collect();
@@ -393,7 +574,7 @@ mod tests {
 
     #[test]
     fn threads_that_went_to_sleep_take_up_tasks_again() {
-        let pool = Pool::new(3).expect("threads start");
+        let mut pool = Pool::new(3).expect("threads start");
         let calls = AtomicU64::new(0);
         pool.run(5, &|_| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -408,7 +589,7 @@ mod tests {
 
     #[test]
     fn calls_on_fewer_threads_leave_the_others_out() {
-        let pool = Pool::new(4).expect("threads start");
+        let mut pool = Pool::new(4).expect("threads start");
         for round in 0..3 {
             let seen: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
             for _ in 0..100 {
@@ -435,17 +616,118 @@ mod tests {
     }
 
     #[test]
-    fn a_task_that_panics_ends_the_call_with_a_panic() {
-        let pool = Pool::new(2).expect("threads start");
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.run(4, &|i| assert!(i != 2, "task 2 fails"));
+    fn calls_borrow_the_pool_mutably() {
+        // Every call takes `&mut Pool`, so the borrow checker refuses two
+        // calls on one pool at once and a task that calls the pool that
+        // runs it. These coercions compile only with such receivers.
+        type Job<'a> = &'a (dyn Fn(usize) + Sync);
+        let _: fn(&mut Pool, usize, Job) = Pool::run;
+        let _: fn(&mut Pool, usize, usize, Job) = Pool::run_on;
+        let _: fn(&mut Pool, usize, Job) = Pool::run_fixed;
+    }
+
+    #[test]
+    fn the_number_of_tasks_fits_the_shared_words() {
+        assert!(MAX_TASKS as u64 <= u32::MAX as u64);
+        assert!(MAX_TASKS as u64 <= isize::MAX as u64);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(MAX_TASKS, u32::MAX as usize);
+        let mut pool = Pool::new(2).expect("threads start");
+        for fixed in [false, true] {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if fixed {
+                    pool.run_fixed(MAX_TASKS + 1, &|_| {});
+                } else {
+                    pool.run(MAX_TASKS + 1, &|_| {});
+                }
+            }));
+            let payload = result.expect_err("too many tasks");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"too many tasks"));
+            assert!(pool.is_idle());
+        }
+    }
+
+    #[test]
+    fn a_task_that_panics_ends_the_call_with_its_panic() {
+        let mut pool = Pool::new(2).expect("threads start");
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.run(4, &|i| assert!(i != 2, "task {i} fails"));
         }));
-        assert!(result.is_err());
+        // What the task panicked with, not a panic of the pool.
+        let payload = result.expect_err("the call panics");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("task 2 fails")
+        );
+        assert!(pool.is_idle());
         // The pool is still usable.
         let calls = AtomicU64::new(0);
         pool.run(4, &|_| {
             calls.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert!(pool.is_idle());
+    }
+
+    /// A payload of a type of its own.
+    #[derive(Debug, PartialEq)]
+    struct Boom(usize);
+
+    #[test]
+    fn a_panic_ends_the_call_once_every_other_task_has_finished() {
+        for threads in [2, 4] {
+            let mut pool = Pool::new(threads).expect("threads start");
+            for fixed in [false, true] {
+                // Task 0 of `run_fixed` runs on the calling thread.
+                for failing in [0, 1, 5] {
+                    let finished = AtomicU64::new(0);
+                    let job = |i: usize| {
+                        if i == failing {
+                            std::panic::panic_any(Boom(i));
+                        }
+                        // The call must wait for these, which the `Job`
+                        // and `finished` must outlive.
+                        std::thread::sleep(Duration::from_millis(2));
+                        finished.fetch_add(1, Ordering::SeqCst);
+                    };
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        if fixed {
+                            pool.run_fixed(8, &job);
+                        } else {
+                            pool.run(8, &job);
+                        }
+                    }));
+                    let payload = result.expect_err("the call panics");
+                    assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(failing)));
+                    assert_eq!(finished.load(Ordering::SeqCst), 7);
+                    assert!(pool.is_idle());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn of_several_panics_one_is_resumed_and_the_pool_goes_on() {
+        let mut pool = Pool::new(3).expect("threads start");
+        for round in 0..20 {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if round % 2 == 0 {
+                    pool.run(16, &|i| std::panic::panic_any(Boom(i)));
+                } else {
+                    pool.run_fixed(16, &|i| std::panic::panic_any(Boom(i)));
+                }
+            }));
+            let payload = result.expect_err("the call panics");
+            let boom = payload.downcast_ref::<Boom>().expect("a payload of a task");
+            assert!(boom.0 < 16);
+            assert!(pool.is_idle());
+            let calls = AtomicU64::new(0);
+            pool.run_fixed(5, &|_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), 5);
+        }
+        // Its threads stop and are joined.
+        drop(pool);
     }
 }

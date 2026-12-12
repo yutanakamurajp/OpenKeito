@@ -7,7 +7,8 @@ convention and an example; both are the reference for field names. This page des
 conventions that the two cannot say:
 
 - [components](#components), [results of a run](#results-of-a-run),
-  [batch files](#batch-files) and the [topology](#topology) of a model;
+  [batch files](#batch-files), the [topology](#topology) of a model and the
+  [formats of the documents](#output-formats) that the tool writes;
 - [conventions](#conventions) and the simulation settings;
 - [dependent sources](#dependent-sources), [three-phase circuits](#three-phase-circuits),
   [steady-state initialization](#steady-state-initialization), [controls](#controls) with
@@ -41,6 +42,39 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.21"` is the cur
 `"0.1"` to `"0.20"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
+
+### Format versions
+
+A model may use what its `version` has: a type or a field that a later version adds gets E102,
+whose hint names the version needed and what the versions up to it add. A version is two whole
+numbers joined by `.` and compared as numbers (`"0.10"` is later than `"0.9"`); `"0.010"` or
+`"0.22"` is not a supported version (E101). A model of an older version is also a model of
+every newer one, except for a few rules that changed what a model means where it leaves a
+matter out, and that no field names:
+
+| From | Rule | Before |
+|---|---|---|
+| `"0.10"` | `simulation.switching` left out is `"interpolated"` | `"grid"` |
+| `"0.10"` | `expression` reserves the function names `acos`, `asin`, `floor`, `ceil`, `round` and `trunc` | they are free for signals and variables |
+| `"0.16"` | the steady-state initialization also solves the [dc part](#steady-state-initialization) | the phasor solution alone, without dc |
+| `"0.16"` | the `priority` of a `grid_following_converter` may name a control signal | only the fixed priorities |
+| `"0.18"` | `threshold_pu` left out of the virtual impedance of a `grid_forming_converter` follows the operating point | 1 |
+
+Reading a model writes the default of its own version into it (`"switching": "interpolated"`
+from `"0.10"` on, `threshold_pu` 1 before `"0.18"`), so the solver runs every version as it
+did. The crate `openkeito-model` has the versions in one place (`FormatVersion`,
+`VersionRule`) and raises the version of a model with `migrate(model, to)`: it writes the old
+default where a rule changed it (`"switching": "grid"` for a model before `"0.10"`) and refuses
+a model that would mean something else and that no field can keep (an `expression` with a
+name that `"0.10"` reserves, a dc part that `"0.16"` would solve at the start, a fixed
+`priority` that `"0.16"` would also read as the name of a block). The test
+`crates/openkeito-cli/tests/version_compat.rs` checks that the model of every version in
+`crates/openkeito-model/tests/data/compat/` gives the same result files, byte for byte, before
+and after. The migrated model is the same model apart from `version` and the fields written in;
+written out as JSON and read again, a number with many significant digits (such as a computed
+value, up to 17) can come back one unit in the last place off, as for any model written out:
+the JSON reader of this build does not round every such number exactly (about one in ten random
+values in [0, 1000)). That can move the results in their last digits.
 
 ## Components
 
@@ -123,6 +157,35 @@ complete list (42 components and 41 control blocks in format version `"0.21"`).
 - `openkeito scan <model> --out <dir>` writes `scan.csv` and `summary.json` in the same way
   (see [Frequency scan](#frequency-scan)).
 
+### What a summary.json means
+
+`summary.json` is the commit record of a run or a scan: it says how the run ended.
+
+- The CSV files are written while the run goes on (`result.csv` and `scan.csv` row by row).
+  `summary.json` is written last, after they are closed.
+- It is never there in part. It is written into a temporary file in the same directory
+  (`.summary.json.tmp.<process>.<number>`), synced to the disk, and only then renamed to
+  `summary.json`.
+- With it, the run has ended: `status` says how. With `completed`, the CSV files are the
+  whole result. With `failed`, they hold what was computed before the failure
+  (`result.rows` rows).
+  When writing the CSV itself failed (a full disk, say), the file can hold fewer rows than
+  `result.rows`.
+- Without it, there is no result: the run is still going on, was killed, or could not
+  write its files. What the CSV files hold then is not a result, however complete it looks.
+  A killed process can leave the temporary file behind; it can be deleted.
+- This holds against a process that ends at any point. The CSV files are not synced, so
+  after a crash of the system or a loss of power, check the number of rows of the CSV
+  against `result.rows`.
+
+`batch-summary.json` is the same record for a whole batch, written after
+`batch-metrics.csv` and after every case. In a batch with `--force`, the directory of a
+case keeps its old result until the batch comes to the case, so wait for
+`batch-summary.json` before reading the cases. A case that does not run because its model
+is invalid keeps neither the old result nor the old `model.json`. `topology.json` is replaced as a whole in the
+same way. `model.json` of a case is a copy of the input, written after the case's
+`summary.json`.
+
 ## Batch files
 
 `openkeito batch <batch.json> --out <dir> [--jobs N]` runs the cases of a batch file in
@@ -161,7 +224,8 @@ unless `--force` is given). The WebAssembly module (`topology(text)`) and the Py
 only, and has neither a path nor a time in it.
 
 ```json
-{"tool": "openkeito", "version": "0.8.0", "command": "topology", "valid": true, "errors": [], "warnings": [],
+{"format": "openkeito-topology", "format_version": "1", "tool": "openkeito", "version": "0.x.y",
+ "command": "topology", "valid": true, "errors": [], "warnings": [],
  "model": {"name": "buck converter, open loop", "sha256": "bc54cc42..."},
  "components": [
    {"name": "S1", "type": "controlled_switch", "path": "components[1]",
@@ -217,6 +281,62 @@ only, and has neither a path nor a time in it.
   `"version": "0.1"`, with per-face `rails` `dx` and `items` `dx`/`dy` offsets), leaving the
   model JSON (`"0.10"`), `openkeito schema` and `openkeito topology` unchanged. Unlisted
   components fall back to the deterministic automatic layout.
+
+## Output formats
+
+Every structured document that the tool writes names itself at its top level:
+
+```json
+{"format": "openkeito-run-summary", "format_version": "1", "tool": "openkeito", "version": "0.x.y"}
+```
+
+- `format` is the kind of the document, and `format_version` the version of its layout, a
+  whole number written as a string. `version` stays the version of the software: a new
+  release does not change `format_version`.
+- Within one `format_version`, changes only add: new fields, new diagnostic codes, new
+  values in `warnings`. A reader ignores the fields it does not know.
+- Removing or renaming a field, or changing its type, unit or meaning, raises
+  `format_version`. A reader that does not know the version of a document should not guess
+  at it.
+- One exception, which keeps the version: the answers of `run_model` and `scan_frequency` of
+  the MCP server are shortened. With more than 50 entries, `result.columns`,
+  `result.statistics` or `initialization.phasors` is left out of the answer and named in
+  `omitted` (`result.column_count` and `result.column_names`, or
+  `initialization.phasor_count`, take its place, and `all_events` is never there). The file
+  `summary.json` has every field.
+- A document without `format` was written before these fields existed (by the releases of
+  OpenKeito up to 0.29.0) and has the layout of version `"1"`. (`impedance.json` and
+  `suite.json` had `format` and `version` before.)
+- The command, the Python package, the WebAssembly module and the MCP server give the same
+  `format` for the same kind of document. A request that is refused gives the format of the
+  document that was asked for, with `status` `failed` (or `valid` false) and `errors`.
+
+| `format` (version `"1"`) | Document | CLI | Python | WASM | MCP |
+|---|---|---|---|---|---|
+| `openkeito-run-summary` | summary of a run, `summary.json` | `run` | `run`, a case of `run_batch` | `run` | `run_model` |
+| `openkeito-scan-summary` | summary of a frequency scan, `summary.json` | `scan` | `scan` | `scan` | `scan_frequency` |
+| `openkeito-batch-summary` | summary of a batch, `batch-summary.json` | `batch` | `run_batch` | | written by `run_time_slices` and `run_transitions` |
+| `openkeito-topology` | connections of a model, `topology.json` | `topology` | `topology` | `topology` | `get_topology` |
+| `openkeito-validate` | report on a model, schedule or batch file | `validate` | `validate` | `validate` | `validate_model` |
+| `openkeito-components` | component catalog | | | | `list_components` |
+| `openkeito-query-result` | recorded values | | | | `query_results` |
+| `openkeito-conversion` | answer of a conversion | | | | `convert_network` |
+| `openkeito-mapping` | `<model>.mapping.json` | | | | `convert_network` |
+| `openkeito-schedule-generation` | answer of a schedule from an optimal power flow | | | | `make_schedule` |
+| `openkeito-time-slices` | answer of the time slices | | | | `run_time_slices` |
+| `openkeito-transitions` | answer of the transitions | | | | `run_transitions` |
+| `openkeito-transitions-estimate` | estimate of the transitions | | | | `run_transitions` with `estimate_only` |
+| `openkeito-impedance` | `impedance.json` | | `impedance` | | |
+| `openkeito-suite-result` | `suite.json` | | `requirements` | | |
+
+- `openkeito-impedance` and `openkeito-suite-result` have no `tool`, and their `version`
+  (`"0.1"`) is the field they had before `format_version`, not the version of the software.
+- Not covered: the output of `schema` (a JSON Schema, in which `format` has its own
+  meaning), the array of `components` on the command line and in the Python package and the
+  WebAssembly module, and the files that are read as inputs, which have their own `format`
+  and `version` (models, batch, schedule, requirement and layout files).
+- CSV files have no version of their own: their columns are listed in the summary
+  (`result.columns`).
 
 ## Conventions
 
@@ -571,7 +691,8 @@ single-phase (three of them make a three-phase one).
   the loop, or one to gnd. Not checked: a group with more than 600 unknowns, the states
   that switches reach later in the run, and gains near but not exactly at a singular
   value; the run then stops with E200, whose hint names the dependent sources of the part
-  that is singular. W144: a loop of the outputs of `vcvs` or `ccvs` and sense ports, whose
+  that is singular, or with E208 where the gains cancel the conductances to a rounding
+  error ([Diagnostics](#diagnostics)). W144: a loop of the outputs of `vcvs` or `ccvs` and sense ports, whose
   current only the gains can determine. They do when the loop has the output of a `ccvs`
   (across its own sense port, r·I = 0 gives I = 0 for r ≠ 0; with r = 0 it is E144), or
   when the output of the `cccs` or `ccvs` that measures the current changes the voltage
@@ -2291,7 +2412,9 @@ each pair (`Zmag(n;m)`: the voltage at n per ampere into m); for `buses` the pos
 negative- and zero-sequence impedances (`Z1mag(b)`, `Z2mag(b)`, `Z0mag(b)` and angles), the
 diagonal of the bus's 3×3 phase impedance matrix transformed to symmetrical components.
 Frequencies are `start_hz` to `stop_hz` with `points` values (`"spacing": "linear"` or
-`"log"`), or a list `frequencies_hz`. A frequency at which the equations are singular gets
+`"log"`), or a list `frequencies_hz`. A frequency at which the equations are singular, or
+at which rounding errors alone fix their solution (the condition of E208: a lossless
+resonance at exactly a scanned frequency, whose admittances cancel to a rounding error), gets
 an empty row and warning W193.
 
 The scan knows no controls: converters are open circuits in it. The impedance of a device
@@ -2742,10 +2865,10 @@ errors, with W warnings.
 | E160 | validation | a model without components |
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
 | E180–E185, W183–W188 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`); the voltage of a capacitance of zero state is held at t = 0 by other capacitances, voltage sources and closed switches, under 2S-DIRK (W188, `"0.19"`) |
-| E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular |
-| E200–E207 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207) |
+| E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular, or at which rounding errors alone fix its solution (E208's condition) |
+| E200–E208 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207); the equations can be solved, but rounding errors alone fix their solution (E208, below) |
 | E210 | run | writing the result failed |
-| W220–W223 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes) |
+| W220–W223 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes) |
 | E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` and a group of a `phase_domain_line`; a travel time below two time steps, read by a straight line (W235, all three lines) |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
@@ -2767,3 +2890,29 @@ errors, with W warnings.
 | E510–E517 | Python | requirement files of grid-connection tests, checked by `openkeito.requirements` (see [python.md](python.md#requirement-files)) |
 | E600 | browser | a batch file given to the WebAssembly module, which has no files and no threads |
 | E700 | transition | a synchronous machine stops and returns to service during a transition without both a governor and an excitation system (see [python.md](python.md#transitions)) |
+
+**E208: a solution that rounding errors alone fix.** Entries of the equations can cancel to a
+rounding error: the conductances of resistors and the negative conductance of a dependent
+source that feeds them back (a loop gain of exactly 1), or the admittances of an inductance and
+a capacitance at resonance at exactly the frequency solved. The equations are then singular but
+for the rounding of their sum, and the factorization takes that rounding for a value: up to
+0.29.0, such a run completed without a warning, with a solution of up to 1e16 V that changed with
+the order of the components and the solver (#2). Every factorization of the run, of the
+`t = 0+` second solution, of the dc solution and of the phasor solution of the steady state is
+now examined: where a pivot falls below 1e-6 of the largest value that a component wrote into
+its row, the componentwise condition of the matrix against what the components wrote before
+the sum (Skeel's, estimated, then Bauer's, ρ(|A⁻¹|E)) decides; above 1/(8ε) ≈ 5.6e14 the run
+stops with E208 before it writes a row from that matrix ([numerical-method.md](numerical-method.md#solutions-that-rounding-alone-fixes)).
+The message says which solution (`the solution at t = ...`, `the dc solution of the steady
+state`, `the steady-state (phasor) solution at 50 Hz`) and which unknown, and gives the
+condition; the hint names the components whose contributions to the equations of that unknown
+cancel (or, where no single entry cancels, the components that write into them). Change a gain
+or a value, or add a small resistance (to gnd, or in the loop). In the same circuit, the order
+of the components decides whether the sum cancels exactly (E200) or to a rounding error (E208).
+Values that are singular as written are singular to the rounding too (0.3 S fed back
+beside 10 Ω and 5 Ω); a value rounded to a few digits off the singular one (0.333333 for 1/3),
+or one that differs from it by 1e-10 of itself or more, is not, and runs as before, to the last
+bit. There is no option to turn the check off. The matrix of the nodal equations at `t = 0+`
+is not examined (there C/ε and ε/L stand side by side, and a sound circuit reaches 7e16), nor are
+the trial factorizations that settle the diodes at t = 0: its second solution is, and where that is
+singular at the default ε, ε is widened (W222).

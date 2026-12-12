@@ -1,0 +1,61 @@
+{
+  "format": "openkeito-model",
+  "version": "0.20",
+  "name": "compat 0.20",
+  "description": "0.20 adds induction_machine.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "three_phase_source",
+      "name": "G1",
+      "bus": "b1",
+      "neutral": "gnd",
+      "line_voltage_rms_v": 400.0,
+      "frequency_hz": 50.0,
+      "angle_deg": 0.0,
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.05,
+        "l1_h": 0.001,
+        "r0_ohm": 0.1,
+        "l0_h": 0.003
+      }
+    },
+    {
+      "type": "induction_machine",
+      "name": "M1",
+      "bus": "b1",
+      "neutral": {
+        "type": "ungrounded"
+      },
+      "rated_power_mva": 0.5,
+      "rated_voltage_kv": 0.4,
+      "frequency_hz": 50.0,
+      "rs_pu": 0.03,
+      "xls_pu": 0.1,
+      "xm_pu": 3.0,
+      "rr_pu": 0.025,
+      "xlr_pu": 0.1,
+      "inertia_h_s": 0.5,
+      "initial_slip": 1.0,
+      "load_torque": {
+        "constant_pu": 0.0,
+        "linear_pu": 0.0,
+        "quadratic_pu": 0.78
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "type": "bus_voltage",
+      "bus": "b1"
+    },
+    {
+      "type": "branch_current",
+      "component": "M1"
+    }
+  ]
+}

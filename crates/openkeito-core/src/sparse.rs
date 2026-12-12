@@ -87,6 +87,8 @@ pub struct SparseLu<T: ComplexField> {
     lu: simplicial::SimplicialLu<usize, T>,
     /// 1 / largest entry of each row.
     scale: Vec<f64>,
+    /// |u_jj| of the row-equilibrated matrix, for column `col_fwd[j]`.
+    pivots: Vec<f64>,
     min_scaled_pivot: f64,
     /// Workspace of the solutions.
     work: RefCell<MemBuffer>,
@@ -139,6 +141,7 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
         let mut mem = MemBuffer::new(StackReq::any_of(&[
             simplicial::factorize_simplicial_numeric_lu_scratch::<usize, T>(n, n),
             simplicial::solve_in_place_scratch::<usize, T>(n, 1, Par::Seq),
+            simplicial::solve_transpose_in_place_scratch::<usize, T>(n, 1, Par::Seq),
         ]));
         let col_perm = PermRef::<'_, usize>::new_checked(&symbolic.col_fwd, &symbolic.col_inv, n);
         if let Err(e) = simplicial::factorize_simplicial_numeric_lu(
@@ -159,6 +162,7 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
         // The diagonal of U: in column j (of the permuted matrix) the entry
         // with row index j. Column j is column col_fwd[j] of the matrix.
         let mut min_scaled_pivot = f64::INFINITY;
+        let mut pivots = vec![0.0; n];
         {
             let u = lu.u_factor_unsorted();
             let ptr = u.symbolic().col_ptr();
@@ -168,6 +172,7 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
                 let pivot = (ptr[j]..ptr[j + 1])
                     .find(|&p| idx[p] == j)
                     .map_or(0.0, |p| Scalar::magnitude(val[p]));
+                pivots[j] = pivot;
                 let col = symbolic.col_fwd[j];
                 let cm = col_max[col];
                 if cm == 0.0 || pivot < SINGULAR_THRESHOLD * cm || pivot.is_nan() {
@@ -189,6 +194,7 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
             row_inv,
             lu,
             scale,
+            pivots,
             min_scaled_pivot,
             work: RefCell::new(mem),
         })
@@ -220,6 +226,48 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
             Par::Seq,
             MemStack::new(&mut mem),
         );
+    }
+
+    /// Solves A^T*x = b (the transpose, not conjugated). With the rows
+    /// scaled by D, A^T = A_s^T D^-1: A_s^T w = b, x = D w.
+    pub fn solve_transpose(&self, b: &[T], x: &mut [T]) {
+        let mut mem = self.work.borrow_mut();
+        x[..self.n].copy_from_slice(&b[..self.n]);
+        let rhs = MatMut::from_column_major_slice_mut(&mut x[..self.n], self.n, 1);
+        let row_perm = PermRef::<'_, usize>::new_checked(&self.row_fwd, &self.row_inv, self.n);
+        let col_perm = PermRef::<'_, usize>::new_checked(&self.col_fwd, &self.col_inv, self.n);
+        self.lu.solve_transpose_in_place_with_conj(
+            row_perm,
+            col_perm,
+            Conj::No,
+            rhs,
+            Par::Seq,
+            MemStack::new(&mut mem),
+        );
+        for i in 0..self.n {
+            x[i] = Scalar::scale(x[i], self.scale[i]);
+        }
+    }
+
+    /// True when a pivot is below `trigger` times the largest entry that an
+    /// element wrote into its row (`largest`), or is NaN.
+    pub(crate) fn low_pivot(&self, largest: &[f64], trigger: f64) -> bool {
+        (0..self.n).any(|j| {
+            let row = self.row_fwd[j];
+            let u = self.pivots[j];
+            u.is_nan() || u < trigger * self.scale[row] * largest[row]
+        })
+    }
+
+    /// The column of pivot `j` and the pivot relative to the largest entry
+    /// that an element wrote into its row (`largest`): the row-equilibrated
+    /// pivot times the largest entry of the row as assembled.
+    pub(crate) fn stamped_pivot(&self, largest: &[f64], j: usize) -> (usize, f64) {
+        let row = self.row_fwd[j];
+        (
+            self.col_fwd[j],
+            self.pivots[j] / (self.scale[row] * largest[row]),
+        )
     }
 }
 
