@@ -17,8 +17,11 @@ end included and the row one period earlier excluded, so that the window
 holds exactly ``cycles`` periods. During a transient such a phasor is the
 average over the window, not the instantaneous value. Phasors are rms with
 the cosine reference at t = 0, as in a power flow and in the phasors of
-``three_phase_source`` (docs/model.md). docs/python.md lists which window
-each metric uses.
+``three_phase_source`` (docs/model.md). The phases of ``harmonics`` and
+``harmonic_sequences`` are those of IEC 61000-4-7 instead: the sine, leading
+positive, 0 at the start of the window, which by default is 10 (50 Hz) or 12
+(60 Hz) periods synchronised with the fundamental. docs/python.md lists which
+window each metric uses.
 """
 
 from __future__ import annotations
@@ -42,7 +45,9 @@ __all__ = [
     "dft",
     "envelope",
     "frequency_response",
+    "harmonic_sequences",
     "harmonics",
+    "iec_window_periods",
     "nadir",
     "overvoltage",
     "phases",
@@ -96,6 +101,13 @@ def _step(t: np.ndarray) -> float:
     if h <= 0 or np.max(np.abs(d - h)) > 1e-6 * h:
         raise ValueError("the time axis is not uniform")
     return h
+
+
+def _mean_step(t: np.ndarray) -> float:
+    """The step of a uniform time axis from its ends (the differences of
+    neighbouring rows carry the rounding of the times)."""
+    _step(t)
+    return float(t[-1] - t[0]) / (len(t) - 1)
 
 
 def window_rows(t: np.ndarray, frequency_hz: float, cycles: float = 1) -> int:
@@ -379,29 +391,322 @@ def envelope(t: np.ndarray, v: np.ndarray, points: Sequence[Sequence[float]], *,
             "time_of_excess_s": float(t[k]), "duration_s": float(len(out) * h)}
 
 
-def harmonics(t: np.ndarray, x: np.ndarray, frequency_hz: float, *, orders: Sequence[int] | None = None,
-              cycles: int = 1, end_time_s: float | None = None) -> dict[str, Any]:
-    """Harmonics of x by the DFT over ``cycles`` whole periods of the
-    fundamental ending at ``end_time_s``: ``amplitudes`` maps each order to
-    its rms value, ``thd`` is sqrt(sum of the squares of orders 2 and up) /
-    the fundamental. ``orders`` default to 1 up to 50 (or the highest below
-    half the rows of the window per period); interharmonics and orders not
-    listed are left out of the THD."""
-    if int(cycles) != cycles or cycles < 1:
+# Harmonic phases (IEC 61000-4-7, 3.1): a spectral line is
+# c_h sin(h w1 (t - t_win) + phi_h), phi_h = atan2(a_h, b_h) with a_h and b_h
+# the cosine and sine coefficients, a lead positive and 0 at the start of the
+# window t_win. The window (4.4.1) is rectangular, 10 periods (50 Hz
+# systems) or 12 (60 Hz systems), synchronised with the fundamental.
+IEC_WINDOW_PERIODS_50_HZ = 10
+IEC_WINDOW_PERIODS_60_HZ = 12
+# The window is synchronised within +-5 % of the rated frequency (4.4.1).
+_SYNC_RANGE = 0.05
+# A window within this part of a row of a whole number of rows is that number.
+_ROW_SNAP = 1e-6
+# An order whose amplitude is at most this part of the largest of the result
+# is rounding: its phase is not defined (NaN).
+PHASE_RELATIVE_FLOOR = 1e-9
+
+
+def iec_window_periods(frequency_hz: float) -> int:
+    """The periods of the window of IEC 61000-4-7 for a system of rated
+    ``frequency_hz``: 10 below 55 Hz (50 Hz systems), 12 from 55 Hz (60 Hz
+    systems)."""
+    return IEC_WINDOW_PERIODS_50_HZ if float(frequency_hz) < 55.0 else IEC_WINDOW_PERIODS_60_HZ
+
+
+@dataclass(frozen=True)
+class _Window:
+    first: int            # the row at the start of the window
+    rows: float           # its length in rows (not whole when off the grid of rows)
+    fundamental_hz: float
+    periods: int
+    iec: bool
+    note: str | None
+
+    def info(self, t: np.ndarray, h: float) -> dict[str, Any]:
+        start = float(t[self.first])
+        return {"start_s": start, "end_s": start + self.rows * h, "periods": self.periods,
+                "fundamental_hz": float(self.fundamental_hz), "rows": float(self.rows), "iec": self.iec,
+                "note": self.note}
+
+
+def _line(t: np.ndarray, x: np.ndarray, first: int, rows: float, frequency_hz: float, h: float,
+          orders: Sequence[int]) -> tuple[float, dict[int, complex]]:
+    """The mean c_0 and, per order, (b_h + j a_h) / sqrt(2) (the rms value
+    with the phase of IEC 61000-4-7 against the row ``first``) over a window
+    of ``rows`` rows. A whole number of rows is the DFT. Otherwise (a window
+    synchronised with a fundamental off the grid of rows) c_0 and the orders
+    1 to 50 (and those asked for; at most below half the rows per period) are
+    fitted by least squares to the rows of the window, which is the DFT for
+    a whole number of rows and keeps the orders apart when it is not."""
+    if abs(rows - round(rows)) <= _ROW_SNAP:
+        rows = float(round(rows))
+    count = int(math.ceil(rows))
+    xw = np.asarray(x[first:first + count], dtype=float)
+    tau = np.asarray(t[first:first + count], dtype=float) - float(t[first])
+    w = 2.0 * math.pi * frequency_hz
+    if count == rows:
+        # A whole number of periods in a whole number of rows: the bins of
+        # the DFT, by the index of the row (the times carry rounding).
+        cycles = frequency_hz * rows * h
+        if abs(cycles - round(cycles)) <= _ROW_SNAP:
+            cycles = float(round(cycles))
+        k = np.arange(count, dtype=float)
+        out = {}
+        for o in orders:
+            # sum x e^{-j theta} = (a - j b) L/2, so j times it is (b + j a) L/2.
+            z = 1j * np.sum(xw * np.exp(-2j * math.pi * o * cycles / rows * k))
+            out[o] = complex(math.sqrt(2.0) * z / rows)
+        return float(np.mean(xw)), out
+    top = max(max(orders), min(50, int(math.ceil(0.5 / (frequency_hz * h))) - 1))
+    top = min(top, (count - 1) // 2)
+    if top < max(orders):
+        raise ValueError(f"order {max(orders)} needs more rows than the window holds ({count})")
+    fit = np.arange(1, top + 1, dtype=float)
+    m = 2 * top + 1
+    gram = np.zeros((m, m))
+    rhs = np.zeros(m)
+    for k in range(0, count, 8192):
+        theta = np.outer(tau[k:k + 8192], w * fit)
+        basis = np.hstack([np.ones((len(theta), 1)), np.cos(theta), np.sin(theta)])
+        gram += basis.T @ basis
+        rhs += basis.T @ xw[k:k + 8192]
+    coef = np.linalg.solve(gram, rhs)
+    # coef: c_0, then the cosine (a_h) and the sine (b_h) coefficients.
+    out = {o: complex(coef[top + o], coef[o]) / math.sqrt(2.0) for o in orders}
+    return float(coef[0]), out
+
+
+def _estimate_fundamental(t: np.ndarray, x: np.ndarray, first: int, available: int, h: float,
+                          frequency_hz: float, periods: int) -> float | None:
+    """The fundamental of x from the slope of the phase of its fundamental
+    over consecutive one-period windows from ``first`` (at most ``periods``
+    of them), until it changes by less than 1e-12 of itself (at most 8
+    times); None with fewer than two whole periods."""
+    f = float(frequency_hz)
+    # A fundamental at the rounding of the waveform has no phase to follow.
+    scale = float(np.max(np.abs(x[first:first + available]), initial=0.0))
+    for _ in range(8):
+        per = 1.0 / (f * h)
+        k = min(periods, int(math.floor(available / per + 1e-9)))
+        if k < 2:
+            return None
+        mids, angles = [], []
+        for i in range(k):
+            start = first + int(round(i * per))
+            rows = per - (start - first - i * per)
+            if math.ceil(rows - _ROW_SNAP) + start - first > available:
+                break
+            _, line = _line(t, x, start, rows, f, h, [1])
+            if abs(line[1]) <= PHASE_RELATIVE_FLOOR * scale:
+                return None
+            # The phase against t = 0: that of the window less w t_start.
+            angles.append(cmath.phase(line[1]) - 2.0 * math.pi * f * float(t[start]))
+            mids.append(float(t[start]) + 0.5 * rows * h)
+        if len(angles) < 2:
+            return None
+        slope = np.polyfit(np.asarray(mids), np.unwrap(np.asarray(angles)), 1)[0]
+        step = slope / (2.0 * math.pi)
+        f += step
+        if abs(step) <= 1e-12 * f or abs(f - frequency_hz) > 2 * _SYNC_RANGE * frequency_hz:
+            break
+    return f
+
+
+def _harmonic_window(t: np.ndarray, x: np.ndarray, frequency_hz: float, cycles: int | None,
+                     start_time_s: float | None, end_time_s: float | None, synchronize: bool,
+                     synchronize_to: Any = None) -> _Window:
+    h = _mean_step(t)
+    if synchronize_to is not None:
+        x = np.asarray(synchronize_to, dtype=float)
+        if x.shape != t.shape:
+            raise ValueError("synchronize_to must have one value per row of t")
+    first = 0 if start_time_s is None else int(np.searchsorted(t, float(start_time_s) - _ROW_SNAP * h, side="left"))
+    last = len(t) - 1 if end_time_s is None else int(np.searchsorted(t, float(end_time_s) + _ROW_SNAP * h,
+                                                                       side="right")) - 1
+    if first >= len(t) or last < first:
+        raise ValueError(f"no rows from {start_time_s!r} s to {end_time_s!r} s")
+    available = last - first + 1
+    if cycles is not None and (int(cycles) != cycles or cycles < 1):
         raise ValueError("cycles must be a whole number of periods")
-    n = window_rows(t, frequency_hz, cycles)
+    iec = cycles is None
+    periods = iec_window_periods(frequency_hz) if iec else int(cycles)
+    f, note = float(frequency_hz), None
+    if synchronize:
+        est = _estimate_fundamental(t, x, first, available, h, frequency_hz, periods)
+        if est is not None and abs(est - f) <= _SYNC_RANGE * f:
+            f = est
+        elif est is not None:
+            note = (f"the fundamental estimated from the waveform ({est:g} Hz) is outside +-5 % of "
+                    f"{f:g} Hz; the window is not synchronised")
+        else:
+            note = ("the fundamental could not be estimated from the waveform (less than two periods, or no "
+                    "fundamental); the window is not synchronised")
+
+    def rows_of(p: int) -> float:
+        r = p / (f * h)
+        return float(round(r)) if abs(r - round(r)) <= _ROW_SNAP else r
+
+    if math.ceil(rows_of(periods) - _ROW_SNAP) > available:
+        if not iec:
+            raise ValueError(f"{periods} period(s) of {f:g} Hz from t = {t[first]:g} s go past the rows "
+                             f"(the last at {t[last]:g} s)")
+        fit = periods - 1
+        while fit >= 1 and math.ceil(rows_of(fit) - _ROW_SNAP) > available:
+            fit -= 1
+        if fit < 1:
+            raise ValueError(f"the rows from {t[first]:g} s to {t[last]:g} s hold less than one period of {f:g} Hz")
+        short = (f"the range holds less than the {periods} periods of the window of IEC 61000-4-7; "
+                 f"a rectangular window of {fit} whole period(s) is used")
+        return _made(first, rows_of(fit), f, h, fit, False, short if note is None else f"{note}; {short}")
+    return _made(first, rows_of(periods), f, h, periods, iec, note)
+
+
+def _made(first: int, rows: float, f: float, h: float, periods: int, iec: bool, note: str | None) -> _Window:
+    # A window of a whole number of rows is that many periods of the
+    # fundamental of exactly those rows, so that its lines are the bins of
+    # the DFT (an estimate within rounding of the rated frequency is that).
+    if rows == round(rows):
+        f = periods / (rows * h)
+    return _Window(first, rows, f, periods, iec, note)
+
+
+def _default_orders(window: _Window, h: float, orders: Sequence[int] | None) -> list[int]:
     if orders is None:
-        top = min(50, int((n / cycles - 1) // 2))
+        per = 1.0 / (window.fundamental_hz * h)
+        top = min(50, int(math.ceil(per / 2.0)) - 1)
         orders = range(1, top + 1)
     orders = [int(o) for o in orders]
-    if 1 not in orders:
-        orders = [1, *orders]
-    amps = {o: abs(dft(t, x, frequency_hz, order=o, cycles=cycles, end_time_s=end_time_s)) for o in orders}
+    if any(o < 1 for o in orders):
+        raise ValueError("orders are whole numbers from 1")
+    return orders if 1 in orders else [1, *orders]
+
+
+def _degrees(phasor: complex, floor: float) -> float:
+    if abs(phasor) <= floor:
+        return math.nan
+    return _wrap_deg(math.degrees(cmath.phase(phasor)))
+
+
+def _wrap_deg(deg: float) -> float:
+    """An angle in [-180, 180) degrees."""
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+def _rotate(lines: Mapping[int, complex], reference: complex | None) -> dict[int, complex]:
+    """The lines referred to the fundamental of phase ``reference``
+    (phi_h - h phi_ref), or as they are (reference None)."""
+    if reference is None:
+        return dict(lines)
+    turn = cmath.exp(-1j * cmath.phase(reference))
+    return {o: z * turn ** o for o, z in lines.items()}
+
+
+def _phase_reference(phase_reference: str) -> str:
+    if phase_reference not in ("window", "fundamental"):
+        raise ValueError(f"phase_reference is 'window' or 'fundamental', not {phase_reference!r}")
+    return phase_reference
+
+
+def _no_fundamental(lines: Mapping[int, complex]) -> bool:
+    """Whether the fundamental is at most the rounding of the largest order."""
+    return abs(lines[1]) <= PHASE_RELATIVE_FLOOR * max(abs(z) for z in lines.values())
+
+
+def _spectrum(lines: Mapping[int, complex], dc: float, window: dict[str, Any],
+              phase_reference: str) -> dict[str, Any]:
+    amps = {o: abs(z) for o, z in lines.items()}
     fund = amps[1]
-    if fund == 0:
-        raise ValueError("the fundamental is zero")
-    thd = math.sqrt(sum(a * a for o, a in amps.items() if o >= 2)) / fund
-    return {"fundamental": fund, "amplitudes": amps, "thd": thd}
+    floor = PHASE_RELATIVE_FLOOR * max(amps.values())
+    thd = math.nan if _no_fundamental(lines) else math.sqrt(sum(a * a for o, a in amps.items() if o >= 2)) / fund
+    return {"fundamental": fund, "amplitudes": amps, "phases_deg": {o: _degrees(z, floor) for o, z in lines.items()},
+            "phasors": dict(lines), "thd": thd, "dc": dc, "window": window, "phase_reference": phase_reference}
+
+
+def harmonics(t: np.ndarray, x: np.ndarray, frequency_hz: float, *, orders: Sequence[int] | None = None,
+              cycles: int | None = None, start_time_s: float | None = None, end_time_s: float | None = None,
+              synchronize: bool = True, synchronize_to: np.ndarray | None = None,
+              phase_reference: str = "window") -> dict[str, Any]:
+    """Harmonics of x by IEC 61000-4-7: x(t) = dc + sum over h of
+    sqrt(2) C_h sin(h w1 (t - t_win) + phi_h), phases leading positive and 0
+    at the start of the window t_win.
+
+    The window starts at the row at or after ``start_time_s`` (default the
+    first row). By default it is rectangular and 10 periods of the
+    fundamental long for a rated ``frequency_hz`` below 55 Hz, 12 from 55 Hz;
+    ``cycles`` asks for another whole number of periods. With
+    ``synchronize`` the fundamental w1 is estimated from x, or from
+    ``synchronize_to`` (a waveform on the same rows, such as a voltage, for
+    a current that is distorted or not steady), within +-5 % of
+    ``frequency_hz`` (otherwise, or when it cannot be estimated,
+    ``frequency_hz`` is kept and ``window["note"]`` says so), and the window
+    is that many of its periods; without, it is ``frequency_hz``. A decaying
+    level or a start from rest in the window moves the estimate: start the
+    window where the waveform is steady, or pass ``synchronize_to`` or
+    ``synchronize=False``. When the rows up to ``end_time_s`` (default the last
+    row) are fewer than the default window, the window is the whole periods
+    that fit and ``window["note"]`` says so (``window["iec"]`` false).
+
+    ``amplitudes`` maps each order to its rms value C_h, ``phases_deg`` to
+    phi_h in degrees in [-180, 180) (NaN for an amplitude at most 1e-9 of the
+    largest), ``phasors`` to C_h e^{j phi_h}; ``thd`` is sqrt(sum of the
+    squares of orders 2 and up) / the fundamental, ``dc`` the mean over the
+    window (``thd`` is NaN when the fundamental is zero). With
+    ``phase_reference="fundamental"`` the phases are phi_h - h phi_1, which
+    do not depend on where the window starts (a zero fundamental is then a
+    ``ValueError``). ``orders`` default to 1 up to 50 (or the highest below half the rows per
+    period); interharmonics and orders not listed are left out of the THD."""
+    phase_reference = _phase_reference(phase_reference)
+    t = np.asarray(t, dtype=float)
+    x = np.asarray(x, dtype=float)
+    window = _harmonic_window(t, x, frequency_hz, cycles, start_time_s, end_time_s, synchronize, synchronize_to)
+    h = _mean_step(t)
+    orders = _default_orders(window, h, orders)
+    dc, lines = _line(t, x, window.first, window.rows, window.fundamental_hz, h, orders)
+    if phase_reference == "fundamental":
+        if _no_fundamental(lines):
+            raise ValueError("the fundamental is zero")
+        lines = _rotate(lines, lines[1])
+    return _spectrum(lines, dc, window.info(t, h), phase_reference)
+
+
+def harmonic_sequences(t: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray, frequency_hz: float, *,
+                       orders: Sequence[int] | None = None, cycles: int | None = None,
+                       start_time_s: float | None = None, end_time_s: float | None = None,
+                       synchronize: bool = True, synchronize_to: np.ndarray | None = None,
+                       phase_reference: str = "window") -> dict[str, Any]:
+    """The harmonics of three phases over one window (that of ``harmonics``,
+    with the fundamental estimated from phase a, or from ``synchronize_to``)
+    and their symmetrical components per order.
+
+    ``phases`` holds the result of ``harmonics`` for "a", "b" and "c";
+    ``sequences`` maps each order to the "zero", "positive" and "negative"
+    sequence (rms phasors C e^{j phi} of phase a, phases as in
+    ``harmonics``): positive = (X_a + alpha X_b + alpha^2 X_c)/3 with
+    alpha = e^{j 120 deg}. Of a balanced set whose phase b lags a by a third
+    of a period, order h has phi_b = phi_a - h 120 deg: orders 1, 4, 7, 10,
+    13, ... are positive sequence, 2, 5, 8, 11, ... negative and the
+    multiples of 3 zero. With ``phase_reference="fundamental"`` every phase
+    is referred to the fundamental of phase a (phi_h - h phi_a1), so that
+    the sequences stay those of the waveforms (a zero fundamental of phase
+    a is then a ``ValueError``; otherwise the ``thd`` of a phase without
+    fundamental is NaN, as in ``harmonics``)."""
+    phase_reference = _phase_reference(phase_reference)
+    t = np.asarray(t, dtype=float)
+    xs = [np.asarray(v, dtype=float) for v in (a, b, c)]
+    window = _harmonic_window(t, xs[0], frequency_hz, cycles, start_time_s, end_time_s, synchronize,
+                              synchronize_to)
+    h = _mean_step(t)
+    orders = _default_orders(window, h, orders)
+    info = window.info(t, h)
+    raw = [_line(t, x, window.first, window.rows, window.fundamental_hz, h, orders) for x in xs]
+    reference = raw[0][1][1] if phase_reference == "fundamental" else None
+    if reference is not None and _no_fundamental(raw[0][1]):
+        raise ValueError("the fundamental is zero (phase a)")
+    lines = [_rotate(r[1], reference) for r in raw]
+    phases = {p: _spectrum(lines[k], raw[k][0], info, phase_reference) for k, p in enumerate("abc")}
+    sequences = {o: _sequences(lines[0][o], lines[1][o], lines[2][o]) for o in orders}
+    return {"phases": phases, "sequences": sequences, "window": info, "phase_reference": phase_reference}
 
 
 def _stats(d: np.ndarray) -> dict[str, float]:

@@ -1221,3 +1221,78 @@ fn parallel_switching_per_step() {
         );
     }
 }
+
+/// The models of `benchmarks/models/`, from the generators above: a ring of
+/// 100 buses with pi lines (the sparse LU), the same ring with travelling-wave
+/// lines divided at every line (the parts and their threads), and the eight
+/// PWM inverters on lines (switching within steps, solved by parts). They are
+/// short (6000 and 2000 steps) so that `tests/work_counts.rs` of
+/// `openkeito-cli` counts their work in every `cargo test`; the fault of the
+/// rings is moved to 0.02-0.04 s for that. The files, not this function, are
+/// the reference: running it again (`OPENKEITO_BENCH_OUT=benchmarks/models`)
+/// changes the counts and the times only if a generator changed, and then
+/// `benchmarks/work_counts.json` is updated with them
+/// (docs/benchmarks.md).
+#[test]
+#[ignore = "run by hand"]
+fn write_benchmark_models() {
+    let dir = std::path::PathBuf::from(std::env::var("OPENKEITO_BENCH_OUT").expect("a folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let early_fault = |mut m: Value| {
+        for c in m["components"].as_array_mut().unwrap() {
+            if c["type"] == "fault" {
+                c["start_time_s"] = 0.02.into();
+                c["clear_time_s"] = 0.04.into();
+            }
+        }
+        m
+    };
+    let mut divided = early_fault(ring_of(100, 10e-6, 0.06, "bergeron_line"));
+    divided["simulation"]["partitioning"] = "every_line".into();
+    let mut inverters = pwm_inverters_on_lines(10e-6, 0.02, "interpolated");
+    inverters["simulation"]["partitioning"] = "every_line".into();
+    let models = [
+        (
+            "ring_100_pi",
+            early_fault(ring_of(100, 10e-6, 0.06, "pi_line")),
+        ),
+        ("ring_100_bergeron_divided", divided),
+        ("pwm_inverters_8_divided", inverters),
+    ];
+    for (name, model) in models {
+        // One component or control block per line: small diffs, short files.
+        let mut text = String::from("{\n");
+        let keys = [
+            "format",
+            "version",
+            "name",
+            "simulation",
+            "components",
+            "controls",
+            "outputs",
+        ];
+        let object = model.as_object().unwrap();
+        assert!(object.keys().all(|k| keys.contains(&k.as_str())));
+        let present: Vec<&str> = keys
+            .into_iter()
+            .filter(|k| object.contains_key(*k))
+            .collect();
+        for (i, key) in present.iter().enumerate() {
+            let value = &object[*key];
+            let comma = if i + 1 < present.len() { "," } else { "" };
+            match value.as_array() {
+                Some(items) => {
+                    text.push_str(&format!("  {key:?}: [\n"));
+                    for (j, item) in items.iter().enumerate() {
+                        let comma = if j + 1 < items.len() { "," } else { "" };
+                        text.push_str(&format!("    {item}{comma}\n"));
+                    }
+                    text.push_str(&format!("  ]{comma}\n"));
+                }
+                None => text.push_str(&format!("  {key:?}: {value}{comma}\n")),
+            }
+        }
+        text.push_str("}\n");
+        std::fs::write(dir.join(format!("{name}.json")), text).unwrap();
+    }
+}

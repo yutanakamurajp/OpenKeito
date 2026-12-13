@@ -7,11 +7,16 @@ use crate::element;
 
 /// One element between the phases of the bus and gnd. Its currents flow
 /// from the bus into the machine.
-pub(super) fn synchronous_machine(b: &mut Builder, m: &model::SynchronousMachine) -> Expansion {
+/// `shaft`: the shaft of `m` with its generator mass (`ValidatedModel::shaft`).
+pub(super) fn synchronous_machine(
+    b: &mut Builder,
+    m: &model::SynchronousMachine,
+    shaft: Option<(&model::Shaft, usize)>,
+) -> Expansion {
     let bus = b.bus(&m.bus);
     let signals = [&m.field_voltage_signal, &m.mechanical_torque_signal]
         .map(|s| s.as_ref().map(|name| b.signal(name)));
-    let mut machine = element::SynchronousMachine::new(m, bus, signals);
+    let mut machine = element::SynchronousMachine::new(m, bus, signals, shaft);
     machine.from_operating_point =
         m.initialization == model::ComponentInitialization::OperatingPoint;
     let e = b.push(Box::new(machine));

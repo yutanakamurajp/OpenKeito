@@ -150,9 +150,11 @@ pub(crate) struct Build<'a> {
     pub slot: usize,
     /// The time step.
     pub h: f64,
-    /// The version whose rules the model follows
-    /// (`Model::effective_version`).
-    pub version: model::FormatVersion,
+    /// The index of the block among the controls.
+    pub block: usize,
+    /// The compiled expression of an `expression` block, by the index of
+    /// the block (`ValidatedModel::compiled_expression`).
+    pub expression: &'a dyn Fn(usize) -> model::CompiledExpression,
 }
 
 impl Build<'_> {
@@ -236,7 +238,7 @@ fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
         model::Control::Product(c) => Box::new(nonlinear::Product::new(c, b)),
         model::Control::Quotient(c) => Box::new(nonlinear::Quotient::new(c, b)),
         model::Control::Function(c) => Box::new(nonlinear::Function::new(c, b)),
-        model::Control::Expression(c) => Box::new(nonlinear::Expression::new(c, b)),
+        model::Control::Expression(_) => Box::new(nonlinear::Expression::new(b)),
         model::Control::Selector(c) => Box::new(nonlinear::Selector::new(c, b)),
         model::Control::PiecewiseLinear(c) => Box::new(nonlinear::PiecewiseLinear::new(c, b)),
         model::Control::Table2d(c) => Box::new(nonlinear::Table2d::new(c, b)),
@@ -260,7 +262,9 @@ fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
         model::Control::SampleHold(c) => Box::new(logic::SampleHold::new(c, b)),
         model::Control::Sampler(c) => Box::new(logic::Sampler::new(c, b)),
         model::Control::Derivative(c) => Box::new(logic::Derivative::new(c, b)),
-        model::Control::Dll(_) => unreachable!("built with its DLL by Controls::with_dlls"),
+        // Every dll block of a `PreparedModel` has its opened DLL, with which
+        // `Controls::assemble` builds it.
+        model::Control::Dll(_) => unreachable!("built with its DLL by Controls::assemble"),
     }
 }
 
@@ -308,10 +312,10 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
-    /// Builds the blocks of a validated model for the time step `h`.
-    /// `measurement` maps the index of a measuring block to the index of its
-    /// first value in the slice that `evaluate` receives. `version` is the
-    /// one whose rules the model follows (`Model::effective_version`).
+    /// Builds the blocks `controls` (of the tests, without dll blocks) for
+    /// the time step `h` at the format version `version`. `measurement`
+    /// maps the index of a measuring block to the index of its first value
+    /// in the slice that `evaluate` receives.
     #[cfg(test)]
     pub fn new(
         controls: &[model::Control],
@@ -319,19 +323,54 @@ impl Controls {
         version: model::FormatVersion,
         measurement: impl Fn(usize) -> usize,
     ) -> Controls {
-        Controls::with_dlls(controls, h, version, measurement, Vec::new())
+        let plan = model::evaluation_plan(controls, h).expect("blocks without an algebraic loop");
+        let expressions: Vec<Option<model::CompiledExpression>> = controls
+            .iter()
+            .map(|c| match c {
+                model::Control::Expression(e) => {
+                    Some(e.compile_in(version).expect("an expression"))
+                }
+                _ => None,
+            })
+            .collect();
+        let expression = |i: usize| expressions[i].clone().expect("an expression block");
+        Controls::assemble(controls, h, measurement, Vec::new(), plan, &expression)
     }
 
-    /// Like `new`, with the instances of the DLLs of the dll blocks by the
-    /// names of the blocks.
+    /// Builds the control blocks of a validated model, with those of its
+    /// converters (`ValidatedModel::expanded`), and the opened DLLs of its
+    /// dll blocks by the index of the block (`PreparedModel`). `measurement`
+    /// maps the index of a measuring block to the index of its first value
+    /// in the slice that `evaluate` receives.
     pub fn with_dlls(
+        validated: &model::ValidatedModel,
+        measurement: impl Fn(usize) -> usize,
+        dlls: Vec<Option<crate::dll::Opened>>,
+    ) -> Controls {
+        let m = validated.expanded();
+        Controls::assemble(
+            &m.controls,
+            m.simulation.time_step_s,
+            measurement,
+            dlls,
+            validated.evaluation_plan().to_vec(),
+            &|i| validated.compiled_expression(i).clone(),
+        )
+    }
+
+    /// `plan`: the order of evaluation of `controls`; `expression`: the
+    /// compiled expression of the `expression` block of an index.
+    fn assemble(
         controls: &[model::Control],
         h: f64,
-        version: model::FormatVersion,
         measurement: impl Fn(usize) -> usize,
-        mut dlls: Vec<(String, crate::dll::Instance)>,
+        mut dlls: Vec<Option<crate::dll::Opened>>,
+        plan: Vec<model::EvaluationGroup>,
+        expression: &dyn Fn(usize) -> model::CompiledExpression,
     ) -> Controls {
         let names = model::signal_names(controls);
+        // The blocks come from a `ValidatedModel` (`Simulator::new_in`),
+        // whose every input names a signal (E170, E240).
         let index = |name: &str| {
             names
                 .iter()
@@ -353,20 +392,17 @@ impl Controls {
                     index: &index,
                     slot: measurement(i),
                     h,
-                    version,
+                    block: i,
+                    expression,
                 };
-                if let model::Control::Dll(d) = c {
-                    let k = dlls
-                        .iter()
-                        .position(|(n, _)| *n == d.name)
-                        .expect("a DLL for every dll block");
-                    Box::new(dll::Dll::new(d, &b, dlls.swap_remove(k).1)) as Box<dyn Block>
-                } else {
-                    build(c, &b)
+                match (c, dlls.get_mut(i).and_then(Option::take)) {
+                    (model::Control::Dll(d), Some(opened)) => {
+                        Box::new(dll::Dll::new(d, &b, opened.instance(d))) as Box<dyn Block>
+                    }
+                    _ => build(c, &b),
                 }
             })
             .collect();
-        let plan = model::evaluation_plan(controls, h).expect("validated: no algebraic loop");
         let stateful = (0..blocks.len())
             .filter(|&i| blocks[i].has_state())
             .collect();

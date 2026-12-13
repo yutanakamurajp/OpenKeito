@@ -7,8 +7,75 @@
 
 use serde_json::{json, Value};
 
-use super::build;
-use openkeito_model::Model;
+use super::{build, Source};
+use openkeito_model::{self as model, Component, Model};
+
+/// A model of single components that is no valid circuit, with what the
+/// validation would find of its components.
+struct Unchecked {
+    model: Model,
+    line_modes: Vec<Option<model::LineModes>>,
+    vector_groups: Vec<Option<(model::VectorGroup, model::VectorGroupKind)>>,
+    generators: Vec<Option<usize>>,
+}
+
+impl Unchecked {
+    fn of(m: &Model) -> Unchecked {
+        Unchecked {
+            line_modes: m
+                .components
+                .iter()
+                .map(|c| match c {
+                    Component::BergeronLine(l) => Some(l.modes().expect("line parameters")),
+                    _ => None,
+                })
+                .collect(),
+            vector_groups: m
+                .components
+                .iter()
+                .map(|c| match c {
+                    Component::ThreePhaseTransformer(t) => {
+                        let g = model::VectorGroup::parse(&t.vector_group).expect("a vector group");
+                        Some((g, g.kind().expect("a supported group")))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            generators: m
+                .components
+                .iter()
+                .map(|c| match c {
+                    Component::SynchronousMachine(s) => s
+                        .shaft
+                        .as_ref()
+                        .map(|s| s.generator().expect("a generator mass")),
+                    _ => None,
+                })
+                .collect(),
+            model: model::expanded(m).into_owned(),
+        }
+    }
+}
+
+impl Source for Unchecked {
+    fn expanded(&self) -> &Model {
+        &self.model
+    }
+    fn line_modes(&self, component: usize) -> &model::LineModes {
+        self.line_modes[component]
+            .as_ref()
+            .expect("a bergeron_line")
+    }
+    fn vector_group(&self, component: usize) -> (model::VectorGroup, model::VectorGroupKind) {
+        self.vector_groups[component].expect("a three_phase_transformer")
+    }
+    fn shaft(&self, component: usize) -> Option<(&model::Shaft, usize)> {
+        match &self.model.components[component] {
+            Component::SynchronousMachine(m) => m.shaft.as_ref().zip(self.generators[component]),
+            _ => None,
+        }
+    }
+}
 
 /// A model of `components`, with a constant block for every signal they read.
 fn model_of(components: Vec<Value>) -> Model {
@@ -53,7 +120,7 @@ fn try_model_of(components: Vec<Value>) -> serde_json::Result<Model> {
 
 /// Compares the declaration of every component of `m` with its expansion.
 fn compare(m: &Model, origin: &str) {
-    let net = build(m);
+    let net = build(&Unchecked::of(m));
     for c in &m.components {
         let what = format!("{origin}: \"{}\" ({})", c.name(), c.type_name());
         let built: Vec<String> = net.currents[c.name()]

@@ -12,6 +12,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::fault::{self, Op};
+
 /// `format_version` of the documents below.
 pub const FORMAT_VERSION: &str = "1";
 
@@ -49,6 +51,7 @@ impl Drop for Temporary {
 /// file in every case.
 fn create_temporary(path: &Path) -> io::Result<(Temporary, fs::File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    fault::check(Op::Create, path)?;
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "the path does not name a file")
     })?;
@@ -84,6 +87,7 @@ fn create_temporary(path: &Path) -> io::Result<(Temporary, fs::File)> {
 /// it while another program has the old file open without letting it be
 /// deleted, which usually ends in moments: try again for about half a second.
 fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    fault::check(Op::Rename, to)?;
     let mut attempt = 1;
     loop {
         match fs::rename(from, to) {
@@ -114,6 +118,7 @@ fn is_held_open(e: &io::Error) -> bool {
 /// new name, which reads as "not finished".
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (mut temporary, mut file) = create_temporary(path)?;
+    fault::check(Op::Write, path)?;
     file.write_all(bytes)?;
     file.flush()?;
     file.sync_all()?;

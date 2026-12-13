@@ -10,6 +10,13 @@ from JSON, validation, the component catalog and the JSON Schemas.
 - `load_str` reads and validates a model and returns it with its warnings, or the list of
   diagnostics. Every diagnostic has a code, the path of the place in the model, a message
   and a hint that says what to change.
+- `ValidatedModel` is a model that has been through `normalize` and `validate` without
+  errors, the one that `load_str` returns. `ValidatedModel::new` is the only way to make
+  one (also for a `Model` deserialized or built in code); it reads as the `Model` it holds,
+  and a change goes through `into_model` and `new` again. It also holds what the solver
+  needs of a valid model and the validation has found, derived once: the model with the
+  blocks of its converters, the order of evaluation of the blocks, the compiled
+  expressions, the modes of the lines, the vector groups and the generator masses.
 - `FormatVersion` (module `version`) is a version of the format as a value ("0.10" is later
   than "0.9"); `VersionRule` lists what a version changed in the meaning of a model that
   leaves a field out. `normalize` writes the defaults of the declared version into a model

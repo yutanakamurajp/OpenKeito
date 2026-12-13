@@ -4414,6 +4414,32 @@ the step, whatever the places at which they are solved in it.
 
 `crates/openkeito-core/tests/analytic.rs` compares both methods with closed-form solutions of
 linear circuits and checks that halving the time step divides the error by about 4.
+`crates/openkeito-core/tests/convergence.rs` runs a case of each family of components at h,
+h/2 and h/4 (h/8 where the orders scatter), against a closed form, the steady state of the
+phasors or a run at a much smaller step, and checks the observed order
+log2(e(h)/e(h/2)) of every halving and their mean against the expected order, each case with
+the range it allows and why (`tests/common/convergence.rs`). Second order with both methods:
+an RLC circuit (measured 2.000), a `vcvs` between two RC stages (2.001 to 2.004), a fault
+behind a transformer and a pi line (1.98 to 2.02), a synchronous machine with its exciter
+and governor (1.99 to 2.03), a switch and a PWM buck converter with their instants within
+the step (2.000 to 2.003) and the steady state of a Bergeron line read between its samples
+(2.000). Second order on average: a saturable reactor behind a diode (means 1.86 and 1.95)
+and a frequency-dependent line (1.99 and 1.97), whose halvings scatter (1.55 to 2.51) because
+a breakpoint, an instant or a reading falls at another place within the step at every step.
+First order, on purpose: a switch moved to the next grid point (`switching` `"grid"`, 1.001
+and 1.002) and a current loop closed through a controlled source, which acts one step late
+(1.06).
+`crates/openkeito-core/tests/metamorphic.rs` runs representative examples as they are and
+with their components reversed and shuffled, their components renamed, their nodes and
+buses renamed and with the dense and the sparse solver, and a divided circuit also on 2 and
+3 threads, with its parts in other orders and undivided (`tests/common/metamorphic.rs`).
+Renaming, the threads and the order of the parts leave every bit, event and count. Reordering
+and the solvers change the rounding: relative to the largest value of the columns of each
+kind, the largest differences recorded on Windows and on Linux go from 5.4e-16 (dependent
+sources) to 4.0e-8 (the fault behind a transformer), and each case allows 100 times its own.
+The bound (100 + N)·κ·ε would allow 6e-4 to 6e-3 where diodes and thyristors make the
+condition estimate κ 1e9 or more. The circuit of issue #2, whose solution is not unique,
+stops with E208 under every transform.
 `crates/openkeito-core/tests/power_electronics.rs` checks the buck converter (continuous and
 discontinuous conduction, PI control) and the single-phase diode bridge (resistive and
 capacitive load) against exact and textbook solutions; every tolerance is derived in a

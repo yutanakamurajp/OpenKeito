@@ -32,8 +32,8 @@ fn a_migrated_model_gives_the_same_results() {
     for v in SUPPORTED {
         let text = fixture(v);
         let (loaded, _) = load_text(&text).unwrap();
-        let migrated =
-            migrate(loaded.model, FormatVersion::CURRENT).unwrap_or_else(|e| panic!("{v}: {e}"));
+        let migrated = migrate(loaded.model.into_model(), FormatVersion::CURRENT)
+            .unwrap_or_else(|e| panic!("{v}: {e}"));
         let migrated_text = serde_json::to_string_pretty(&migrated.model).unwrap();
         let before = results(&v.to_string(), &text);
         let after = results(&format!("{v} migrated"), &migrated_text);

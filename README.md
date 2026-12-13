@@ -65,6 +65,10 @@ cargo build --release                  # the command: target/release/openkeito
 python -m pip install .                # the Python package (optional)
 ```
 
+The releases after 0.30.0 also carry the command built for Linux, Windows and macOS, with
+SHA-256 sums, SBOMs and attestations of where each file was built from;
+[docs/releases.md](docs/releases.md) says how to check them.
+
 Validate a model, then run it into a new directory:
 
 ```sh
@@ -149,6 +153,7 @@ hosted yet: [web/README.md](web/README.md) says how to build and open it locally
 | [docs/mcp.md](docs/mcp.md) | the MCP server: tools and the root folder |
 | [docs/numerical-method.md](docs/numerical-method.md) | the methods, their references and how each is verified |
 | [docs/performance.md](docs/performance.md) | measured run times |
+| [docs/benchmarks.md](docs/benchmarks.md) | the representative models: the work of the solver checked in CI, and the report of their run times |
 | [web/README.md](web/README.md), [crates/openkeito-wasm/README.md](crates/openkeito-wasm/README.md) | the browser page and the WebAssembly module |
 | [paper/README.md](paper/README.md) | scripts that reproduce figures and tables from the tests' cases (in Japanese) |
 

@@ -182,23 +182,22 @@ enum End {
 /// advanced by 30 degrees, and one from p to the previous phase the same
 /// delayed by 30 degrees; reversing a winding adds 180 degrees. The table
 /// picks the ends that make the low-voltage side lag by clock * 30 degrees.
-fn winding_ends(g: &model::VectorGroup) -> ((End, End), (End, End)) {
+fn winding_ends(kind: model::VectorGroupKind) -> ((End, End), (End, End)) {
+    use model::VectorGroupKind::*;
     use End::{Phase, Star};
-    let star = |w| matches!(w, WindingConnection::Star { .. });
-    match (star(g.hv), star(g.lv), g.clock) {
-        (true, true, 0) => ((Phase(0), Star), (Phase(0), Star)),
-        (true, true, 6) => ((Phase(0), Star), (Star, Phase(0))),
-        (true, false, 1) => ((Phase(0), Star), (Phase(0), Phase(1))),
-        (true, false, 11) => ((Phase(0), Star), (Phase(0), Phase(2))),
-        (true, false, 5) => ((Phase(0), Star), (Phase(2), Phase(0))),
-        (true, false, 7) => ((Phase(0), Star), (Phase(1), Phase(0))),
-        (false, true, 11) => ((Phase(0), Phase(1)), (Phase(0), Star)),
-        (false, true, 5) => ((Phase(0), Phase(1)), (Star, Phase(0))),
-        (false, true, 1) => ((Phase(0), Phase(2)), (Phase(0), Star)),
-        (false, true, 7) => ((Phase(0), Phase(2)), (Star, Phase(0))),
-        (false, false, 0) => ((Phase(0), Phase(1)), (Phase(0), Phase(1))),
-        (false, false, 6) => ((Phase(0), Phase(1)), (Phase(1), Phase(0))),
-        _ => unreachable!("validated vector group"),
+    match kind {
+        Yy0 => ((Phase(0), Star), (Phase(0), Star)),
+        Yy6 => ((Phase(0), Star), (Star, Phase(0))),
+        Yd1 => ((Phase(0), Star), (Phase(0), Phase(1))),
+        Yd11 => ((Phase(0), Star), (Phase(0), Phase(2))),
+        Yd5 => ((Phase(0), Star), (Phase(2), Phase(0))),
+        Yd7 => ((Phase(0), Star), (Phase(1), Phase(0))),
+        Dy11 => ((Phase(0), Phase(1)), (Phase(0), Star)),
+        Dy5 => ((Phase(0), Phase(1)), (Star, Phase(0))),
+        Dy1 => ((Phase(0), Phase(2)), (Phase(0), Star)),
+        Dy7 => ((Phase(0), Phase(2)), (Star, Phase(0))),
+        Dd0 => ((Phase(0), Phase(1)), (Phase(0), Phase(1))),
+        Dd6 => ((Phase(0), Phase(1)), (Phase(1), Phase(0))),
     }
 }
 
@@ -249,11 +248,14 @@ pub(super) fn transformer(b: &mut Builder, t: &model::Transformer) -> Expansion 
     ])
 }
 
+/// `group`: the vector group of `t` with its kind
+/// (`ValidatedModel::vector_group`).
 pub(super) fn three_phase_transformer(
     b: &mut Builder,
     t: &model::ThreePhaseTransformer,
+    group: (model::VectorGroup, model::VectorGroupKind),
 ) -> Expansion {
-    let g = model::VectorGroup::parse(&t.vector_group).expect("validated vector group");
+    let (g, kind) = group;
     let sides = [b.bus(&t.buses[0]), b.bus(&t.buses[1])];
     let given = t.neutral_nodes();
     let mut stars = [None; 2];
@@ -308,7 +310,7 @@ pub(super) fn three_phase_transformer(
         tap_changes,
         event_name: None,
     };
-    let ends = winding_ends(&g);
+    let ends = winding_ends(kind);
     let ends = [ends.0, ends.1];
     // Phase index of an end of the winding of phase p, None for the star.
     let phase_of = |e: End, p: usize| match e {

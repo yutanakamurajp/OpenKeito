@@ -820,7 +820,7 @@ fn a_frequency_scan_is_checked() {
         "{\"start_hz\": 1, \"stop_hz\": 2500, \"points\": 2500, \"nodes\": [\"b2.a\"], \"buses\": [\"b3\"]}",
     ))
     .unwrap();
-    let scan = loaded.model.frequency_scan.unwrap();
+    let scan = loaded.model.frequency_scan.clone().unwrap();
     let f = scan.frequencies();
     assert_eq!((f.len(), f[0], f[2499]), (2500, 1.0, 2500.0));
     assert!((f[1] - 2.0).abs() < 1e-12);
@@ -1535,7 +1535,7 @@ fn piecewise_linear_table_is_validated_and_version_gated() {
     assert_eq!(codes(&base.replace("[0.0, 1.0]", "[1.0, 0.0]")), ["E242"]);
 
     // NaN / Inf in x or y -> E242 via validate().
-    let mut m = load_str(base).unwrap().model;
+    let mut m = load_str(base).unwrap().model.into_model();
     if let openkeito_model::Control::PiecewiseLinear(ref mut pwl) = m.controls[1] {
         pwl.x[1] = f64::NAN;
     }
@@ -1543,7 +1543,7 @@ fn piecewise_linear_table_is_validated_and_version_gated() {
     assert_eq!(d.len(), 1);
     assert_eq!(d[0].code, "E242");
 
-    let mut m = load_str(base).unwrap().model;
+    let mut m = load_str(base).unwrap().model.into_model();
     if let openkeito_model::Control::PiecewiseLinear(ref mut pwl) = m.controls[1] {
         pwl.y[0] = f64::INFINITY;
     }
@@ -1699,7 +1699,7 @@ fn table_2d_is_validated_and_version_gated() {
         codes(&base.replace("\"input_y\": \"b\"", "\"input_y\": \"c\"")),
         ["E170"]
     );
-    let mut m = load_str(base).unwrap().model;
+    let mut m = load_str(base).unwrap().model.into_model();
     if let openkeito_model::Control::Table2d(ref mut t) = m.controls[2] {
         t.z[1][2] = f64::NAN;
         t.y[0] = f64::INFINITY;

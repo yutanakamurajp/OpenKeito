@@ -13,6 +13,8 @@
 //! the same bits as before.
 #![allow(dead_code)]
 
+pub mod convergence;
+pub mod metamorphic;
 pub mod phasors;
 
 use openkeito_core::{RunStats, SimError, Simulator};

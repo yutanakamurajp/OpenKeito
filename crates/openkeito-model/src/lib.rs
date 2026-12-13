@@ -24,6 +24,7 @@ mod read;
 mod schedule;
 mod topology;
 mod validate;
+mod validated;
 pub mod version;
 
 pub use batch::{
@@ -46,11 +47,21 @@ pub use topology::{
     SignalTopology, SignalUse, TerminalTopology, Topology,
 };
 pub use validate::{source_frequency, step_count, validate};
+pub use validated::ValidatedModel;
 
 /// A successfully loaded model and the warnings found while validating it.
 #[derive(Debug, Clone)]
 pub struct Loaded {
-    pub model: Model,
+    /// The model, normalized and validated. It reads as a [`Model`]; to
+    /// change it, take it out with [`ValidatedModel::into_model`] and
+    /// validate it again with [`ValidatedModel::new`].
+    pub model: ValidatedModel,
+    /// A copy of the warnings of the validation, made by [`load_str`]: the
+    /// same as `model.warnings()`. Where the two could differ (a `Loaded`
+    /// built or changed by its caller), [`ValidatedModel::warnings`] is the
+    /// one that the validation found and that the solver reads (the
+    /// warnings of a frequency scan); this field is what the command and
+    /// the libraries above it report.
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -89,33 +100,25 @@ fn load_document<T: serde::de::DeserializeOwned>(
     Ok((document, diagnostics))
 }
 
-/// Reads a model and writes into it what its declared version leaves out
-/// ([`normalize`]): every model that `load_str` and `parse_str` give back
-/// has been through it.
-fn read_normalized(text: &str) -> Result<Model, Vec<Diagnostic>> {
-    read::read_model(text).map(|m| normalize(m).model)
-}
-
-/// Parses and validates a model. Returns every error found, not only the first.
+/// Parses and validates a model ([`ValidatedModel::new`]: what its declared
+/// version leaves out is written in first, [`normalize`]). Returns every
+/// error found, not only the first.
 pub fn load_str(text: &str) -> Result<Loaded, Vec<Diagnostic>> {
-    let model = read_normalized(text)?;
-    let diagnostics = validate(&model);
-    if diagnostics.iter().any(|d| d.severity == Severity::Error) {
-        return Err(diagnostics);
-    }
+    let model = ValidatedModel::new(read::read_model(text)?)?;
     Ok(Loaded {
+        warnings: model.warnings().to_vec(),
         model,
-        warnings: diagnostics,
     })
 }
 
-/// Parses a model and validates it. Unlike [`load_str`], a model that can be
-/// read comes back also when validation finds errors in it, with every
+/// Parses a model, writes into it what its declared version leaves out
+/// ([`normalize`]) and validates it. Unlike [`load_str`], a model that can
+/// be read comes back also when validation finds errors in it, with every
 /// error and warning: for what describes a model that is not valid yet (its
 /// connections, for a diagram). The error is the one of a text that is not a
 /// model (E001).
 pub fn parse_str(text: &str) -> Result<(Model, Vec<Diagnostic>), Vec<Diagnostic>> {
-    let model = read_normalized(text)?;
+    let model = normalize(read::read_model(text)?).model;
     let diagnostics = validate(&model);
     Ok((model, diagnostics))
 }

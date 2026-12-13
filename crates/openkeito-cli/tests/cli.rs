@@ -668,6 +668,33 @@ fn parallel_and_sequential_batches_give_the_same_bits() {
 }
 
 #[test]
+fn a_batch_with_more_jobs_than_cases_runs_on_one_thread_per_case() {
+    // The largest --jobs that clap reads: the batch starts one thread per
+    // case, not as many as it is asked for (up to 0.30.0, 65535 threads,
+    // the most that the thread pool takes; a system that refused one of
+    // them stopped the command with a panic, #8). The pool itself is
+    // checked in the unit tests of batch.rs.
+    let dir = scratch("batch_many_jobs");
+    let batch = write_batch(&dir);
+    let out = dir.join("out");
+    let jobs = usize::MAX.to_string();
+    let (summary, code) = openkeito(&[
+        "batch",
+        batch.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--jobs",
+        &jobs,
+    ]);
+    assert_eq!(code, 1, "{summary}");
+    assert_eq!(summary["jobs"].as_u64(), Some(usize::MAX as u64));
+    assert_eq!(
+        summary["counts"],
+        serde_json::json!({"completed": 2, "failed": 0, "invalid": 1})
+    );
+}
+
+#[test]
 fn a_batch_file_is_checked_and_described() {
     let dir = scratch("batch_invalid");
     let path = dir.join("batch.json");
@@ -1969,4 +1996,147 @@ fn a_forced_batch_keeps_no_old_model_of_a_case_that_did_not_run() {
     assert!(!out.join("unreadable/model.json").exists());
     assert!(!out.join("unbuildable/model.json").exists());
     assert!(out.join("own/model.json").exists());
+}
+
+/// Input files cut short, empty, not UTF-8 or missing: every command
+/// answers with its JSON document, the error and exit code 2, and makes no
+/// output directory.
+#[test]
+fn inputs_that_cannot_be_read_give_a_document_and_exit_code_2() {
+    let dir = scratch("unreadable_inputs");
+    let text = std::fs::read(example("rlc.json")).unwrap();
+    let inputs: [(&str, Option<Vec<u8>>, &str); 4] = [
+        ("cut.json", Some(text[..text.len() / 2].to_vec()), "E001"),
+        ("empty.json", Some(Vec::new()), "E001"),
+        (
+            "latin1.json",
+            Some(b"{\"name\": \"caf\xe9\"}".to_vec()),
+            "E300",
+        ),
+        ("missing.json", None, "E300"),
+    ];
+    for (name, bytes, expected) in inputs {
+        let file = dir.join(name);
+        if let Some(bytes) = bytes {
+            std::fs::write(&file, bytes).unwrap();
+        }
+        let file = file.to_str().unwrap();
+        let out = dir.join(format!("out-{name}"));
+        let out_arg = out.to_str().unwrap();
+        for (command, format) in [
+            ("run", "openkeito-run-summary"),
+            ("scan", "openkeito-scan-summary"),
+            ("batch", "openkeito-batch-summary"),
+        ] {
+            let (document, code) = openkeito(&[command, file, "--out", out_arg]);
+            assert_eq!(code, 2, "{command} {name}: {document}");
+            assert_header(&document, format);
+            assert_eq!(document["status"], "failed", "{command} {name}");
+            assert_eq!(document["errors"][0]["code"], expected, "{command} {name}");
+            assert!(!out.exists(), "{command} {name}");
+        }
+        for (command, format) in [
+            ("validate", "openkeito-validate"),
+            ("topology", "openkeito-topology"),
+        ] {
+            let (document, code) = openkeito(&[command, file]);
+            assert_eq!(code, 2, "{command} {name}: {document}");
+            assert_header(&document, format);
+            assert_eq!(document["valid"], false, "{command} {name}");
+            assert_eq!(document["errors"][0]["code"], expected, "{command} {name}");
+        }
+    }
+
+    // A case whose model file is cut short is invalid; the others run.
+    let batch = dir.join("batch.json");
+    std::fs::write(
+        &batch,
+        serde_json::json!({
+            "format": "openkeito-batch", "version": "0.1",
+            "cases": [
+                {"name": "cut", "model": "cut.json"},
+                {"name": "rlc", "model": example("rlc.json")}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = dir.join("batch-out");
+    let (summary, code) = openkeito(&[
+        "batch",
+        batch.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{summary}");
+    assert_eq!(summary["counts"]["invalid"], 1, "{summary}");
+    assert_eq!(summary["counts"]["completed"], 1, "{summary}");
+    assert_eq!(summary["cases"][0]["errors"][0]["code"], "E001");
+    assert!(!out.join("cut").join("summary.json").exists());
+}
+
+/// An output path that names a file: every command that writes answers
+/// E300 and exit code 2, and the file stays as it was.
+#[test]
+fn an_output_path_that_is_a_file_gives_e300_and_exit_code_2() {
+    let dir = scratch("out_is_a_file");
+    let out = dir.join("out");
+    std::fs::write(&out, "a file").unwrap();
+    let out_arg = out.to_str().unwrap();
+    let batch = write_batch(&dir);
+    for args in [
+        vec!["run", &example("rlc.json"), "--out", out_arg],
+        vec!["scan", &example("three_phase_fault.json"), "--out", out_arg],
+        vec!["topology", &example("rlc.json"), "--out", out_arg],
+        vec!["batch", batch.to_str().unwrap(), "--out", out_arg],
+        vec![
+            "batch",
+            batch.to_str().unwrap(),
+            "--out",
+            out_arg,
+            "--jobs",
+            "1",
+        ],
+    ] {
+        let (document, code) = openkeito(&args);
+        assert_eq!(code, 2, "{args:?}: {document}");
+        let errors = document["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{args:?}: {document}");
+        assert_eq!(errors[0]["code"], "E300", "{args:?}");
+        assert!(
+            errors[0]["message"].as_str().unwrap().contains("cannot be"),
+            "{args:?}: {document}"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a file");
+    }
+}
+
+/// `run --force` over a result one of whose files cannot be removed (a
+/// directory in its place): E300 and exit code 2, nothing runs, and the
+/// files removed before it (summary.json first) do not come back.
+#[test]
+fn a_forced_run_over_a_file_it_cannot_remove_gives_e300() {
+    let dir = scratch("force_cannot_remove");
+    let out = dir.join("out");
+    let out_arg = out.to_str().unwrap();
+    let (summary, code) = openkeito(&["run", &example("rlc.json"), "--out", out_arg]);
+    assert_eq!(code, 0, "{summary}");
+    std::fs::remove_file(out.join("events.csv")).unwrap();
+    std::fs::create_dir(out.join("events.csv")).unwrap();
+    for model in [
+        example("rlc.json"),
+        dir.join("missing.json").display().to_string(),
+    ] {
+        let (summary, code) = openkeito(&["run", &model, "--out", out_arg, "--force"]);
+        assert_eq!(code, 2, "{summary}");
+        assert_eq!(summary["status"], "failed");
+        let errors = summary["errors"].as_array().unwrap();
+        let last = errors.last().unwrap();
+        assert_eq!(last["code"], "E300", "{summary}");
+        assert!(last["message"]
+            .as_str()
+            .unwrap()
+            .contains("the old result cannot be removed"));
+        assert_eq!(file_names(&out), ["events.csv"]);
+    }
 }

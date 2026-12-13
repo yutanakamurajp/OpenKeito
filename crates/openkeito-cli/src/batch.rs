@@ -13,6 +13,7 @@ use openkeito_model::{Batch, Diagnostic, Loaded, ModelRef};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
+use crate::fault::{self, Op};
 use crate::output::{self, FORMAT_VERSION};
 use crate::{
     clear_stale_results, failed_batch, load_file, load_text, number, request_error, run_loaded,
@@ -98,6 +99,13 @@ fn write_case_model(dir: &Path, model_json: &str, summary: &mut Value) {
             .as_array_mut()
             .expect("summary warnings is an array")
             .push(serde_json::to_value(diag).expect("diagnostic serializes"));
+        // The summary.json that the run of the case wrote says it too. When
+        // that cannot be written either, the old one stays: the same result,
+        // without the warning.
+        let path = dir.join("summary.json");
+        if path.is_file() {
+            let _ = output::write_json_atomic(&path, summary);
+        }
     }
 }
 
@@ -115,18 +123,85 @@ fn clear_stale_model(dir: &Path, label: &str) -> Result<(), Vec<Diagnostic>> {
             return Ok(());
         }
     }
-    fs::remove_file(&path).map_err(|e| {
-        request_error(
-            path.display().to_string(),
-            format!("the old model.json cannot be removed: {e}"),
-            "Close programs that hold the file open, or use a new output directory.",
-        )
+    fault::check(Op::Remove, &path)
+        .and_then(|()| fs::remove_file(&path))
+        .map_err(|e| {
+            request_error(
+                path.display().to_string(),
+                format!("the old model.json cannot be removed: {e}"),
+                "Close programs that hold the file open, or use a new output directory.",
+            )
+        })
+}
+
+/// The threads that a batch of `cases` cases runs on: `jobs`, but no more
+/// than there are cases (a thread without a case would only wait) and than
+/// the thread pool takes (`rayon::max_num_threads`, 65535 on 64-bit
+/// systems), and at least 1.
+fn thread_count_for(jobs: usize, cases: usize) -> usize {
+    jobs.min(cases).min(rayon::max_num_threads()).max(1)
+}
+
+/// The threads of a batch (`thread_count_for`). On one thread it starts
+/// none: `None`, and the cases run one after the other on the calling
+/// thread. A failure to start them (the system refuses a thread: a limit
+/// of threads or of memory) is diagnostic E302, not a panic.
+pub(crate) fn thread_pool(
+    jobs: usize,
+    cases: usize,
+) -> Result<Option<rayon::ThreadPool>, Vec<Diagnostic>> {
+    let threads = thread_count_for(jobs, cases);
+    if threads == 1 {
+        return Ok(None);
+    }
+    let builder = rayon::ThreadPoolBuilder::new().num_threads(threads);
+    #[cfg(test)]
+    let built = match fault::check(Op::Spawn, Path::new("jobs")) {
+        Err(e) => builder
+            .spawn_handler(move |_| Err(std::io::Error::new(e.kind(), e.to_string())))
+            .build(),
+        Ok(()) => builder.build(),
+    };
+    #[cfg(not(test))]
+    let built = builder.build();
+    built.map(Some).map_err(|e| {
+        vec![Diagnostic::error(
+            "E302",
+            "jobs",
+            // `threads` is at least 2 here.
+            format!("the {threads} threads of the batch cannot be started: {e}"),
+            "Run the batch on fewer threads (--jobs, or jobs= in Python), or free threads \
+             and memory of the system; --jobs 1 starts no thread and runs the cases one \
+             after the other.",
+        )]
     })
 }
 
 /// Runs the cases on `jobs` threads. With `out`, each case writes into
-/// `out/<name>`. Returns one output per case, in the order of `cases`.
+/// `out/<name>`. Returns one output per case, in the order of `cases`, or
+/// E302 when the threads cannot be started (then no case has run).
 pub fn run_cases(
+    cases: &[CaseInput],
+    out: Option<&Path>,
+    force: bool,
+    jobs: usize,
+    keep_rows: bool,
+) -> Result<Vec<RunOutput>, Vec<Diagnostic>> {
+    let pool = thread_pool(jobs, cases.len())?;
+    Ok(run_cases_on(
+        pool.as_ref(),
+        cases,
+        out,
+        force,
+        jobs,
+        keep_rows,
+    ))
+}
+
+/// `run_cases` on the threads of `pool`, or on the calling thread without
+/// one.
+fn run_cases_on(
+    pool: Option<&rayon::ThreadPool>,
     cases: &[CaseInput],
     out: Option<&Path>,
     force: bool,
@@ -183,11 +258,10 @@ pub fn run_cases(
         }
         output
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs.max(1))
-        .build()
-        .expect("thread pool");
-    pool.install(|| cases.par_iter().map(run_one).collect())
+    match pool {
+        Some(pool) => pool.install(|| cases.par_iter().map(run_one).collect()),
+        None => cases.iter().map(run_one).collect(),
+    }
 }
 
 /// The statuses of a case, in the order of the counts of the summary.
@@ -265,7 +339,9 @@ pub fn batch_summary(info: &BatchInfo, cases: &[CaseInput], outputs: &[RunOutput
 
 /// One row per case and recorded column: the statistics of the column.
 fn write_metrics(path: &Path, cases: &[CaseInput], outputs: &[RunOutput]) -> std::io::Result<()> {
+    fault::check(Op::Create, path)?;
     let mut w = BufWriter::new(fs::File::create(path)?);
+    fault::check(Op::Write, path)?;
     writeln!(w, "case,status,column,unit,min,max,max_abs,last")?;
     let cell = |v: Option<&Value>| v.and_then(Value::as_f64).map(number).unwrap_or_default();
     for (c, o) in cases.iter().zip(outputs) {
@@ -304,15 +380,17 @@ fn write_metrics(path: &Path, cases: &[CaseInput], outputs: &[RunOutput]) -> std
 /// Runs the cases and writes the files of the batch into `out` (when there
 /// is one). Returns the batch summary, its exit code and every case's output.
 /// When the batch files cannot be written, the summary says so in `errors`
-/// and the code is 1.
+/// and the code is 1. `pool` holds the threads (`thread_pool`), made before
+/// the output directory is prepared.
 fn run_and_report(
     info: BatchInfo,
+    pool: Option<&rayon::ThreadPool>,
     cases: &[CaseInput],
     force: bool,
     keep_rows: bool,
 ) -> (Value, u8, Vec<RunOutput>) {
     let started = Stopwatch::start();
-    let outputs = run_cases(cases, info.out, force, info.jobs, keep_rows);
+    let outputs = run_cases_on(pool, cases, info.out, force, info.jobs, keep_rows);
     let info = BatchInfo {
         elapsed_s: started.elapsed_s(),
         ..info
@@ -355,9 +433,13 @@ fn prepare_out(out: &Path, force: bool) -> Result<(), Vec<Diagnostic>> {
         )
     };
     for f in files.iter().filter(|f| f.exists()) {
-        fs::remove_file(f).map_err(|e| io(e, "cleared"))?;
+        fault::check(Op::Remove, f)
+            .and_then(|()| fs::remove_file(f))
+            .map_err(|e| io(e, "cleared"))?;
     }
-    fs::create_dir_all(out).map_err(|e| io(e, "created"))
+    fault::check(Op::CreateDir, out)
+        .and_then(|()| fs::create_dir_all(out))
+        .map_err(|e| io(e, "created"))
 }
 
 /// Reads a batch file: its text and SHA-256, the batch and its cases.
@@ -383,6 +465,13 @@ pub fn run_batch_file(path: &Path, out: &Path, force: bool, jobs: Option<usize>)
         Ok(b) => b,
         Err(errors) => return (failed_batch(&label, errors), EXIT_INVALID),
     };
+    let jobs = thread_count(jobs);
+    // The threads first: when they cannot start, the output directory, and
+    // with --force the result of an earlier batch in it, stay as they are.
+    let pool = match thread_pool(jobs, cases.len()) {
+        Ok(pool) => pool,
+        Err(errors) => return (failed_batch(&label, errors), EXIT_INVALID),
+    };
     if let Err(errors) = prepare_out(out, force) {
         return (failed_batch(&label, errors), EXIT_INVALID);
     }
@@ -391,10 +480,10 @@ pub fn run_batch_file(path: &Path, out: &Path, force: bool, jobs: Option<usize>)
         name: &batch.name,
         sha256: &sha256,
         out: Some(out),
-        jobs: thread_count(jobs),
+        jobs,
         elapsed_s: 0.0,
     };
-    let (summary, code, _) = run_and_report(info, &cases, force, false);
+    let (summary, code, _) = run_and_report(info, pool.as_ref(), &cases, force, false);
     (summary, code)
 }
 
@@ -454,8 +543,10 @@ pub fn validate_batch_report(path: &Path) -> (Value, u8) {
 
 /// Runs models given as JSON texts (for the Python package): returns the
 /// batch summary, its exit code and every case's output. Case names that
-/// cannot be directory names or are not unique (E402) run nothing: the
-/// summary is the document of a failed request, without cases.
+/// cannot be directory names or are not unique (E402), an `out` that is
+/// refused (E300) and threads that cannot be started (E302) run nothing:
+/// the summary is the document of a failed request, without cases, and the
+/// code is 2.
 pub fn run_batch_texts(
     cases: Vec<(String, String)>,
     out: Option<&Path>,
@@ -480,6 +571,11 @@ pub fn run_batch_texts(
             }
         })
         .collect();
+    let jobs = thread_count(jobs);
+    let pool = match thread_pool(jobs, inputs.len()) {
+        Ok(pool) => pool,
+        Err(errors) => return (failed_batch("<inline>", errors), EXIT_INVALID, Vec::new()),
+    };
     if let Some(dir) = out {
         if let Err(errors) = prepare_out(dir, force) {
             return (failed_batch("<inline>", errors), EXIT_INVALID, Vec::new());
@@ -490,15 +586,157 @@ pub fn run_batch_texts(
         name: "",
         sha256: "",
         out,
-        jobs: thread_count(jobs),
+        jobs,
         elapsed_s: 0.0,
     };
-    run_and_report(info, &inputs, force, keep_rows)
+    run_and_report(info, pool.as_ref(), &inputs, force, keep_rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault::Inject;
+
+    /// `thread_pool` on this thread fails, as when the system refuses to
+    /// start a thread, while it lives.
+    fn refused() -> Inject {
+        Inject::new().fail_all(Op::Spawn)
+    }
+
+    const HINT: &str = "Run the batch on fewer threads (--jobs, or jobs= in Python), or free \
+                        threads and memory of the system; --jobs 1 starts no thread and runs \
+                        the cases one after the other.";
+
+    /// A batch file of two cases (the RLC example, once from its file and
+    /// once written out) in a new directory of its own.
+    fn rlc_batch(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("openkeito-unit-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rlc.json");
+        let rlc: Value = serde_json::from_str(&fs::read_to_string(&example).unwrap()).unwrap();
+        fs::copy(&example, dir.join("rlc.json")).unwrap();
+        let batch = json!({
+            "format": "openkeito-batch", "version": "0.1", "name": "two cases",
+            "cases": [{"name": "a", "model": "rlc.json"}, {"name": "b", "model": rlc}]
+        });
+        let path = dir.join("batch.json");
+        fs::write(&path, batch.to_string()).unwrap();
+        (path, dir.join("out"))
+    }
+
+    /// Checks the document of a batch whose two threads were refused.
+    fn assert_e302(summary: &Value, code: u8) {
+        // The code that `openkeito batch` exits with, and its document.
+        assert_eq!(code, EXIT_INVALID, "{summary}");
+        assert_eq!(summary["command"], "batch");
+        assert_eq!(summary["status"], "failed");
+        assert!(summary.get("cases").is_none(), "{summary}");
+        let errors = summary["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{summary}");
+        assert_eq!(errors[0]["code"], "E302");
+        assert_eq!(errors[0]["severity"], "error");
+        assert_eq!(errors[0]["path"], "jobs");
+        // Two cases: two threads of the four asked for.
+        let message = errors[0]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("the 2 threads of the batch cannot be started:")
+                && message.contains("injected failure"),
+            "{message}"
+        );
+        assert_eq!(errors[0]["hint"], HINT);
+    }
+
+    #[test]
+    fn threads_that_cannot_start_give_e302_and_not_a_panic() {
+        let (batch, out) = rlc_batch("pool-failure");
+        let text = fs::read_to_string(batch.with_file_name("rlc.json")).unwrap();
+        let texts = vec![("a".to_string(), text.clone()), ("b".to_string(), text)];
+        let refused = refused();
+
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(4));
+        assert_e302(&summary, code);
+        // The threads come before the output directory: nothing was made.
+        assert!(!out.exists());
+
+        // The Python package gets the same document, without cases.
+        let (inline, inline_code, outputs) =
+            run_batch_texts(texts.clone(), None, false, Some(4), false);
+        assert_e302(&inline, inline_code);
+        assert!(outputs.is_empty());
+
+        // As the hint says, --jobs 1 starts no thread and runs the cases.
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(1));
+        assert_eq!(code, 0, "{summary}");
+        assert_eq!(summary["counts"]["completed"], 2);
+        assert_eq!(summary["jobs"], 1);
+        let (inline, inline_code, outputs) = run_batch_texts(texts, None, false, Some(1), false);
+        assert_eq!(inline_code, 0, "{inline}");
+        assert_eq!(outputs.len(), 2);
+
+        // So does a batch of one case, whatever --jobs is.
+        let one = batch.with_file_name("one.json");
+        let mut single: Value = serde_json::from_str(&fs::read_to_string(&batch).unwrap()).unwrap();
+        single["cases"].as_array_mut().unwrap().truncate(1);
+        fs::write(&one, single.to_string()).unwrap();
+        let (summary, code) = run_batch_file(&one, &out.with_file_name("one"), false, Some(4));
+        assert_eq!(code, 0, "{summary}");
+        assert_eq!(summary["counts"]["completed"], 1);
+
+        // The same batch on four threads runs once the threads start.
+        drop(refused);
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(4));
+        assert_eq!(code, 0, "{summary}");
+        assert_eq!(summary["counts"]["completed"], 2);
+        assert_eq!(summary["jobs"], 4);
+    }
+
+    #[test]
+    fn a_forced_batch_whose_threads_cannot_start_keeps_the_old_result() {
+        let (batch, out) = rlc_batch("pool-failure-force");
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(2));
+        assert_eq!(code, 0, "{summary}");
+        let files = [
+            out.join(SUMMARY_FILE),
+            out.join(METRICS_FILE),
+            out.join("a").join("summary.json"),
+            out.join("b").join("model.json"),
+        ];
+        let before: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+
+        let refused = refused();
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(4));
+        drop(refused);
+        assert_e302(&summary, code);
+        for (f, old) in files.iter().zip(&before) {
+            assert_eq!(&fs::read(f).unwrap(), old, "{}", f.display());
+        }
+    }
+
+    #[test]
+    fn a_batch_starts_no_more_threads_than_it_has_cases() {
+        let most = rayon::max_num_threads();
+        for (jobs, cases, threads) in [
+            (0, 3, 1),
+            (1, 3, 1),
+            (4, 3, 3),
+            (3, 4, 3),
+            (usize::MAX, 2, 2),
+            (8, 0, 1),
+            (usize::MAX, usize::MAX, most),
+        ] {
+            assert_eq!(
+                thread_count_for(jobs, cases),
+                threads,
+                "jobs {jobs}, cases {cases}"
+            );
+        }
+        // On one thread, no pool: the cases run on the calling thread.
+        assert!(thread_pool(1, 3).unwrap().is_none());
+        assert!(thread_pool(8, 1).unwrap().is_none());
+        let pool = thread_pool(4, 3).unwrap().unwrap();
+        assert_eq!(pool.current_num_threads(), 3);
+    }
 
     #[test]
     fn write_case_model_failure_emits_w300_with_hint() {
@@ -515,5 +753,163 @@ mod tests {
             .unwrap()
             .contains("model.json"));
         assert!(!warnings[0]["hint"].as_str().unwrap().is_empty());
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The one error of a document: its code and a message that names what
+    /// failed and the injected error.
+    fn assert_error(document: &Value, code: &str, message: &str) {
+        assert_eq!(document["status"], "failed", "{document}");
+        let errors = document["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{document}");
+        assert_eq!(errors[0]["code"], code, "{document}");
+        let text = errors[0]["message"].as_str().unwrap();
+        assert!(
+            text.contains(message) && text.contains("injected failure"),
+            "{text}"
+        );
+    }
+
+    /// A completed batch in `out` (on two threads, without failures).
+    fn old_batch(batch: &Path, out: &Path) {
+        let (summary, code) = run_batch_file(batch, out, false, Some(2));
+        assert_eq!(code, 0, "{summary}");
+    }
+
+    /// batch-metrics.csv or batch-summary.json cannot be written: the cases
+    /// ran and have their results, the batch failed (code 1, E300), and
+    /// the batch summary of the earlier batch is gone.
+    #[test]
+    fn batch_files_that_cannot_be_written_make_a_failed_batch() {
+        for (op, file) in [
+            (Op::Create, METRICS_FILE),
+            (Op::Write, METRICS_FILE),
+            (Op::Rename, SUMMARY_FILE),
+        ] {
+            let (batch, out) = rlc_batch(&format!("batch-files-{op:?}"));
+            old_batch(&batch, &out);
+            let _inject = Inject::new().fail(op, file);
+            // One job: the cases run on this thread, which sees the failure.
+            let (summary, code) = run_batch_file(&batch, &out, true, Some(1));
+            assert_eq!(code, EXIT_FAILED, "{file}");
+            assert_error(&summary, "E300", "the batch summary cannot be written");
+            assert_eq!(summary["counts"]["completed"], 2);
+            assert!(!out.join(SUMMARY_FILE).exists(), "{file}");
+            for case in ["a", "b"] {
+                let text = fs::read_to_string(out.join(case).join("summary.json")).unwrap();
+                let case_summary: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(case_summary["status"], "completed");
+            }
+        }
+    }
+
+    /// With --force, an old batch file that cannot be removed: nothing runs
+    /// (code 2, E300). The batch summary goes first; the old cases stay.
+    #[test]
+    fn a_forced_batch_whose_old_files_cannot_be_cleared_runs_nothing() {
+        let (batch, out) = rlc_batch("batch-clear");
+        old_batch(&batch, &out);
+        let metrics = fs::read(out.join(METRICS_FILE)).unwrap();
+        let case = fs::read(out.join("a").join("summary.json")).unwrap();
+        let _inject = Inject::new().fail(Op::Remove, METRICS_FILE);
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(1));
+        assert_eq!(code, EXIT_INVALID);
+        assert_error(&summary, "E300", "the output directory cannot be cleared");
+        assert!(summary.get("cases").is_none());
+        assert!(!out.join(SUMMARY_FILE).exists());
+        assert_eq!(fs::read(out.join(METRICS_FILE)).unwrap(), metrics);
+        assert_eq!(fs::read(out.join("a").join("summary.json")).unwrap(), case);
+    }
+
+    /// The model.json of a case cannot be put in place: the case completes
+    /// with W300, in the batch summary and in its own summary.json.
+    #[test]
+    fn a_case_model_that_cannot_be_written_is_a_warning_in_both_summaries() {
+        let (batch, out) = rlc_batch("case-model");
+        let _inject = Inject::new().fail(Op::Rename, "model.json");
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(1));
+        assert_eq!(code, 0, "{summary}");
+        for (k, case) in ["a", "b"].iter().enumerate() {
+            assert_eq!(summary["cases"][k]["warnings"], 1, "{summary}");
+            let dir = out.join(case);
+            assert_eq!(names(&dir), ["events.csv", "result.csv", "summary.json"]);
+            let text = fs::read_to_string(dir.join("summary.json")).unwrap();
+            let case_summary: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(case_summary["status"], "completed");
+            assert_eq!(case_summary["warnings"][0]["code"], "W300", "{case}");
+        }
+    }
+
+    /// A case whose run could not write its summary.json (events.csv could
+    /// not be made) and whose model.json cannot be written either: W300 in
+    /// the batch summary, and still no summary.json in the case directory,
+    /// which would pass for a result.
+    #[test]
+    fn a_case_without_a_summary_gets_none_from_its_model_warning() {
+        let (batch, out) = rlc_batch("case-model-no-summary");
+        let _inject = Inject::new()
+            .fail(Op::Create, "events.csv")
+            .fail(Op::Rename, "model.json");
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(1));
+        assert_eq!(code, EXIT_FAILED, "{summary}");
+        assert_eq!(summary["counts"]["failed"], 2, "{summary}");
+        for (k, case) in ["a", "b"].iter().enumerate() {
+            assert_eq!(summary["cases"][k]["warnings"], 1, "{summary}");
+            assert_eq!(
+                summary["cases"][k]["errors"][0]["code"], "E300",
+                "{summary}"
+            );
+            assert_eq!(names(&out.join(case)), ["result.csv"], "{case}");
+        }
+    }
+
+    /// With --force, a case that is not valid now and whose old model.json
+    /// cannot be removed: the case is invalid with both errors, and has no
+    /// summary.json that could pass for its result.
+    #[test]
+    fn an_old_case_model_that_cannot_be_removed_is_an_error_of_the_case() {
+        let (batch, out) = rlc_batch("case-model-stale");
+        old_batch(&batch, &out);
+        let mut text: Value = serde_json::from_str(&fs::read_to_string(&batch).unwrap()).unwrap();
+        text["cases"][1]["model"]["components"][1]["resistance_ohm"] = json!(-1.0);
+        fs::write(&batch, text.to_string()).unwrap();
+        let _inject = Inject::new().fail(Op::Remove, "model.json");
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(1));
+        assert_eq!(code, EXIT_FAILED, "{summary}");
+        assert_eq!(summary["counts"]["invalid"], 1, "{summary}");
+        let errors = summary["cases"][1]["errors"].as_array().unwrap();
+        let last = errors.last().unwrap();
+        assert_eq!(last["code"], "E300", "{summary}");
+        assert!(last["message"]
+            .as_str()
+            .unwrap()
+            .contains("the old model.json cannot be removed"));
+        assert!(errors.len() >= 2, "{summary}");
+        assert_eq!(names(&out.join("b")), ["model.json"]);
+    }
+
+    /// A panic in a case (a bug) is not caught: it ends the batch, which
+    /// then has no batch summary, and the case no summary.json; those of
+    /// the earlier batch went before the cases ran.
+    #[test]
+    fn a_panic_in_a_case_leaves_no_batch_summary() {
+        let (batch, out) = rlc_batch("case-panic");
+        old_batch(&batch, &out);
+        let _inject = Inject::new().panic_after(Op::Write, "result.csv", 50);
+        let caught = std::panic::catch_unwind(|| run_batch_file(&batch, &out, true, Some(1)));
+        assert!(caught.is_err());
+        assert!(!out.join(SUMMARY_FILE).exists());
+        assert!(!out.join(METRICS_FILE).exists());
+        // The model.json of the earlier batch stays beside the rows: a model,
+        // not a result.
+        assert_eq!(names(&out.join("a")), ["model.json", "result.csv"]);
     }
 }

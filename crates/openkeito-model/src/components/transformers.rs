@@ -689,6 +689,49 @@ pub const VECTOR_GROUPS: [&str; 12] = [
     "Yy0", "Yy6", "Yd1", "Yd5", "Yd7", "Yd11", "Dy1", "Dy5", "Dy7", "Dy11", "Dd0", "Dd6",
 ];
 
+/// One of [`VECTOR_GROUPS`]: the connections of the two sides (star or
+/// delta, with or without N/n) and the clock number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorGroupKind {
+    Yy0,
+    Yy6,
+    Yd1,
+    Yd5,
+    Yd7,
+    Yd11,
+    Dy1,
+    Dy5,
+    Dy7,
+    Dy11,
+    Dd0,
+    Dd6,
+}
+
+impl VectorGroup {
+    /// The kind of the group: `Some` for every group that
+    /// [`VectorGroup::parse`] gives, `None` for one made otherwise with a
+    /// clock number that OpenKeito does not support.
+    pub fn kind(&self) -> Option<VectorGroupKind> {
+        use VectorGroupKind::*;
+        let star = |w| matches!(w, WindingConnection::Star { .. });
+        Some(match (star(self.hv), star(self.lv), self.clock) {
+            (true, true, 0) => Yy0,
+            (true, true, 6) => Yy6,
+            (true, false, 1) => Yd1,
+            (true, false, 5) => Yd5,
+            (true, false, 7) => Yd7,
+            (true, false, 11) => Yd11,
+            (false, true, 1) => Dy1,
+            (false, true, 5) => Dy5,
+            (false, true, 7) => Dy7,
+            (false, true, 11) => Dy11,
+            (false, false, 0) => Dd0,
+            (false, false, 6) => Dd6,
+            _ => return None,
+        })
+    }
+}
+
 impl VectorGroup {
     /// Parses "YNd11", "Dyn11", "Yy0" and so on: the high-voltage letter in
     /// upper case (Y, YN or D), the low-voltage letter in lower case (y, yn

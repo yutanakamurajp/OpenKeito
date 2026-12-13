@@ -33,7 +33,7 @@ pub(super) fn converter(b: &mut Builder, c: &model::ConverterCircuit) -> Expansi
     // block opens, and with diodes, a switch that it closes onto the
     // antiparallel diodes of the bridge.
     let source_nodes = match c.block {
-        Some(behavior) => blocked_circuit(b, c, inner, behavior),
+        Some(blocked) => blocked_circuit(b, c, inner, blocked),
         None => inner,
     };
     for (p, ph) in PHASES.iter().enumerate() {
@@ -173,7 +173,7 @@ fn blocked_circuit(
     b: &mut Builder,
     c: &model::ConverterCircuit,
     inner: [Node; 3],
-    behavior: model::BlockedBehavior,
+    kind: model::BlockedCircuit,
 ) -> [Node; 3] {
     let blocked = b.signal(&format!("{}.blocked", c.name));
     let unblocked = b.signal(&format!("{}.unblocked", c.name));
@@ -195,7 +195,10 @@ fn blocked_circuit(
             breaker: Breaker::new(closed),
         })
     };
-    let diodes = behavior == model::BlockedBehavior::Diodes;
+    let diodes = match kind {
+        model::BlockedCircuit::Diodes { dc_nodes } => Some(dc_nodes),
+        model::BlockedCircuit::Open => None,
+    };
     let mut sources = [None; 3];
     for (p, ph) in PHASES.iter().enumerate() {
         sources[p] = b.inner(format!("V({}:source:{ph})", c.name));
@@ -205,11 +208,10 @@ fn blocked_circuit(
             inner[p],
             true,
             unblocked,
-            !diodes,
+            diodes.is_none(),
         ));
     }
-    if diodes {
-        let dc = c.dc_nodes.expect("validation: diodes need dc nodes");
+    if let Some(dc) = diodes {
         let (plus, minus) = b.two_nodes(dc);
         for (p, ph) in PHASES.iter().enumerate() {
             let node = b.inner(format!("V({}:bridge:{ph})", c.name));

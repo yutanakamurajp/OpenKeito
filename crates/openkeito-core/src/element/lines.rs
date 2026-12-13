@@ -2925,7 +2925,7 @@ mod tests {
             "components": [{}]}}"#,
             c.join(",\n")
         );
-        openkeito_model::load_str(&text).unwrap().model
+        openkeito_model::load_str(&text).unwrap().model.into_model()
     }
 
     /// Where a step of the ring spends its time, per kind of line (not run
@@ -2945,7 +2945,8 @@ mod tests {
         for n in [10, 30, 100, 300] {
             for line_type in ["pi_line", "bergeron_line"] {
                 let model = ring(n, line_type);
-                let mut net = crate::netlist::build(&model);
+                let validated = openkeito_model::ValidatedModel::new(model.clone()).unwrap();
+                let mut net = crate::netlist::build(&validated);
                 for e in net.elements.iter_mut() {
                     e.prepare(&stages).unwrap();
                 }

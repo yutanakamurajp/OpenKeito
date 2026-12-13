@@ -17,7 +17,9 @@ mod switching;
 use crate::clock::Stopwatch;
 use std::collections::HashMap;
 
-use openkeito_model::{self as model, Diagnostic, Method, Model, Severity};
+use openkeito_model::{self as model, Diagnostic, Method, Model, ValidatedModel};
+
+use crate::PreparedModel;
 
 pub use error::{Equations, SimError};
 pub use operating_point::MAX_OPERATING_POINT_ITERATIONS;
@@ -377,32 +379,52 @@ impl std::fmt::Debug for Simulator {
 }
 
 impl Simulator {
-    /// Builds the circuit. The model is validated first; errors are returned
-    /// as diagnostics.
+    /// Builds the circuit of a validated model.
+    pub fn new(m: &ValidatedModel) -> Result<Simulator, Vec<Diagnostic>> {
+        Simulator::new_in(m, std::path::Path::new(""))
+    }
+
+    /// Builds the circuit of a model. What its declared version leaves out
+    /// is written in first and the model is validated
+    /// ([`ValidatedModel::new`], as `load_str` does); errors are returned as
+    /// diagnostics. A model that is validated already is built by
+    /// [`Simulator::new`] without a copy and a second validation.
     pub fn from_model(m: &Model) -> Result<Simulator, Vec<Diagnostic>> {
         Simulator::from_model_in(m, std::path::Path::new(""))
     }
 
     /// Like `from_model`, for a model whose dll blocks give their paths
-    /// relative to `dir` (the folder of the model file; `from_model` takes
-    /// them relative to the current directory). The DLLs are loaded and
-    /// compared with their blocks here (E321–E327); they are called from
-    /// t = 0 on.
+    /// relative to `dir` (see [`Simulator::new_in`]).
     pub fn from_model_in(m: &Model, dir: &std::path::Path) -> Result<Simulator, Vec<Diagnostic>> {
-        let diagnostics = model::validate(m);
-        if diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            return Err(diagnostics);
-        }
-        let dlls = crate::dll::open(m, dir)?;
+        Simulator::new_in(&ValidatedModel::new(m.clone())?, dir)
+    }
+
+    /// Like `new`, for a model whose dll blocks give their paths relative to
+    /// `dir` (the folder of the model file; `new` takes them relative to the
+    /// current directory). The DLLs are loaded and compared with their
+    /// blocks here ([`PreparedModel::new`], E321–E327).
+    pub fn new_in(
+        validated: &ValidatedModel,
+        dir: &std::path::Path,
+    ) -> Result<Simulator, Vec<Diagnostic>> {
+        Simulator::prepared(PreparedModel::new(validated, dir)?)
+    }
+
+    /// Builds the circuit of a prepared model: a validated model with its
+    /// DLLs loaded and compared with their blocks. The DLLs are called from
+    /// t = 0 on. Errors of the building (a measurement that names no current
+    /// or voltage of its component) are returned as diagnostics.
+    pub fn prepared(prepared: PreparedModel<'_>) -> Result<Simulator, Vec<Diagnostic>> {
+        let (validated, dlls) = prepared.into_parts();
+        let m = validated.model();
 
         // The blocks written in the model, whose signals are recorded when
         // no outputs are given, and the model with the blocks of its
         // converters, which the solver runs (`netlist::build_divided` adds
         // them on its own).
         let written = model::signal_names(&m.controls);
-        let net = netlist::build_divided(m);
-        let expanded = model::expanded(m);
-        let m = &*expanded;
+        let net = netlist::build_divided(validated);
+        let m = validated.expanded();
         let h = m.simulation.time_step_s;
         let node_terms = |n: &str| vec![Term::Unknown(net.node_index[n], 1.0)];
 
@@ -446,8 +468,9 @@ impl Simulator {
                     }
                     model::Quantity::ComponentSignal { component, signal } => {
                         let name = format!("{component}.{signal}");
-                        // Validation has compared the signal with those the
-                        // component type declares.
+                        // The model is a `ValidatedModel`, whose validation
+                        // has compared the signal with those the component
+                        // type declares (E244).
                         let k = net
                             .roles
                             .signals
@@ -482,13 +505,7 @@ impl Simulator {
             unknown.dedup_by(|a, b| a.path == b.path);
             return Err(unknown);
         }
-        let controls = Controls::with_dlls(
-            &m.controls,
-            h,
-            m.effective_version(),
-            |i| measurement_slot[i],
-            dlls,
-        );
+        let controls = Controls::with_dlls(validated, |i| measurement_slot[i], dlls);
         let signal_names = written;
         let grid_forming_limits: Vec<(String, usize)> = m
             .components

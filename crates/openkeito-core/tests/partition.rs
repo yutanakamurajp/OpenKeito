@@ -31,6 +31,7 @@
 
 mod common;
 
+use common::metamorphic::fingerprint;
 use common::{run_sim, Run};
 use openkeito_core::{SimError, Simulator};
 use serde_json::{json, Value};
@@ -244,52 +245,6 @@ fn run_joint(model: &Value, partitioning: &str, threads: usize) -> Run {
     sim.use_threads(threads);
     let h = model["simulation"]["time_step_s"].as_f64().unwrap();
     run_sim(sim, h)
-}
-
-/// Everything of a run that must not depend on the number of threads.
-fn fingerprint(r: &Run) -> (Vec<Vec<u64>>, String) {
-    let bits =
-        r.t.iter()
-            .zip(&r.rows)
-            .map(|(t, row)| {
-                std::iter::once(t.to_bits())
-                    .chain(row.iter().map(|v| v.to_bits()))
-                    .collect()
-            })
-            .collect();
-    let s = &r.stats;
-    let counts = format!(
-        "{:?} {} {} {} {} {} {} {} {} {} {} {} {} {} {:?} {:?} {:?}",
-        s.events
-            .iter()
-            .map(|e| (
-                e.time_s.to_bits(),
-                &e.component,
-                e.action,
-                e.interrupted_current_a.map(f64::to_bits)
-            ))
-            .collect::<Vec<_>>(),
-        s.steps,
-        s.rows,
-        s.factorizations,
-        s.solves,
-        s.resolves,
-        s.operating_point_iterations,
-        s.max_operating_point_iterations,
-        s.instants_within_steps,
-        s.split_steps,
-        s.max_resolves_per_step,
-        s.cycle_fallbacks,
-        s.instant_limit_steps,
-        s.max_condition_estimate.to_bits(),
-        s.initialization.as_ref().map(|i| (
-            i.max_voltage_deviation_v.to_bits(),
-            i.max_current_deviation_a.map(f64::to_bits)
-        )),
-        s.warnings.iter().map(|w| w.code).collect::<Vec<_>>(),
-        (s.parts, s.largest_part_unknowns, s.links),
-    );
-    (bits, counts)
 }
 
 /// Largest difference between the rows of two runs, relative to the largest

@@ -42,11 +42,22 @@ use openkeito_model::{self as model, Diagnostic};
 use serde::Serialize;
 
 #[cfg(all(feature = "dll", windows, target_arch = "x86_64"))]
-pub(crate) use host::Instance;
+pub(crate) use host::{Instance, Opened};
 
 /// Without the loader there is no instance.
 #[cfg(not(all(feature = "dll", windows, target_arch = "x86_64")))]
 pub(crate) enum Instance {}
+
+/// Without the loader no DLL is opened.
+#[cfg(not(all(feature = "dll", windows, target_arch = "x86_64")))]
+pub(crate) enum Opened {}
+
+#[cfg(not(all(feature = "dll", windows, target_arch = "x86_64")))]
+impl Opened {
+    pub fn instance(self, _b: &model::Dll) -> Instance {
+        match self {}
+    }
+}
 
 #[cfg(not(all(feature = "dll", windows, target_arch = "x86_64")))]
 impl Instance {
@@ -172,26 +183,25 @@ fn type_name(t: i32) -> String {
     }
 }
 
+/// The size in bytes of a value of the data type `t` in a structure: that
+/// of a type of the interface, 8 for a c_string_T (a pointer on x64). A type
+/// outside the interface, which `compare` refuses (E325, E326) before a
+/// structure is laid out, takes 8 bytes, as `put` and `get` of the host
+/// write and read it.
+pub(crate) fn type_size(t: i32) -> usize {
+    data_type(t).map_or(8, |(_, size, _)| size)
+}
+
 /// The offsets of the values of a C structure whose fields are the given
 /// (data type, count) in order: arrays of `count` values, each field at a
-/// multiple of the size of its type. Returns the (offset, data type) of every
-/// value and the size of the structure (a multiple of its largest field).
-///
-/// Every type is one of the interface (1 to 10): `compare` refuses a port
-/// (E325) or a parameter (E326) of another type before a structure is laid
-/// out.
+/// multiple of the size of its type (`type_size`). Returns the (offset, data
+/// type) of every value and the size of the structure (a multiple of its
+/// largest field).
 pub(crate) fn layout(fields: &[(i32, usize)]) -> (Vec<(usize, i32)>, usize) {
     let mut slots = Vec::new();
     let (mut offset, mut align) = (0usize, 1usize);
     for &(t, count) in fields {
-        let size = match t {
-            C_STRING => 8,
-            _ => {
-                data_type(t)
-                    .expect("a type of the interface, checked by compare")
-                    .1
-            }
-        };
+        let size = type_size(t);
         offset = offset.div_ceil(size) * size;
         align = align.max(size);
         for k in 0..count {
@@ -236,8 +246,15 @@ fn width(ports: &[Port]) -> i64 {
 }
 
 /// Compares a block with what its DLL says (E324–E327). `p` is the path of
-/// the block, `h` the time step.
-pub(crate) fn compare(block: &model::Dll, p: &str, info: &Info, h: f64, d: &mut Vec<Diagnostic>) {
+/// the block, `h` the time step. Returns the number of time steps from one
+/// call of the DLL to the next (`steps_per_call`), `None` with E327.
+pub(crate) fn compare(
+    block: &model::Dll,
+    p: &str,
+    info: &Info,
+    h: f64,
+    d: &mut Vec<Diagnostic>,
+) -> Option<u64> {
     let name = &block.name;
     if info.interface_version[0] != 1 {
         d.push(Diagnostic::error(
@@ -413,7 +430,8 @@ pub(crate) fn compare(block: &model::Dll, p: &str, info: &Info, h: f64, d: &mut 
             ));
         }
     }
-    if steps_per_call(info.sample_time_s, h).is_none() {
+    let every = steps_per_call(info.sample_time_s, h);
+    if every.is_none() {
         let t = info.sample_time_s;
         d.push(Diagnostic::error(
             "E327",
@@ -435,9 +453,11 @@ pub(crate) fn compare(block: &model::Dll, p: &str, info: &Info, h: f64, d: &mut 
              time_step_s to the sample time of the DLL or to an integer fraction of it.",
         ));
     }
+    every
 }
 
 /// E321 for every dll block of a model, in a build that does not load DLLs.
+#[cfg(not(all(feature = "dll", windows, target_arch = "x86_64")))]
 fn not_supported(m: &model::Model) -> Vec<Diagnostic> {
     let blocks = dll_blocks(m);
     blocks
@@ -480,67 +500,41 @@ fn dll_blocks(m: &model::Model) -> Vec<(usize, &model::Dll)> {
 /// themselves give: a file that cannot be loaded or lacks a function (E323),
 /// and the comparison of the block with the DLL (E324–E327). Paths are
 /// relative to `dir`. Without the loader, E321 for every block. Nothing for a
-/// model without dll blocks.
-pub fn check(m: &model::Model, dir: &Path) -> Vec<Diagnostic> {
-    if dll_blocks(m).is_empty() {
-        return Vec::new();
-    }
-    if !supported() {
-        return not_supported(m);
-    }
-    #[cfg(all(feature = "dll", windows, target_arch = "x86_64"))]
-    {
-        let mut d = Vec::new();
-        for (i, b) in dll_blocks(m) {
-            if let Err(e) = host::Library::load_checked(b, &format!("controls[{i}]"), dir, m) {
-                d.extend(e);
-            }
-        }
-        d
+/// model without dll blocks. The DLLs are loaded and released again
+/// (`PreparedModel::new` keeps them).
+pub fn check(validated: &model::ValidatedModel, dir: &Path) -> Vec<Diagnostic> {
+    open(validated.model(), dir).err().unwrap_or_default()
+}
+
+/// Loads the DLLs of the dll blocks of a validated model and compares them
+/// with their blocks: by the index of the block among the controls, the
+/// opened DLL of a dll block and `None` for the other blocks (an empty list
+/// for a model without dll blocks). Or the diagnostics of `check`.
+pub(crate) fn open(m: &model::Model, dir: &Path) -> Result<Vec<Option<Opened>>, Vec<Diagnostic>> {
+    let blocks = dll_blocks(m);
+    if blocks.is_empty() {
+        return Ok(Vec::new());
     }
     #[cfg(not(all(feature = "dll", windows, target_arch = "x86_64")))]
     {
         let _ = dir;
-        unreachable!("not supported")
-    }
-}
-
-/// Loads the DLLs of the dll blocks of a validated model and allocates an
-/// instance of each (the DLL is called from t = 0 on, by the block).
-/// Returns them by the name of their block, or the diagnostics of `check`.
-pub(crate) fn open(
-    m: &model::Model,
-    dir: &Path,
-) -> Result<Vec<(String, Instance)>, Vec<Diagnostic>> {
-    if dll_blocks(m).is_empty() {
-        return Ok(Vec::new());
-    }
-    if !supported() {
-        return Err(not_supported(m));
+        Err(not_supported(m))
     }
     #[cfg(all(feature = "dll", windows, target_arch = "x86_64"))]
     {
         let mut d = Vec::new();
-        let mut instances = Vec::new();
-        for (i, b) in dll_blocks(m) {
-            let p = format!("controls[{i}]");
-            match host::Library::load_checked(b, &p, dir, m)
-                .map(|(lib, info)| Instance::new(lib, info, b, m))
-            {
-                Ok(instance) => instances.push((b.name.clone(), instance)),
+        let mut opened: Vec<Option<Opened>> = (0..m.controls.len()).map(|_| None).collect();
+        for (i, b) in blocks {
+            match host::Library::load_checked(b, &format!("controls[{i}]"), dir, m) {
+                Ok(o) => opened[i] = Some(o),
                 Err(e) => d.extend(e),
             }
         }
         if d.is_empty() {
-            Ok(instances)
+            Ok(opened)
         } else {
             Err(d)
         }
-    }
-    #[cfg(not(all(feature = "dll", windows, target_arch = "x86_64")))]
-    {
-        let _ = dir;
-        unreachable!("not supported")
     }
 }
 

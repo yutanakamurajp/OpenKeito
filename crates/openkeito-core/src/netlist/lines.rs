@@ -85,22 +85,30 @@ fn pi_line_of<const M: usize>(b: &mut Builder, l: &model::PiLine) -> Expansion {
 
 /// One element: the currents 0 to n - 1 flow into the line at its first
 /// end, n to 2n - 1 at its second.
-pub(super) fn bergeron_line(b: &mut Builder, l: &model::BergeronLine) -> Expansion {
-    by_conductors!(l.ends().count(), bergeron_line_of(b, l))
+/// `modes`: the modes of `l` (`ValidatedModel::line_modes`).
+pub(super) fn bergeron_line(
+    b: &mut Builder,
+    l: &model::BergeronLine,
+    modes: &model::LineModes,
+) -> Expansion {
+    by_conductors!(l.ends().count(), bergeron_line_of(b, l, modes))
 }
 
-fn bergeron_line_of<const M: usize>(b: &mut Builder, l: &model::BergeronLine) -> Expansion {
+fn bergeron_line_of<const M: usize>(
+    b: &mut Builder,
+    l: &model::BergeronLine,
+    modes: &model::LineModes,
+) -> Expansion {
     let ends = l.ends();
     let labels = ends.labels();
     let [from_names, to_names] = ends.node_lists();
     let from: [_; M] = b.conductor_nodes(&from_names);
     let to: [_; M] = b.conductor_nodes(&to_names);
-    let modes = l.modes().expect("validated line parameters");
     let e = b.push(Box::new(BergeronLine::<M>::new(
         l.name.clone(),
         from,
         to,
-        &modes,
+        modes,
     )));
     let mut currents = conductor_quantities(e, ".0", 0, 1.0, &labels);
     currents.extend(conductor_quantities(e, ".1", labels.len(), 1.0, &labels));

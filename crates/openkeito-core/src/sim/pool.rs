@@ -355,9 +355,14 @@ mod threads {
             let mut workers = Vec::with_capacity(threads - 1);
             for k in 1..threads {
                 let shared = shared.clone();
-                let spawned = std::thread::Builder::new()
-                    .name(format!("openkeito-part-{k}"))
-                    .spawn(move || shared.serve(k));
+                let builder = std::thread::Builder::new().name(format!("openkeito-part-{k}"));
+                #[cfg(test)]
+                let spawned = match super::tests::refused(k) {
+                    Some(e) => Err(e),
+                    None => builder.spawn(move || shared.serve(k)),
+                };
+                #[cfg(not(test))]
+                let spawned = builder.spawn(move || shared.serve(k));
                 match spawned {
                     Ok(handle) => workers.push(handle),
                     Err(_) => break,
@@ -522,6 +527,43 @@ mod tests {
 
     use super::threads::MAX_TASKS;
     use super::Pool;
+
+    thread_local! {
+        /// `Pool::new` on this thread is refused the threads from this one
+        /// on (1: all), as when the system starts no more threads.
+        static REFUSED_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+
+    /// The error of thread `k` of a pool when `REFUSED_FROM` refuses it.
+    pub(super) fn refused(k: usize) -> Option<std::io::Error> {
+        (k >= REFUSED_FROM.with(std::cell::Cell::get))
+            .then(|| std::io::Error::other("injected failure"))
+    }
+
+    #[test]
+    fn threads_that_cannot_start_leave_a_smaller_pool_or_none() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REFUSED_FROM.with(|r| r.set(usize::MAX));
+            }
+        }
+        let _reset = Reset;
+        // Threads 2 and 3 refused: the pool works on the two it has.
+        REFUSED_FROM.with(|r| r.set(2));
+        let mut pool = Pool::new(4).expect("one thread starts");
+        assert_eq!(pool.threads(), 2);
+        let calls = AtomicU64::new(0);
+        pool.run(7, &|_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 7);
+        drop(pool);
+        // Every thread refused: no pool, and the caller runs alone.
+        REFUSED_FROM.with(|r| r.set(1));
+        assert!(Pool::new(4).is_none());
+        assert!(Pool::new(2).is_none());
+    }
 
     #[test]
     fn every_task_runs_once_whatever_the_number_of_threads() {

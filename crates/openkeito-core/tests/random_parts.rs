@@ -15,6 +15,7 @@
 
 mod common;
 
+use common::metamorphic::fingerprint;
 use common::{run_sim, Run};
 use openkeito_core::Simulator;
 use serde_json::{json, Value};
@@ -158,39 +159,6 @@ fn run(model: &Value, way: Way) -> Run {
     }
     let h = model["simulation"]["time_step_s"].as_f64().unwrap();
     run_sim(sim, h)
-}
-
-/// Everything of a run that must not depend on how its parts are solved.
-fn fingerprint(r: &Run) -> (Vec<Vec<u64>>, String) {
-    let bits =
-        r.t.iter()
-            .zip(&r.rows)
-            .map(|(t, row)| {
-                std::iter::once(t.to_bits())
-                    .chain(row.iter().map(|v| v.to_bits()))
-                    .collect()
-            })
-            .collect();
-    let s = &r.stats;
-    let counts = format!(
-        "{:?} {} {} {} {} {} {} {} {} {} {} {}",
-        s.events
-            .iter()
-            .map(|e| (e.time_s.to_bits(), &e.component, e.action))
-            .collect::<Vec<_>>(),
-        s.steps,
-        s.factorizations,
-        s.solves,
-        s.resolves,
-        s.operating_point_iterations,
-        s.instants_within_steps,
-        s.split_steps,
-        s.max_resolves_per_step,
-        s.cycle_fallbacks,
-        s.instant_limit_steps,
-        s.max_condition_estimate.to_bits(),
-    );
-    (bits, counts)
 }
 
 /// Runs the circuits of `seeds` in every way and returns the number of

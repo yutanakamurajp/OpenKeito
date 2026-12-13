@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use openkeito_model::{self as model, Diagnostic};
 
 use super::ffi::{self, Call, GetInfo, Module};
-use super::{compare, data_type, layout, steps_per_call, DllReport, Info};
+use super::{compare, data_type, layout, DllReport, Info};
 
 /// The functions a DLL must have; `Model_FirstCall` is called when present.
 const REQUIRED: [&str; 5] = [
@@ -232,7 +232,7 @@ impl Library {
         p: &str,
         dir: &Path,
         m: &model::Model,
-    ) -> Result<(Loaded, Info), Vec<Diagnostic>> {
+    ) -> Result<Opened, Vec<Diagnostic>> {
         let file = resolve(dir, &b.path);
         let lib = Library::load(&file).map_err(|reason| {
             vec![Diagnostic::error(
@@ -261,11 +261,14 @@ impl Library {
             )]
         })?;
         let mut d = Vec::new();
-        compare(b, p, &info, m.simulation.time_step_s, &mut d);
-        if d.is_empty() {
-            Ok((Loaded { lib, raw }, info))
-        } else {
-            Err(d)
+        // `compare` gives the steps from one call to the next, or E327.
+        match compare(b, p, &info, m.simulation.time_step_s, &mut d) {
+            Some(every) if d.is_empty() => Ok(Opened {
+                loaded: Loaded { lib, raw },
+                info,
+                every,
+            }),
+            _ => Err(d),
         }
     }
 }
@@ -274,6 +277,21 @@ impl Library {
 pub(crate) struct Loaded {
     lib: Library,
     raw: *const ffi::ModelInfo,
+}
+
+/// A loaded DLL that `compare` found to fit its block: its information and
+/// the number of time steps from one call to the next.
+pub(crate) struct Opened {
+    loaded: Loaded,
+    info: Info,
+    every: u64,
+}
+
+impl Opened {
+    /// An instance of the DLL for the block `b` (`Instance::new`).
+    pub fn instance(self, b: &model::Dll) -> Instance {
+        Instance::new(self, b)
+    }
 }
 
 /// The file of a path of a block: relative to `dir`, made absolute so that
@@ -414,8 +432,12 @@ impl Instance {
     /// Allocates an instance of a checked DLL and fills its parameters:
     /// the defaults of the DLL, then the values of the block. The DLL is
     /// not called yet (`initialize`).
-    pub fn new(loaded: Loaded, info: Info, b: &model::Dll, m: &model::Model) -> Instance {
-        let Loaded { lib, raw: info_ptr } = loaded;
+    pub fn new(opened: Opened, b: &model::Dll) -> Instance {
+        let Opened {
+            loaded: Loaded { lib, raw: info_ptr },
+            info,
+            every,
+        } = opened;
         // The parameters: defaults of the DLL, then the values of the block.
         // SAFETY: `info` was read from `info_ptr`, which stays valid while
         // the DLL is loaded; its parameter array has `info.parameters.len()`
@@ -485,8 +507,6 @@ impl Instance {
             float_states: ptr_or_null(&mut floats),
             double_states: ptr_or_null(&mut doubles),
         });
-        let h = m.simulation.time_step_s;
-        let every = steps_per_call(info.sample_time_s, h).expect("checked by compare");
         Instance {
             lib,
             raw,

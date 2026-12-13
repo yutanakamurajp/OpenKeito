@@ -27,7 +27,7 @@ fn fixture(v: FormatVersion) -> String {
 fn load(v: FormatVersion) -> Model {
     let loaded = load_str(&fixture(v)).unwrap_or_else(|d| panic!("{v}: {d:#?}"));
     assert!(loaded.warnings.is_empty(), "{v}: {:#?}", loaded.warnings);
-    loaded.model
+    loaded.model.into_model()
 }
 
 /// The text of the fixture of `v` with `version` declared instead.

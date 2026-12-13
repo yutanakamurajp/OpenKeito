@@ -1156,7 +1156,7 @@ mod tests {
                         {{"type": "branch_current", "component": "F1"}}]}}"#,
             c.join(",\n")
         );
-        openkeito_model::load_str(&text).unwrap().model
+        openkeito_model::load_str(&text).unwrap().model.into_model()
     }
 
     fn rows(sim: Simulator) -> (Vec<Vec<u64>>, u64, u64) {

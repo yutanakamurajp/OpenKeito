@@ -8,7 +8,8 @@ issue for it. Say which version you used (`openkeito --version`), what an attack
 and how to reproduce it.
 
 Only the latest release is supported: fixes are made on the main branch and released from
-there.
+there. How to check that a file of a release was built by this repository's workflow from
+the tag it names is in [docs/releases.md](docs/releases.md).
 
 ## What to expect from the parts
 

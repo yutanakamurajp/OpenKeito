@@ -639,15 +639,41 @@ fn line_ends(c: &Component) -> Option<[Vec<String>; 2]> {
     }
 }
 
+/// What the builder reads of a model: the model with the control blocks of
+/// its converters, and what its validation found of its components. A
+/// `ValidatedModel` outside the tests; the tests of the expansion of single
+/// components, which are no valid circuits, give their own (`columns_tests`).
+pub(crate) trait Source {
+    fn expanded(&self) -> &model::Model;
+    fn line_modes(&self, component: usize) -> &model::LineModes;
+    fn vector_group(&self, component: usize) -> (model::VectorGroup, model::VectorGroupKind);
+    fn shaft(&self, component: usize) -> Option<(&model::Shaft, usize)>;
+}
+
+impl Source for model::ValidatedModel {
+    fn expanded(&self) -> &model::Model {
+        model::ValidatedModel::expanded(self)
+    }
+    fn line_modes(&self, component: usize) -> &model::LineModes {
+        model::ValidatedModel::line_modes(self, component)
+    }
+    fn vector_group(&self, component: usize) -> (model::VectorGroup, model::VectorGroupKind) {
+        model::ValidatedModel::vector_group(self, component)
+    }
+    fn shaft(&self, component: usize) -> Option<(&model::Shaft, usize)> {
+        model::ValidatedModel::shaft(self, component)
+    }
+}
+
 /// Builds the elements of a validated model as one part, whatever the model
 /// says about its division.
-pub(crate) fn build(m: &model::Model) -> Netlist {
+pub(crate) fn build(m: &impl Source) -> Netlist {
     build_parts(m, model::Partitioning::Off, false)
 }
 
 /// Builds the elements of a validated model, divided into parts as its
 /// `simulation.partitioning` says.
-pub(crate) fn build_divided(m: &model::Model) -> Netlist {
+pub(crate) fn build_divided(m: &model::ValidatedModel) -> Netlist {
     build_parts(m, m.simulation.partitioning(), false)
 }
 
@@ -668,8 +694,9 @@ pub struct ComponentNodes {
 }
 
 /// The nodes of every component of a validated model as the solver builds
-/// the circuit, in the order of the model. Nothing is solved.
-pub fn component_nodes(m: &model::Model) -> Vec<ComponentNodes> {
+/// the circuit, in the order of the model. Nothing is solved. (A model that
+/// is not valid cannot be built: it is no `ValidatedModel`.)
+pub fn component_nodes(m: &model::ValidatedModel) -> Vec<ComponentNodes> {
     let netlist = build_parts(m, model::Partitioning::Off, true);
     let mut name_of: HashMap<usize, &str> = HashMap::new();
     for (n, i) in &netlist.node_index {
@@ -716,10 +743,14 @@ pub fn component_nodes(m: &model::Model) -> Vec<ComponentNodes> {
         .collect()
 }
 
-fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool) -> Netlist {
+fn build_parts(
+    validated: &impl Source,
+    partitioning: model::Partitioning,
+    record: bool,
+) -> Netlist {
     // With the control blocks of the converters, whose signals their
     // sources follow.
-    let m = &*model::expanded(m);
+    let m = validated.expanded();
     let signal_index: HashMap<String, usize> = model::signal_names(&m.controls)
         .into_iter()
         .enumerate()
@@ -810,7 +841,9 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::CoupledRl(c) => passive::coupled_rl(&mut b, c),
             Component::PiLine(c) => lines::pi_line(&mut b, c),
             Component::Transformer(c) => transformers::transformer(&mut b, c),
-            Component::ThreePhaseTransformer(c) => transformers::three_phase_transformer(&mut b, c),
+            Component::ThreePhaseTransformer(c) => {
+                transformers::three_phase_transformer(&mut b, c, validated.vector_group(index))
+            }
             Component::Fault(c) => switches::fault(&mut b, c),
             Component::ThreePhaseLoad(c) => loads::three_phase_load(&mut b, c),
             Component::VoltageDependentLoad(c) => loads::voltage_dependent_load(&mut b, c),
@@ -821,7 +854,9 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::NonlinearResistor(c) => nonlinear::nonlinear_resistor(&mut b, c),
             Component::NonlinearInductor(c) => nonlinear::nonlinear_inductor(&mut b, c),
             Component::ElectrolyzerStack(c) => nonlinear::electrolyzer_stack(&mut b, c),
-            Component::BergeronLine(c) => lines::bergeron_line(&mut b, c),
+            Component::BergeronLine(c) => {
+                lines::bergeron_line(&mut b, c, validated.line_modes(index))
+            }
             Component::FrequencyDependentLine(c) => lines::frequency_dependent_line(&mut b, c),
             Component::PhaseDomainLine(c) => lines::phase_domain_line(&mut b, c),
             Component::ControlledVoltageSource(c) => sources::controlled_voltage_source(&mut b, c),
@@ -832,10 +867,13 @@ fn build_parts(m: &model::Model, partitioning: model::Partitioning, record: bool
             Component::ThreePhaseControlledCurrentSource(c) => {
                 sources::three_phase_controlled_current_source(&mut b, c)
             }
-            Component::SynchronousMachine(c) => machines::synchronous_machine(&mut b, c),
+            Component::SynchronousMachine(c) => {
+                machines::synchronous_machine(&mut b, c, validated.shaft(index))
+            }
             Component::InductionMachine(c) => machines::induction_machine(&mut b, c),
             Component::GridFollowingConverter(_) | Component::GridFormingConverter(_) => {
-                let circuit = model::converter_circuit(c).expect("a converter");
+                let circuit =
+                    model::converter_circuit(c).expect("a converter of a valid model (E291)");
                 converters::converter(&mut b, &circuit)
             }
             Component::Vcvs(c) => dependent::vcvs(&mut b, c),

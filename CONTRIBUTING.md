@@ -55,7 +55,7 @@ virtual environment kept in `.venv` and run the Python checks:
 ```sh
 python -m venv .venv                     # then activate it
 python -m pip install ".[test,lint,pandapower,powsybl,opendss,mcp,paper]"
-python -m pyflakes python paper docs/tutorial
+python -m pyflakes python paper scripts docs/tutorial
 python -m pytest
 ```
 
@@ -88,10 +88,32 @@ Every dependency must carry a license that MIT OR Apache-2.0 allows; a new licen
 identifier fails the check until it is added to `deny.toml`, with the reason.
 
 These checks, run on Windows by the maintainers, decide a merge. The workflow
-`.github/workflows/ci.yml` runs the same on Windows, macOS and Linux, but only when it is
-started by hand; say so in the pull request when a change is likely to behave differently
-on another system. Times are not compared there; when a change can affect the speed,
-measure as [docs/performance.md](docs/performance.md) says.
+`.github/workflows/ci.yml` runs them on every push and pull request, and can also be
+started by hand (`gh workflow run CI --ref <branch>`): formatting, clippy and the tests on
+Windows, macOS and Linux (with the feature `dll` on Windows), the tests on the oldest
+supported Rust (1.85.0), the licenses, the WebAssembly module against the command and the
+browser page, and the Python checks on the three systems (Python 3.11, and 3.10 on Linux).
+Say in the pull request when a change is likely to behave differently on another system.
+Times are not compared there; the work of the solver is: `cargo test` runs every example
+and benchmark model and compares the counts of its summary (factorizations, solutions,
+iterations, split steps and the rest) with `benchmarks/work_counts.json`. A change that is
+meant to change them writes the record again and says why in the commit message
+([docs/benchmarks.md](docs/benchmarks.md)); when a change can affect the speed, measure as
+[docs/performance.md](docs/performance.md) says.
+
+Two other workflows run on a schedule and by hand, not on pushes or pull requests:
+`.github/workflows/security-nightly.yml` every day (the advisories of the Rust and Python
+dependencies, Miri on the tests of the thread pool and of the line ends taken apart, and
+ThreadSanitizer on those of the thread pool), and `.github/workflows/fuzz.yml` every week
+(each fuzz target of the loaders for two minutes; [fuzz/README.md](fuzz/README.md)). They
+check what can change without a change here (new advisories) or takes too long for every
+push. A third, `.github/workflows/benchmark.yml`, measures the run times of the
+representative models against the last release every week and keeps the report as an
+artifact; it is a report, not a check ([docs/benchmarks.md](docs/benchmarks.md)).
+`.github/workflows/release.yml` runs only on the tag of a release: it builds the files of
+the release with `scripts/release.py`, which also runs on a computer of one's own, and
+puts them on a draft release of the tag, which the maintainers then publish with
+`gh release edit vX.Y.Z --draft=false` ([docs/releases.md](docs/releases.md)).
 
 ## What a change needs
 
@@ -99,6 +121,9 @@ measure as [docs/performance.md](docs/performance.md) says.
   with a closed-form solution, a hand calculation or the same equations integrated
   separately, and the comment of the test says where its tolerance comes from. A fix comes
   with a test that failed before it.
+- **A new file or thread operation of the command** (`openkeito-cli`) calls `fault::check`
+  (`crates/openkeito-cli/src/fault.rs`), so that its tests can make it fail, and its failure
+  gets a test of the exit code, the diagnostic and the files left in the output directory.
 - **A new component** needs: the model structure with units in the field names and doc
   comments, validation, a catalog entry with an example (`openkeito components`), the
   element in `openkeito-core`, and the test above.

@@ -7,7 +7,7 @@
 use crate::clock::Stopwatch;
 use std::f64::consts::PI;
 
-use openkeito_model::{self as model, BusRef, Diagnostic, Model, Severity};
+use openkeito_model::{BusRef, Diagnostic, Model, ValidatedModel};
 use serde::Serialize;
 
 use crate::element::Element;
@@ -130,25 +130,46 @@ impl std::fmt::Debug for FrequencyScanner {
     }
 }
 
+/// E190: the model has no `frequency_scan`.
+fn no_scan() -> Diagnostic {
+    Diagnostic::error(
+        "E190",
+        "frequency_scan",
+        "the model has no frequency_scan",
+        "Add \"frequency_scan\": {\"start_hz\": 1, \"stop_hz\": 2500, \"points\": 2500, \
+         \"nodes\": [...]} with the nodes or buses to scan.",
+    )
+}
+
 impl FrequencyScanner {
-    /// Builds the network of a model with a `frequency_scan`. The model is
-    /// validated first; errors are returned as diagnostics.
+    /// Builds the network of a model with a `frequency_scan`. What its
+    /// declared version leaves out is written in first and the model is
+    /// validated ([`ValidatedModel::new`], as `load_str` does); errors are
+    /// returned as diagnostics, E190 last for a model without
+    /// `frequency_scan`. A model that is validated already is built by
+    /// [`FrequencyScanner::new`] without a copy and a second validation.
     pub fn from_model(m: &Model) -> Result<FrequencyScanner, Vec<Diagnostic>> {
-        let mut diagnostics = model::validate(m);
+        match ValidatedModel::new(m.clone()) {
+            Ok(validated) => FrequencyScanner::new(&validated),
+            Err(mut diagnostics) => {
+                if m.frequency_scan.is_none() {
+                    diagnostics.push(no_scan());
+                }
+                Err(diagnostics)
+            }
+        }
+    }
+
+    /// Builds the network of a validated model with a `frequency_scan`
+    /// (E190 without one, after the warnings of the validation).
+    pub fn new(validated: &ValidatedModel) -> Result<FrequencyScanner, Vec<Diagnostic>> {
+        let m = validated.model();
+        let mut diagnostics = validated.warnings().to_vec();
         let Some(scan) = &m.frequency_scan else {
-            diagnostics.push(Diagnostic::error(
-                "E190",
-                "frequency_scan",
-                "the model has no frequency_scan",
-                "Add \"frequency_scan\": {\"start_hz\": 1, \"stop_hz\": 2500, \"points\": 2500, \
-                 \"nodes\": [...]} with the nodes or buses to scan.",
-            ));
+            diagnostics.push(no_scan());
             return Err(diagnostics);
         };
-        if diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            return Err(diagnostics);
-        }
-        let net = netlist::build(m);
+        let net = netlist::build(validated);
         // The validation has said which elements the scan takes as off
         // (W192), so that `validate` gives the warning before a scan does.
         debug_assert_eq!(

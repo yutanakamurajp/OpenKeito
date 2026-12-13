@@ -1,7 +1,9 @@
 # Performance
 
 Run times of reference cases, measured locally (times are not compared in CI). Report the
-accuracy of a case together with its time.
+accuracy of a case together with its time. What CI checks instead (the work of the solver on
+the representative models) and the weekly and manual report of their times against the last
+release are in [benchmarks.md](benchmarks.md).
 
 ## Machine
 

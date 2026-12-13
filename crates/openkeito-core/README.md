@@ -15,9 +15,13 @@ systems.
   number of threads.
 
 `Simulator` runs a model of `openkeito-model` and hands its rows to a sink;
-`FrequencyScanner` computes the impedances of a frequency scan. The crate writes no files:
-`openkeito-cli` is the command `openkeito` and the library that writes the result files and
-the summary. The methods, with their references and the tests against closed-form
+`FrequencyScanner` computes the impedances of a frequency scan. Both are built from a
+`ValidatedModel` (`Simulator::new`, `FrequencyScanner::new`; `from_model` validates a
+`Model` first), so that what the solver assumes of a valid model holds by its type. A
+model with control DLLs is built from a `PreparedModel` (`Simulator::prepared`): the
+validated model with its DLLs loaded and compared with their blocks. The crate writes no
+files: `openkeito-cli` is the command `openkeito` and the library that writes the result
+files and the summary. The methods, with their references and the tests against closed-form
 solutions, are described in the documentation of the repository
 (`docs/numerical-method.md`).
 

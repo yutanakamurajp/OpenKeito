@@ -174,6 +174,11 @@ complete list (42 components and 41 control blocks in format version `"0.21"`).
 - Without it, there is no result: the run is still going on, was killed, or could not
   write its files. What the CSV files hold then is not a result, however complete it looks.
   A killed process can leave the temporary file behind; it can be deleted.
+- With `--force`, `summary.json` is the first of the old files to be removed. When another
+  of them cannot be removed (E300, exit code 2, nothing runs), what stays has no
+  `summary.json`. A file that cannot be written after the rows (`events.csv`,
+  `phasors.csv`, `summary.json` itself) ends the run with E300 and exit code 1, and no
+  `summary.json`. A panic (a bug) ends the command without one too.
 - This holds against a process that ends at any point. The CSV files are not synced, so
   after a crash of the system or a loss of power, check the number of rows of the CSV
   against `result.rows`.
@@ -184,7 +189,8 @@ case keeps its old result until the batch comes to the case, so wait for
 `batch-summary.json` before reading the cases. A case that does not run because its model
 is invalid keeps neither the old result nor the old `model.json`. `topology.json` is replaced as a whole in the
 same way. `model.json` of a case is a copy of the input, written after the case's
-`summary.json`.
+`summary.json`; when it cannot be written, W300 goes into the case's `summary.json` (written
+again) and into `batch-summary.json`.
 
 ## Batch files
 
@@ -209,7 +215,12 @@ ending with `.`, and unique also when upper and lower case are not told apart (E
 `--force`, the directories of cases that the new batch does not have are left as they are;
 they are not in the new summary. The `sha256` of a written-out model is that of its JSON
 text as the tool writes it again, not of its lines in the batch file. Cases that run at the
-same time use one thread each.
+same time use one thread each. A batch starts `--jobs` threads, but no more than it has
+cases (and 65535 at most on 64-bit systems); on one thread (`--jobs 1`, or a single case) it
+starts none and runs the cases one after the other. The threads are started before the output
+directory is made: when the system refuses them (a limit of threads or of memory), no case
+runs, the output directory is left as it is (also with `--force`), and the command prints a
+failed document with E302 and exits with 2.
 
 ## Topology
 
@@ -2882,6 +2893,7 @@ errors, with W warnings.
 | E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
+| E302 | command | the threads of a batch could not be started (`--jobs`, `jobs=` in Python): no case ran and the output directory was left as it was |
 | E310, E311, W310–W312 | validation; run (W310, W311) | `voltage_dependent_load`: shares that do not add up to 1 or give a negative active power (E310); a power that is a number with another value in `operating_point` (E311: more than 1e-6 of it and 1e-9 MW apart); a signal of the active power below 0 (W310), a steady state below `minimum_voltage_pu` (W311), a power given by a signal without a value in `operating_point`, in a steady state or a frequency scan (W312) |
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |
 | E330, E331, W330, W331 | validation; run (E331, W330, W331) | induction machines: both `load_torque` and `load_torque_signal` (E330); a steady state without a slip on the stable part of the torque-slip curve, a load torque beyond the largest torque at the solved voltage (E331); a steady state with no voltage at the terminals (a network that cannot drive a tenth of the no-load current of the machine), the machine starting at `initial_slip` without flux (W330); a speed below −0.01 pu (W331) |

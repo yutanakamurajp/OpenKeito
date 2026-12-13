@@ -18,7 +18,9 @@ use openkeito_model::{Diagnostic, Loaded};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod fault;
 pub mod output;
+use fault::Op;
 use output::{FORMAT_VERSION, RUN_SUMMARY, SCAN_SUMMARY};
 
 pub const EXIT_FAILED: u8 = 1;
@@ -337,8 +339,9 @@ pub fn topology_file(path: &Path, out: Option<&Path>, force: bool) -> (Value, u8
             "Use a new output directory, or pass --force to overwrite.",
         ));
     }
-    let written =
-        fs::create_dir_all(out).and_then(|()| output::write_json_atomic(&file, &document));
+    let written = fault::check(Op::CreateDir, out)
+        .and_then(|()| fs::create_dir_all(out))
+        .and_then(|()| output::write_json_atomic(&file, &document));
     match written {
         Ok(()) => (document, code),
         Err(e) => refused(not_writable(&file, "topology.json", &e)),
@@ -354,7 +357,7 @@ pub fn topology_file(path: &Path, out: Option<&Path>, force: bool) -> (Value, u8
 /// than gnd must be the same; gnd must be a terminal where the circuit asks
 /// for it by name. A connection to gnd that a component makes inside (the
 /// shunt capacitances of a line, the star point of a machine) is not seen.
-pub fn topology_mismatches(model: &openkeito_model::Model) -> Vec<String> {
+pub fn topology_mismatches(model: &openkeito_model::ValidatedModel) -> Vec<String> {
     let topology = openkeito_model::topology(model, &[]);
     compare_with_netlist(&topology, &openkeito_core::component_nodes(model))
 }
@@ -456,15 +459,20 @@ pub fn number(v: f64) -> String {
     format!("{v:e}")
 }
 
-/// Where the text of a result file goes: into the file, or into memory.
+/// Where the text of a result file goes: into the file (and its path), or
+/// into memory.
 enum Sink {
-    File(BufWriter<fs::File>),
+    File(BufWriter<fs::File>, PathBuf),
     Memory(Vec<u8>),
 }
 
 impl Sink {
     fn create(path: &Path) -> std::io::Result<Sink> {
-        Ok(Sink::File(BufWriter::new(fs::File::create(path)?)))
+        fault::check(Op::Create, path)?;
+        Ok(Sink::File(
+            BufWriter::new(fs::File::create(path)?),
+            path.to_path_buf(),
+        ))
     }
 
     fn memory() -> Sink {
@@ -474,7 +482,10 @@ impl Sink {
     /// Flushes and closes the file; returns the text kept in memory.
     fn finish(self) -> std::io::Result<Option<String>> {
         match self {
-            Sink::File(mut w) => w.flush().map(|_| None),
+            Sink::File(mut w, path) => {
+                fault::check(Op::Write, &path)?;
+                w.flush().map(|_| None)
+            }
             Sink::Memory(bytes) => Ok(Some(
                 String::from_utf8(bytes).expect("the result files are UTF-8"),
             )),
@@ -486,7 +497,10 @@ impl Write for Sink {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Sink::File(w) => w.write(buf),
+            Sink::File(w, path) => {
+                fault::check(Op::Write, path)?;
+                w.write(buf)
+            }
             Sink::Memory(bytes) => bytes.write(buf),
         }
     }
@@ -494,7 +508,10 @@ impl Write for Sink {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self {
-            Sink::File(w) => w.write_all(buf),
+            Sink::File(w, path) => {
+                fault::check(Op::Write, path)?;
+                w.write_all(buf)
+            }
             Sink::Memory(bytes) => {
                 bytes.extend_from_slice(buf);
                 Ok(())
@@ -504,7 +521,10 @@ impl Write for Sink {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Sink::File(w) => w.flush(),
+            Sink::File(w, path) => {
+                fault::check(Op::Write, path)?;
+                w.flush()
+            }
             Sink::Memory(_) => Ok(()),
         }
     }
@@ -751,13 +771,15 @@ pub fn clear_stale_results(out: &Path) -> Result<(), Vec<Diagnostic>> {
         .map(|n| out.join(n))
         .filter(|p| p.exists())
     {
-        fs::remove_file(&path).map_err(|e| {
-            request_error(
-                path.display().to_string(),
-                format!("the old result cannot be removed: {e}"),
-                "Close programs that hold the file open, or use a new output directory.",
-            )
-        })?;
+        fault::check(Op::Remove, &path)
+            .and_then(|()| fs::remove_file(&path))
+            .map_err(|e| {
+                request_error(
+                    path.display().to_string(),
+                    format!("the old result cannot be removed: {e}"),
+                    "Close programs that hold the file open, or use a new output directory.",
+                )
+            })?;
     }
     Ok(())
 }
@@ -783,13 +805,15 @@ impl OutDir {
         if force {
             clear_stale_results(out)?;
         }
-        fs::create_dir_all(out).map_err(|e| {
-            request_error(
-                out.display().to_string(),
-                format!("the output directory cannot be created: {e}"),
-                "Check that the output directory is writable.",
-            )
-        })?;
+        fault::check(Op::CreateDir, out)
+            .and_then(|()| fs::create_dir_all(out))
+            .map_err(|e| {
+                request_error(
+                    out.display().to_string(),
+                    format!("the output directory cannot be created: {e}"),
+                    "Check that the output directory is writable.",
+                )
+            })?;
         Ok(OutDir {
             dir: out.to_path_buf(),
         })
@@ -1019,7 +1043,7 @@ where
     }
     let build_started = Stopwatch::start();
     let dir_of_model = opts.model_dir.as_deref().unwrap_or(Path::new(""));
-    let mut simulator = match Simulator::from_model_in(model, dir_of_model) {
+    let mut simulator = match Simulator::new_in(model, dir_of_model) {
         Ok(s) => s,
         Err(errors) => return RunOutput::invalid(RUN_SUMMARY, label, errors),
     };
@@ -1304,7 +1328,7 @@ fn scan_to(
         }
     }
     let build_started = Stopwatch::start();
-    let scanner = match FrequencyScanner::from_model(model) {
+    let scanner = match FrequencyScanner::new(model) {
         Ok(s) => s,
         Err(diagnostics) => return RunOutput::invalid(SCAN_SUMMARY, label, diagnostics),
     };

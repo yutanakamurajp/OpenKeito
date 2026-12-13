@@ -34,6 +34,7 @@ fn with_solver(model: &Value, solver: &str) -> openkeito_model::Model {
     openkeito_model::load_str(&m.to_string())
         .unwrap_or_else(|e| panic!("{e:#?}"))
         .model
+        .into_model()
 }
 
 fn run(model: &openkeito_model::Model) -> Run {

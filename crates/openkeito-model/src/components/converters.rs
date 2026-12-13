@@ -912,7 +912,7 @@ pub struct ConverterCircuit<'a> {
     pub rated_dc_voltage_v: f64,
     /// With `block` (format 0.16): what the blocked converter is. The
     /// signals <name>.blocked and <name>.unblocked drive its switches.
-    pub block: Option<BlockedBehavior>,
+    pub block: Option<BlockedCircuit<'a>>,
     /// The largest peak phase voltage as a multiple of the dc voltage / 2.
     pub modulation_limit: f64,
     /// The angular frequency in rad/s of a sine that the sources follow
@@ -923,24 +923,48 @@ pub struct ConverterCircuit<'a> {
     pub filter: Option<super::FilterCircuit>,
 }
 
-/// The circuit of a converter component; `None` for the other components.
+/// What a blocked converter is in its circuit (`ConverterCircuit::block`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedCircuit<'a> {
+    /// The phases reach the dc nodes through six diodes
+    /// ([`BlockedBehavior::Diodes`]).
+    Diodes { dc_nodes: &'a [String; 2] },
+    /// The source of each phase is cut at the next zero of its current
+    /// ([`BlockedBehavior::Open`]).
+    Open,
+}
+
+/// The circuit of a converter component; `None` for the other components,
+/// and for a grid-following converter with `"blocked_behavior": "diodes"`
+/// and no `dc_nodes` (E291), which has no circuit: its diodes have no dc
+/// nodes to conduct into.
 pub fn converter_circuit(c: &Component) -> Option<ConverterCircuit<'_>> {
     match c {
-        Component::GridFollowingConverter(g) => Some(ConverterCircuit {
-            name: &g.name,
-            bus: &g.bus,
-            neutral: &g.neutral,
-            steady_current: g.steady_current(),
-            reactor: g.reactor_matrices(),
-            dc_nodes: g.dc_nodes.as_ref(),
-            source_signals: g.source_signals(),
-            dc_current_signal: g.dc_current_signal(),
-            rated_dc_voltage_v: g.rated_dc_voltage_v(),
-            block: g.block.as_ref().map(|_| g.blocked_behavior()),
-            modulation_limit: g.modulation_limit,
-            sine_omega: None,
-            filter: None,
-        }),
+        Component::GridFollowingConverter(g) => {
+            let block = match (&g.block, g.blocked_behavior(), g.dc_nodes.as_ref()) {
+                (None, _, _) => None,
+                (Some(_), BlockedBehavior::Diodes, Some(dc_nodes)) => {
+                    Some(BlockedCircuit::Diodes { dc_nodes })
+                }
+                (Some(_), BlockedBehavior::Diodes, None) => return None,
+                (Some(_), BlockedBehavior::Open, _) => Some(BlockedCircuit::Open),
+            };
+            Some(ConverterCircuit {
+                name: &g.name,
+                bus: &g.bus,
+                neutral: &g.neutral,
+                steady_current: g.steady_current(),
+                reactor: g.reactor_matrices(),
+                dc_nodes: g.dc_nodes.as_ref(),
+                source_signals: g.source_signals(),
+                dc_current_signal: g.dc_current_signal(),
+                rated_dc_voltage_v: g.rated_dc_voltage_v(),
+                block,
+                modulation_limit: g.modulation_limit,
+                sine_omega: None,
+                filter: None,
+            })
+        }
         Component::GridFormingConverter(g) => Some(ConverterCircuit {
             name: &g.name,
             bus: &g.bus,

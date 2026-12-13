@@ -785,6 +785,22 @@ def _add_outputs(model: dict[str, Any], criteria: list[Mapping[str, Any]], grid_
             outputs.append({"type": "bus_voltage", "bus": cr["bus"]})
 
 
+def _requirement_thd(t: np.ndarray, y: np.ndarray, frequency_hz: float, cycles: int, at: float) -> float:
+    """The ``thd`` of a requirement: over the ``cycles`` whole periods of the
+    rated frequency that end at the row at ``at`` (not synchronised), orders
+    2 up to 50 or (rows per period - 1) // 2, as before the phases of
+    IEC 61000-4-7 were added to ``metrics.harmonics``; a zero fundamental is a
+    ``ValueError``."""
+    n = metrics.window_rows(t, frequency_hz, cycles)
+    first = metrics._end_index(t, at, n) - n + 1
+    top = min(50, int((n / cycles - 1) // 2))
+    r = metrics.harmonics(t, y, frequency_hz, orders=range(1, top + 1), cycles=cycles,
+                          start_time_s=float(t[first]), synchronize=False)
+    if r["fundamental"] == 0:
+        raise ValueError("the fundamental is zero")
+    return r["thd"]
+
+
 class _Case:
     """The columns of one run and the times of its disturbance."""
 
@@ -859,8 +875,7 @@ class _Case:
                                     interpolation=cr.get("interpolation", "step"))["excess"]
         if metric == "thd":
             at = float(t[-1]) if cr.get("at", "end") == "end" else self.start
-            return metrics.harmonics(t, y, self.req.frequency_hz, cycles=int(cr.get("cycles", 10)),
-                                     end_time_s=at)["thd"]
+            return _requirement_thd(t, y, self.req.frequency_hz, int(cr.get("cycles", 10)), at)
         if metric == "swing":
             w = y[t >= t[-1] - float(cr.get("last_s", 0.1)) - 1e-9 * self.period]
             return float(np.max(w) - np.min(w))

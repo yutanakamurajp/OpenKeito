@@ -331,9 +331,15 @@ struct ShaftFactor {
 }
 
 impl Shaft {
-    fn new(s: &model::Shaft, generator_h_s: f64, generator_damping: f64) -> Shaft {
+    /// `generator`: the index of the generator mass
+    /// (`ValidatedModel::shaft`).
+    fn new(
+        s: &model::Shaft,
+        generator: usize,
+        generator_h_s: f64,
+        generator_damping: f64,
+    ) -> Shaft {
         let n = s.masses.len();
-        let generator = s.generator().expect("a validated shaft");
         let mut shaft = Shaft {
             n,
             generator,
@@ -1106,7 +1112,14 @@ pub(crate) struct SynchronousMachine {
 }
 
 impl SynchronousMachine {
-    pub fn new(m: &model::SynchronousMachine, bus: [Node; 3], signals: [Option<usize>; 2]) -> Self {
+    /// `shaft`: the shaft of `m` with the index of its generator mass
+    /// (`ValidatedModel::shaft`).
+    pub fn new(
+        m: &model::SynchronousMachine,
+        bus: [Node; 3],
+        signals: [Option<usize>; 2],
+        shaft: Option<(&model::Shaft, usize)>,
+    ) -> Self {
         let w = m.windings();
         let omega0 = 2.0 * PI * m.frequency_hz;
         let v_ll = m.rated_voltage_kv * 1e3;
@@ -1162,10 +1175,8 @@ impl SynchronousMachine {
             from_operating_point: false,
             operating_current: Complex64::ZERO,
             departure: None,
-            shaft: m
-                .shaft
-                .as_ref()
-                .map(|s| Shaft::new(s, m.inertia_h_s, m.damping_pu)),
+            shaft: shaft
+                .map(|(s, generator)| Shaft::new(s, generator, m.inertia_h_s, m.damping_pu)),
             saturation: m.saturation.as_ref().map(|s| Saturation::new(s, &w)),
             signal_names: m.all_signals(),
             induction: None,

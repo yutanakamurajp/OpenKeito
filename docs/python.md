@@ -64,7 +64,10 @@ overrides `simulation.threads`, as `openkeito run --threads N`; it takes a numbe
 failed runs raise `openkeito.OpenKeitoError`, whose `diagnostics` are the errors of the
 summary (code, path, message, hint); the warnings found beside them are in its `warnings`,
 and `summary` is the whole document. With `check=False`, `run` and `scan` return the failed
-result instead (`result.status`, `result.summary["errors"]`, `result.warnings`). `validate`, `schema`
+result instead (`result.status`, `result.summary["errors"]`, `result.warnings`). A model
+given as a path that cannot be read or is not UTF-8 text is E300, as for the command:
+`run` and `scan` raise `OpenKeitoError` (with `check=False`, a failed result with code 2),
+and `validate` and `topology` return a document with `valid` false. `validate`, `schema`
 and `components` return the documents of the command, and so does `topology`:
 
 ```python
@@ -77,8 +80,10 @@ t = openkeito.topology("examples/three_phase_fault.json")    # a dict, JSON text
 `topology` does not raise for a model that is not valid: the document has `valid`, `errors`
 and `warnings`, and the connections of every model that can be read
 ([model.md](model.md#topology)). The names of the cases of `run_batch` are directory names, as in a batch file;
-names that are not, or an `out` that already holds a batch result (without `force=True`),
-raise `OpenKeitoError` before anything runs.
+names that are not, an `out` that already holds a batch result (without `force=True`), a
+model file that cannot be read (E300, its path after the case name), or
+threads that the system refuses to start (E302; `jobs=1` starts none) raise
+`OpenKeitoError` before anything runs.
 
 ### Controller callbacks
 
@@ -627,7 +632,9 @@ v1 = abs(seq["positive"]) / (6600 / 3**0.5)                  # positive sequence
 metrics.overvoltage(t, v1, 1.1)                              # maximum, duration_s, longest_s, first_s
 metrics.envelope(t, v1, [(0.0, 0.2), (0.15, 0.85)], start_time_s=0.2)   # a ride-through curve
 metrics.step_response(t, result["S(PV1.p)"], 0.2)            # rise, delay, settling, overshoot
-metrics.harmonics(t, result["I(PV1.a)"], 50.0, cycles=10)    # amplitudes by order, thd
+metrics.harmonics(t, result["I(PV1.a)"], 50.0, start_time_s=0.3)  # amplitudes and phases by order, thd
+ia, ib, ic = metrics.phases(result, "I(PV1.{})")
+metrics.harmonic_sequences(t, ia, ib, ic, 50.0, start_time_s=0.3)  # zero, positive, negative per order
 metrics.difference(t, x, y, windows={"fault": (0.2, 0.35)})  # max_abs, mean, mean_abs, rms
 f = result["S(G1.frequency_hz)"]
 metrics.frequency_response(t, f, 0.5, rocof_window_s=0.5, steady_window_s=(9.0, 10.0), band=0.02)
@@ -644,7 +651,8 @@ metrics.pole_slips(t, result["S(G1.theta)"], result["S(pll.theta)"])   # count, 
 | `settling_time` | the time after `start_time_s` from which a signal stays within `tolerance` of `target` (`math.inf` if the last row is outside; `ValueError` if `target` is not finite or `tolerance` not finite and at least 0) | from `start_time_s` to the end |
 | `overvoltage` | the largest value and the time above `threshold` (total, longest interval, first crossing) | `start_time_s` to `end_time_s` (default all rows) |
 | `envelope` | whether a magnitude leaves a voltage-time curve given as points (time after `start_time_s`, level), `side="lower"` (stay at or above) or `"upper"`, `interpolation="step"` or `"linear"`; the largest excess and when | from `start_time_s` (the last level holds to the end) |
-| `harmonics` | the rms amplitude of each order (default 1 to 50, below half the rows per period) and the THD over orders 2 and up | `cycles` whole periods ending at `end_time_s` |
+| `harmonics` | the rms amplitude and the phase (below) of each order (default 1 to 50, below half the rows per period), the THD over orders 2 and up, the mean | from the row at or after `start_time_s` (default the first): 10 periods (rated `frequency_hz` below 55 Hz) or 12 of the fundamental, or `cycles` periods; fewer whole periods when the rows up to `end_time_s` hold fewer (`window["note"]`). Before, `cycles` periods ending at `end_time_s` (below, "From the earlier `harmonics`") |
+| `harmonic_sequences` | `harmonics` of three phases over one window and, per order, the zero, positive and negative sequence (phasors of phase a with the phases of `harmonics`) | that of `harmonics`, with the fundamental estimated from phase a |
 | `difference` | max_abs, mean (signed), mean_abs and rms of x − y, over all rows and per window; y on another time axis (`t_y`, a measurement) is interpolated onto `t` | all rows and each window (both ends included) |
 | `nadir` | the smallest value after a disturbance (`direction="down"`, the nadir) or the largest (`"up"`, the zenith), refined by a parabola through its row and the two next to it; `time_s` (absolute) and `change` from the row at or before the disturbance | `start_time_s` to `end_time_s` (default the last row) |
 | `rocof` | the largest \|f(t + w) − f(t)\|/w over windows of `window_s` (a whole number of rows), with its sign (`rate`) and the start of its window (`time_s`) | windows that start at a row from `start_time_s` to `end_time_s` (default all) and end at a row |
@@ -656,6 +664,54 @@ metrics.pole_slips(t, result["S(G1.theta)"], result["S(pll.theta)"])   # count, 
   rows); otherwise `ValueError` says to choose another time step. During a transient the
   phasor of a window is its average, not an instantaneous value: a phasor of the window
   ending at t sees what happened in the period before t.
+- **Harmonic phases.** `harmonics` and `harmonic_sequences` follow IEC 61000-4-7 (3.1 and
+  4.4.1): x(t) = c₀ + Σ_h √2·C_h·sin(h·ω₁·(t − t_win) + φ_h), with C_h rms, φ_h =
+  atan2(a_h, b_h) of the cosine and sine coefficients, a lead positive and 0° at the start
+  of the window t_win, in [−180°, 180°). The window is rectangular, 10 periods of the
+  fundamental for a rated `frequency_hz` below 55 Hz and 12 from 55 Hz, from the row at or
+  after `start_time_s`. With `synchronize` (the default) the fundamental is estimated from
+  the waveform (phase a in `harmonic_sequences`), or from `synchronize_to`, a waveform on
+  the same rows such as the voltage of the bus, by the slope of the phase of the
+  fundamental over one-period windows repeated until it changes by less than 1e-12, and
+  the window is that many of its periods; outside ±5 % of `frequency_hz`, or when the
+  waveform has no fundamental, the rated frequency is kept and `window["note"]` says so.
+  The estimate assumes a steady waveform with a clear fundamental: a decaying level (the DC
+  offset of a fault or of an energization) or a start from rest in the window pulls it off
+  (100 A rms at exactly 50 Hz with 80 A decaying from the first row in 30 ms gives
+  50.013 Hz). Start the window where the waveform is steady, estimate from the voltage
+  (`synchronize_to`), or keep the rated frequency (`synchronize=False`) when the frequency
+  is known; a decaying level also leaks into every order whatever the window.
+  A window that is not a whole number of rows fits the mean and the orders 1 to 50 (or
+  those below half the rows per period) by least squares to its rows, which keeps the
+  orders apart as the DFT of a whole number of rows does; on a whole number of rows it is
+  the DFT. When the rows up to `end_time_s` hold fewer periods, the window is the whole
+  periods that fit (`window["iec"]` false, `window["note"]` says so); less than one period,
+  or `cycles` that do not fit, is a `ValueError`. `phase_reference="fundamental"` gives
+  φ_h − h·φ₁ instead (in `harmonic_sequences` φ₁ of phase a for all three), which does not
+  depend on where the window starts. A phase of an order whose amplitude is at most 1e-9 of
+  the largest is NaN; a fundamental that small counts as none: `thd` is NaN (of that phase
+  in `harmonic_sequences`) and `phase_reference="fundamental"` a `ValueError`. `window` gives `start_s`, `end_s` (excluded), `periods`,
+  `fundamental_hz`, `rows`, `iec` and `note`.
+- **Phase sequence of harmonics.** Of a balanced set whose phase b is phase a a third of a
+  period later, order h has φ_b = φ_a − h·120°: the orders 1, 4, 7, 10, 13, … are positive
+  sequence, 2, 5, 8, 11, … negative and the multiples of 3 zero (a six-pulse bridge draws
+  5, 11, 17, 23 negative and 7, 13, 19, 25 positive). A single waveform has no sequence;
+  reversing the sign of one order turns its phase by 180°, not its sequence.
+- **Harmonic phases and phasors.** `dft`, `sliding_phasor`, `sequence_components`,
+  `sequence_series` and `phasors.csv` keep the convention of the model: rms, the cosine,
+  0° at t = 0. For a steady waveform whose fundamental is the rated frequency of `dft`
+  (`synchronize=False`, or an estimate within rounding of it), the harmonic phase of the
+  same order h is φ_h = ∠X_h + 90° + h·360°·f₁·t_win; off the rated frequency the two
+  windows differ and so do the values.
+- **From the earlier `harmonics`.** Up to this version `harmonics` gave only amplitudes and
+  the THD, over `cycles` periods (default 1) of the rated frequency that end at the row at
+  `end_time_s` (default the last row). Now the window starts at `start_time_s`, is 10 or 12
+  periods long and follows the estimated fundamental, `end_time_s` only bounds it, and the
+  default orders reach the highest below half the rows per period (one more than before
+  when a period is not a whole number of rows). The earlier value of a window of n rows
+  ending at row i is `harmonics(t, x, f, cycles=k, start_time_s=t[i - n + 1],
+  synchronize=False, orders=range(1, top + 1))` with top = min(50, (n/k − 1) // 2); the
+  `thd` of requirement files is computed so and does not change.
 - Crossings of levels, bands and thresholds are interpolated linearly between rows. A level
   of `step_response` that is never reached gives `math.inf` (the rise time too, when not
   even 10 % is reached); an `initial` or `final` that is not finite is a `ValueError`.
@@ -685,7 +741,24 @@ metrics.pole_slips(t, result["S(G1.theta)"], result["S(pll.theta)"])   # count, 
   (±2 %) in τ·ln 50 within one step; the overshoot of second-order systems (ζ = 0.3 and 0.7)
   is exp(−ζπ/√(1 − ζ²)) within 1e-3; the 5th, 7th and 11th harmonics and the THD of a known
   sum, and the symmetrical components of a given unbalance, come out within 1e-9; the time
-  of a trapezoidal overvoltage above its threshold within one step. Every metric runs on the
+  of a trapezoidal overvoltage above its threshold within one step. The harmonic phases of
+  a known sum c_h·sin(h·ω₁·(t − t_win) + φ_h) (orders 1, 2, 5, 7, 11, 13 and 23, with a
+  level) at 50 and 60 Hz and at 49.8, 50.3 and 60.5 Hz (rated 50 or 60), from window starts
+  that are not whole periods, come out within 1e-8° (2.2e-11° measured), the amplitudes
+  within 1e-10 and the estimated fundamental within 1e-9 Hz, and φ_h − h·φ₁ within 1e-8°;
+  of a balanced set at 49.9 Hz the orders 1, 7 and 13 are positive, 5 and 11 negative and
+  3 and 9 zero sequence within 1e-9, with φ_b − φ_a = −h·120° within 1e-8°. The phase
+  currents of a six-pulse diode bridge (400 V, 50 Hz, 1 mH, 9 Ω and 0.1 H) over 0.25 to
+  0.45 s give the phases and amplitudes of numpy's FFT of the same rows within 1e-8° and
+  1e-9 A (8.3e-12° measured); 5, 11, 17 and 23 are negative and 7, 13, 19 and 25 positive
+  sequence (the other below 1e-3 of it, 4.7e-4 measured), and φ_b − φ_a is −h·120° within
+  0.1° (0.037° measured at order 23: the bridge is not exactly symmetric). Estimated from a
+  voltage at
+  50 Hz (`synchronize_to`), the window over a current with a decaying level is 4000 rows of
+  50 Hz within 1e-9 Hz and its phases those of `synchronize=False` within 1e-9°; a waveform
+  without fundamental gives a NaN THD and a note. The `thd` of requirement files at 60 Hz
+  and 250 µs (66.7 rows per period, 12 periods) is the cosine DFT of orders up to 32
+  within 1e-12, where `harmonics` takes 33. Every metric runs on the
   result of `examples/converter_voltage_support.json`. The RoCoF of f0 − a(1 − e^{−t/τ})
   over windows of 100 and 500 ms is a(1 − e^{−w/τ})/w within 1e-9; the nadir (and the
   zenith) of an underdamped second-order response (ζ = 0.3) is

@@ -49,6 +49,19 @@ contributors.
 - `fuzz/` holds the fuzz targets of the loaders (a workspace of its own, nightly;
   [fuzz/README.md](fuzz/README.md)). An input that fuzzing finds goes into
   `crates/openkeito-model/tests/data/fuzz/` with its fix, where `cargo test` runs it.
+- `benchmarks/` holds the representative models (`models/`, besides the examples) and
+  `work_counts.json`, the work of the solver on each (factorizations, solves, iterations,
+  split steps and the rest of the summary's `solver` section), which
+  `crates/openkeito-cli/tests/work_counts.rs` checks in `cargo test`. A change that is meant
+  to change it, or a new example or benchmark model, writes it again with
+  `OPENKEITO_BLESS_WORK_COUNTS=1 cargo test -p openkeito-cli --test work_counts`, and the
+  commit message says which counts changed and why ([docs/benchmarks.md](docs/benchmarks.md)).
+- The file and thread operations of `openkeito-cli` (making the output directory and the
+  result files, writing them, moving a finished file onto its name, removing an old result,
+  starting the threads of a batch) call `fault::check` (`src/fault.rs`), which is nothing
+  outside the tests of the crate; there `Inject` makes them fail or panic. A new such
+  operation calls it too, and its failure gets a test of the exit code, the diagnostic and
+  the files left in the output directory.
 - `docs/tutorial/` holds the tutorials: a page, a script that makes its figures and prints
   its numbers, and the figures; `python/tests/test_tutorial.py` checks every number of the
   pages against the scripts, so a change that moves one updates the page in the same commit.
@@ -61,7 +74,7 @@ contributors.
   `cargo test -p openkeito-core -p openkeito-cli --features openkeito-cli/dll`. When Python code or the bindings change, also build the package
   into a virtual environment (`maturin develop --release`, or
   `pip install ".[test,lint,pandapower,powsybl,opendss,mcp,paper]"`) and run
-  `python -m pyflakes python paper docs/tutorial` and `python -m pytest`. Keep the virtual environment in
+  `python -m pyflakes python paper scripts docs/tutorial` and `python -m pytest`. Keep the virtual environment in
   `.venv` (not in Git); build artifacts such as `_native.pyd` and `.pdb` stay out of Git
   (`.gitignore`).
 - When `openkeito-wasm`, the library of `openkeito-cli`, the solver or an example changes,
@@ -85,7 +98,14 @@ contributors.
   (`gh workflow run CI --ref <branch>`). `.github/workflows/security-nightly.yml` runs once a
   day and by hand: the advisories of the Rust and Python dependencies, Miri on the tests
   of the thread pool and of the line ends taken apart, and ThreadSanitizer on those of the
-  thread pool.
+  thread pool. `.github/workflows/fuzz.yml` runs the fuzz targets once a week and by hand.
+  `.github/workflows/benchmark.yml` runs `scripts/benchmark.py` once a week and by hand: the
+  run times of the representative models against the last release, a report (artifact
+  `benchmark-report`) and not a check. `.github/workflows/release.yml` runs on a pushed tag
+  `v*` (and by hand on a tag): `scripts/release.py` builds the command for Linux, Windows
+  and macOS and the source archive, each with a CycloneDX SBOM and its build inputs,
+  writes `SHA256SUMS`, attests the provenance and the SBOMs, and puts the files on the
+  GitHub release of the tag, or on a new draft ([docs/releases.md](docs/releases.md)).
 - The actions of the workflows are pinned to commit SHAs with the tag or branch in a
   comment (`.github/dependabot.yml` proposes updates); pin a new one the same way. A crate
   that needs no `unsafe` forbids it at its root. In the others (`openkeito-core`,
@@ -139,6 +159,14 @@ contributors.
   `[workspace.dependencies]`; refresh `Cargo.lock` with `cargo check`, and `fuzz/Cargo.lock`
   with `cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1`; add a section at the
   top of `CHANGELOG.md`; set `version` and `date-released` in `CITATION.cff`; commit
-  `chore(release): X.Y.Z` and add the annotated tag `vX.Y.Z`.
+  `chore(release): X.Y.Z` and add the annotated tag `vX.Y.Z`. On the public repository, the
+  workflow `Release` then puts the files of the release on a draft release of the tag.
+  Do not run `gh release create` (it would make a second release, without the files):
+  when the workflow has finished, publish the draft with
+  `gh release edit vX.Y.Z --draft=false --title ... --notes-file ...`. Zenodo archives the
+  release when it is published, so the DOI comes after that step (docs/releases.md,
+  "Making a release"). Tags are not signed yet, and the ruleset that protects the tags
+  `v*` is for the maintainer to set in the settings of the repository; the options are
+  in the same page.
 - Pushing tags, creating GitHub releases and publishing packages need the maintainer's
   approval.

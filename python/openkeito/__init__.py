@@ -10,7 +10,7 @@ The models, summaries and diagnostics are those of the `openkeito` command
     result.time                            # the time_s column
 
 Failures raise OpenKeitoError, which carries the diagnostics (code, path,
-message, hint) of the summary.
+message, hint) of the summary; so does a model file that cannot be read (E300).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from typing import Any, Union
 
 import numpy as np
 
-from . import _native
+from . import _native, _output
 
 __all__ = [
     "BatchResult",
@@ -60,16 +60,38 @@ class OpenKeitoError(Exception):
         super().__init__("\n".join(lines) or "the run failed")
 
 
-def _model_text(model: ModelLike) -> str:
-    """JSON text of a model given as a dict, as JSON text or as a file path."""
+def _failed(format: str, kind: str, label: str, errors: list[dict[str, Any]],
+            **extra: Any) -> dict[str, Any]:
+    """The document of a request that failed before it ran, as the command
+    gives it: `kind` ("model" or "batch") names what `label` is."""
+    return {**_output.header(format), kind: {"path": label}, "errors": errors, "warnings": [], **extra}
+
+
+def _model_text(model: ModelLike, format: str = _output.RUN_SUMMARY) -> str:
+    """JSON text of a model given as a dict, as JSON text or as a file path.
+    A file that cannot be read, or is not UTF-8 text, raises OpenKeitoError
+    with E300, as the command reports it, in a failed document of `format`."""
     if isinstance(model, Mapping):
         return json.dumps(model)
-    if isinstance(model, os.PathLike):
-        return Path(model).read_text(encoding="utf-8")
-    text = str(model)
-    if text.lstrip().startswith("{"):
-        return text
-    return Path(text).read_text(encoding="utf-8")
+    if not isinstance(model, os.PathLike):
+        text = str(model)
+        if text.lstrip().startswith("{"):
+            return text
+    path = Path(model)
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        message, hint = "the model file is not UTF-8 text", "Save the model as UTF-8 JSON."
+    except OSError as e:
+        message, hint = f"the model file cannot be read: {e}", "Check the path."
+    error = {"code": "E300", "severity": "error", "path": str(path), "message": message, "hint": hint}
+    raise OpenKeitoError(_failed(format, "model", str(path), [error], status="failed"))
+
+
+def _unreadable(e: OpenKeitoError, format: str, **extra: Any) -> dict[str, Any]:
+    """The document of `validate` or `topology` (`format`) for a model file
+    that cannot be read: `valid` false and the error, as the command gives."""
+    return {**_output.header(format), **extra, "valid": False, "errors": e.diagnostics, "warnings": []}
 
 
 def _model_dir(model: ModelLike) -> str | None:
@@ -172,8 +194,13 @@ class BatchResult:
 
 
 def validate(model: ModelLike) -> dict[str, Any]:
-    """The document of `openkeito validate`: valid, errors, warnings."""
-    return json.loads(_native.validate(_model_text(model), _model_dir(model)))
+    """The document of `openkeito validate`: valid, errors, warnings. A model
+    file that cannot be read is not valid (E300)."""
+    try:
+        text = _model_text(model)
+    except OpenKeitoError as e:
+        return _unreadable(e, _output.VALIDATE, model={"path": e.diagnostics[0]["path"]})
+    return json.loads(_native.validate(text, _model_dir(model)))
 
 
 def topology(model: ModelLike) -> dict[str, Any]:
@@ -186,9 +213,14 @@ def topology(model: ModelLike) -> dict[str, Any]:
     `diagnostics` (the components, blocks, nodes and buses that each error
     and warning is about), with `valid`, `errors` and `warnings` as
     `validate` reports them. A model that can be read has its connections
-    also when it is not valid; a text that cannot be read has only `errors`.
+    also when it is not valid; a text or a file that cannot be read has only
+    `errors`.
     """
-    return json.loads(_native.topology(_model_text(model)))
+    try:
+        text = _model_text(model)
+    except OpenKeitoError as e:
+        return _unreadable(e, _output.TOPOLOGY, command="topology")
+    return json.loads(_native.topology(text))
 
 
 def run(
@@ -215,8 +247,8 @@ def run(
     if controller is None:
         if control_period_s is not None or control_interval_steps is not None:
             raise ValueError("control_period_s and control_interval_steps require a controller")
-        result = Result(
-            _native.run(_model_text(model), _out(out), force, threads, _model_dir(model))
+        result = _unread_or(
+            model, check, lambda text: _native.run(text, _out(out), force, threads, _model_dir(model))
         )
         return result.raise_for_status() if check else result
 
@@ -244,9 +276,11 @@ def run(
         if not math.isfinite(period_s) or period_s <= 0.0:
             raise ValueError("control_period_s must be a finite positive number")
 
-    result = Result(
-        _native.run_with_controller(
-            _model_text(model),
+    result = _unread_or(
+        model,
+        check,
+        lambda text: _native.run_with_controller(
+            text,
             controller,
             _out(out),
             force,
@@ -254,9 +288,23 @@ def run(
             period_s,
             interval_steps,
             _model_dir(model),
-        )
+        ),
     )
     return result.raise_for_status() if check else result
+
+
+def _unread_or(model: ModelLike, check: bool, run: Callable[[str], Any],
+               format: str = _output.RUN_SUMMARY) -> Result:
+    """`run(text)` of the model's text as a Result. A model file that cannot
+    be read raises OpenKeitoError (E300), or with check=False is a failed
+    Result with code 2, as the command exits."""
+    try:
+        text = _model_text(model, format)
+    except OpenKeitoError as e:
+        if check:
+            raise
+        return Result({"summary": json.dumps(e.summary), "code": 2})
+    return Result(run(text))
 
 
 def scan(
@@ -267,7 +315,8 @@ def scan(
     check: bool = True,
 ) -> Result:
     """Computes the model's frequency_scan. Columns are those of scan.csv."""
-    result = Result(_native.scan(_model_text(model), _out(out), force))
+    result = _unread_or(model, check, lambda text: _native.scan(text, _out(out), force),
+                        _output.SCAN_SUMMARY)
     return result.raise_for_status() if check else result
 
 
@@ -287,13 +336,22 @@ def run_batch(
 
     A case name is also a directory name: letters, digits, '_', '-' and '.',
     unique also when upper and lower case are not told apart. Names that are
-    not, and an `out` that already holds a batch result (without force),
-    raise OpenKeitoError before anything runs."""
+    not, an `out` that already holds a batch result (without force), a
+    model file that cannot be read (E300), and threads that the system
+    refuses to start (E302; jobs=1 starts none) raise OpenKeitoError before
+    anything runs."""
     items = list(cases.items()) if isinstance(cases, Mapping) else list(cases)
     names = [name for name, _ in items]
-    raw = _native.run_batch(
-        [(name, _model_text(m)) for name, m in items], _out(out), jobs, force, keep_rows
-    )
+    texts, errors = [], []
+    for name, m in items:
+        try:
+            texts.append((name, _model_text(m)))
+        except OpenKeitoError as e:
+            errors.extend({**d, "path": f"case \"{name}\": {d['path']}"} for d in e.diagnostics)
+    if errors:
+        raise OpenKeitoError(_failed(_output.BATCH_SUMMARY, "batch", "<inline>", errors,
+                                     command="batch", status="failed"))
+    raw = _native.run_batch(texts, _out(out), jobs, force, keep_rows)
     result = BatchResult(raw, names)
     if "cases" not in result.summary:
         # The request itself was refused: nothing ran.
