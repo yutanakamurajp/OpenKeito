@@ -709,6 +709,8 @@
     {
       "name": "held_injection",
       "model": "examples/held_injection.json",
+      "tolerance": {"solves":2},
+      "tolerance_note": "solves: 4010 on Windows, Linux and WebAssembly, 4011 on macOS (1)",
       "counts": {
         "control_loop_iterations": 0,
         "cycle_fallbacks": 0,
@@ -1338,6 +1340,8 @@
     {
       "name": "wecc_ibr",
       "model": "examples/wecc_ibr.json",
+      "tolerance": {"solves":2},
+      "tolerance_note": "solves: 20011 on Windows, Linux and WebAssembly, 20010 on macOS (1)",
       "counts": {
         "control_loop_iterations": 0,
         "cycle_fallbacks": 0,
