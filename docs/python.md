@@ -85,6 +85,62 @@ model file that cannot be read (E300, its path after the case name), or
 threads that the system refuses to start (E302; `jobs=1` starts none) raise
 `OpenKeitoError` before anything runs.
 
+### Binary results and `load_result`
+
+`run`, `scan` and `run_batch` take `result_format="csv"` (the default) or `"binary"`: with
+`out`, the rows go into `result.okbin` (`scan.okbin`) instead of `result.csv`
+([layout](model.md#binary-result-files); 8 bytes a value, the same bits as the run in memory).
+Another value raises `ValueError` before anything runs. `run` and `scan` also take
+`keep_rows=True`; `keep_rows=False` does not keep the rows in memory either (the Result has the
+summary only: `time` and the columns are empty), for a run of millions of rows that is read back
+from the file:
+
+```python
+openkeito.run("examples/buck.json", "out/buck", result_format="binary", keep_rows=False)
+with openkeito.load_result("out/buck", mmap=True) as result:   # no copy of the file
+    result.time, result["V(out)"]                              # numpy views of the file
+    frame = result.to_pandas(copy=False)                       # a DataFrame over the same memory
+```
+
+`openkeito.load_result(path, *, mmap=False, allow_partial=False)` reads a run or a scan back as a
+`Result`: from the output directory (`summary.json` and whichever of `result.okbin`,
+`result.csv`, `scan.okbin`, `scan.csv` is there), or from one file (`.okbin`, or any file that
+starts with the magic bytes of the format, or CSV). A directory gives the summary (`status` also
+of a run that failed: check `result.ok`, or `raise_for_status()`); a file alone has the status
+`"unknown"`. CSV files are read as text (an empty cell is NaN).
+
+- `mmap=False` (the default) reads the file into one array and closes it. The columns are views of
+  that array (strided, not contiguous).
+- `mmap=True` (binary files only) maps the file: the arrays are read-only views of it and nothing
+  is copied. Use it as `with openkeito.load_result(path, mmap=True) as result:` or call
+  `result.close()`: both drop the result's arrays, and the file is unmapped once no array taken
+  from it is alive. On Windows a file that is mapped cannot be removed or overwritten (not even by
+  `--force`), which is why the default is `False`. `close()` does nothing to a result in memory.
+- A binary file that ends inside a row, or a directory whose `summary.json` says another number of
+  rows than the file holds, raises `ValueError` that says so; `allow_partial=True` reads the whole
+  rows that are there (`summary["result"]["truncated_bytes"]` is the number of bytes dropped).
+  A file with a wrong magic, an unknown version or flags, or a header that does not match its
+  columns is always refused. A run that failed (`E200`) leaves a whole file.
+- `metrics.read_result(path)` reads `result.okbin` too (a file, or the directory of a run that
+  has no `result.csv`) and returns the same `dict` of arrays.
+
+`Result.to_pandas()` still gives a DataFrame of its own; `to_pandas(copy=False)` shares the
+values of the result (writing into it writes into the result; for a mapped result the DataFrame
+is read-only and keeps the file mapped for as long as it is referenced, also after
+`close()`).
+
+Copies from the file to the arrays (measured: [performance.md](performance.md#binary-result-files)):
+
+| Path | `result.time`, `result[column]` | `to_pandas(copy=False)` | `to_pandas()` |
+|---|---|---|---|
+| `load_result(dir, mmap=True)` | 0 (views of the mapped file) | 0 (the values are the same memory) | 1 |
+| `load_result(dir)` (`mmap=False`) | 1 (the read into memory); every column is a view of it | 1 (none more) | 2 |
+| `run(model)`, `out=None` | `time`: 0 (moved from Rust); `values`: 1 (a `(columns, rows)` array, every column a view of it) | 1 (none more) | 2 |
+| `metrics.read_result(csv)`, `load_result(csv dir)` | text parsed into Python floats and an array: many | | |
+
+The index of the DataFrame (the time) may be a copy of the axis when pandas does not take the
+strided column as it is: the columns are what is shared.
+
 ### Controller callbacks
 
 `openkeito.run` accepts an optional Python callback `controller(t, state)` for closed-loop or

@@ -181,6 +181,9 @@ pub(crate) struct Roles {
     /// Elements that are told the time before their states change
     /// (`Element::needs_time`).
     pub timed: Vec<usize>,
+    /// Elements whose `pre_step_changed` can act (`Element::acts_at_steps`),
+    /// in the order of their indices.
+    pub steppers: Vec<usize>,
     /// The internal quantities that elements offer as signals.
     pub signals: Vec<ElementSignal>,
 }
@@ -197,6 +200,9 @@ impl Roles {
             }
             if e.needs_time() {
                 roles.timed.push(i);
+            }
+            if e.acts_at_steps() {
+                roles.steppers.push(i);
             }
             for (index, signal) in e.signal_names().into_iter().enumerate() {
                 roles.signals.push(ElementSignal {

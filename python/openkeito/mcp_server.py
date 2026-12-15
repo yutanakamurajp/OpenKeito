@@ -48,8 +48,10 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Iterator
 
+import numpy as np
+
 import openkeito
-from openkeito import _output
+from openkeito import _binary, _output
 
 __all__ = ["Budget", "server", "main"]
 
@@ -111,6 +113,12 @@ POWSYBL_FORMATS = "CGMES, XIIDM, UCTE, IEEE-CDF, MATPOWER, PSS/E or PowerFactory
 #: Bytes of one value of a result file with its comma, at most (a number such
 #: as -1.2345678901234567e-308).
 BYTES_PER_VALUE = 25
+#: Bytes of one value of a binary result file (result_format "binary").
+BINARY_BYTES_PER_VALUE = 8
+#: Bytes of the prefix of a binary result file and of the parts of its JSON
+#: header that do not depend on the columns (see _binary_header_bytes).
+BINARY_HEADER_BYTES = 400
+RESULT_FORMATS = ("csv", "binary")
 #: Time steps of the short run that estimates the wall time.
 CALIBRATION_STEPS = 200
 #: run_model and run_time_slices estimate the wall time only from this many
@@ -131,7 +139,8 @@ class Budget:
     max_output_rows: rows of result.csv (or frequencies of scan.csv), summed
     over the cases.
     max_output_bytes: size of the result files as estimated before the run
-    (BYTES_PER_VALUE a value, and the model.json of a case of a batch).
+    (BYTES_PER_VALUE a value of a CSV file, BINARY_BYTES_PER_VALUE of a binary
+    file, and the model.json of a case of a batch).
     max_cases: cases of run_time_slices, intervals of run_transitions, times of
     make_schedule.
     max_estimated_wall_s: wall time as estimated from a short run, summed over
@@ -285,11 +294,16 @@ def _sample(document: Mapping[str, Any], steps: int) -> Any:
     return openkeito.run({**document, "simulation": {**sim, "end_time_s": end}}, check=False)
 
 
-def _result_bytes(document: Mapping[str, Any], rows: int) -> int:
-    """The size of result.csv, from the columns that a run of one step has."""
+def _result_bytes(document: Mapping[str, Any], rows: int, result_format: str = "csv") -> int:
+    """The size of result.csv (result.okbin, for result_format "binary"), from
+    the columns that a run of one step has."""
     columns = (_sample(document, 1).summary.get("result") or {}).get("columns")
     if not isinstance(columns, list):
         return 0  # the model does not run: the run itself says why
+    if result_format == "binary":
+        # 8 bytes a value after the JSON header that describes the columns.
+        return (BINARY_HEADER_BYTES + len(json.dumps(columns, separators=(",", ":")).encode("utf-8"))
+                + rows * (len(columns) + 1) * BINARY_BYTES_PER_VALUE)
     names = [str(c.get("name", "")) if isinstance(c, Mapping) else str(c) for c in columns]
     header = sum(len(n.encode("utf-8")) + 1 for n in names)
     return header + rows * (len(names) + 1) * BYTES_PER_VALUE
@@ -330,7 +344,7 @@ _TRANSITIONS_ADVICE = {
 
 
 def _size_excesses(documents: list[Mapping[str, Any]], budget: Budget, advice: Mapping[str, str],
-                   batch: bool) -> Iterator[str]:
+                   batch: bool, result_format: str = "csv") -> Iterator[str]:
     """The messages of the limits on steps, rows and bytes that the runs of
     ``documents`` are over together, in this order. The bytes are looked at
     (which builds every model) only when they are asked for."""
@@ -348,7 +362,7 @@ def _size_excesses(documents: list[Mapping[str, Any]], budget: Budget, advice: M
     for document, _, case_rows in sizes:
         if case_rows is None:
             continue
-        total += _result_bytes(document, case_rows)
+        total += _result_bytes(document, case_rows, result_format)
         if batch:
             total += len(json.dumps(document))  # the case's model.json
     if total > budget.max_output_bytes:
@@ -357,11 +371,11 @@ def _size_excesses(documents: list[Mapping[str, Any]], budget: Budget, advice: M
 
 
 def _check_runs(documents: list[Mapping[str, Any]], budget: Budget, advice: Mapping[str, str],
-                batch: bool = False) -> None:
+                batch: bool = False, result_format: str = "csv") -> None:
     """Refuses runs that are over the budget, before anything is written: the
     steps, rows and bytes, and then, for runs that are not small, the wall
     time estimated from a short run of each."""
-    for message in _size_excesses(documents, budget, advice, batch):
+    for message in _size_excesses(documents, budget, advice, batch, result_format):
         raise _tool_error(message)
     if budget.max_estimated_wall_s is None:
         return
@@ -378,7 +392,7 @@ def _check_runs(documents: list[Mapping[str, Any]], budget: Budget, advice: Mapp
               advice["steps"])
 
 
-def _check_scan(document: Mapping[str, Any], budget: Budget) -> None:
+def _check_scan(document: Mapping[str, Any], budget: Budget, result_format: str = "csv") -> None:
     """The limits on the rows (frequencies) and bytes of a frequency scan."""
     scan = document.get("frequency_scan")
     if not isinstance(scan, Mapping):
@@ -398,8 +412,20 @@ def _check_scan(document: Mapping[str, Any], budget: Budget) -> None:
     columns = len(nodes) * (len(nodes) + 1) + 6 * len(buses)
     header = (2 * sum(len(str(n)) + 12 for n in nodes) * (len(nodes) + 1)
               + 6 * sum(len(str(b)) + 10 for b in buses))
-    _over(budget, "max_output_bytes", "the estimated size of the results in bytes is",
-          header + rows * (columns + 1) * BYTES_PER_VALUE, advice + " or scan fewer nodes and buses")
+    if result_format == "binary":
+        size = BINARY_HEADER_BYTES + header + 80 * columns + rows * (columns + 1) * BINARY_BYTES_PER_VALUE
+    else:
+        size = header + rows * (columns + 1) * BYTES_PER_VALUE
+    _over(budget, "max_output_bytes", "the estimated size of the results in bytes is", size,
+          advice + " or scan fewer nodes and buses")
+
+
+def _format_of(result_format: str) -> str:
+    """`result_format` of run_model and scan_frequency, or a tool error."""
+    if result_format not in RESULT_FORMATS:
+        raise _tool_error(f"result_format is 'csv' (the default, result.csv) or 'binary' (result.okbin, "
+                          f"8 bytes a value), not {result_format!r}")
+    return result_format
 
 
 def _reason(e: BaseException) -> str:
@@ -891,6 +917,102 @@ def _query(file: Path, columns: list[str] | None, start: float | None, stop: flo
     return answer
 
 
+def _query_binary(file: Path, columns: list[str] | None, start: float | None, stop: float | None,
+                  max_rows: int) -> dict[str, Any]:
+    """`_query` of a binary result file: the file is memory-mapped, the range is found on the
+    sorted axis by bisection, and only the chosen columns of the range are read."""
+    # The header says what is wrong with the request, so a request that is refused
+    # never opens the file as a mapping (on Windows a mapping that an error keeps
+    # alive locks the file).
+    info = _binary.read_info(file)
+    names = info.names
+    shown = f"{names[:20]}" + (f" and {len(names) - 20} more (the header of {file})" if len(names) > 20 else "")
+    if columns:
+        missing = [c for c in columns if c not in names]
+        if missing:
+            raise _tool_error(f"no columns {missing[:20]}; the columns are {shown}")
+        if len(columns) > MAX_COLUMNS:
+            raise _tool_error(f"{len(columns)} columns are chosen; choose at most {MAX_COLUMNS} in one call")
+    wanted = list(columns) if columns else names[:MAX_COLUMNS]
+    idx = [names.index(c) + 1 for c in wanted]
+    return _query_mapped(file, info, wanted, idx, columns, start, stop, max_rows)
+
+
+def _query_mapped(file: Path, info: Any, wanted: list[str], idx: list[int], columns: list[str] | None,
+                  start: float | None, stop: float | None, max_rows: int) -> dict[str, Any]:
+    """The part of `_query_binary` that reads the mapped file. Whatever happens, no name of
+    this frame keeps an array of the mapping when the function ends or raises (a traceback
+    keeps its frames alive), so the file is unmapped at once."""
+    names = info.names
+    data = axis = column = block = picked = select = mask = None
+    try:
+        data = _binary.matrix_of(info, mmap=True)
+        axis = data[:, 0]
+        # The time of a run only grows; the frequencies of a scan are the model's own list.
+        if info.kind == "run" or bool(np.all(axis[1:] >= axis[:-1])):
+            lo = 0 if start is None else int(np.searchsorted(axis, start, side="left"))
+            hi = len(axis) if stop is None else int(np.searchsorted(axis, stop, side="right"))
+            select: Any = slice(lo, max(lo, hi))
+            count = max(lo, hi) - lo
+        else:
+            mask = np.ones(len(axis), dtype=bool)
+            if start is not None:
+                mask &= axis >= start
+            if stop is not None:
+                mask &= axis <= stop
+            select = np.flatnonzero(mask)
+            count = len(select)
+
+        stats = {}
+        for c, k in zip(wanted, idx):
+            column = np.asarray(data[select, k])
+            column = column[~np.isnan(column)]
+            if column.size:
+                low, high = float(column.min()), float(column.max())
+                stats[c] = {"min": low, "max": high, "max_abs": max(abs(low), abs(high)), "last": float(column[-1])}
+
+        limit = min(max_rows, max(1, MAX_VALUES // (len(wanted) + 1)))
+        if count <= limit:
+            step = 1
+        elif limit == 1:
+            step = count
+        else:
+            step = math.ceil((count - 1) / (limit - 1))
+        positions = np.arange(0, count, step) if limit > 1 or count <= 1 else np.zeros(0, dtype=np.int64)
+        if count and (len(positions) == 0 or positions[-1] != count - 1):
+            positions = np.append(positions, count - 1)
+        if isinstance(select, slice):
+            picked = select.start + positions
+        else:
+            picked = select[positions]
+        block = np.asarray(data[picked][:, [0, *idx]]) if len(picked) else np.empty((0, 1 + len(idx)))
+        rows = [[None if np.isnan(v) else float(v) for v in row] for row in block]
+
+        notes = []
+        if step > 1:
+            notes.append(f"{len(rows)} of the {count} rows in the range are returned (every {step}th and the last): "
+                         f"an answer holds at most max_rows rows and {MAX_VALUES} values. For more detail choose "
+                         "fewer columns or a narrower range (start, stop)")
+        if len(wanted) < len(names) and not columns:
+            notes.append(f"only the first {MAX_COLUMNS} of the {len(names)} columns are returned; choose others "
+                         "with columns")
+        if info.trailing_bytes:
+            notes.append(f"the file ends inside a row (the run was interrupted): {info.trailing_bytes} bytes after "
+                         f"the last of its {info.complete_rows} whole rows are not read")
+        answer = {
+            **_output.header(_output.QUERY_RESULT),
+            "file": str(file), "axis": info.axis_name, "columns": wanted, "columns_total": len(names),
+            "rows_in_range": count, "rows_returned": len(rows), "every": step, "truncated": bool(notes),
+        }
+        if notes:
+            answer["note"] = "; ".join(notes) + f"; or read the file {file} (binary, see openkeito.load_result)."
+        answer["statistics"] = stats
+        answer["rows"] = rows
+        return answer
+    finally:
+        data = axis = column = block = picked = select = mask = None
+
+
 def _with_warnings(seen: list[str]) -> dict[str, Any]:
     if not seen:
         return {}
@@ -1008,14 +1130,17 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
 
     @s.tool()
     def run_model(out: str, model: dict[str, Any] | None = None, path: str | None = None,
-                  force: bool = False) -> dict[str, Any]:
+                  force: bool = False, result_format: str = "csv") -> dict[str, Any]:
         """Runs a model and writes result.csv, events.csv and summary.json into `out` (a new
-        directory; a directory that holds a result is refused unless force=true). Returns the summary:
+        directory; a directory that holds a result is refused unless force=true). With
+        result_format="binary" the values go into result.okbin instead (8 bytes a value: far smaller
+        and faster for long runs; query_results and openkeito.load_result read it). Returns the summary:
         status, events, warnings and per-column statistics. For a model with more than 50 columns the
         per-column lists are left out (`omitted`; they are in the file `summary_path`) and
         result.column_names lists the columns. Read values with query_results.
         A run over the server's budget (time steps, result rows or bytes, estimated wall time) is
         refused before anything is written."""
+        result_format = _format_of(result_format)
         directory = paths.folder(out, "out")
         source = _model(model, path, paths, budget)
         refused = _dll_refusal(source)
@@ -1024,33 +1149,40 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
                     "errors": refused, "warnings": [], "status": "failed"}
         document = _document(source)
         if document is not None:
-            _check_runs([document], budget, _MODEL_ADVICE)
+            _check_runs([document], budget, _MODEL_ADVICE, result_format=result_format)
         try:
+            # Only the summary is returned: the rows stay in the file.
             if isinstance(source, str) and not source.lstrip().startswith("{"):
-                result = openkeito.Result(openkeito._native.run(source, str(directory), force))
+                result = openkeito.Result(openkeito._native.run(
+                    source, str(directory), force, None, None, False, result_format))
             else:
-                result = openkeito.run(source, directory, force=force, check=False)
+                result = openkeito.run(source, directory, force=force, check=False, keep_rows=False,
+                                       result_format=result_format)
         except OSError as e:
             raise _tool_error(f"cannot run into {directory}: {_reason(e)}") from e
         return _short_summary(result.summary, directory)
 
     @s.tool()
     def scan_frequency(out: str, model: dict[str, Any] | None = None, path: str | None = None,
-                       force: bool = False) -> dict[str, Any]:
+                       force: bool = False, result_format: str = "csv") -> dict[str, Any]:
         """Computes the model's frequency_scan (impedances against frequency) into `out`/scan.csv
-        (a new directory; a directory that holds a result is refused unless force=true). Returns the
+        (scan.okbin with result_format="binary"; a new directory; a directory that holds a result
+        is refused unless force=true). Returns the
         summary, shortened as that of run_model. A scan over the server's budget (frequencies, size
         of the result) is refused before anything is written."""
+        result_format = _format_of(result_format)
         directory = paths.folder(out, "out")
         source = _model(model, path, paths, budget)
         document = _document(source)
         if document is not None:
-            _check_scan(document, budget)
+            _check_scan(document, budget, result_format)
         try:
             if isinstance(source, str) and not source.lstrip().startswith("{"):
-                result = openkeito.Result(openkeito._native.scan(source, str(directory), force))
+                result = openkeito.Result(openkeito._native.scan(
+                    source, str(directory), force, False, result_format))
             else:
-                result = openkeito.scan(source, directory, force=force, check=False)
+                result = openkeito.scan(source, directory, force=force, check=False, keep_rows=False,
+                                        result_format=result_format)
         except OSError as e:
             raise _tool_error(f"cannot scan into {directory}: {_reason(e)}") from e
         return _short_summary(result.summary, directory)
@@ -1058,7 +1190,8 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
     @s.tool()
     def query_results(out: str, columns: list[str] | None = None, start: float | None = None,
                       stop: float | None = None, max_rows: int = 500) -> dict[str, Any]:
-        """Reads recorded values from the directory of a run (result.csv) or a scan (scan.csv):
+        """Reads recorded values from the directory of a run (result.csv or result.okbin) or a scan
+        (scan.csv or scan.okbin):
         the chosen columns (default: all, up to 500), rows with the axis (time_s or frequency_hz)
         between start and stop, and per column min, max, max_abs and last over the whole range.
         An answer holds at most max_rows rows and 20000 values (rows times the axis and the columns):
@@ -1067,15 +1200,19 @@ def server(root: str | os.PathLike | None = None, allow_any_path: bool = False,
         if max_rows < 1:
             raise _tool_error("max_rows is the largest number of rows to return: 1 or more")
         d = paths.path(out, "out")
-        file = d / "result.csv" if (d / "result.csv").exists() else d / "scan.csv"
+        file = next((d / n for n in ("result.csv", "result.okbin", "scan.csv", "scan.okbin")
+                     if (d / n).exists()), d / "scan.csv")
         if not file.exists():
-            raise _tool_error(f"{d} has no result.csv or scan.csv; run run_model or scan_frequency first")
+            raise _tool_error(f"{d} has no result.csv, result.okbin, scan.csv or scan.okbin; run run_model "
+                              "or scan_frequency first")
         file = paths.path(str(file), "out", display=out)  # the file itself can be a link
         try:
+            if file.suffix == _binary.SUFFIX:
+                return _query_binary(file, columns, start, stop, max_rows)
             return _query(file, columns, start, stop, max_rows)
         except (OSError, ValueError, IndexError, csv.Error) as e:
-            raise _tool_error(f"cannot read {file}: {_reason(e)}; it is not the result.csv or scan.csv of a "
-                              "run, so run the model again into a new directory") from e
+            raise _tool_error(f"cannot read {file}: {_reason(e)}; it is not the result file of a run or a "
+                              "scan, so run the model again into a new directory") from e
 
     @s.tool()
     def convert_network(source: str, network: str, model_path: str, options: dict[str, Any] | None = None,

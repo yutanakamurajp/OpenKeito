@@ -27,6 +27,9 @@ pub const BATCH_SUMMARY: &str = "openkeito-batch-summary";
 pub const TOPOLOGY: &str = "openkeito-topology";
 /// `format` of the document of `validate`.
 pub const VALIDATE: &str = "openkeito-validate";
+/// `format` of the JSON header of a binary result file (`result.okbin`,
+/// `scan.okbin`; [`crate::binary`]). Its `format_version` is [`FORMAT_VERSION`].
+pub const RESULT_BINARY: &str = "openkeito-result-binary";
 
 /// Attempts to move the finished file onto its name while another program
 /// holds the old one open (Windows only: an indexer or a virus scanner).

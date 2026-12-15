@@ -14,6 +14,10 @@ contributors.
 - `openkeito topology <model>` prints a model's connections (components, terminals, nodes,
   buses, control signals and diagnostics) as JSON.
 - Run `openkeito validate <model>` before `run`. Fix every diagnostic by its `hint`.
+- For runs of millions of rows add `--result-format binary` (`result.okbin`, `scan.okbin`; in
+  Python `result_format="binary"` and `openkeito.load_result(dir, mmap=True)`): about half the
+  size and an order of magnitude faster than CSV, the same numbers bit for bit
+  ([docs/model.md](docs/model.md#binary-result-files)).
 - Use a new `--out` directory for every run. Read `summary.json`: require
   `status == "completed"`, then check `events` and `warnings` before interpreting the CSV.
 - Exit code 0 is necessary but not sufficient; the summary decides.

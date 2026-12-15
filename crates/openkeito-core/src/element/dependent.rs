@@ -24,6 +24,9 @@ pub(crate) struct Vcvs {
 }
 
 impl Element for Vcvs {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -77,6 +80,9 @@ pub(crate) struct Vccs {
 }
 
 impl Element for Vccs {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -123,6 +129,9 @@ pub(crate) struct Cccs {
 }
 
 impl Element for Cccs {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -192,6 +201,9 @@ pub(crate) struct Ccvs {
 }
 
 impl Element for Ccvs {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

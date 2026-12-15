@@ -43,13 +43,17 @@
 //! solved apart (a travel time of one step, a frequency-dependent line, an
 //! end with nodes in two parts).
 
+use std::collections::BTreeMap;
+
 use openkeito_model::Method;
 
 use super::parts::{
     eval_terms, peak_magnitudes, Counts, Entry, Layout, Magnitudes, Outputs, Part, PartError,
     PartGroup, PartLu, PartRun, Plain, Version,
 };
-use super::report::{cancel_reversals, push_event, Events, SwitchEvent};
+use super::report::{
+    cancel_reversals, push_event, Events, SwitchEvent, ThreadChoiceReport, ThreadDecision,
+};
 use super::split::{
     scheduled_times, shortest_part, time_tolerance, At, Crossings, Scheduled, SAFE_PART,
 };
@@ -70,8 +74,9 @@ use crate::element::{Element, EndView, SignalResponse, Stage, SwitchAction, Tole
 pub(super) struct PartState {
     /// The ends of links in the part: link and end.
     ends: Vec<(usize, usize)>,
-    /// Its elements in the order of the model.
-    made: Vec<usize>,
+    /// Its elements whose `pre_step_changed` can act, in the order of the
+    /// model (`Simulator::steppers`).
+    steppers: Vec<usize>,
     /// Its diodes, in the order of `Simulator::diodes`.
     diodes: Vec<usize>,
     /// Its elements that are told the time and that read control signals.
@@ -308,123 +313,480 @@ pub(super) struct Each {
 /// instants, large parts) and cost when they have little, and on cores of
 /// different speeds the parts given to the slower ones hold a step up
 /// (docs/performance.md); the model does not tell, so the run measures it.
-/// The candidates are 1 and the threads of the pool, halved down to 2.
-/// After the first `WARMUP` steps (on all threads), each candidate solves
-/// `SEGMENT` steps in a row, one thread first and then from the most
-/// threads down; the first `SETTLE` of them (threads waking up, data moving
-/// to other cores) and the slowest eighth (the system paused the run) do
-/// not count. A candidate more than `GIVE_UP` times as slow as the best so
-/// far ends the way down, so that a model on which the threads do not pay
-/// spends one segment on them. The fastest, more threads only when at least
-/// 10 % faster than the best with fewer, then solves the next `HOLD` steps,
-/// and so on.
-/// (Short blocks of the candidates in turn favoured more threads.) The
-/// results do not depend on the choice.
+/// Nothing is assumed of the processor: the search uses the time of the
+/// steps, the work of the parts (`parts::work`) and the steps of the run.
+///
+/// The candidates are the ladder 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96,
+/// 128 below the pool, and the pool, without a count whose largest group of
+/// parts (`groups_of`, by work) is no smaller than that of a smaller count:
+/// more threads that leave the heaviest thread as busy gain nothing.
+/// The first `WARMUP` steps are solved on the top of the ladder (as the pool
+/// did before). The search then measures the anchors: the guess from the
+/// work of the parts (`Simulator::plain_threads`), the top and one thread,
+/// in that order (the first steps of a run make many threads look slow, so
+/// the top is not first). From the best of them it walks: down while fewer
+/// threads are within `GAIN` of the best so far, up while more are faster
+/// than the present choice by `GAIN`. When the best other candidate is within
+/// `DUEL` of the choice, both are measured again (a candidate counts with the
+/// smaller of its two means). The choice is the fewest threads within `GAIN`
+/// of the best.
+///
+/// A segment, the steps of one candidate in a row, lasts from `SEG_MIN`
+/// steps until `SEG_TIME` of counted time, at most `SEG_MAX` steps (a run
+/// of `steps` steps at most `steps / 40`, and not below 32); its first
+/// `SETTLE` steps (threads waking up, data moving to other cores) and its
+/// slowest eighth (the system paused the run) do not count. It ends early
+/// when its fastest counted step is `GIVE_UP` times slower than the best so
+/// far, or its mean after 16 counted steps `GIVE_UP_MEAN` times, so that a
+/// candidate that does not pay costs few steps. After `HOLD` steps the
+/// search starts again at the choice, the top and one thread.
+///
+/// The results do not depend on the choice. The decisions are kept for the
+/// summary (`ThreadChoice::report`, `timing.thread_choice`), and with the
+/// variable OPENKEITO_THREAD_LOG (set to anything but "" or "0") the
+/// segments and decisions go to the standard error stream, whose failure is
+/// ignored.
 #[derive(Default)]
 pub(super) struct ThreadChoice {
     /// Threads that solve the present step (1: no thread of the pool).
     pub threads: usize,
-    /// From the most threads to 1.
-    candidates: Vec<usize>,
-    /// Steps left before the next measurement; while measuring, the
-    /// candidate measured, the steps of its segment so far, their times, and
-    /// the mean time per step of the candidates measured.
-    hold: u32,
+    /// The numbers of threads that can be chosen, from the fewest, and the
+    /// place of the first guess in it.
+    ladder: Vec<usize>,
+    guess: usize,
+    schedule: Schedule,
+    /// The place of the choice (while searching, of the best found so far
+    /// that the walk goes from) and of the candidate being measured.
+    cur: usize,
     at: usize,
+    /// Steps left before the next search.
+    hold: u32,
+    /// The steps of the segment so far, the time they counted, their times
+    /// and the fastest of them.
     step: u32,
+    counted_s: f64,
     times: Vec<f64>,
+    fastest: f64,
+    /// The mean time per step of each candidate in this search, the second
+    /// measurement of those measured again, and those stopped early.
     means: Vec<Option<f64>>,
+    again: Vec<Option<f64>>,
+    stopped: Vec<bool>,
+    /// The candidate that the choice is measured against again.
+    rival: usize,
+    /// Anchors still to measure (the next last).
+    anchors: Vec<usize>,
+    phase: Phase,
+    pool: usize,
+    log: bool,
+    /// Steps seen, steps spent measuring, searches made, the threads of the
+    /// last one and its decisions.
+    seen: u64,
+    measured_steps: u64,
+    searches: u64,
+    chosen: usize,
+    decisions: Vec<ThreadDecision>,
+    truncated: bool,
+}
+
+/// What a search is measuring.
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    /// The anchors.
+    #[default]
+    Anchors,
+    /// The walk from the best anchor.
+    Walk,
+    /// The choice again, then the rival again.
+    ChoiceAgain,
+    RivalAgain,
+    /// All measured: decide.
+    Done,
+}
+
+/// The lengths of the phases of the search, in steps.
+#[derive(Clone, Copy)]
+struct Schedule {
+    warmup: u32,
+    settle: u32,
+    hold: u32,
+    seg_min: u32,
+    seg_max: u32,
+    seg_time: f64,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Schedule::of_run(u64::MAX)
+    }
+}
+
+impl Schedule {
+    /// The lengths for a run of `steps` steps: a short run gets shorter
+    /// segments.
+    fn of_run(steps: u64) -> Schedule {
+        let seg_max = (steps / 40).clamp(32, ThreadChoice::SEG_MAX as u64) as u32;
+        Schedule {
+            warmup: ThreadChoice::WARMUP,
+            settle: ThreadChoice::SETTLE,
+            hold: ThreadChoice::HOLD,
+            seg_min: ThreadChoice::SEG_MIN.min(seg_max),
+            seg_max,
+            seg_time: ThreadChoice::SEG_TIME,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Schedule that the next `ThreadChoice::for_pool` of this thread takes
+    /// instead of the one of the run: segments of a few steps, so that the
+    /// threads change every few steps.
+    static FORCED_SCHEDULE: std::cell::Cell<Option<Schedule>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl ThreadChoice {
     const WARMUP: u32 = 64;
-    const SEGMENT: u32 = 64;
+    const SEG_MIN: u32 = 64;
+    const SEG_MAX: u32 = 512;
+    const SEG_TIME: f64 = 2e-3;
     const SETTLE: u32 = 8;
     const GIVE_UP: f64 = 1.25;
+    const GIVE_UP_MEAN: f64 = 1.5;
+    /// Counted steps after which the mean of a segment is compared.
+    const MEAN_STEPS: usize = 16;
+    /// Counted steps after which the fastest of a segment is compared.
+    const MIN_STEPS: usize = 8;
+    const GAIN: f64 = 0.05;
+    const DUEL: f64 = 0.10;
     const HOLD: u32 = 16384;
+    /// The decisions kept for the report.
+    const DECISIONS: usize = 8;
+    const LADDER: [usize; 13] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128];
 
-    /// The choice for a pool of `threads` threads.
-    pub fn for_pool(threads: usize) -> ThreadChoice {
-        let mut candidates = Vec::new();
-        let mut n = threads;
-        while n >= 2 {
-            candidates.push(n);
-            n /= 2;
+    /// The choice for a pool of `threads` threads over parts of `work`,
+    /// starting at `guess` threads, for a run of `steps` steps.
+    pub fn for_pool(threads: usize, guess: usize, work: &[usize], steps: u64) -> ThreadChoice {
+        let schedule = Schedule::of_run(steps);
+        #[cfg(test)]
+        let schedule = FORCED_SCHEDULE
+            .with(std::cell::Cell::get)
+            .unwrap_or(schedule);
+        let log =
+            std::env::var_os("OPENKEITO_THREAD_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+        let mut choice = ThreadChoice::new(Self::ladder_of(threads, work), guess, schedule, log);
+        // The pool is what `step_each` compares, the top of the ladder may
+        // be below it.
+        choice.pool = threads;
+        choice
+    }
+
+    /// The candidates for a pool of `threads` threads over parts of `work`.
+    fn ladder_of(threads: usize, work: &[usize]) -> Vec<usize> {
+        let max_load = |n: usize| -> usize {
+            groups_of(work, n)
+                .iter()
+                .map(|g| g.iter().map(|&p| work[p]).sum::<usize>())
+                .max()
+                .unwrap_or(0)
+        };
+        let mut ladder = Vec::new();
+        let mut last = usize::MAX;
+        for n in Self::LADDER
+            .into_iter()
+            .filter(|&n| n < threads)
+            .chain([threads.max(1)])
+        {
+            let load = max_load(n);
+            if load < last {
+                ladder.push(n);
+                last = load;
+            }
         }
-        candidates.push(1);
+        ladder
+    }
+
+    /// The choice among `ladder` (not empty, increasing), starting at the
+    /// largest number at most `guess`.
+    fn new(ladder: Vec<usize>, guess: usize, schedule: Schedule, log: bool) -> ThreadChoice {
+        let top = ladder[ladder.len() - 1];
+        let start = ladder
+            .iter()
+            .rposition(|&n| n <= guess.clamp(1, top))
+            .unwrap_or(0);
+        if log {
+            Self::note(format_args!(
+                "thread choice: candidates {ladder:?}, start {}, segments of at most {} steps",
+                ladder[start], schedule.seg_max
+            ));
+        }
         ThreadChoice {
-            threads,
-            means: vec![None; candidates.len()],
-            candidates,
-            hold: Self::WARMUP,
-            at: 0,
-            step: 0,
-            times: Vec::new(),
+            anchors: Self::anchors_of(start, ladder.len()),
+            threads: top,
+            chosen: top,
+            means: vec![None; ladder.len()],
+            again: vec![None; ladder.len()],
+            stopped: vec![false; ladder.len()],
+            guess: start,
+            cur: start,
+            at: start,
+            hold: schedule.warmup,
+            pool: top,
+            fastest: f64::INFINITY,
+            ladder,
+            schedule,
+            log,
+            ..ThreadChoice::default()
         }
     }
 
-    /// The candidate measured `n`-th: one thread first, then from the most
-    /// threads down.
-    fn measured_as(&self, n: usize) -> usize {
-        let last = self.candidates.len() - 1;
-        if n == 0 {
-            last
-        } else {
-            n - 1
+    /// A line for the developer on the standard error stream. A stream that
+    /// cannot be written (closed, a pipe nobody reads) is no reason to stop
+    /// the run, which `eprintln!` would.
+    fn note(line: std::fmt::Arguments) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// The anchors after `start` (measured first): the top of the ladder
+    /// and one thread, in the order of `pop` (the top first).
+    fn anchors_of(start: usize, len: usize) -> Vec<usize> {
+        let mut a = Vec::new();
+        for k in [0, len - 1] {
+            if k != start && !a.contains(&k) {
+                a.push(k);
+            }
         }
+        a
+    }
+
+    /// The threads of the pool the choice was made for.
+    pub fn pool(&self) -> usize {
+        self.pool
     }
 
     /// Decides how many threads solve the next step: `None` while the
     /// choice holds, else whether the time of the step counts.
     pub fn begin(&mut self) -> Option<bool> {
+        self.seen += 1;
         if self.hold > 0 {
             self.hold -= 1;
             return None;
         }
-        self.threads = self.candidates[self.measured_as(self.at)];
-        Some(self.step >= Self::SETTLE)
+        self.threads = self.ladder[self.at];
+        Some(self.step >= self.schedule.settle)
+    }
+
+    /// The time per step of candidate `k` in this search: the smaller of
+    /// its measurements.
+    fn value(&self, k: usize) -> Option<f64> {
+        match (self.means[k], self.again[k]) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn best(&self) -> f64 {
+        (0..self.ladder.len())
+            .filter_map(|k| self.value(k))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The fewest threads within `GAIN` of the best.
+    fn fewest_near_best(&self) -> usize {
+        let best = self.best();
+        (0..self.ladder.len())
+            .find(|&k| {
+                self.value(k)
+                    .is_some_and(|v| v <= (1.0 + Self::GAIN) * best)
+            })
+            .unwrap_or(self.cur)
+    }
+
+    /// The next candidate of the walk, from the one just measured.
+    fn walk(&mut self) -> Option<usize> {
+        let (at, cur) = (self.at, self.cur);
+        let best = self.best();
+        let m = |s: &Self, k: usize| s.means[k].expect("measured");
+        let open = |s: &Self, k: usize| k < s.ladder.len() && s.means[k].is_none();
+        if at == cur {
+            if cur > 0 && open(self, cur - 1) {
+                Some(cur - 1)
+            } else if open(self, cur + 1) {
+                Some(cur + 1)
+            } else {
+                None
+            }
+        } else if at < cur {
+            if m(self, at) <= (1.0 + Self::GAIN) * best {
+                self.cur = at;
+                (at > 0 && open(self, at - 1)).then(|| at - 1)
+            } else if open(self, cur + 1) {
+                Some(cur + 1)
+            } else {
+                None
+            }
+        } else if m(self, at) < (1.0 - Self::GAIN) * m(self, cur) {
+            self.cur = at;
+            open(self, at + 1).then_some(at + 1)
+        } else {
+            None
+        }
     }
 
     /// Takes the time `seconds` of a step that `begin` measures.
     pub fn end(&mut self, counted: bool, seconds: f64) {
         if counted {
             self.times.push(seconds);
+            self.counted_s += seconds;
+            self.fastest = self.fastest.min(seconds);
         }
         self.step += 1;
-        if self.step < Self::SEGMENT {
+        self.measured_steps += 1;
+        let best = self.best();
+        let n = self.times.len();
+        let hopeless = self.phase < Phase::ChoiceAgain
+            && best.is_finite()
+            && ((n >= Self::MIN_STEPS && self.fastest > Self::GIVE_UP * best)
+                || (n >= Self::MEAN_STEPS
+                    && self.counted_s / n as f64 > Self::GIVE_UP_MEAN * best));
+        let s = self.schedule;
+        let full =
+            self.step >= s.seg_max || (self.step >= s.seg_min && self.counted_s >= s.seg_time);
+        if !full && !hopeless {
             return;
         }
         let v = &mut self.times;
         v.sort_by(f64::total_cmp);
         let kept = &v[..v.len() - v.len() / 8];
         let mean = kept.iter().sum::<f64>() / kept.len() as f64;
+        if self.log {
+            Self::note(format_args!(
+                "thread choice: step {} threads {} mean {:.3} us median {:.3} us fastest {:.3} us over {} steps{}",
+                self.seen,
+                self.ladder[self.at],
+                mean * 1e6,
+                v[v.len() / 2] * 1e6,
+                v[0] * 1e6,
+                v.len(),
+                if hopeless { " (stopped)" } else { "" }
+            ));
+        }
         v.clear();
         self.step = 0;
-        let k = self.measured_as(self.at);
-        self.means[k] = Some(mean);
-        let best = self
-            .means
-            .iter()
-            .flatten()
-            .fold(f64::INFINITY, |a, &b| a.min(b));
-        let last = self.candidates.len() - 1;
-        if self.at < last && mean <= Self::GIVE_UP * best {
-            self.at += 1;
-            return;
+        self.counted_s = 0.0;
+        self.fastest = f64::INFINITY;
+        let at = self.at;
+        if self.phase >= Phase::ChoiceAgain {
+            self.again[at] = Some(mean);
+        } else {
+            self.means[at] = Some(mean);
+            self.stopped[at] = hopeless;
         }
-        // From the fewest threads up.
-        let mut chosen = last;
-        for k in (0..last).rev() {
-            if let (Some(m), Some(c)) = (self.means[k], self.means[chosen]) {
-                if m < 0.9 * c {
-                    chosen = k;
+        let mut next = None;
+        match self.phase {
+            Phase::Anchors => {
+                next = self.anchors.pop();
+                if next.is_none() {
+                    // The walk from the best anchor.
+                    self.cur = self.fewest_near_best();
+                    self.phase = Phase::Walk;
+                    let (cur, len) = (self.cur, self.ladder.len());
+                    next = if cur > 0 && self.means[cur - 1].is_none() {
+                        Some(cur - 1)
+                    } else if cur + 1 < len && self.means[cur + 1].is_none() {
+                        Some(cur + 1)
+                    } else {
+                        None
+                    };
                 }
             }
+            Phase::Walk => next = self.walk(),
+            Phase::ChoiceAgain => {
+                self.phase = Phase::RivalAgain;
+                next = Some(self.rival);
+            }
+            Phase::RivalAgain => self.phase = Phase::Done,
+            Phase::Done => {}
         }
-        self.threads = self.candidates[chosen];
-        self.hold = Self::HOLD;
-        self.at = 0;
+        if next.is_none() && self.phase == Phase::Walk {
+            // A rival close to the choice: both again.
+            let choice = self.fewest_near_best();
+            let rival = (0..self.ladder.len())
+                .filter(|&k| k != choice)
+                .filter_map(|k| self.value(k).map(|v| (k, v)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let vc = self.value(choice).expect("measured");
+            if let Some((r, _)) = rival.filter(|&(_, vr)| vr <= (1.0 + Self::DUEL) * vc) {
+                self.rival = r;
+                self.cur = choice;
+                self.phase = Phase::ChoiceAgain;
+                next = Some(choice);
+            } else {
+                self.phase = Phase::Done;
+            }
+        }
+        if let Some(n) = next {
+            self.at = n;
+            return;
+        }
+        self.decide();
+    }
+
+    /// Ends a search: the choice, its record, and the next search after
+    /// `HOLD` steps from the choice.
+    fn decide(&mut self) {
+        self.cur = self.fewest_near_best();
+        self.threads = self.ladder[self.cur];
+        self.chosen = self.threads;
+        self.searches += 1;
+        let per_thread: BTreeMap<usize, f64> = (0..self.ladder.len())
+            .filter_map(|k| {
+                self.value(k)
+                    .map(|v| (self.ladder[k], (v * 1e8).round() / 100.0))
+            })
+            .collect();
+        if self.log {
+            Self::note(format_args!(
+                "thread choice: step {} -> {} threads, us per step {per_thread:?}, {} steps measured",
+                self.seen, self.threads, self.measured_steps
+            ));
+        }
+        if self.decisions.len() < Self::DECISIONS {
+            self.decisions.push(ThreadDecision {
+                step: self.seen,
+                threads: self.threads,
+                us_per_step: per_thread,
+                stopped: (0..self.ladder.len())
+                    .filter(|&k| self.stopped[k])
+                    .map(|k| self.ladder[k])
+                    .collect(),
+            });
+        } else {
+            self.truncated = true;
+        }
+        self.hold = self.schedule.hold;
+        self.phase = Phase::Anchors;
+        self.at = self.cur;
+        self.anchors = Self::anchors_of(self.cur, self.ladder.len());
         self.means.iter_mut().for_each(|m| *m = None);
+        self.again.iter_mut().for_each(|m| *m = None);
+        self.stopped.iter_mut().for_each(|m| *m = false);
+    }
+
+    /// What the run chose, when it searched (a run that ended before the end
+    /// of its first search has no decision to report).
+    pub fn report(&self) -> Option<ThreadChoiceReport> {
+        (self.searches > 0).then(|| ThreadChoiceReport {
+            candidates: self.ladder.clone(),
+            guess: self.ladder[self.guess],
+            threads: self.chosen,
+            searches: self.searches,
+            measured_steps: self.measured_steps,
+            decisions: self.decisions.clone(),
+            decisions_truncated: self.truncated,
+        })
     }
 }
 
@@ -808,10 +1170,7 @@ impl Simulator {
             let part = &self.layout.parts[p];
             let range = part.elements.clone();
             let inside = |e: &usize| range.contains(e);
-            let made: Vec<usize> = (0..self.elements.len())
-                .map(|k| self.made(k))
-                .filter(inside)
-                .collect();
+            let steppers: Vec<usize> = self.steppers.iter().copied().filter(inside).collect();
             let action_times = scheduled_times(&self.elements[range.clone()], self.h);
             let crossings = Crossings::of_some(&self.elements, range.clone());
             let two_state = self.two_state.iter().filter(|e| inside(e)).count();
@@ -840,7 +1199,7 @@ impl Simulator {
             state.push(PartState {
                 instant_limit: 20 + 2 * (two_state + crossings.len()) as u64,
                 ends,
-                made,
+                steppers,
                 instant_states: Vec::with_capacity(diodes.len()),
                 diodes,
                 timed: self.timed.iter().copied().filter(inside).collect(),
@@ -948,6 +1307,12 @@ impl Simulator {
         self.each
             .as_ref()
             .map_or(all, |e| e.choice.threads.min(all))
+    }
+
+    /// How the run chose the threads of its steps solved part by part, when
+    /// it searched (`ThreadChoice::report`).
+    pub(super) fn thread_choice_report(&self) -> Option<ThreadChoiceReport> {
+        self.each.as_ref().and_then(|e| e.choice.report())
     }
 
     fn each(&self) -> &Each {
@@ -1231,8 +1596,11 @@ impl Simulator {
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
         let all = self.pool.as_ref().map_or(1, |p| p.threads());
-        if self.each().choice.candidates.first() != Some(&all) {
-            self.each_mut().choice = ThreadChoice::for_pool(all);
+        if self.each().choice.pool() != all {
+            let guess = self.plain_pool_threads;
+            let work: Vec<usize> = self.layout.parts.iter().map(super::parts::work).collect();
+            let steps = self.steps;
+            self.each_mut().choice = ThreadChoice::for_pool(all, guess, &work, steps);
         }
         if all == 1 || self.exact_threads {
             self.each_mut().choice.threads = all;
@@ -2197,7 +2565,7 @@ impl PartCtx<'_> {
         })
     }
 
-    /// `pre_step` for the elements of the part.
+    /// `pre_step` for the elements of the part that can act at grid points.
     fn pre_step(
         &mut self,
         sh: &Shared,
@@ -2205,15 +2573,17 @@ impl PartCtx<'_> {
         tol: f64,
         actions: &mut Vec<(String, SwitchAction)>,
     ) -> bool {
+        #[cfg(debug_assertions)]
+        super::check_quiet_at_steps(self.elements, t, tol);
         let mut any = false;
-        let made = std::mem::take(&mut self.s.made);
-        for &e in &made {
+        let steppers = std::mem::take(&mut self.s.steppers);
+        for &e in &steppers {
             if self.el_mut(e).pre_step_changed(t, tol, actions) {
                 self.touch(sh, e);
                 any = true;
             }
         }
-        self.s.made = made;
+        self.s.steppers = steppers;
         any
     }
 
@@ -2771,5 +3141,517 @@ impl PartCtx<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// The choice among `ladder` with the lengths of a run of `steps` steps.
+    fn choice(ladder: &[usize], guess: usize, steps: u64) -> ThreadChoice {
+        ThreadChoice::new(ladder.to_vec(), guess, Schedule::of_run(steps), false)
+    }
+
+    const LADDER: [usize; 8] = [1, 2, 4, 6, 8, 12, 16, 24];
+
+    /// The time of a step in seconds from a table of microseconds per number
+    /// of threads.
+    fn table(us: &'static [(usize, f64)]) -> impl Fn(usize) -> f64 {
+        move |n| {
+            us.iter()
+                .find(|&&(k, _)| k == n)
+                .unwrap_or_else(|| panic!("no time for {n} threads"))
+                .1
+                * 1e-6
+        }
+    }
+
+    /// Solves steps, the time of each given by `time(threads, steps measured
+    /// so far)`, until `searches` searches are done.
+    fn drive(c: &mut ThreadChoice, searches: u64, time: impl Fn(usize, u64) -> f64) {
+        for _ in 0..10_000_000 {
+            if c.searches >= searches {
+                return;
+            }
+            if let Some(counted) = c.begin() {
+                c.end(counted, time(c.threads, c.measured_steps));
+            }
+        }
+        panic!("the search does not end");
+    }
+
+    /// Solves steps until the segment being measured ends: the threads that
+    /// solved it and its steps.
+    fn segment(c: &mut ThreadChoice, mut time: impl FnMut(usize) -> f64) -> (usize, u32) {
+        let mut steps = 0;
+        loop {
+            if let Some(counted) = c.begin() {
+                let n = c.threads;
+                c.end(counted, time(n));
+                steps += 1;
+                if c.step == 0 {
+                    return (n, steps);
+                }
+            }
+        }
+    }
+
+    fn chosen(ladder: &[usize], guess: usize, time: impl Fn(usize) -> f64) -> ThreadChoice {
+        let mut c = choice(ladder, guess, 1_000_000);
+        drive(&mut c, 1, |n, _| time(n));
+        c
+    }
+
+    #[test]
+    fn the_ladder_leaves_out_counts_that_do_not_relieve_the_heaviest_thread() {
+        // 8 equal parts: 6 threads leave a thread with 2 parts, as 4 do.
+        assert_eq!(ThreadChoice::ladder_of(8, &[10; 8]), [1, 2, 4, 8]);
+        // 21 equal parts on 21 threads: 16 leaves 2, as 12 does.
+        assert_eq!(
+            ThreadChoice::ladder_of(21, &[10; 21]),
+            [1, 2, 4, 6, 8, 12, 21]
+        );
+        // One part that is heavy: from 6 threads on, it is alone on one.
+        let mut work = vec![5; 27];
+        work[0] = 40;
+        assert_eq!(ThreadChoice::ladder_of(24, &work), [1, 2, 4, 6]);
+        // One thread leaves one candidate. The pool is the top of the ladder
+        // when it relieves the heaviest thread (not in the heavy-part case
+        // above, where only 1 to 6 remain).
+        assert_eq!(ThreadChoice::ladder_of(1, &[10; 4]), [1]);
+        assert_eq!(ThreadChoice::ladder_of(3, &[10; 3]), [1, 2, 3]);
+        assert_eq!(
+            ThreadChoice::ladder_of(24, &[10; 70]),
+            [1, 2, 4, 6, 8, 12, 16, 24]
+        );
+        // The pool of a number given as `threads: N` is the top.
+        assert_eq!(ThreadChoice::ladder_of(5, &[10; 70]), [1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn the_search_starts_at_the_guess_and_the_warm_up_is_on_the_top() {
+        let c = choice(&LADDER, 13, 1_000_000);
+        assert_eq!(c.report().map(|r| r.guess), None);
+        assert_eq!(c.ladder[c.guess], 12);
+        assert_eq!(c.threads, 24);
+        let c = choice(&LADDER, 0, 1_000_000);
+        assert_eq!(c.ladder[c.guess], 1);
+        let c = choice(&LADDER, 1000, 1_000_000);
+        assert_eq!(c.ladder[c.guess], 24);
+        let mut c = choice(&LADDER, 12, 1_000_000);
+        for _ in 0..ThreadChoice::WARMUP {
+            assert_eq!(c.begin(), None);
+            assert_eq!(c.threads, 24);
+        }
+        assert_eq!(c.begin(), Some(false));
+        assert_eq!(c.threads, 12);
+    }
+
+    #[test]
+    fn a_u_shape_finds_its_bottom() {
+        // Many parts: 1 thread 4.5 times slower than 16, 24 a little slower.
+        let c = chosen(
+            &LADDER,
+            12,
+            table(&[
+                (1, 300.0),
+                (2, 193.0),
+                (4, 120.0),
+                (6, 90.0),
+                (8, 77.0),
+                (12, 73.0),
+                (16, 67.0),
+                (24, 72.0),
+            ]),
+        );
+        assert_eq!(c.threads, 16);
+        let r = c.report().expect("a search");
+        assert_eq!(r.threads, 16);
+        assert_eq!(r.decisions.len(), 1);
+        assert_eq!(r.decisions[0].us_per_step[&16], 67.0);
+        assert_eq!(r.decisions[0].stopped, [1]);
+    }
+
+    #[test]
+    fn more_threads_that_only_cost_leave_one() {
+        // Small parts: 1 thread is best and 2 are much slower, the rest
+        // gain a little on 2.
+        let c = chosen(
+            &LADDER,
+            4,
+            table(&[
+                (1, 45.0),
+                (2, 81.0),
+                (4, 67.0),
+                (6, 63.0),
+                (8, 58.0),
+                (12, 59.0),
+                (16, 57.0),
+                (24, 57.0),
+            ]),
+        );
+        assert_eq!(c.threads, 1);
+    }
+
+    #[test]
+    fn a_plateau_is_stepped_over() {
+        // 8 equal parts: 6 threads would equal 4, so the ladder goes 4, 8.
+        let ladder = ThreadChoice::ladder_of(8, &[10; 8]);
+        let c = chosen(
+            &ladder,
+            2,
+            table(&[(1, 33.0), (2, 29.0), (4, 25.0), (8, 21.0)]),
+        );
+        assert_eq!(c.threads, 8);
+    }
+
+    #[test]
+    fn the_fewest_threads_within_five_percent_win() {
+        let times: &[(usize, f64)] = &[
+            (1, 300.0),
+            (2, 190.0),
+            (4, 120.0),
+            (6, 95.0),
+            (8, 80.0),
+            (12, 72.0),
+            (16, 70.0),
+            (24, 68.0),
+        ];
+        // 3 % faster on 24: not worth the threads.
+        assert_eq!(chosen(&LADDER, 16, table(times)).threads, 16);
+        // 6 % faster on 24: worth them.
+        let faster: &[(usize, f64)] = &[
+            (1, 300.0),
+            (2, 190.0),
+            (4, 120.0),
+            (6, 95.0),
+            (8, 80.0),
+            (12, 75.0),
+            (16, 70.0),
+            (24, 66.0),
+        ];
+        assert_eq!(chosen(&LADDER, 16, table(faster)).threads, 24);
+    }
+
+    #[test]
+    fn a_candidate_much_slower_stops_after_its_fastest_steps() {
+        let mut c = choice(&LADDER, 12, 1_000_000);
+        let time = table(&[(12, 73.0), (24, 73.0), (1, 292.0)]);
+        // The guess is measured in full, the top too; one thread, 4 times
+        // slower, ends after the steps that do not count and 8 that do.
+        assert_eq!(segment(&mut c, &time), (12, 64));
+        assert_eq!(segment(&mut c, &time), (24, 64));
+        let (n, steps) = segment(&mut c, &time);
+        assert_eq!(n, 1);
+        assert_eq!(steps, ThreadChoice::SETTLE + ThreadChoice::MIN_STEPS as u32);
+    }
+
+    #[test]
+    fn a_candidate_whose_steps_vary_stops_by_its_mean() {
+        // Steps of 10 and 55 us against 20 us: the fastest is no slower than
+        // the best, the mean is 1.6 times slower.
+        let mut c = choice(&[1, 2, 4, 8], 8, 1_000_000);
+        let mut flip = false;
+        let mut time = |n: usize| {
+            flip = !flip;
+            if n == 1 {
+                if flip {
+                    10e-6
+                } else {
+                    55e-6
+                }
+            } else {
+                20e-6
+            }
+        };
+        let (n, _) = segment(&mut c, &mut time);
+        assert_eq!(n, 8);
+        let (n, steps) = segment(&mut c, &mut time);
+        assert_eq!(n, 1);
+        assert_eq!(
+            steps,
+            ThreadChoice::SETTLE + ThreadChoice::MEAN_STEPS as u32
+        );
+    }
+
+    #[test]
+    fn a_passing_slowness_of_the_best_is_made_good_by_the_duel() {
+        // 16 threads are best (70), 24 a little slower (72). The first
+        // segment, 16, runs 9 % slow. Alone that would give 24; the duel
+        // measures both again and keeps the smaller time of each.
+        let times = table(&[
+            (1, 300.0),
+            (2, 193.0),
+            (4, 120.0),
+            (6, 90.0),
+            (8, 80.0),
+            (12, 90.0),
+            (16, 70.0),
+            (24, 72.0),
+        ]);
+        let mut c = choice(&LADDER, 16, 1_000_000);
+        drive(&mut c, 1, |n, measured| {
+            if n == 16 && measured < 64 {
+                76.5e-6
+            } else {
+                times(n)
+            }
+        });
+        assert_eq!(c.threads, 16);
+        let d = &c.report().expect("a search").decisions[0];
+        assert_eq!(d.us_per_step[&16], 70.0);
+        // The same on the short ladder [1, 16, 24] with no warm-up: the duel
+        // between 16 and 24 again gives 16.
+        let mut c = choice(&[1, 16, 24], 16, 1_000_000);
+        c.schedule.warmup = 0;
+        c.hold = 0;
+        let slow = |n: usize, measured: u64| {
+            if n == 16 && measured < 64 {
+                76.5e-6
+            } else {
+                times(n)
+            }
+        };
+        drive(&mut c, 1, slow);
+        assert_eq!(c.threads, 16);
+    }
+
+    #[test]
+    fn a_search_is_bounded() {
+        // All candidates alike, the longest walk: the search and its warm-up
+        // stay within WARMUP + 10 segments of SEG_MAX steps.
+        let ladder = [1, 2, 4, 6, 8, 12, 16, 24];
+        for us in [0.5, 1.0, 5.0, 70.0] {
+            let mut c = choice(&ladder, 6, 1_000_000);
+            drive(&mut c, 1, |_, _| us * 1e-6);
+            assert!(c.seen <= (ThreadChoice::WARMUP + 10 * ThreadChoice::SEG_MAX) as u64);
+            assert_eq!(c.threads, 1);
+        }
+        // A segment of steps that are very short ends at SEG_MAX.
+        let mut c = choice(&ladder, 6, 1_000_000);
+        assert_eq!(segment(&mut c, |_| 1e-6).1, ThreadChoice::SEG_MAX);
+        // One of long steps at SEG_MIN.
+        let mut c = choice(&ladder, 6, 1_000_000);
+        assert_eq!(segment(&mut c, |_| 70e-6).1, ThreadChoice::SEG_MIN);
+        // A run of 500 steps has segments of 32 steps at most.
+        let mut c = choice(&ladder, 6, 500);
+        assert_eq!(segment(&mut c, |_| 1e-6).1, 32);
+        let mut c = choice(&ladder, 6, 500);
+        assert_eq!(segment(&mut c, |_| 70e-6).1, 32);
+        // 20000 steps: 500.
+        assert_eq!(Schedule::of_run(20_000).seg_max, 500);
+        assert_eq!(Schedule::of_run(20).seg_max, 32);
+        assert_eq!(Schedule::of_run(1_000_000).seg_max, 512);
+    }
+
+    #[test]
+    fn the_choice_holds_and_the_search_starts_again_from_it() {
+        let times = table(&[(1, 40.0), (2, 30.0), (4, 20.0), (8, 21.0)]);
+        let mut c = choice(&[1, 2, 4, 8], 2, 1_000_000);
+        drive(&mut c, 1, |n, _| times(n));
+        assert_eq!(c.threads, 4);
+        // HOLD steps with no time taken, on the choice.
+        let mut quiet = 0;
+        let counted = loop {
+            match c.begin() {
+                None => {
+                    quiet += 1;
+                    assert_eq!(c.threads, 4);
+                }
+                Some(counted) => break counted,
+            }
+        };
+        assert_eq!(quiet, ThreadChoice::HOLD);
+        // The next search measures the choice, the top, then one thread.
+        let mut seen = vec![c.threads];
+        c.end(counted, times(c.threads));
+        while c.step != 0 {
+            let counted = c.begin().expect("measuring");
+            c.end(counted, times(c.threads));
+        }
+        for _ in 0..2 {
+            seen.push(segment(&mut c, &times).0);
+        }
+        assert_eq!(seen, [4, 8, 1]);
+    }
+
+    #[test]
+    fn the_decisions_kept_are_the_first_eight() {
+        let times = table(&[(1, 40.0), (2, 30.0), (4, 20.0), (8, 21.0)]);
+        let mut c = choice(&[1, 2, 4, 8], 2, 1_000_000);
+        c.schedule.hold = 0;
+        drive(&mut c, 8, |n, _| times(n));
+        let r = c.report().expect("searches");
+        assert_eq!(
+            (r.searches, r.decisions.len(), r.decisions_truncated),
+            (8, 8, false)
+        );
+        drive(&mut c, 11, |n, _| times(n));
+        let r = c.report().expect("searches");
+        assert_eq!(
+            (r.searches, r.decisions.len(), r.decisions_truncated),
+            (11, 8, true)
+        );
+        assert_eq!(r.threads, 4);
+        assert_eq!(r.candidates, [1, 2, 4, 8]);
+        assert!(r.measured_steps >= 11 * 3 * 16);
+        assert!(r.decisions.windows(2).all(|w| w[0].step < w[1].step));
+        // The record goes to JSON with the numbers of threads as keys.
+        let text = serde_json::to_string(&r.decisions[0]).expect("json");
+        assert!(text.contains("\"us_per_step\":{\"1\":"), "{text}");
+    }
+
+    #[test]
+    fn a_run_that_never_finishes_a_search_reports_nothing() {
+        let mut c = choice(&LADDER, 12, 1_000_000);
+        for _ in 0..100 {
+            if let Some(counted) = c.begin() {
+                c.end(counted, 70e-6);
+            }
+        }
+        assert_eq!(c.report(), None);
+    }
+
+    /// A ring of buses joined by Bergeron lines, a load on every bus, a
+    /// source on every fourth, and a fault: parts that switch.
+    fn ring(n: usize) -> Value {
+        let w = 2.0 * std::f64::consts::PI * 50.0;
+        let per_km = json!({"type": "sequence", "r1_ohm_per_km": 0.03, "l1_h_per_km": 0.9e-3,
+            "c1_f_per_km": 12.7e-9, "r0_ohm_per_km": 0.2, "l0_h_per_km": 3e-3, "c0_f_per_km": 7e-9});
+        let mut c = Vec::new();
+        for k in 0..n {
+            c.push(json!({"type": "bergeron_line", "name": format!("L{k}"),
+                "buses": [format!("b{k}"), format!("b{}", (k + 1) % n)], "length_km": 10.0,
+                "per_km": per_km}));
+            let (p, q, v) = (10e6, 3e6, 66e3);
+            let s2 = p * p + q * q;
+            let (r, x) = (v * v * p / s2, v * v * q / s2);
+            c.push(json!({"type": "coupled_rl", "name": format!("LD{k}"), "buses": [format!("b{k}"), "gnd"],
+                "impedance": {"type": "sequence", "r1_ohm": r, "l1_h": x / w, "r0_ohm": r, "l0_h": x / w}}));
+            if k % 4 == 0 {
+                c.push(json!({"type": "three_phase_source", "name": format!("G{k}"), "bus": format!("g{k}"),
+                    "line_voltage_rms_v": 11e3, "frequency_hz": 50.0,
+                    "impedance": {"type": "sequence", "r1_ohm": 0.01, "l1_h": 0.1 / w, "r0_ohm": 0.01, "l0_h": 0.1 / w}}));
+                c.push(json!({"type": "three_phase_transformer", "name": format!("T{k}"),
+                    "buses": [format!("b{k}"), format!("g{k}")],
+                    "vector_group": "YNd11", "rated_voltage_kv": [66.0, 11.0], "rated_power_mva": 100.0,
+                    "rated_frequency_hz": 50.0, "impedance_percent": 12.0, "resistance_percent": 0.3,
+                    "no_load_current_percent": 0.2, "no_load_loss_kw": 50.0}));
+            }
+        }
+        c.push(
+            json!({"type": "fault", "name": "F1", "bus": format!("b{}", n / 2),
+            "phases": ["a", "b", "c"], "ground": true, "start_time_s": 2e-3, "clear_time_s": 6e-3}),
+        );
+        json!({
+            "format": "openkeito-model", "version": "0.21",
+            "simulation": {"time_step_s": 10e-6, "end_time_s": 0.012, "method": "2s-dirk",
+                           "initialization": "steady_state", "partitioning": "every_line",
+                           "threads": "auto"},
+            "components": c,
+            "outputs": [{"type": "bus_voltage", "bus": format!("b{}", n / 2)},
+                        {"type": "bus_voltage", "bus": "b1"},
+                        {"type": "branch_current", "component": "L0"},
+                        {"type": "branch_current", "component": "T0"}],
+        })
+    }
+
+    /// Rows, events and counts of a run of `model` on one thread
+    /// (`exact`) or with the search for the threads, the search taking
+    /// `forced` as its lengths.
+    fn run_ring(
+        model: &Value,
+        exact: bool,
+        forced: Option<Schedule>,
+    ) -> (String, Option<ThreadChoiceReport>) {
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut sim = Simulator::from_model(&loaded.model).expect("circuit builds");
+        if exact {
+            sim.use_threads(1);
+        } else {
+            sim.set_threads(usize::MAX);
+        }
+        FORCED_SCHEDULE.with(|f| f.set(forced));
+        let mut rows = Vec::new();
+        let stats = sim.run(|t, row| {
+            rows.push((
+                t.to_bits(),
+                row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        });
+        FORCED_SCHEDULE.with(|f| f.set(None));
+        let stats = stats.expect("the run completes");
+        let events: Vec<_> = stats
+            .events
+            .iter()
+            .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+            .collect();
+        let counts = (
+            stats.steps,
+            stats.rows,
+            stats.factorizations,
+            stats.solves,
+            stats.resolves,
+            stats.instants_within_steps,
+            stats.split_steps,
+            stats.steps_solved_by_parts,
+            stats.max_condition_estimate.to_bits(),
+            stats.parts,
+        );
+        (
+            format!("{rows:?}\n{events:?}\n{counts:?}"),
+            stats.thread_choice,
+        )
+    }
+
+    #[test]
+    fn changing_the_threads_every_few_steps_changes_nothing() {
+        // Segments of 2 and 3 steps and a hold of 3: the threads, and with
+        // them the groups of parts, change every few steps through the run.
+        let model = ring(12);
+        let (one, none) = run_ring(&model, true, None);
+        assert_eq!(none, None);
+        for (seg, hold) in [(2, 3), (3, 5), (2, 0)] {
+            let forced = Schedule {
+                warmup: 0,
+                settle: 0,
+                hold,
+                seg_min: seg,
+                seg_max: seg,
+                seg_time: 0.0,
+            };
+            let (rows, report) = run_ring(&model, false, Some(forced));
+            assert!(rows == one, "segments of {seg} steps, hold {hold}");
+            if crate::available_threads() > 1 {
+                let report = report.expect("a search");
+                assert!(report.searches > 10, "{report:?}");
+                assert!(report.candidates.len() > 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_of_the_search_has_a_report() {
+        let model = ring(12);
+        let forced = Schedule {
+            warmup: 0,
+            settle: 0,
+            hold: 5,
+            seg_min: 3,
+            seg_max: 3,
+            seg_time: 0.0,
+        };
+        let (_, report) = run_ring(&model, false, Some(forced));
+        if crate::available_threads() > 1 {
+            let r = report.expect("a search");
+            assert!(r.candidates.contains(&r.threads));
+            assert!(r.candidates.contains(&r.guess));
+            assert!(r.measured_steps <= 1200);
+            assert_eq!(r.decisions.len(), 8);
+            assert!(r.decisions_truncated);
+        }
     }
 }

@@ -967,6 +967,84 @@ fn a_step_source_is_an_event() {
     assert_eq!((value_at(10), value_at(11)), (0.0, 100.0));
 }
 
+/// On Windows `"auto"` counts the processors of the affinity mask of the
+/// process (`start /affinity`), not every processor of the machine, and the
+/// rows stay the same. Inside a job that limits the processors, `start
+/// /affinity` cannot give a process its mask (it runs it on the mask of the
+/// job, or does not start it); the test then skips that mask.
+#[cfg(windows)]
+#[test]
+fn auto_threads_follow_the_affinity_mask_of_the_process() {
+    use std::os::windows::process::CommandExt;
+    let dir = scratch("affinity");
+    let exe = env!("CARGO_BIN_EXE_openkeito");
+    let model = example("line_areas.json");
+    // The window title first: `start` takes a quoted first argument for one.
+    let start = |mask: u32, command: &str| {
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!(
+            "/c start \"openkeito\" /b /wait /affinity {mask:x} {command}"
+        ))
+        .stdin(Stdio::null());
+        cmd
+    };
+    // Whether `start` gives a process the mask, as the process itself reads
+    // it (PowerShell, not the code under test).
+    let start_gives = |mask: u32| {
+        let out = start(
+            mask,
+            "powershell -NoProfile -NonInteractive -Command [Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity",
+        )
+        .output()
+        .expect("cmd starts");
+        let read = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if read != mask.to_string() {
+            eprintln!("skipped: start /affinity {mask:x} gave the process the mask {read:?}");
+        }
+        read == mask.to_string()
+    };
+    let run = |name: &str, mask: Option<u32>| {
+        let out = dir.join(name);
+        let out_text = out.to_str().unwrap();
+        let status = match mask {
+            Some(mask) => start(
+                mask,
+                &format!("\"{exe}\" run \"{model}\" --threads auto --out \"{out_text}\""),
+            )
+            .stdout(Stdio::null())
+            .status(),
+            None => Command::new(exe)
+                .args(["run", &model, "--threads", "auto", "--out", out_text])
+                .stdout(Stdio::null())
+                .status(),
+        }
+        .expect("openkeito starts");
+        assert_eq!(status.code(), Some(0));
+        let summary: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap())
+                .unwrap();
+        assert_eq!(summary["status"], "completed", "{summary}");
+        (
+            summary["solver"]["threads"].as_u64().unwrap(),
+            std::fs::read(out.join("result.csv")).unwrap(),
+        )
+    };
+    let (threads, rows) = run("all", None);
+    assert_eq!(threads as usize, openkeito_core::available_threads().min(3));
+    // Processor 0 only: one thread, which the circuit of three parts would
+    // otherwise get three of on a machine with three processors or more.
+    if start_gives(1) {
+        let (threads, one) = run("one", Some(1));
+        assert_eq!(threads, 1);
+        assert!(one == rows);
+    }
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 2 && start_gives(3) {
+        let (threads, two) = run("two", Some(3));
+        assert_eq!(threads, 2);
+        assert!(two == rows);
+    }
+}
+
 #[test]
 fn the_summary_reports_the_parts_and_the_threads_of_a_divided_circuit() {
     let dir = scratch("line_areas");
@@ -989,7 +1067,7 @@ fn the_summary_reports_the_parts_and_the_threads_of_a_divided_circuit() {
     assert_eq!(summary["simulation"]["threads"], 2);
     assert_eq!(summary["solver"]["parts"], 3);
     assert_eq!(summary["solver"]["links"], 2);
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    let cores = openkeito_core::available_threads() as u64;
     assert_eq!(summary["solver"]["threads"], cores.min(2));
     let unknowns = summary["solver"]["unknowns"].as_u64().unwrap();
     assert!(summary["solver"]["largest_part_unknowns"].as_u64().unwrap() < unknowns);
@@ -1051,6 +1129,150 @@ fn the_summary_reports_the_parts_and_the_threads_of_a_divided_circuit() {
     std::fs::write(&model, m.to_string()).unwrap();
     let (report, code) = openkeito(&["validate", model.to_str().unwrap()]);
     assert_eq!(code, 0, "{report}");
+}
+
+/// `openkeito run` of a divided example with the given arguments and
+/// environment variables: the summary.
+fn thread_run(out: &Path, more: &[&str], envs: &[(&str, &str)]) -> Value {
+    let mut args = vec!["run".to_string(), example("line_areas.json")];
+    args.extend(["--out".to_string(), out.to_str().unwrap().to_string()]);
+    args.extend(more.iter().map(|a| a.to_string()));
+    let result = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args(&args)
+        .envs(envs.iter().copied())
+        .output()
+        .expect("openkeito starts");
+    let summary: Value = serde_json::from_slice(&result.stdout).expect("a summary");
+    assert_eq!(result.status.code(), Some(0), "{summary}");
+    assert_eq!(summary["status"], "completed", "{summary}");
+    summary
+}
+
+#[test]
+fn the_summary_tells_how_the_threads_of_a_divided_run_were_chosen() {
+    let dir = scratch("thread_choice");
+    let summary = thread_run(&dir.join("auto"), &["--threads", "auto"], &[]);
+    let steps = summary["solver"]["steps"].as_u64().unwrap();
+    if openkeito_core::available_threads() >= 2 {
+        let choice = &summary["timing"]["thread_choice"];
+        let candidates: Vec<u64> = choice["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .map(|c| c.as_u64().unwrap())
+            .collect();
+        assert!(candidates.len() >= 2 && candidates[0] == 1, "{choice}");
+        assert!(candidates.windows(2).all(|w| w[0] < w[1]));
+        assert!(candidates.contains(&choice["threads"].as_u64().unwrap()));
+        assert!(candidates.contains(&choice["guess"].as_u64().unwrap()));
+        let searches = choice["searches"].as_u64().unwrap();
+        let decisions = choice["decisions"].as_array().unwrap();
+        assert!(searches >= 1 && decisions.len() as u64 == searches.min(8));
+        assert_eq!(choice["decisions_truncated"], searches > 8);
+        assert!(choice["measured_steps"].as_u64().unwrap() <= steps);
+        let first = &decisions[0];
+        assert!(first["step"].as_u64().unwrap() <= steps);
+        let times = first["us_per_step"].as_object().unwrap();
+        assert!(!times.is_empty());
+        for (n, us) in times {
+            assert!(candidates.contains(&n.parse::<u64>().unwrap()));
+            assert!(us.as_f64().unwrap() > 0.0);
+        }
+        // `solver.threads` is still the most that solved a step.
+        assert!(summary["solver"]["threads"].as_u64().unwrap() <= *candidates.last().unwrap());
+    } else {
+        assert!(summary["timing"].get("thread_choice").is_none());
+    }
+    // A run that does not search has no key (not null): one thread, the
+    // threads of the run exactly, one part.
+    let one = thread_run(&dir.join("one"), &["--threads", "1"], &[]);
+    assert!(one["timing"].get("thread_choice").is_none(), "{one}");
+    let exact = thread_run(
+        &dir.join("exact"),
+        &["--threads", "auto"],
+        &[("OPENKEITO_EXACT_THREADS", "1")],
+    );
+    assert!(exact["timing"].get("thread_choice").is_none(), "{exact}");
+    let whole = thread_run(
+        &dir.join("whole"),
+        &["--threads", "auto"],
+        &[("OPENKEITO_WHOLE_SWITCHING", "1")],
+    );
+    assert!(whole["timing"].get("thread_choice").is_none(), "{whole}");
+    let out = dir.join("rlc");
+    let (rlc, code) = openkeito(&["run", &example("rlc.json"), "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{rlc}");
+    assert!(rlc["timing"].get("thread_choice").is_none(), "{rlc}");
+    // The rows do not depend on it.
+    let rows = |name: &str| std::fs::read(dir.join(name).join("result.csv")).unwrap();
+    assert!(rows("auto") == rows("one"));
+}
+
+#[test]
+fn the_log_of_the_thread_choice_does_not_stop_a_run_whose_stderr_is_closed() {
+    let dir = scratch("thread_log");
+    // On the standard error stream while it is read.
+    let out = dir.join("read");
+    let result = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args([
+            "run",
+            &example("line_areas.json"),
+            "--threads",
+            "auto",
+            "--out",
+        ])
+        .arg(&out)
+        .env("OPENKEITO_THREAD_LOG", "1")
+        .output()
+        .expect("openkeito starts");
+    assert_eq!(result.status.code(), Some(0));
+    let log = String::from_utf8_lossy(&result.stderr);
+    if openkeito_core::available_threads() >= 2 {
+        assert!(log.contains("thread choice: candidates"), "{log}");
+        assert!(log.contains("-> "), "{log}");
+    }
+    // Without a reader of the pipe: writing fails, the run goes on.
+    let out = dir.join("closed");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args([
+            "run",
+            &example("line_areas.json"),
+            "--threads",
+            "auto",
+            "--out",
+        ])
+        .arg(&out)
+        .env("OPENKEITO_THREAD_LOG", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("openkeito starts");
+    drop(child.stderr.take());
+    let mut text = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "{text}");
+    let summary: Value = serde_json::from_str(&text).expect("a summary");
+    assert_eq!(summary["status"], "completed");
+    // Not set: nothing is written.
+    let result = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args([
+            "run",
+            &example("line_areas.json"),
+            "--threads",
+            "auto",
+            "--out",
+        ])
+        .arg(dir.join("quiet"))
+        .env("OPENKEITO_THREAD_LOG", "0")
+        .output()
+        .expect("openkeito starts");
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("thread choice"));
 }
 
 /// A run in memory (for hosts without files, such as the browser) returns

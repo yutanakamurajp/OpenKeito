@@ -254,6 +254,9 @@ impl<const M: usize> FdEnd<M> {
 }
 
 impl<const M: usize> Element for FdEnd<M> {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -581,6 +584,9 @@ impl<const M: usize> FdLink<M> {
 }
 
 impl<const M: usize> Element for FdLink<M> {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

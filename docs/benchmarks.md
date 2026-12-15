@@ -48,18 +48,23 @@ The counts do not depend on the build (debug, release), the number of threads or
 machine, with one exception: where a count depends on where an iteration stops, the last
 bit of `sin` or `exp`, which differs between Windows, Linux, macOS and WebAssembly, can add
 or save a pass. Over the 50 models, Windows, Linux (WSL) and WebAssembly gave the same
-counts but in five, and there only `solves` and `operating_point_iterations` differed, by a
+counts but in seven, and there only `solves` and `operating_point_iterations` differed, by a
 few passes that do not grow with the length of the run. macOS (the CI of the public
 repository, Apple silicon) differed from Windows in two more, by one pass of `solves`, and
-was within the tolerances of the five:
+was within the tolerances of the seven (the cases with a machine, written again for the first
+guess of a machine, have not been measured on macOS yet). The record is that of Windows for
+`ring_100_bergeron_divided` and `line_areas` and of Linux for the others:
 
-| Case | Measured (against Windows) | Where it arises | Tolerance |
+| Case | Measured (against the record) | Where it arises | Tolerance |
 |---|---|---|---|
 | `ring_100_bergeron_divided` | `solves` +9 | the start from the steady state: the same 9 after 10 steps, a quarter, a half and all of the run | `solves` 12 |
 | `line_areas` | `solves` −1 | the start: the same 1 after 10 steps and to the end | `solves` 3 |
-| `load_frequency` | both +3 (WebAssembly; Linux 0) | the iterations of a few steps: Linux is 0 after 10 steps, +1 at a quarter and a half, 0 at the end | both 5 |
-| `load_step` | both −3 (Linux), −2 (WebAssembly) | the iterations of a few steps: Linux 0 at a quarter, +1 at a half | both 5 |
-| `machine_avr_governor` | both −23 (Linux), −14 (WebAssembly) | the iterations of a few steps: Linux 0 at a half of the run | both 31 |
+| `load_frequency` | both −1 (Windows; WebAssembly 0) | the iterations of a few steps | both 2 |
+| `load_step` | both −1 (WebAssembly; Windows 0) | the iterations of a few steps | both 2 |
+| `machine_avr_governor` | none (Windows and WebAssembly 0) | the iterations of a few steps | both 2 |
+| `synchronous_machine` | both −3 (Windows), +1 (WebAssembly) | the order of the first guess of the machine, chosen at a threshold, in a few steps | both 4 |
+| `torsional_shaft` | both +20 (Windows), +9 (WebAssembly) | the same | both 27 |
+| `induction_motor_start` | both +1 (WebAssembly; Windows 0) | the same | both 2 |
 | `held_injection` | `solves` +1 (macOS; Linux and WebAssembly 0) | not looked into (macOS runs only in the CI) | `solves` 2 |
 | `wecc_ibr` | `solves` −1 (macOS; Linux and WebAssembly 0) | not looked into (macOS runs only in the CI) | `solves` 2 |
 
@@ -68,10 +73,10 @@ A case gives its tolerance as a number of passes for each of these counts
 2), and says in `tolerance_note` what was measured. Only `solves` and
 `operating_point_iterations` can have one; every other count of these cases (the unknowns,
 the parts, the steps, `factorizations`, `resolves`, `event_count` and the rest) and every count
-of the other 43 cases is compared exactly, so a count of 0 that becomes 1 is a difference
+of the other 40 cases is compared exactly, so a count of 0 that becomes 1 is a difference
 everywhere. A change that adds one solution and one iteration every 200 steps fails 49 of the
-50 cases, the five above among them (25 to 500 passes more; it was measured before the
-tolerances of `held_injection` and `wecc_ibr`, which are below that).
+50 cases, those above among them (25 to 500 passes more; it was measured before the
+tolerances of `held_injection`, `wecc_ibr` and the machine cases, which are below that).
 
 A count that goes down fails the test as well: the record is then written again, so that a
 later change cannot take the gain back unnoticed.

@@ -229,6 +229,9 @@ impl NonlinearResistor {
 }
 
 impl Element for NonlinearResistor {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -374,6 +377,9 @@ impl GappedResistor {
 }
 
 impl Element for GappedResistor {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -572,6 +578,10 @@ impl NonlinearInductor {
 }
 
 impl Element for NonlinearInductor {
+    fn acts_at_steps(&self) -> bool {
+        // Acts only at the times of its schedule.
+        !self.changes.is_empty()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -774,6 +784,9 @@ impl Activation {
 }
 
 impl Element for Activation {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

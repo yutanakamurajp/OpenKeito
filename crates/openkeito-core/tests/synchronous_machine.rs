@@ -1247,3 +1247,28 @@ fn the_stages_settle_in_a_few_solutions() {
         );
     }
 }
+
+#[test]
+fn a_constant_dq_current_needs_no_further_solution() {
+    // The first guess of a stage continues the dq currents of the steps
+    // before by a polynomial whose order follows what predicted the newest
+    // points, so constant currents are guessed to the tolerance and the
+    // first solution of every stage is accepted. A machine on an infinite
+    // bus keeps constant dq currents once the small transient that the
+    // integration error starts has decayed: the second second adds no
+    // further solution to the first (measured: 15 in the first second, of
+    // 20 000 stages, and none in the second).
+    let first = infinite_bus(KUNDUR, 1e-4, 1.0, "2s-dirk");
+    let both = infinite_bus(KUNDUR, 1e-4, 2.0, "2s-dirk");
+    assert_eq!(first.stats.steps, 10_000);
+    assert_eq!(both.stats.steps, 20_000);
+    assert!(
+        first.stats.operating_point_iterations < 100,
+        "{}",
+        first.stats.operating_point_iterations
+    );
+    assert_eq!(
+        both.stats.operating_point_iterations,
+        first.stats.operating_point_iterations
+    );
+}

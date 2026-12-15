@@ -64,6 +64,62 @@ re-solutions to settle diode states (two per switching action), 40 003 switching
 - The solver-only time was 208 ns per step before the circuit could be divided into parts
   (see [Changes that must not slow down other models](#changes-that-must-not-slow-down-other-models)).
 
+## Binary result files (issue #25)
+
+The buck converter above writes `result.csv` of 10^6 rows at 0.53–0.80 s of a run of 0.7–1.0 s: the
+formatting of the numbers is what a long run waits for. `--result-format binary` writes
+`result.okbin` ([format](model.md#binary-result-files)) from 64 KiB chunks of 8-byte values
+into a buffer of 256 KiB, and reads back without parsing. Measured with
+`scripts/bench_binary_result.py` (`--rounds 7 --read-rounds 7 --csv-read-rounds 5 --cpu 6`):
+`examples/buck.json` with `end_time_s` = 1.0 s at h = 1 µs and an output at every step, 1 000 001
+rows of the time and 5 columns (`V(sw)`, `V(out)`, `I(L1)`, `I(D1)` and the pwm signal),
+7 runs of each format in turn (best / median), the files in the page cache.
+
+| Item | Machine of this section | `--result-format csv` | `--result-format binary` | Change |
+|---|---|---|---|---|
+| File size | | 100 675 643 bytes (101 MB) | 48 000 608 bytes (48 MB) | −52 % |
+| `timing.output_s` | | 0.531 / 0.534 s | 0.0233 / 0.0236 s | 23 times shorter |
+| `timing.run_s` | | 0.722 / 0.729 s | 0.211 / 0.212 s | 3.4 times shorter |
+| `openkeito run`, wall clock | | 0.731 / 0.739 s | 0.221 / 0.222 s | 3.3 times shorter |
+
+The rest of the run, without the output, takes 0.188 s (`run_s` − `output_s` of the binary
+run): `output_s` of the binary run is 11 % of the run, that of the CSV run 74 %. The noise
+(median / best − 1) of the runs is 0.4 to 1.0 %, 1.1 % for the `output_s` of the binary run.
+
+Reading the same result back in Python (numpy 2.5.5, pandas 3.1.2, best / median of 7 readings,
+5 for the CSV read of the standard library; the files are in the page cache, a read from a
+cold disk takes what the disk takes):
+
+| Read | Time | Copies of the 48 MB |
+|---|---|---|
+| `metrics.read_result` of `result.csv` (standard `csv`, Python floats) | 1 838 / 1 896 ms | many (text → `str` → `float` → array) |
+| `pandas.read_csv` of `result.csv` (for reference, not used by the package) | 130 / 131 ms | 1 + parsing |
+| `metrics.read_result` of `result.okbin` | 6.7 / 6.8 ms | 1 |
+| `load_result(dir)` (`mmap=False`, the default) | 6.7 / 6.8 ms | 1 |
+| `load_result(dir, mmap=True)`, opened | 0.12 / 0.13 ms | 0 |
+| `load_result(dir, mmap=True)` and the sum of one column | 5.1 / 5.3 ms | 0 (the pages of the file are read) |
+| `load_result(dir).to_pandas(copy=False)` | 7.1 / 7.3 ms | 1 |
+| `load_result(dir, mmap=True).to_pandas(copy=False)` | 0.18 / 0.20 ms | 0 |
+| `load_result(dir).to_pandas()` (its own copy) | 16.7 / 16.9 ms | 2 |
+
+The two files hold the same bits (every column of `load_result` of the text file and of the
+binary file compared with `tobytes()`). The CSV read of the standard library is the one that
+`metrics.read_result` always had: 274 times the time of `load_result` (best against best).
+
+The default format is unchanged. Every model of `examples/` and `benchmarks/models/` (50 files)
+was run with the command before the change and with this one: the same exit codes, the
+same bytes in `result.csv`, `events.csv` and `phasors.csv`, and a `summary.json` that differs only in
+the paths, the times and the new keys `result.result_format` and `result.binary_path`. The time of
+the CSV write is that of the command before the change within the noise: 7 runs of each command in turn on the
+same logical processor, best / median, `timing.output_s` 0.5315 / 0.5346 s of the command before the change against
+0.5334 / 0.5353 s here, `timing.run_s` 0.7188 / 0.7236 s against 0.7258 / 0.7269 s (+1.0 % of
+the best).
+
+Machine of this section: AMD Ryzen 9 9900X (12 cores, 24 threads), 47 GB, Linux 6.18 (WSL2),
+Rust 1.100.1, `--release`, one logical processor (`taskset -c 6`), 2026-12-15. It is not the
+machine of the other sections (0.213 s for the solver alone there, 0.188 s for the run without
+its output here), so compare the columns of this table with each other, not with those.
+
 ## Three-phase ring systems, 1 s (M2)
 
 `crates/openkeito-core/tests/benchmark.rs` builds a ring of N buses at 66 kV joined by 10 km
@@ -190,6 +246,45 @@ All 24 cores (P + E), where the system places the threads:
   and elements of the circuit, never more than the parts or the cores, and one for a circuit that is one part (W301 when the model asks
   for more). `threads` is 1 unless the model says otherwise, and the cases of a batch that
   run at the same time use one thread each.
+- **Fewer cores than threads.** The threads wait for each other in a loop, which presumes a
+  core for each. `line_areas` (`"threads": 2`) pinned to one P core took 116 µs per step in
+  0.29.0 to 0.31.0 (4.3 µs in 0.28.0, which did not use threads there), `"auto"` (3 threads)
+  305 to 312 µs, and 2 threads held on it (`OPENKEITO_EXACT_THREADS`) 10.9 ms (the first
+  200 steps): a waiting thread kept the core until the system took it away. Since the
+  waiting threads offer their core to another thread once the pool is crowded
+  ([numerical-method.md](numerical-method.md), "Threads"), the same runs take 4.50, 5.03
+  and 7.2 µs per step (one thread: 4.29 µs), with the same rows. On the 8 P cores, the
+  1000-bus ring, the IEEE 39-bus system, the 8 PWM inverters (three models), the
+  100-bus ring and `line_areas` on 8, 4 and 2 threads and `"auto"` changed by −5.3 to
+  +1.0 % per step against the build before (median of 7 runs, 2026-12-13).
+- **The threads of `"auto"` under an affinity mask.** On Windows `"auto"` (and the
+  default `--jobs` of a batch) counted every logical processor of the machine, also when
+  the process may run on fewer (`start /affinity`), so on the 8 P cores the ring of 100
+  buses with Bergeron lines started 24 threads. It now counts the processors of the mask.
+  Microseconds per step (median of 3 runs, 2026-12-13; `auto` before is the build before;
+  1, 2, 8 and 24 threads held with `OPENKEITO_EXACT_THREADS`, at most one per part; in
+  brackets the threads that solved a step):
+
+  | Model | Mask | `auto` before | `auto` | 1 | 2 | 8 | 24 |
+  |---|---|---|---|---|---|---|---|
+  | Ring of 100 buses, Bergeron lines | 1 P core | 36.2 (24) | 33.7 (1) | 33.6 | 40.7 | 51.9 | 80.8 |
+  | | 2 P cores | 36.7 (24) | 34.2 (2) | 33.5 | 34.1 | 52.0 | 82.2 |
+  | | 8 P cores | 36.4 (24) | 26.1 (8) | 34.2 | 34.4 | 25.0 | 54.9 |
+  | | all 24 | 27.2 (24) | 27.3 (24) | 33.8 | 34.6 | 25.0 | 34.9 |
+  | 8 PWM inverters on lines | 1 P core | 34.8 (8) | 33.7 (1) | 33.7 | 38.8 | 49.3 | 49.2 (8) |
+  | | 2 P cores | 35.8 (8) | 33.3 (2) | 33.0 | 30.6 | 44.2 | 41.8 (8) |
+  | | 8 P cores | 22.4 (8) | 22.3 (8) | 33.6 | 30.0 | 21.6 | 21.5 (8) |
+  | | all 24 | 22.4 (8) | 22.6 (8) | 33.6 | 29.7 | 21.8 | 21.9 (8) |
+  | `line_areas` | 1 P core | 1.50 (3) | 1.29 (1) | 1.29 | 4.15 | 6.55 (3) | 6.62 (3) |
+  | | 2 P cores | 1.84 (3) | 1.35 (2) | 1.27 | 2.80 | 5.74 (3) | 5.52 (3) |
+  | | 8 P cores | 1.36 (3) | 1.38 (3) | 1.28 | 2.75 | 3.30 (3) | 3.29 (3) |
+  | | all 24 | 1.37 (3) | 1.36 (3) | 1.29 | 2.72 | 3.28 (3) | 3.42 (3) |
+
+  The run measures how many of its threads gain (`each::ThreadChoice`), so too many threads
+  cost less than holding them, but still 3 to 39 % per step (24 threads on the 8 P cores:
+  36.4 against 26.1 µs). Masks: `400` (one P core), `C00` (two), `C03C03` (eight), none (all 24). On
+  Linux `std::thread::available_parallelism` already reads the affinity (`taskset`) and
+  the CPU limit of the cgroup.
 - **Accuracy of the same runs.** Departure from the steady state before the fault: 6.0e-6
   of the amplitude for the rings with Bergeron lines and 1.5e-6 to 1.7e-6 for the blocks
   (the travel times are not whole numbers of steps: the interpolation error of the line),
@@ -542,7 +637,7 @@ every millisecond, `openkeito run` (release build of 0.4.1 plus M4) pinned to on
 
 Time for 1 s at 50 µs (2·10^4 steps):
 
-| Network | Model | Steady, as converted | Transition model, before the change | During the change | Per step, during | Further solutions per step, during |
+| Network | Model | Steady, as converted | Transition model, before the change | During the change | Per step, during | Further solutions per step, during (before issue #21) |
 |---|---|---|---|---|---|---|
 | case9 | sources | 0.031 s | 0.055 s | 0.056 s | 2.8 µs | 0 |
 | case9 | machines | 0.046 s | 0.071 s | 0.102 s | 5.1 µs | 1.67 |
@@ -594,7 +689,11 @@ Output (machines and converters, steady, 50 µs):
   time.
 - A machine is solved again within a stage while its operating point moves: 1.7 further
   solutions per step during a change, against 0.003 to 0.08 in the steady state. This is what
-  makes a change 1.35 to 1.5 times as slow as the same model before it.
+  made a change 1.35 to 1.5 times as slow as the same model before it. Since issue #21 the first
+  guess of a machine is better and a change needs 0.13 to 0.78 further solutions per step
+  ([Order of the first guess of a machine](#order-of-the-first-guess-of-a-machine-issue-21));
+  the times of the table were taken before that, with the further solutions of the last
+  column.
 - The time per step depends little on the step: 20 µs takes 1.7 to 2.5 times as long as
   50 µs for 2.5 times the steps (the machines need fewer further solutions at a smaller
   step), 100 µs 0.53 to 0.62 times.
@@ -1008,3 +1107,383 @@ non-machine parity:
 Linear-circuit parity (`pi_ring_per_step`, `0x400`): 10 buses `1.734` vs `1.734 µs/step`
 after against `1.734–1.744 µs/step` before; 100 buses `21.318 µs/step` after against
 `21.302–21.367 µs/step` before.
+
+## Elements asked at grid points (issue #18)
+
+At every grid point, and at every instant within a step at which a part ends, the solver
+asks the elements for the switching actions they take there (`Element::pre_step_changed`,
+a virtual call). Only switches, faults, sources with a step waveform and elements with a
+schedule (the tap changes of a transformer) can act there. Each element now says so once,
+when the circuit is built (`Element::acts_at_steps`, `true` by default), and only those are
+asked (`netlist::Roles::steppers`), in the order of the model as before. Debug builds (the Rust tests of `cargo test`)
+ask the others too and panic when one acts.
+
+**How many calls do nothing.** A build with a counter before each of the 40 virtual calls
+of the hot path (not in the repository) counted per step, on the development tree after
+0.31.0:
+
+| Model | Unknowns | Calls per step | To a method the element does not implement | To `pre_step_changed` with nothing to do |
+|---|---|---|---|---|
+| `rlc` | 4 | 20.0 | 35 % | 15 % |
+| `rl_breaker` | 5 | 20.0 | 40 % | 15 % |
+| `rectifier` | 4 | 39.0 | 49 % | 5 % |
+| `buck` | 4 | 32.4 | 41 % | 9 % |
+| `machine_avr_governor` | 9 | 84.1 | 49 % | 11 % |
+| `line_areas` | 25 | 143 | 35 % | 18 % |
+| ring of 100 buses | 483 | 2 955 | 17 % | 13 % |
+| `two_level_bridge` | 10 | 248 | 49 % | 5 % |
+| `pwm_inverters_8_divided` | 86 | 1 324 | 42 % | 3 % |
+
+The two columns do not overlap: the last counts only the elements that implement
+`pre_step_changed` (or `pre_step`) and have nothing to do in the run.
+
+Of the calls of `pre_step_changed`, 95 to 100 % do nothing (590 of 591 per step in the ring
+of 100 buses). Such a call costs about 0.3 to 1 ns, since the indirect branch is predicted, so
+removing every empty call would gain a few percent at most in small circuits.
+
+**`rhs` and `advance` are still called for every element.** A prototype that also solved and
+advanced the stages through lists of the elements that implement `rhs` and `advance` gained
+nothing beyond the list of `pre_step` in small circuits and was slower in large linear
+ones, where 85 to 90 % of the elements do something and the indirection through the list
+costs more than the calls it saves: the ring of 100 buses took 2.1 % longer with one
+codegen unit and 3.6 to 3.7 % longer with the default build. Using the lists only where they
+leave out a fifth of the elements or more still gave `line_areas` 1.5 % longer. Lists of the
+calls of split steps (`begin_part`, `prepare_alpha`, `after_action`, `save`, `restore`, of
+which 87 to 100 % do nothing) were not tried; they would matter only for interpolated
+switching with many split steps.
+
+**Before and after.** One P core (mask `0x400`), both builds with
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` (code placement moves the default build by 2 to 4 %
+either way), a harness that builds and runs each model 9 times in one process
+(`Simulator::from_model`, then `run`) and takes the median of
+`(timing.total_s − timing.output_s) / steps`. The two builds ran in turn for each model,
+the first of the pair alternating, 7 times (the ring of 1000 buses 5 times, with 3 runs in
+each), because another job loaded the machine at times; the table has the best of these
+medians, and the last column the median of the ratios of the pairs. 2026-12-15. The outputs
+are the same to the bit in every case of the table (the rings of 10, 100 and 1000 buses
+included) and in all 47 examples and the 3 benchmark models.
+
+| Model | Unknowns | Before (µs/step) | After (µs/step) | After / before | Median of the paired ratios |
+|---|---|---|---|---|---|
+| `rlc` | 4 | 0.0927 | 0.0921 | 0.994 | 1.002 |
+| `rl_breaker` | 5 | 0.1349 | 0.1343 | 0.996 | 1.001 |
+| `rectifier` | 4 | 0.1486 | 0.1433 | 0.964 | 0.970 |
+| `buck` | 4 | 0.1608 | 0.1568 | 0.975 | 0.976 |
+| `buck_interpolated` | 4 | 0.7632 | 0.7446 | 0.976 | 0.978 |
+| `machine_avr_governor` | 9 | 0.7308 | 0.7206 | 0.986 | 0.974 |
+| `line_areas` | 25 | 1.233 | 1.225 | 0.994 | 0.992 |
+| `two_level_bridge` | 10 | 3.093 | 3.056 | 0.988 | 0.988 |
+| `pwm_inverters_8_divided` (benchmarks) | 86 | 33.12 | 32.91 | 0.994 | 0.994 |
+| `ring_100_pi` (benchmarks) | 483 | 20.84 | 20.14 | 0.966 | 0.970 |
+| `ring_100_bergeron_divided` (benchmarks) | 483 | 33.91 | 33.37 | 0.984 | 0.984 |
+| ring of 10 buses | 51 | 1.650 | 1.597 | 0.968 | 0.977 |
+| ring of 100 buses | 483 | 20.28 | 19.58 | 0.965 | 0.969 |
+| ring of 1000 buses | 4 803 | 289.6 | 282.0 | 0.974 | 0.979 |
+
+The list gains 2 to 4 % where most elements never act and a step has little else to do:
+the rings of pi lines (590 of 591 calls per step left out of the ring of 100 buses),
+`rectifier`, `buck` and `buck_interpolated`. `machine_avr_governor` (1.4 % by the best
+times, 2.6 % by the pairs), `two_level_bridge` (1.2 %) and `ring_100_bergeron_divided`
+(1.6 %), where a step has more else to do (machine iterations, split steps, lines), gain
+1 to 3 %. In `rlc`, `rl_breaker`, `line_areas` and `pwm_inverters_8_divided` the
+difference is within the spread of the runs (about 1 %).
+The rings of 10 buses and of 1000 buses are built as in `tests/benchmark.rs` (`ring`, pi
+lines, 10 µs, 0.2 s, `auto`).
+
+## Sparse factorizations of switching steps (issue #23)
+
+Issue #23 proposed to keep the sparse matrix of a part between factorizations: the triplets
+and the compressed columns are built again whenever a switching action changes the matrix,
+and only the values change. Measured on the development tree after 0.31.0 (2026-12-15), on
+one P core, and not adopted.
+
+**Few runs factorize sparse matrices often.** With `"linear_solver": "auto"` a part of fewer
+than 16 unknowns is dense, and so are most of the models that factorize often (power
+electronics). Factorizations during the steps, counted by a build with counters (not in the
+repository):
+
+| Model | Unknowns (largest part) | Solver | Factorizations | Of them sparse | Share of the run |
+|---|---|---|---|---|---|
+| `buck` | 4 | dense | 812 | 0 | 6 % |
+| `buck_interpolated` | 4 | dense | 1 801 | 0 | 28 % |
+| `two_level_bridge` | 10 | dense | 12 694 | 0 | 19 % |
+| `pwm_inverters_8_divided` (benchmarks) | 86 (16) | dense and sparse | 10 293 | 1 300 | 19 % (sparse 6.5 %) |
+| `data_center` | 24 | sparse | 258 | 258 | 6.6 % |
+| rings of 10, 100 and 1000 buses | 51 to 4 803 | sparse | 5 | 5 | 0.3 to 0.4 % |
+
+The share is the time of the factorizations over the time of the run: `timing.factorize_s`
+of the summary, and for the sparse ones the cycle counter of the next table. Most
+factorizations of `data_center` follow the operating points of its voltage-dependent
+loads within the iterations of a stage, which the summary counts as solving
+(`factorize_s` gives 0.08 ms of the 0.98 ms; 14.7 ms per run). The other examples
+factorize sparse matrices at most a few dozen times.
+
+**Where a sparse factorization spends its time** (sum over the run, cycle counter, first run
+on one P core):
+
+| Model | Factorizations | µs each | Stamps | Triplets | Compressed columns | Row scaling | Allocation | Numeric LU | Pivots, largest values, E208 | Other |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `pwm_inverters_8_divided` | 1 300 | 3.30 | 8.0 % | 2.5 % | 26.9 % | 5.7 % | 2.7 % | 41.2 % | 4.6 % | 2.0 % |
+| `data_center` | 258 | 3.78 | 8.3 % | 1.9 % | 21.5 % | 7.1 % | 1.8 % | 45.6 % | 6.5 % | 0.9 % |
+| `two_level_bridge`, sparse | 12 694 | 2.12 | 7.7 % | 1.9 % | 28.7 % | 6.1 % | 2.7 % | 39.4 % | 5.4 % | 1.8 % |
+
+About 6 % falls between the timed stages. Keeping the structure saves the triplets and the
+compressed columns, 23 to 31 % of a factorization; the numeric LU stays. That is at most 1.9 % of the run of
+`pwm_inverters_8_divided` and 1.5 % of `data_center`.
+
+**The design of the issue does not keep the results.** faer builds the compressed columns by
+sorting the indices of the triplets with an unstable sort and adds duplicate entries in that
+order, not in the order of the stamps. Adding the stamps into fixed slots in their own order
+gives other last bits wherever three or more stamps meet (the coupling blocks of pi lines):
+in 3 of the 480 entries with duplicates of the ring of 10 buses (3 of its 5 factorizations)
+and in 21 of 4 800 of the ring of 100 (4 of 5). Fixing the pattern to every entry that any state can write would
+also add explicit zeros, which change the order of the updates of the LU.
+
+**A cache that keeps them gains little.** A prototype kept, for each sequence of stamp
+positions seen (up to 8), faer's symbolic matrix and the permutation of its sort, and built
+the matrix of a factorization from them with the values of the stamps in the same order,
+so the matrix is the same to the bit by construction (outputs identical in 56 cases,
+`cargo test` passed). The same positions recur in 99.8 % of the factorizations of
+`pwm_inverters_8_divided`. Time per step, builds with one codegen unit in turn three times:
+
+| Model | Before (µs) | With the cache (µs) | Ratio |
+|---|---|---|---|
+| `pwm_inverters_8_divided` | 32.98 | 32.42 | 0.983 |
+| `data_center` | 1.472 | 1.455 | 0.988 |
+| `two_level_bridge`, sparse forced | 4.670 | 4.132 | 0.885 |
+| `pwm_inverters_8_divided`, sparse forced | 41.24 | 37.92 | 0.919 |
+| `buck_interpolated`, sparse forced | 1.492 | 1.366 | 0.916 |
+| ring of 100 buses | 20.11 | 20.12 | 1.000 |
+| ring of 1000 buses | 289.6 | 288.5 | 0.996 |
+
+The gain matters only where `auto` would not choose a sparse solver anyway (forced sparse,
+the power electronics take longer than dense: 4.13 against 3.05 µs for `two_level_bridge`).
+It is worth taking up again for models whose parts of 16 unknowns or more switch often
+(many converters, modular multilevel converters).
+
+**The dense factorizations weigh more.** In the power electronics the dense factorizations
+take 10 to 19 % of the run: in `two_level_bridge`, 12 694 of 0.54 µs each, 29 % of which
+builds the matrix (allocating and zeroing it) and 67 % the LU. Reusing the dense matrix and
+its buffers, or keeping the LU of each combination of switch states, is the candidate for a
+later change (the M1.5 section found the latter not worth it for `buck`, at 3 % of its run).
+
+## Order of the first guess of a machine (issue #21)
+
+A synchronous or induction machine moves its operating point (its dq currents) until the
+solution of the network agrees with the guess to 1e-9 per unit
+([Operating points within a stage](numerical-method.md#operating-points-within-a-stage)).
+The first guess of a stage was the parabola through the solutions of the same stage in the
+three steps before. Measured on the development tree after 0.31.0 (2026-12-15) on the
+converted networks of the section above (2S-DIRK, 50 µs, 1 s, `--threads 1`) and on the
+examples.
+
+**Where the further solutions came from.** In the change of case39 with machines 87 % of the
+stages took exactly one further solution and none took two or more
+(0.0 %): the stage is solved, the machines find their guess off by more than 1e-9, the guess
+moves to the solution and the network is solved once more, which agrees. The one-step
+prediction error of the dq current of one generator (median, 0.3 to 0.9 s, the solutions
+of the run as they were):
+
+| Guess | Hold | Line | Parabola (before) | Cubic | Quartic |
+|---|---|---|---|---|---|
+| Median error, per unit | 3.7e-5 | 7.0e-7 | 1.3e-8 | 2.5e-10 | 4.7e-12 |
+
+So the parabola leaves ten times the tolerance during a swing and a cubic leaves a quarter of
+it, while a steady state (every order exact) needed 0.002 to 0.04 further solutions per stage.
+
+**What was not adopted.** The further solutions that are the second or later of a stage, which
+a better estimate of the sensitivity (Broyden's update, the matrix of the step before, a
+Newton step on the two dq currents that uses the response of the network) could save, are 0.0 %
+of all further solutions in the changes of case9, case39 and case118 and in
+`transition_three_times`, and 0.9 to 2.3 % of the single machines, so those ideas have 0 to 2 %
+to give; the confirming solution after the first guess cannot be saved by any of them. Using
+the Thevenin response of each machine's terminals locally, instead of solving the network
+again, would need the response of the whole network to each machine that moved (3 columns of
+n unknowns; n = 2 853 for case118), which costs more than one sparse solve, and a local
+approximation breaks the contract that the solution agrees with the guess. What is left after
+a better guess is the oscillation that an event excites in the dq currents for about 50 ms
+(a period of about 6 steps, 1e-7 to 1e-8 per unit, decaying): no polynomial predicts it. A
+correction of the guess by an autoregressive model of the last prediction errors (order 4,
+least squares over 16 points) removes most of what remains for the single machines
+(`induction_motor_start` 28 642 → 425 further solutions on top of a polynomial of order 4)
+but costs 5 to 45 % of the run time more than the polynomial, and it broke the tests that require the
+same bits on any division of the circuit into parts (`partition.rs`) and a machine with a
+saturation curve on the air-gap line to equal the unsaturated machine, because the model it
+adopts depends on thresholds on the run so far; it was not adopted. The iterations of a
+`voltage_dependent_load` (`load_frequency`, `load_step`) take 1.9 and 1.2 further solutions
+per stage and are not the machine's.
+
+**What was adopted** (`element/machines.rs`, `predict`): eight points of a stage are kept
+(the newest first); those one step apart in a chain from the newest give the order. A
+polynomial of order p through the p + 1 newest points continues one step; the order is
+chosen from 0 to min(5, n − 3) for n points in the chain as the one with the smallest error
+in predicting the newest two points from the ones before them (the lower on a tie), since the
+extrapolation weights of the order 2, 4 and 5 add up to 7, 31 and 63 and multiply the noise
+of the solutions by so much. The order of the last guess is kept without looking at the others
+while it predicts the newest point to 2e-10, so a steady state costs one check. A chain
+of one point holds it, one of two points gives a line, and one of three holds the newest. An event leaves a jump in the
+points; the order falls to 0 or 1 within two steps and rises again once enough points after
+the jump are in the chain. The tolerances, the learning of the sensitivity, `parts.rs` and the
+start of the run are as before.
+
+**Further solutions per step and solves** (before → after). Converted networks, 20 000 steps,
+`openkeito run`; the examples are those of [work_counts.json](../benchmarks/work_counts.json).
+
+| Model | Further solutions per step | Solves |
+|---|---|---|
+| case9, machines, change | 1.74 → 0.14 | 74 787 → 42 719 |
+| case9, machines and converters, change | 1.74 → 0.13 | 74 904 → 42 542 |
+| case9, machines, change and a fault of 0.1 s | 1.74 → 0.22 | 74 787 → 44 376 |
+| case39, machines, change | 1.74 → 0.55 | 74 836 → 50 976 |
+| case39, machines and converters, change | 1.75 → 0.55 | 74 981 → 51 016 |
+| case39, machines, change and a fault of 0.1 s | 1.74 → 0.55 | 74 841 → 51 044 |
+| case118, machines, change | 1.82 → 0.78 | 76 395 → 55 540 |
+| case118, machines and converters, change | 1.82 → 0.78 | 76 389 → 55 588 |
+| case9, machines, steady | 0.003 → 0.001 | 40 075 → 40 018 |
+| case39, machines, steady | 0.009 → 0.009 | 40 189 → 40 185 |
+| case118, machines, steady | 0.082 → 0.078 | 41 647 → 41 571 |
+| `transition_three_times` (145 000 steps) | 1.91 → 0.008 | 566 914 → 291 162 |
+| `machine_avr_governor` (80 000) | 1.15 → 0.002 | 251 867 → 160 149 |
+| `synchronous_machine` (30 000) | 0.71 → 0.06 | 81 357 → 61 797 |
+| `torsional_shaft` (30 000) | 1.87 → 0.13 | 116 258 → 63 999 |
+| `induction_motor_start` (40 000) | 2.00 → 0.27 | 160 079 → 90 818 |
+| `load_step` (100 000), with a voltage-dependent load | 4.89 → 3.83 | 689 403 → 582 998 |
+| `load_frequency` (100 000), with a voltage-dependent load | 7.68 → 7.64 | 967 978 → 964 415 |
+
+After an event the further solutions of case39 and case118 that remain are mostly those of
+the 50 ms of oscillation after each of the four load switchings (about 1 per stage there,
+against 0.1 to 0.22 in the rest of the change). The largest number of further solutions in one
+stage is as before, except in `load_step` (7 → 9, of 50 allowed, with the iterations of the
+load) and case9 with the fault (1 → 2).
+
+**Accuracy.** Each run was compared with the run before the change (maximum over all
+columns of the difference over the largest absolute value of the column) and with a
+reference with the tolerances of the machine divided by 100 (1e-11 and 1e-9 per unit,
+without the stall rule), run with the guess of before:
+
+| Model | After vs before, maximum | Error vs reference, before | Error vs reference, after |
+|---|---|---|---|
+| case9, change and a fault of 0.1 s | 9.7e-10 | 8.8e-10 | 9.7e-10 |
+| case39, change | 1.9e-8 | 1.8e-8 | 1.6e-8 |
+| case118, change | 1.9e-7 | 1.2e-7 | 1.3e-7 |
+| `transition_three_times` | 3.1e-9 | 3.1e-9 | 1.9e-9 |
+| `torsional_shaft` | 9.0e-9 | 8.9e-9 | 1.7e-9 |
+| `machine_avr_governor` | 8.7e-9 | 8.6e-9 | 1.6e-9 |
+| `synchronous_machine` | 2.0e-9 | 1.4e-9 | 1.6e-9 |
+| `induction_motor_start` | 9.5e-10 | 7.7e-11 | 9.5e-10 |
+
+Over all 26 models the largest difference to the run before is 1.9e-7 (case118, a change);
+the errors against the reference are of the same size before and after, except those of
+`induction_motor_start` and case9, which grow to about 1e-9 (case118's 1e-7 is the error that
+the tolerance of the run itself leaves, 3 to 6 orders below the integration error
+(ω₀h)² = 3.6e-4 at 50 µs). The times of the events differ by at most 1.3e-11 s, the codes
+of the warnings are the same, none of the runs stops with E205, and the deviation of the
+steady state at the start (`initialization.relative_voltage_deviation`) changes in the 5th
+digit or later (case39, change: 5.169924796e-4 → 5.169924793e-4; `synchronous_machine`:
+7.70086e-6 → 7.70092e-6).
+
+**Time.** One P core (mask `0x400`), release builds with `codegen-units = 1`, `--threads 1`,
+the two builds in turn 7 times, the median of `timing.run_s`; the last column is the ratio of
+the fastest runs. 2026-12-15.
+
+| Model | Before (s) | After (s) | After / before | Fastest runs |
+|---|---|---|---|---|
+| case9, machines, change | 0.0933 | 0.0677 | 0.725 | 0.719 |
+| case39, machines, change | 0.6067 | 0.4717 | 0.778 | 0.779 |
+| case118, machines, change | 2.6585 | 2.1340 | 0.803 | 0.801 |
+| case39, machines, change and fault | 0.6070 | 0.4759 | 0.784 | 0.781 |
+| case9, machines, steady | 0.0328 | 0.0333 | 1.013 | 1.004 |
+| case39, machines, steady | 0.2101 | 0.2106 | 1.003 | 1.004 |
+| case118, machines, steady | 0.9137 | 0.9199 | 1.007 | 1.007 |
+| `transition_three_times` | 0.2817 | 0.1910 | 0.678 | 0.675 |
+| `machine_avr_governor` | 0.0611 | 0.0476 | 0.779 | 0.776 |
+| `induction_motor_start` | 0.0473 | 0.0347 | 0.735 | 0.729 |
+| `synchronous_machine` | 0.0279 | 0.0240 | 0.861 | 0.855 |
+| `torsional_shaft` | 0.1127 | 0.0784 | 0.695 | 0.693 |
+| `load_step` | 0.2285 | 0.2140 | 0.936 | 0.934 |
+
+The saving of time follows the saving of solves: a solve of case39 costs about 5.7 µs
+(23 860 fewer solves, 0.135 s less). In a steady state the order check adds 0.3 to 1.3 %.
+The first
+guess continues the solutions in time, and with a step of 200 µs or more there is less to
+gain, since the error of an order falls with a power of ω₀h: further solutions of case39 with the fault at 200 µs 10 326 → 8 994, at 500 µs
+4 845 → 4 364; case9 with the fault at 500 µs 4 218 → 4 226 and 1 ms 2 561 → 2 432;
+`transition_three_times` at 200 µs 145 018 → 46 004 and at 500 µs 58 082 → 58 080;
+`torsional_shaft` at 200 µs 15 750 → 9 041; `induction_motor_start` at 200 µs 40 117 →
+14 518 and at 500 µs 18 419 → 16 115.
+
+## The search for the threads of `"auto"` (issue #20)
+
+The run measures how many of its threads gain in the steps whose parts take their own
+switching actions ([numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)).
+The search before tried 1 and the threads of the run halved down to 2 (24, 12, 6, 3, 1 on 24
+threads), measured each for 64 steps, and took more threads only when 10 % faster. On the 8 P
+and 16 E cores of the machine above this missed in four ways: the best of the 1000-bus ring is
+16 threads, which is not a candidate (12 was chosen almost every time, 1.14 to 1.17 times the
+best fixed number); a run of 500 steps spent its first steps on 24 threads and a whole segment
+on one thread (4.5 times slower on 1000 buses); the segments were short and the same number of threads differs by
+10 to 20 % from one segment to the next on cores of two speeds, so the 10 % rule chose 10
+threads in some runs of the 300-bus ring and 21 in others; and nothing said what had been chosen (`solver.threads` is
+the most that solved a step, not the choice).
+
+The search of this change (a ladder of candidates without those that do not relieve the
+heaviest thread, three anchors, a walk to the fewest threads within 5 % of the best, a
+second look when two candidates are within 10 %, segments of at least 64 steps and 2 ms that
+end early for a candidate much slower, 16 to 24 steps for one thread on 1000 buses) assumes nothing
+of the cores. It was measured with a prototype of this procedure (it differs from the code
+only in how it logs): fixed threads (`OPENKEITO_EXACT_THREADS`, at most one per part), the
+search before and the new search in turn, all 24 cores, median of 9 rounds, 2026-12-15, time per
+step without the output. Ratio to the best fixed number of threads in brackets, then the choices of
+the rounds of the new search:
+
+| Model | Parts | Steps | Best fixed | Before | New | Chosen |
+|---|---|---|---|---|---|---|
+| ring of 1000 buses, `auto` | 70 | 20 000 | 16: 66.6 | 76.4 (1.147) | 68.1 (1.023) | 16 (9 of 9) |
+| ring of 300 buses, `every_line` | 300 | 10 000 | 16: 142.4 | 158.8 (1.115) | 146.1 (1.026) | 16 (6), 12 (2), 24 (1) |
+| ring of 300 buses, `auto` | 21 | 10 000 | 21: 21.9 | 22.4 (1.019) | 22.1 (1.007) | 21 (8), 12 (1) |
+| ring of 100 buses, `every_line` | 100 | 10 000 | 1: 45.3 | 46.0 (1.018) | 46.0 (1.017) | 1 (9 of 9) |
+| IEEE 39-bus system, `auto` | 4 | 20 000 | 4: 12.7 | 12.7 (1.005) | 12.4 (0.983) | 4 (9 of 9) |
+| IEEE 39-bus system, `every_line` | 27 | 20 000 | 1: 21.5 | 22.2 (1.034) | 21.8 (1.016) | 1 (9 of 9) |
+| `line_areas` | 3 | 5 000 | 1: 1.65 | 1.79 (1.083) | 1.79 (1.080) | 1 (9 of 9) |
+| 8 inverters, `interpolated`, 20 µs | 8 | 3 000 | 8: 27.5 | 28.6 (1.041) | 28.4 (1.034) | 8 (9 of 9) |
+| 8 inverters, `grid`, 10 µs | 8 | 6 000 | 1: 11.6 | 12.4 (1.069) | 12.3 (1.059) | 1 (9 of 9) |
+| ring of 1000 buses, 5 ms | 70 | 500 | 16: 104.4 | 153.9 (1.475) | 121.0 (1.159) | 16 (8), 12 (1) |
+| ring of 300 buses, 5 ms | 21 | 500 | 8: 37.4 | 46.6 (1.246) | 44.2 (1.183) | 21 (4), 8, 12 (2 each), 16 |
+| ring of 100 buses, 10 ms | 7 | 1 000 | 7: 13.2 | 15.1 (1.144) | 13.7 (1.033) | 7 (9 of 9) |
+| IEEE 39-bus system, `auto`, 20 ms | 4 | 2 000 | 4: 12.3 | 13.9 (1.132) | 12.5 (1.013) | 4 (9 of 9) |
+| IEEE 39-bus system, `every_line`, 20 ms | 27 | 2 000 | 1: 20.0 | 23.4 (1.169) | 21.9 (1.094) | 1 (8), 6 |
+
+Over the 19 models of the series (the table is a selection) the geometric mean of the ratio to
+the best fixed number was 1.092 before and 1.045 now, the worst 1.475 before and 1.183 now
+(1.04 to 1.05 in the other series of 7 to 9 rounds, with versions of the procedure that
+differ in small ways). With only the 8 P cores (mask `C03C03`, 5 rounds, 10 models) the
+search before was already near the best, as 8 is among its candidates (1.065 on average, worst
+1.322 for the 500-step ring), and a close variant of the new one 1.052 (worst 1.147). The search is the more
+valuable the shorter the run: a run of 500 steps of the 1000-bus ring costs 21 % less.
+
+- **What is left.** Three models of the series ran slightly slower than before, all within 1 %
+  (the ring of 30 buses with `auto` +0.6 %, the ring of 100 buses with `auto` +0.8 %, the
+  benchmark model of 8 inverters, 2 000 steps, +0.3 %), which is inside the spread of the rounds. The 500-step ring of 300 buses is 1.18 times its best (a run of 500 steps
+  has segments of 32 steps, and the run starts with the threads looking slower than they are).
+  `line_areas` (1.7 µs per step) is 1.08 times the best, as before: the warm-up and the
+  anchors on many threads cost what a step of 1.7 µs on one thread does not. PWM inverters
+  vary 5-fold from step to step; the means of segments of 64 steps then differ by ±5 %, which
+  is the width of the rule that takes the fewest threads, so the second look and the segments
+  of 2 ms matter there.
+- **A run begins with many threads looking slow.** The 21 threads of the 300-bus ring take
+  21.9 µs per step over the run and 22 to 39 µs in the segments of the first 400 steps. The
+  anchors are therefore measured in the order of the guess, the most threads, one thread, and
+  the warm-up is solved on the most threads (as before), not on the guess.
+- **Plateaus.** For 8 inverters (8 parts) 6 threads give a thread two parts, as 4 do; fixed, 6 is 10 % faster than 4 in a
+  whole run and the same in a segment of 64 steps. The ladder leaves 6 out for this model
+  (1, 2, 4, 8), so the walk is not stopped there.
+- **Bits.** In the series (10 977 runs, all completed) the rows, events and counts of every
+  run of a model (fixed 1 to 24 threads, every version of the search) were those of one
+  thread to the last bit, as were 75 models of `examples/` and `benchmarks/` on one thread,
+  the search before, the new search and 3 and 8 threads held. The tests are in `each.rs`
+  (the procedure on times that are given, and a ring whose threads change every 2 to 3 steps)
+  and `partition.rs`.
+- **Cost of a search.** The first search of the 1000-bus ring ends after 400 steps (the
+  warm-up and a few segments); the run of 20 000 steps repeats it once, after 16 384 steps. Time-dependent
+  numbers differ between machines and runs; `timing.thread_choice` of the summary shows
+  what a run measured.

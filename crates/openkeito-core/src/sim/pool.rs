@@ -6,6 +6,14 @@
 //! tasks by storing one number. The thread that runs the time loop takes
 //! tasks as well, and goes on when all are done.
 //!
+//! Waiting in a loop presumes a processor for each thread. With fewer (an
+//! affinity mask of one core, other programs, several runs on threads at
+//! once), a waiting thread would keep the processor that the thread it
+//! waits for needs, until the system takes it away: milliseconds per call.
+//! Once the time loop has waited some hundred microseconds for one call,
+//! the waiting loops of the pool give their processor to another thread
+//! every microsecond or so, for the life of the pool.
+//!
 //! The tasks of one call are independent of each other (the solver gives
 //! each one memory that no other task touches), so which thread takes which
 //! task, and how many threads there are, does not change any result.
@@ -52,6 +60,17 @@ mod threads {
     /// more than the time between two steps of a run that uses the threads.
     const SPIN_ROUNDS: u32 = 200_000;
 
+    /// Rounds of a waiting loop between two offers of its processor to
+    /// another thread (`Shared::offer`) in a crowded pool (`Shared::crowded`):
+    /// about a microsecond.
+    const YIELD_ROUNDS: u32 = 64;
+
+    /// Rounds that the thread of the time loop waits for the tasks of one
+    /// call before it takes the pool to be crowded: some hundred
+    /// microseconds, longer than it waits with a processor for each thread
+    /// unless the tasks are that long.
+    const CROWDED_ROUNDS: u32 = 1 << 15;
+
     /// A flag on a cache line of its own.
     #[repr(align(128))]
     struct Flag(AtomicBool);
@@ -96,6 +115,18 @@ mod threads {
         /// Threads numbered from this on go to sleep at once when they have
         /// nothing to do (`Pool::keep`).
         kept: AtomicUsize,
+        /// The threads seem to be more than the processors that run them:
+        /// the thread of the time loop has waited `CROWDED_ROUNDS` rounds
+        /// for one call. From then on, for the life of the pool, every
+        /// waiting loop offers its processor every `YIELD_ROUNDS` rounds.
+        /// Tasks that long, or a thread that starts or wakes up late, set it
+        /// too, with a processor for each thread; the offers then return at
+        /// once.
+        crowded: AtomicBool,
+        /// Offers (`Shared::offer`) made by the thread of the time loop
+        /// waiting for a call, and by the other threads waiting for one.
+        #[cfg(test)]
+        offers: [AtomicU64; 2],
     }
 
     impl Shared {
@@ -188,6 +219,34 @@ mod threads {
             }
         }
 
+        /// Offers the processor of this thread to another thread that is
+        /// ready to run on it (`std::thread::yield_now`). With nothing else
+        /// ready it returns at once (some 50 ns), but a step of a run on
+        /// threads took 1 to 2 % longer when every waiting loop called it:
+        /// only a crowded pool calls it. Out of line, so that the waiting
+        /// loops stay short.
+        #[cold]
+        #[inline(never)]
+        fn offer(&self, _waiting_for_call: bool) {
+            #[cfg(test)]
+            self.offers[usize::from(_waiting_for_call)].fetch_add(1, SeqCst);
+            std::thread::yield_now();
+        }
+
+        /// Whether the pool is crowded, the thread of the time loop having
+        /// waited `round` rounds for the present call.
+        #[inline(always)]
+        fn crowded(&self, round: u32) -> bool {
+            if self.crowded.load(SeqCst) {
+                return true;
+            }
+            if round < CROWDED_ROUNDS {
+                return false;
+            }
+            self.crowded.store(true, SeqCst);
+            true
+        }
+
         /// Tasks of `run_on` that thread `k` may claim.
         fn claimable(&self, k: usize) -> bool {
             self.unclaimed.load(SeqCst) > 0 && k < self.active.load(SeqCst)
@@ -218,7 +277,11 @@ mod threads {
                     idle = 0;
                 } else if idle < SPIN_ROUNDS && k < self.kept.load(SeqCst) {
                     idle += 1;
-                    std::hint::spin_loop();
+                    if idle % YIELD_ROUNDS == 0 && self.crowded.load(SeqCst) {
+                        self.offer(true);
+                    } else {
+                        std::hint::spin_loop();
+                    }
                 } else {
                     // A call that has work for this thread and comes after
                     // the flag is set wakes it; one that came before is seen
@@ -262,8 +325,16 @@ mod threads {
         #[inline(always)]
         fn wait(&self) {
             let s = self.shared;
+            let mut round = 0u32;
             while s.pending.load(SeqCst) > 0 {
-                std::hint::spin_loop();
+                // After 2^32 rounds it starts again from 0, the pool being
+                // crowded since round 2^15.
+                round = round.wrapping_add(1);
+                if round % YIELD_ROUNDS == 0 && s.crowded(round) {
+                    s.offer(false);
+                } else {
+                    std::hint::spin_loop();
+                }
             }
             // Every task has finished, so every one was claimed: threads
             // that looked for a task after the last one was claimed left
@@ -351,6 +422,9 @@ mod threads {
                 threads: AtomicUsize::new(1),
                 asleep: (0..threads).map(|_| Flag(AtomicBool::new(false))).collect(),
                 kept: AtomicUsize::new(threads),
+                crowded: AtomicBool::new(false),
+                #[cfg(test)]
+                offers: [AtomicU64::new(0), AtomicU64::new(0)],
             });
             let mut workers = Vec::with_capacity(threads - 1);
             for k in 1..threads {
@@ -453,6 +527,21 @@ mod threads {
             call.finish();
         }
 
+        /// Whether the pool is crowded, the offers made by the thread of the
+        /// time loop and those made by the other threads, read from any
+        /// thread (also from a task of a call).
+        #[cfg(test)]
+        pub fn crowding(&self) -> impl Fn() -> (bool, u64, u64) + Sync {
+            let s = self.shared.clone();
+            move || {
+                (
+                    s.crowded.load(SeqCst),
+                    s.offers[0].load(SeqCst),
+                    s.offers[1].load(SeqCst),
+                )
+            }
+        }
+
         /// Whether no call runs and none left anything behind.
         #[cfg(test)]
         pub fn is_idle(&self) -> bool {
@@ -503,18 +592,6 @@ impl Pool {
 
     pub fn run_fixed(&mut self, tasks: usize, job: &(dyn Fn(usize) + Sync)) {
         (0..tasks).for_each(job);
-    }
-}
-
-/// Number of threads the machine offers to this process.
-pub(super) fn available_threads() -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        1
     }
 }
 
@@ -771,5 +848,48 @@ mod tests {
         }
         // Its threads stop and are joined.
         drop(pool);
+    }
+
+    #[test]
+    fn a_long_wait_crowds_the_pool_and_its_waiting_threads_offer_their_cores() {
+        // Without timing (Miri, sanitizers and machines of many cores run
+        // at their own speed): a task holds its call until the thread of the
+        // time loop, waiting for it, has taken the pool to be crowded and
+        // offered its core, which it does after `CROWDED_ROUNDS` rounds.
+        let mut pool = Pool::new(2).expect("threads start");
+        let crowding = pool.crowding();
+        assert_eq!(crowding(), (false, 0, 0), "no call yet");
+        pool.run_fixed(2, &|i| {
+            if i == 1 {
+                while crowding().1 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        assert!(crowding().0);
+        // Thread 1, waiting for the next call, offers its core as well (some
+        // thousand times before it goes to sleep; a call wakes it again).
+        let mut calls = 0;
+        'offered: while calls < 100 {
+            for _ in 0..10_000 {
+                if crowding().2 > 0 {
+                    break 'offered;
+                }
+                std::thread::yield_now();
+            }
+            pool.run_fixed(2, &|_| {});
+            calls += 1;
+        }
+        assert!(crowding().2 > 0, "thread 1 made no offer in {calls} calls");
+        // The pool stays crowded and goes on.
+        let done = AtomicU64::new(0);
+        for _ in 0..10 {
+            pool.run_fixed(2, &|_| {
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(done.load(Ordering::Relaxed), 20);
+        assert!(crowding().0);
+        assert!(pool.is_idle());
     }
 }

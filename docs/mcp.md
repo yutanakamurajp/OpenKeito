@@ -40,8 +40,8 @@ the tools write are replaced as a whole too.
 | `get_schema`, `list_components` | the JSON Schema of models, batches or schedules; the component catalog |
 | `validate_model` | the diagnostics of a model (code, path, message, hint) |
 | `get_topology` | the connections of a model (components and terminals, nodes, buses, control blocks, signals and diagnostics; same document as `openkeito topology`) |
-| `run_model`, `scan_frequency` | run a model or its frequency scan into a new directory; return the summary. Above 50 columns the summary lists the column names instead of the statistics and phasors of every column (`omitted`, `summary_path`) |
-| `query_results` | chosen columns of a run or scan, in a time or frequency range, thinned, with statistics: at most `max_rows` rows, 20 000 values and 500 columns per answer; `truncated` and `note` say when the answer was cut and how to get more |
+| `run_model`, `scan_frequency` | run a model or its frequency scan into a new directory; return the summary. `result_format` is `"csv"` (the default: `result.csv`, `scan.csv`) or `"binary"` (`result.okbin`, `scan.okbin`: [8 bytes a value](model.md#binary-result-files), far smaller and faster for long runs). Above 50 columns the summary lists the column names instead of the statistics and phasors of every column (`omitted`, `summary_path`) |
+| `query_results` | chosen columns of a run or scan (`result.csv`, `result.okbin`, `scan.csv` or `scan.okbin`, whichever the directory holds), in a time or frequency range, thinned, with statistics: at most `max_rows` rows, 20 000 values and 500 columns per answer; `truncated` and `note` say when the answer was cut and how to get more. The same question gives the same answer from both formats. A binary file is memory-mapped and the range is found by bisection on the time (a scan's frequencies, which the model may list in any order, are cut by value), so only the rows of the range are read; a file that ends inside a row (an interrupted run) is read up to its last whole row, and `note` says so |
 | `convert_network` | a pandapower or PowSyBl network into a model and its mapping. The network is a built-in example, a `.json` file written by `pandapower.to_json`, or a file that pypowsybl imports; pickle files are not loaded, and a pandapower file that names objects of other modules (controllers of your own) is refused |
 | `make_schedule` | generator set points from pandapower's AC or DC OPF for every time of an input schedule |
 | `run_time_slices` | a schedule × disturbances on a network, in parallel, with the steady-state check. Cases that did not complete carry their diagnostics; above 200 cases the list is cut (`cases_total`, `cases_truncated`) |
@@ -107,12 +107,13 @@ over the budget of this server (max_steps): the number of time steps is 10000000
 | `max_components` | 5 000 | `components` and `controls` of one model together | those four, `convert_network` (before writing), `run_time_slices`, `run_transitions` |
 | `max_steps` | 10 000 000 | time steps, as `validate` counts them, summed over the cases | `run_model`, `run_time_slices`, `run_transitions` |
 | `max_output_rows` | 1 000 000 | rows of `result.csv` (`output_interval_steps` counted) summed over the cases; frequencies of a scan | the same and `scan_frequency` |
-| `max_output_bytes` | 536 870 912 (512 MiB) | estimate of the result file: (columns + 1) × rows × 25 bytes, plus the header, and `model.json` of each case of a batch | the same and `scan_frequency` |
+| `max_output_bytes` | 536 870 912 (512 MiB) | estimate of the result file: (columns + 1) × rows × 25 bytes, plus the header (× 8 bytes, plus the JSON header of about 100 bytes a column, with `result_format="binary"`), and `model.json` of each case of a batch | the same and `scan_frequency` |
 | `max_cases` | 100 | times × disturbances of `run_time_slices`; intervals of `run_transitions` (of a chain too); times of the input schedule of `make_schedule` | those three |
 | `max_estimated_wall_s` | 120 | wall time estimated from a short run, summed over the cases as if run one after the other | `run_model`, `run_time_slices`, `run_transitions` |
 
 25 bytes is the longest number with its comma, so the estimate of the bytes is above the size
-of `result.csv`. The columns are those of a run of one time step.
+of `result.csv`; a binary file has 8 bytes a value exactly, so a run that the text estimate
+refuses may be allowed as `result_format="binary"` (rows are counted alike). The columns are those of a run of one time step.
 `events.csv`, `summary.json`, `phasors.csv` and the batch summaries are not counted.
 
 The wall time is estimated from the first 200 time steps: the time spent stepping is scaled to

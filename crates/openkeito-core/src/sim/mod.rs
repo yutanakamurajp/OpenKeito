@@ -29,7 +29,10 @@ use parts::{
 };
 use pool::Pool;
 use report::push_event;
-pub use report::{Column, PhasorValue, RunStats, SteadyStateReport, SwitchEvent, Timing};
+pub use report::{
+    Column, PhasorValue, RunStats, SteadyStateReport, SwitchEvent, ThreadChoiceReport,
+    ThreadDecision, Timing,
+};
 pub use stages::Stages;
 use steady::Steady;
 
@@ -264,6 +267,9 @@ pub struct Simulator {
     signal_readers: Vec<usize>,
     /// Elements that are told the time before their states change.
     timed: Vec<usize>,
+    /// Elements whose `pre_step_changed` can act (`netlist::Roles::steppers`),
+    /// in the order of the model (`made`): the order of their actions.
+    steppers: Vec<usize>,
     /// The internal quantities that elements offer as signals.
     element_signals: Vec<ElementSignal>,
     /// Where switching instants lie.
@@ -652,6 +658,7 @@ impl Simulator {
             .zip(&net.zones)
             .map(|(e, z)| e.decoupled_ends().map(|_| *z))
             .collect();
+        let steppers = in_made_order(net.roles.steppers, order.as_deref());
         Ok(Simulator {
             versions: vec![parts::Version(0); layout.parts.len()],
             zones: net.zones.clone(),
@@ -714,6 +721,7 @@ impl Simulator {
             operating_points: net.roles.operating_points,
             signal_readers: net.roles.signal_readers,
             timed: net.roles.timed,
+            steppers,
             element_signals: net.roles.signals,
             method: m.simulation.method,
             h,
@@ -809,7 +817,7 @@ impl Simulator {
             return self.threads.min(self.layout.parts.len());
         }
         self.threads
-            .min(pool::available_threads())
+            .min(crate::available_threads())
             .min(self.layout.parts.len())
             .max(1)
     }
@@ -891,13 +899,17 @@ impl Simulator {
         self.acted.fill(false);
     }
 
-    /// Asks every element for the switching actions it takes at time `t`
-    /// (`Element::pre_step_changed`), in the order of the model.
+    /// Asks the elements that can act at grid points (`steppers`) for the
+    /// switching actions they take at time `t` (`Element::pre_step_changed`),
+    /// in the order of the model.
     fn pre_step(&mut self, t: f64, tol: f64, actions: &mut Vec<(String, SwitchAction)>) -> bool {
+        #[cfg(debug_assertions)]
+        check_quiet_at_steps(&mut self.elements, t, tol);
         if self.layout.is_whole() {
             // One part: every action changes its matrix.
             let mut any_changed = false;
-            for e in 0..self.elements.len() {
+            for k in 0..self.steppers.len() {
+                let e = self.steppers[k];
                 if self.elements[e].pre_step_changed(t, tol, actions) {
                     any_changed = true;
                     self.acted_in(e);
@@ -909,8 +921,8 @@ impl Simulator {
             return any_changed;
         }
         let mut any_changed = false;
-        for k in 0..self.elements.len() {
-            let e = self.made(k);
+        for k in 0..self.steppers.len() {
+            let e = self.steppers[k];
             if self.elements[e].pre_step_changed(t, tol, actions) {
                 self.touch(e);
                 any_changed = true;
@@ -936,6 +948,7 @@ impl Simulator {
         self.simple = self.layout.is_whole() && self.operating_points.is_empty();
         self.signal_readers = roles.signal_readers;
         self.timed = roles.timed;
+        self.steppers = in_made_order(roles.steppers, self.order.as_deref());
         self.element_signals = roles.signals;
     }
 
@@ -1965,6 +1978,7 @@ impl Simulator {
         let flush_result = Self::flush_output(&mut w, sink, stats);
         self.pool = None;
         stats.threads = self.threads_used.get();
+        stats.thread_choice = self.thread_choice_report();
         run_result?;
         flush_result?;
         self.growth_warning(&w.growth, stats);
@@ -2976,6 +2990,36 @@ pub fn last_detail_control_s() -> f64 {
 #[cfg(test)]
 mod ports_tests;
 
+/// `elements` (ascending indices) in the order of the model: `order[k]` is
+/// the `k`-th element made (`Simulator::made`); `None` when that is the
+/// order of the indices.
+fn in_made_order(elements: Vec<usize>, order: Option<&[usize]>) -> Vec<usize> {
+    match order {
+        None => elements,
+        Some(order) => order
+            .iter()
+            .copied()
+            .filter(|e| elements.binary_search(e).is_ok())
+            .collect(),
+    }
+}
+
+/// Debug builds: asks the elements that answer `acts_at_steps` with `false`
+/// at time `t` anyway, and panics when one of them acts. A wrong answer would
+/// lose its action in a release build, where they are not asked.
+#[cfg(debug_assertions)]
+pub(in crate::sim) fn check_quiet_at_steps(elements: &mut [Box<dyn Element>], t: f64, tol: f64) {
+    for e in elements.iter_mut().filter(|e| !e.acts_at_steps()) {
+        let mut actions = Vec::new();
+        let changed = e.pre_step_changed(t, tol, &mut actions);
+        assert!(
+            !changed && actions.is_empty(),
+            "{} answers acts_at_steps with false but acted at t = {t}",
+            e.name()
+        );
+    }
+}
+
 /// The error of a part (its labels of unknowns and its elements) as an error
 /// of the run at time `t`.
 pub(in crate::sim) fn part_error_in(
@@ -3456,5 +3500,198 @@ mod tests {
         // Calls 0..279 emitted rows 0..=279 (280 rows); call 280 at t = 280*h failed before emit.
         assert_eq!(rows.len(), 280);
         assert_eq!(stats.rows, 280);
+    }
+
+    /// Names of the elements asked at grid points, in the order asked.
+    fn stepper_names(sim: &Simulator) -> Vec<&str> {
+        sim.steppers
+            .iter()
+            .map(|&e| sim.elements[e].name())
+            .collect()
+    }
+
+    fn simulator_of(text: &str) -> Simulator {
+        let model = openkeito_model::load_str(text).unwrap().model;
+        Simulator::from_model(&model).unwrap()
+    }
+
+    #[test]
+    fn only_elements_that_can_act_are_asked_at_grid_points() {
+        // Asked: the step sources and the switch. Not asked: the sine and dc
+        // sources, the resistors without a schedule and the capacitor.
+        let sim = simulator_of(
+            r#"{"format": "openkeito-model", "version": "0.6",
+            "simulation": {"time_step_s": 1e-5, "end_time_s": 1e-3},
+            "components": [
+              {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "sine", "amplitude": 1.0, "frequency_hz": 50.0}},
+              {"type": "current_source", "name": "I1", "nodes": ["n2", "gnd"], "waveform": {"type": "step", "time_s": 5e-4, "after": 1.0}},
+              {"type": "resistor", "name": "R1", "nodes": ["n1", "n2"], "resistance_ohm": 1.0},
+              {"type": "capacitor", "name": "C1", "nodes": ["n2", "gnd"], "capacitance_f": 1e-6},
+              {"type": "switch", "name": "S1", "nodes": ["n2", "n3"], "close_time_s": 2e-4},
+              {"type": "resistor", "name": "R2", "nodes": ["n3", "gnd"], "resistance_ohm": 10.0},
+              {"type": "voltage_source", "name": "E2", "nodes": ["n4", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+              {"type": "resistor", "name": "R3", "nodes": ["n4", "n5"], "resistance_ohm": 1.0},
+              {"type": "voltage_source", "name": "E3", "nodes": ["n5", "gnd"], "waveform": {"type": "step", "time_s": 3e-4, "after": 2.0}}
+            ]}"#,
+        );
+        assert_eq!(stepper_names(&sim), ["I1", "S1", "E3"]);
+        // Every element left out answers false, and the list keeps the
+        // order of the model.
+        let made: Vec<usize> = (0..sim.elements.len()).map(|k| sim.made(k)).collect();
+        let expected: Vec<usize> = made
+            .into_iter()
+            .filter(|&e| sim.elements[e].acts_at_steps())
+            .collect();
+        assert_eq!(sim.steppers, expected);
+    }
+
+    #[test]
+    fn elements_with_a_schedule_are_asked_at_grid_points() {
+        // The tap changes of a transformer reach its elements as schedules:
+        // with them the transformer is asked, without them it is not.
+        let model = |taps: &str| {
+            format!(
+                r#"{{"format": "openkeito-model", "version": "0.6",
+                "simulation": {{"time_step_s": 1e-4, "end_time_s": 0.01}},
+                "components": [
+                  {{"type": "three_phase_source", "name": "G", "bus": "p", "line_voltage_rms_v": 110e3, "frequency_hz": 50.0}},
+                  {{"type": "three_phase_ideal_transformer", "name": "T", "buses": ["p", "s"],
+                   "rated_voltage_kv": [110.0, 22.0], "tap_changes": {taps}}},
+                  {{"type": "resistor", "name": "Ra", "nodes": ["s.a", "gnd"], "resistance_ohm": 100.0}},
+                  {{"type": "resistor", "name": "Rb", "nodes": ["s.b", "gnd"], "resistance_ohm": 100.0}},
+                  {{"type": "resistor", "name": "Rc", "nodes": ["s.c", "gnd"], "resistance_ohm": 100.0}}
+                ]}}"#
+            )
+        };
+        let sim = simulator_of(&model(
+            r#"[{"time_s": 0.005, "rated_voltage_kv": [100.0, 22.0]}]"#,
+        ));
+        let names = stepper_names(&sim);
+        assert!(
+            !names.is_empty() && names.iter().all(|n| n.starts_with('T')),
+            "{names:?}"
+        );
+        let sim = simulator_of(&model("[]"));
+        assert!(stepper_names(&sim).is_empty());
+        // A transformer with core loss: the conductance of its core (a
+        // resistor) follows the tap of the high-voltage winding, and is
+        // asked with its windings; without tap changes nothing is.
+        let model = |taps: &str| {
+            format!(
+                r#"{{"format": "openkeito-model", "version": "0.6",
+                "simulation": {{"time_step_s": 1e-4, "end_time_s": 0.01}},
+                "components": [
+                  {{"type": "three_phase_source", "name": "G", "bus": "p", "line_voltage_rms_v": 66e3, "frequency_hz": 50.0}},
+                  {{"type": "three_phase_transformer", "name": "T", "buses": ["p", "s"], "vector_group": "YNyn0",
+                   "rated_voltage_kv": [66.0, 6.6], "rated_power_mva": 10.0, "rated_frequency_hz": 50.0,
+                   "impedance_percent": 10.0, "resistance_percent": 0.5, "no_load_current_percent": 0.5,
+                   "no_load_loss_kw": 10.0, "tap_changes": {taps}}},
+                  {{"type": "resistor", "name": "Ra", "nodes": ["s.a", "gnd"], "resistance_ohm": 10.0}},
+                  {{"type": "resistor", "name": "Rb", "nodes": ["s.b", "gnd"], "resistance_ohm": 10.0}},
+                  {{"type": "resistor", "name": "Rc", "nodes": ["s.c", "gnd"], "resistance_ohm": 10.0}}
+                ]}}"#
+            )
+        };
+        let sim = simulator_of(&model(
+            r#"[{"time_s": 0.005, "rated_voltage_kv": [62.7, 6.6]}]"#,
+        ));
+        let names = stepper_names(&sim);
+        for core in ["T:a.core", "T:b.core", "T:c.core"] {
+            assert!(names.contains(&core), "{names:?}");
+        }
+        assert!(names.iter().all(|n| n.starts_with('T')), "{names:?}");
+        let sim = simulator_of(&model("[]"));
+        assert!(stepper_names(&sim).is_empty());
+    }
+
+    #[test]
+    fn steppers_follow_the_order_in_which_the_model_made_the_elements() {
+        assert_eq!(in_made_order(vec![1, 3, 4], None), [1, 3, 4]);
+        assert_eq!(
+            in_made_order(vec![1, 3, 4], Some(&[4, 0, 3, 1, 2])),
+            [4, 3, 1]
+        );
+        assert!(in_made_order(Vec::new(), Some(&[1, 0])).is_empty());
+    }
+
+    /// An element that acts once at `at` and answers `acts_at_steps` with
+    /// `answer`.
+    struct Acting {
+        answer: bool,
+        at: f64,
+        acted: bool,
+    }
+
+    impl Element for Acting {
+        fn name(&self) -> &str {
+            "R1"
+        }
+        fn acts_at_steps(&self) -> bool {
+            self.answer
+        }
+        fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
+            m.add(1, 1, 1.0);
+        }
+        fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
+            x[1]
+        }
+        fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
+            x[1]
+        }
+        fn pre_step(&mut self, t: f64, tol: f64, actions: &mut Vec<(String, SwitchAction)>) {
+            if !self.acted && t >= self.at - tol {
+                self.acted = true;
+                actions.push(("R1".to_string(), SwitchAction::Step));
+            }
+        }
+    }
+
+    /// The source and resistor of `mocks`, with the resistor replaced by an
+    /// element that acts at 3 µs and answers `acts_at_steps` with `answer`.
+    fn with_acting(answer: bool) -> Simulator {
+        let mut sim = simulator_of(
+            r#"{"format": "openkeito-model", "version": "0.5",
+            "simulation": {"time_step_s": 1e-6, "end_time_s": 1e-5},
+            "components": [
+              {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+              {"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 1.0}
+            ]}"#,
+        );
+        assert!(sim.steppers.is_empty());
+        let k = (0..sim.elements.len())
+            .find(|&e| sim.elements[e].name() == "R1")
+            .unwrap();
+        sim.elements[k] = Box::new(Acting {
+            answer,
+            at: 3e-6,
+            acted: false,
+        });
+        sim.refresh_roles();
+        sim
+    }
+
+    #[test]
+    fn an_element_that_can_act_is_asked_and_acts() {
+        let sim = with_acting(true);
+        assert_eq!(stepper_names(&sim), ["R1"]);
+        let stats = sim.run(|_, _| Ok(())).unwrap();
+        let events: Vec<(&str, &str)> = stats
+            .events
+            .iter()
+            .map(|e| (e.component.as_str(), e.action))
+            .collect();
+        assert_eq!(events, [("R1", "step")]);
+        assert!((stats.events[0].time_s - 3e-6).abs() < 1e-12);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "R1 answers acts_at_steps with false but acted")]
+    fn an_element_that_acts_against_its_answer_panics_in_debug_builds() {
+        // Left out of the list, its action would be lost in a release
+        // build; a debug build asks it anyway and stops.
+        let sim = with_acting(false);
+        assert!(sim.steppers.is_empty());
+        let _ = sim.run(|_, _| Ok(()));
     }
 }

@@ -281,6 +281,16 @@ pub trait Element: Send {
         self.pre_step(t, tol, actions);
         actions.len() > before
     }
+    /// False when `pre_step_changed` can never act in this run: it would
+    /// always return `false`, push nothing and change nothing (no schedule,
+    /// no step waveform). Only the elements that answer `true` are asked at
+    /// the grid points and instants (`netlist::Roles::steppers`); debug
+    /// builds ask the others too and panic if one acts. The answer is fixed
+    /// for the run. The default asks; an element that overrides `pre_step`
+    /// or `pre_step_changed` keeps it or answers from its schedule.
+    fn acts_at_steps(&self) -> bool {
+        true
+    }
     /// True while a contact of the element has been told to open and still
     /// waits for a current zero.
     fn waiting_to_open(&self) -> bool {

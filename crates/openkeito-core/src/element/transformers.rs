@@ -21,6 +21,10 @@ pub(crate) struct IdealTransformer {
 }
 
 impl Element for IdealTransformer {
+    fn acts_at_steps(&self) -> bool {
+        // Acts only at the times of its schedule.
+        !self.changes.is_empty()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -110,6 +114,10 @@ impl MatrixTransformer {
 }
 
 impl Element for MatrixTransformer {
+    fn acts_at_steps(&self) -> bool {
+        // Acts only at the times of its schedule.
+        !self.changes.is_empty()
+    }
     fn name(&self) -> &str {
         &self.name
     }

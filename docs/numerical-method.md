@@ -420,6 +420,29 @@ still moved. The run summary counts the further solutions (`operating_point_iter
 and the largest number in one stage). A circuit without such elements is solved exactly as
 before: the solver keeps a list of them, and nothing is asked when it is empty.
 
+A synchronous or induction machine moves its operating point in the dq currents: the first
+guess of a stage is the currents that the stage ended with in the steps before, continued by
+a polynomial through the points one step apart (up to eight are kept, separately for the
+first stage of a step and for the others). The solver solves once with the guess and asks
+again if the solution differs from it by more than the tolerance (1e-9 per unit of the dq
+current), so a guess that is off by more costs a further solution of the whole network. The
+order of the polynomial is chosen at every guess: the one that would have predicted the
+newest two points best from the points before them, the lower on a tie, from 0 to
+min(5, n − 3) for n points in a chain (with eight points an order of 5 is the highest that
+can check itself; a chain of one point holds it, one of two points takes a line, and one
+of three points holds the newest, since an order above 0 cannot check itself against two
+points there).
+A smooth swing therefore takes a high order, whose truncation error is far below the
+tolerance, while noise of the solutions (a polynomial of order 2, 4 or 5 amplifies it by up
+to 7, 31 or 63 times) or the jump left by an event takes a low one, and the order rises again
+as soon as enough points after the jump are in the chain. When the order of the last guess
+predicted the newest point to 2e-10, it is kept without the search. A point that is not one
+step after the one before it, such as one on the other side of an event, ends the chain. The
+tolerance, the sensitivity that the machine learns from its iterations and the solution that
+is accepted are not changed: the order changes only the first guess, so the solution agrees
+with the machine to the same tolerance, but the last digits of a result differ from those of
+another order, at the size of that tolerance.
+
 This iteration follows every solution: the stages of a step, the solution at t = 0+, and the
 trial solution that settles the diode states, so that the diodes are judged on a solution the
 other elements agree with. The last two are not kept, but the operating points they leave
@@ -2597,8 +2620,12 @@ and the difference of the axes belong to the solution of the stage.
   (1 − B)⁻¹ (solution − guess). B belongs to the circuit and the stage coefficient, so it is
   kept from stage to stage; when a move makes the difference larger, B is forgotten and the
   iteration continues with plain substitution.
-- The first guess of a stage continues the dq currents of the same stage of the three steps
-  before by a parabola (they are constant in a steady state).
+- The first guess of a stage continues the dq currents of the same stage of the steps before
+  by a polynomial through up to eight points one step apart, of the order that predicted the
+  newest two points best ([Operating points within a stage](#operating-points-within-a-stage);
+  they are constant in a steady state, which every order continues exactly). A parabola of three
+  points, which this was before, leaves 1e-8 per unit one step ahead during a swing, ten
+  times the tolerance, so nearly every stage was solved a second time to confirm it.
 - Measured (2S-DIRK, h = 100 µs): a terminal short circuit from no load needs 0.95 further
   solutions per stage on average and at most 4 for both machines above (plain substitution:
   4.8 for the round rotor); a fault and the swing after it against an infinite bus
@@ -4310,11 +4337,25 @@ step, factorizes the parts that are split, each for its own coefficient; the oth
 the factors of their regular stages.
 
 **Threads.** `simulation.threads` (default 1) is the largest number of threads, or
-`"auto"` for as many as the machine offers. The threads are started once per run, as many
+`"auto"` for as many as the machine offers: the logical processors that the process may run
+on (on Windows those of its affinity mask, which `std::thread::available_parallelism` does
+not read there; the mask is that of one processor group, the primary one on a machine
+with more than 64 logical processors, so the count is 64 at most, as with std; on Linux its
+affinity and the CPU limit of its cgroup; on macOS, which has no affinity masks of
+processes, every logical processor). The threads are started once per run, as many
 as asked for, the cores and the parts allow, and wait for the next step in a loop; a
 thread that has had nothing to do for some milliseconds goes to sleep, and only a step that
-has work for it wakes it. The parts of a step without an action are dealt out in groups of
-neighbouring parts of about equal size (unknowns plus elements), four groups per thread so
+has work for it wakes it. Waiting in a loop presumes a core for each thread: with fewer (an
+affinity mask of one core, other programs, several runs on threads at once), a waiting
+thread keeps the core that the thread it waits for needs until the system takes it away,
+milliseconds per step. Once the thread of the time loop has waited 2^15 rounds of its loop
+(some hundred microseconds) for one hand-over, every waiting thread of the run offers its
+core to another thread every 64 rounds (about 1 µs), for the rest of the run; offering it
+from the start would make a step on enough cores 1 to 2 % slower (the IEEE 39-bus system
+on 8 threads), and tasks that long or a thread that wakes up late start the offers on
+enough cores too, where they then cost nothing measurable. The parts of a step without
+an action are dealt out in groups of neighbouring parts of about equal size (unknowns
+plus elements), four groups per thread so
 that a thread on a slower core holds up less, on as many threads as the work of a step
 pays for (100 unknowns and elements per thread, below); the links likewise. A step hands
 them its groups by storing one number, and the thread of the time loop takes groups as
@@ -4347,16 +4388,43 @@ and elements per thread (measured: below that, handing over and waiting, of the 
 actions depends on how much each part has to do (switching instants, the size of the
 parts) and on the cores (on cores of different speeds, the parts given to the slower ones
 hold a step up), which the model does not tell, so the run measures how many threads to
-use. The candidates are 1 and the threads of the run, halved down to 2. After the first
-64 steps (on all threads), each candidate solves 64 steps in a row, one thread first and
-then from the most threads down, of which the first 8 (threads waking up, data moving
-between cores) and the slowest eighth do not count; a candidate more than 1.25 times as
-slow as the best so far ends the way down, so that a model on which the threads do not
-pay spends one segment on them. The fastest, more threads only when at least
-10 % faster than the best with fewer, solves the next 16384 steps, and then the run
-measures again. (Short blocks of the candidates taken in turn favoured more threads: on
-the IEEE 39-bus system divided at every line, one thread looked like 24 to 29 µs per step
-and 24 threads like 20, where runs held on them take 22.3 and 27.4.) Threads that a step
+use. Nothing is assumed of the processor (which cores are fast, whether threads share
+a core): the run uses the time of its own steps, the work of its parts (unknowns plus
+elements) and its number of steps. The candidates are the ladder 1, 2, 4, 6, 8, 12, 16, 24,
+32, 48, 64, 96, 128 below the threads of the run, and the threads of the run, without a
+number that leaves the heaviest thread as busy as a smaller one does (the groups of parts
+are those of the run: a number whose largest group has no less work than that of the
+number before it is left out, as 6 threads for 8 parts of equal work, which leave 2 parts
+to a thread as 4 do). The first 64 steps are solved on the most threads. The search then
+measures three anchors, in this order: the number of threads that the work of the parts
+pays for (the same as for the steps without an action), the most threads, and one thread;
+the most threads is not first because the first steps of a run make many threads look
+slow. From the best of them it walks along the ladder: down while fewer threads are within
+5 % of the best so far, up only while more threads are at least 5 % faster than the
+present choice. When the best of the others is within 10 % of the choice, both are
+measured once more, and each counts with the smaller of its two means (so that one slow
+segment of the better one does not decide). The choice is the fewest threads within 5 % of
+the best: a gain below 5 % is not worth a thread, and noise of that size does not move the
+choice up the ladder. A candidate is measured in a segment of consecutive steps: at least
+64 steps and 2 ms of counted time, at most 512 steps (a run of fewer than 20480 steps has
+at most a fortieth of its steps, and not fewer than 32); the first 8 steps (threads waking
+up, data moving between cores) and the slowest eighth (the system paused the run) do not
+count, and the segment is the mean of the rest. A segment ends early when its fastest
+counted step, after 8 counted steps, is more than 1.25 times as slow as the best so far, or
+when its mean after 16 counted steps is more than 1.5 times as slow, so that a candidate
+that does not pay costs 16 to 24 steps (one thread on 1000 buses is 4.5 times slower than
+the best). The choice solves the next 16384 steps, and then the search starts again from the
+choice, the most threads and one thread. With `threads: N` the ladder ends at N (or at the
+cores and parts that allow fewer). (Short blocks of the candidates taken in turn favoured
+more threads: on the IEEE 39-bus system divided at every line, one thread looked like 24 to
+29 µs per step and 24 threads like 20, where runs held on them take 22.3 and 27.4.) The
+search is only for the steps of a circuit whose parts take their own switching actions; a
+circuit whose steps with actions are solved over the whole circuit uses the threads that
+the work of a step pays for, without measuring. What the run chose is in the summary
+(`timing.thread_choice`, [model.md](model.md#what-a-summaryjson-means)), and with the
+variable `OPENKEITO_THREAD_LOG` set (to anything but an empty value or `0`) every segment
+and decision goes to the standard error stream, which a run does not need to be able to
+write. Threads that a step
 does not use sleep at once, since threads waiting in a loop slow the others down. The
 choice holds for every step of a divided circuit; with the variable
 `OPENKEITO_EXACT_THREADS` set in the environment (to anything but an empty value or `0`)

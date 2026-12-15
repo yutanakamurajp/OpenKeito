@@ -37,6 +37,8 @@ from typing import Any
 
 import numpy as np
 
+from . import _binary
+
 __all__ = [
     "FrequencyResponse",
     "PoleSlips",
@@ -68,11 +70,19 @@ A = cmath.exp(2j * math.pi / 3.0)
 
 
 def read_result(path: str | os.PathLike) -> dict[str, np.ndarray]:
-    """The columns of a result.csv (a file, or the directory of a run) as
-    arrays, by the names of its header (``time_s`` included)."""
+    """The columns of a result.csv or result.okbin (a file, or the directory of
+    a run) as arrays, by the names of its header (``time_s`` included). A
+    binary file (by its suffix, or its first bytes) is read with
+    ``openkeito.load_result``'s reader: an error for a file that ends inside a
+    row."""
     path = Path(path)
     if path.is_dir():
         path = path / "result.csv"
+        if not path.exists() and (path.parent / "result.okbin").exists():
+            path = path.parent / "result.okbin"
+    if path.suffix == _binary.SUFFIX or _binary.is_binary(path):
+        info, data = _binary.read_matrix(path)
+        return {name: data[:, k] for k, name in enumerate([info.axis_name, *info.names])}
     with open(path, newline="", encoding="utf-8") as f:
         rows = list(csv.reader(f))
     if not rows:

@@ -1025,12 +1025,117 @@ impl Input {
     }
 }
 
-/// The dq currents of the last three solutions of one stage of the step
-/// (the newest first), for the first guess of the same stage of the next
-/// step.
+/// How many of the last solutions of a stage are kept.
+const MEMORY: usize = 8;
+
+/// The highest order of the extrapolation of the first guess. An order `p`
+/// needs `p + 1` points to extrapolate and two more to check itself against
+/// the newest two, so with [`MEMORY`] points the highest one is `MEMORY - 3`.
+const MAX_ORDER: usize = MEMORY - 3;
+
+/// An order whose extrapolation of the newest point was off by less than
+/// this is kept without looking at the others (dq currents, per unit).
+const KEEP_ORDER: f64 = 2e-10;
+
+/// The dq currents of the last solutions of one stage of the step (the
+/// newest first), for the first guess of the same stage of the next step.
 #[derive(Debug, Clone, Copy, Default)]
 struct Memory {
-    points: [Option<(f64, Vec2)>; 3],
+    points: [Option<(f64, Vec2)>; MEMORY],
+}
+
+/// `EXTRAPOLATION[p]` are the weights of the polynomial of order `p`
+/// through the `p + 1` newest of points one step apart, evaluated one step
+/// after the newest: the binomial coefficients with alternating signs.
+const EXTRAPOLATION: [[f64; MEMORY]; MAX_ORDER + 1] = [
+    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [2.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [4.0, -6.0, 4.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+    [5.0, -10.0, 10.0, -5.0, 1.0, 0.0, 0.0, 0.0],
+    [6.0, -15.0, 20.0, -15.0, 6.0, -1.0, 0.0, 0.0],
+];
+
+/// The polynomial of order `p` through the `p + 1` newest of the points
+/// `u` (one step apart, the newest first), one step after the newest.
+#[inline]
+fn extrapolate(u: &[Vec2], p: usize) -> Vec2 {
+    let mut out = [0.0; 2];
+    for (w, v) in EXTRAPOLATION[p].iter().zip(u).take(p + 1) {
+        out[0] += w * v[0];
+        out[1] += w * v[1];
+    }
+    out
+}
+
+/// How far the order `p` is from the newest point of `u`, which it would
+/// have predicted from the ones before.
+#[inline]
+fn backward_error(u: &[Vec2], p: usize) -> f64 {
+    let e = extrapolate(&u[1..], p);
+    (u[0][0] - e[0]).abs().max((u[0][1] - e[1]).abs())
+}
+
+/// The first guess of the dq currents at time `t` from the solutions of
+/// the stages of the steps before, and the order it used.
+///
+/// The points one step apart that end at the newest are fitted by a
+/// polynomial and continued one step. The order is the one that would have
+/// predicted the newest two points best from the ones before them (the
+/// lower on a tie): a smooth swing takes a high order, the noise left in
+/// the solutions (which a high order amplifies, by 7, 31 and 63 times for
+/// orders 2, 4 and 5) or a jump that an event leaves takes a low one. When
+/// the order of the last guess still predicted the newest point to
+/// [`KEEP_ORDER`], that is kept without the search. Without a point one
+/// step before `t` the newest is held. A chain of one point holds it, one of
+/// two points gives a line, and one of three, which cannot check an order
+/// above 0 against two points, holds the newest; from four points on the
+/// search runs from order 0 to `n - 3`.
+///
+/// `None` without any point.
+fn predict(
+    points: &[Option<(f64, Vec2)>; MEMORY],
+    t: f64,
+    h: f64,
+    last_order: usize,
+) -> Option<(Vec2, usize)> {
+    let (t_newest, newest) = points[0]?;
+    // One step apart, without a division.
+    let step = |a: f64, b: f64| (a - b - h).abs() < 1e-6 * h;
+    if !step(t, t_newest) {
+        return Some((newest, last_order));
+    }
+    let mut u = [[0.0; 2]; MEMORY];
+    u[0] = newest;
+    let mut n = 1;
+    let mut t_before = t_newest;
+    while n < MEMORY {
+        match points[n] {
+            Some((t_n, u_n)) if step(t_before, t_n) => {
+                u[n] = u_n;
+                t_before = t_n;
+                n += 1;
+            }
+            _ => break,
+        }
+    }
+    let u = &u[..n];
+    if n < 3 {
+        return Some((extrapolate(u, n - 1), n - 1));
+    }
+    let highest = (n - 3).min(MAX_ORDER);
+    let last = last_order.min(highest);
+    if backward_error(u, last) < KEEP_ORDER {
+        return Some((extrapolate(u, last), last));
+    }
+    let mut best = (f64::INFINITY, 0);
+    for p in 0..=highest {
+        let e = backward_error(u, p).max(backward_error(&u[1..], p));
+        if e < best.0 {
+            best = (e, p);
+        }
+    }
+    Some((extrapolate(u, best.1), best.1))
 }
 
 pub(crate) struct SynchronousMachine {
@@ -1083,6 +1188,9 @@ pub(crate) struct SynchronousMachine {
     sensitivity: Mat2,
     /// By the kind of stage: the first of a step (c = 0) and the others.
     memory: [Memory; 2],
+    /// The order of the extrapolation of the last first guess, by the kind
+    /// of stage.
+    order: Cell<[usize; 2]>,
     h: f64,
     /// The values of the signals at the last grid point.
     out: [f64; SIGNALS],
@@ -1169,6 +1277,7 @@ impl SynchronousMachine {
             tried: None,
             sensitivity: [[0.0; 2]; 2],
             memory: [Memory::default(); 2],
+            order: Cell::new([2; 2]),
             h: 1.0,
             out: [0.0; SIGNALS],
             unbalance: None,
@@ -1252,6 +1361,7 @@ impl SynchronousMachine {
             tried: None,
             sensitivity: [[0.0; 2]; 2],
             memory: [Memory::default(); 2],
+            order: Cell::new([2; 2]),
             h: 1.0,
             out: [0.0; SIGNALS],
             unbalance: None,
@@ -1554,27 +1664,20 @@ impl SynchronousMachine {
 
     /// The guess of the dq currents for a stage at time `t`: the one the
     /// iteration of this stage has reached, or the currents of the same
-    /// stage of the steps before, continued in a straight line.
+    /// stage of the steps before, continued by a polynomial ([`predict`]).
     #[inline]
     fn guess(&self, t: f64, stage: &Stage) -> Vec2 {
         if self.pinned == (t, stage.alpha, stage.c) {
             return self.guess;
         }
-        // Points one time step apart, the stage one step after the newest:
-        // the parabola through three of them, or the line through two.
-        let step = |a: f64, b: f64| ((a - b) / self.h - 1.0).abs() < 1e-6;
-        match self.memory[Self::slot(stage)].points {
-            [Some((t2, u2)), Some((t1, u1)), Some((t0, u0))]
-                if step(t, t2) && step(t2, t1) && step(t1, t0) =>
-            {
-                [0, 1].map(|k| 3.0 * (u2[k] - u1[k]) + u0[k])
-            }
-            [Some((t2, u2)), Some((t1, u1)), _] if step(t, t2) && step(t2, t1) => {
-                [0, 1].map(|k| 2.0 * u2[k] - u1[k])
-            }
-            [Some((_, u2)), ..] => u2,
-            _ => self.guess,
-        }
+        let slot = Self::slot(stage);
+        let mut order = self.order.get();
+        let Some((guess, p)) = predict(&self.memory[slot].points, t, self.h, order[slot]) else {
+            return self.guess;
+        };
+        order[slot] = p;
+        self.order.set(order);
+        guess
     }
 
     /// Solves the machine equations of a stage at time `t` for the dq
@@ -1798,6 +1901,9 @@ fn stamp_sequences<T: crate::linalg::Scalar>(m: &mut dyn Stamp<T>, bus: &[Node; 
 }
 
 impl Element for SynchronousMachine {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -2272,5 +2378,172 @@ impl Element for SynchronousMachine {
              subtransient impedance, so the run does not start in its steady state. Run until \
              the transient has decayed, or balance the loads and lines around the machine.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: f64 = 5e-5;
+
+    type Points = [Option<(f64, Vec2)>; MEMORY];
+
+    /// A polynomial of order `p` in the step index `k`, per unit, a
+    /// different one for each of the two axes.
+    fn polynomial(p: usize, k: f64) -> Vec2 {
+        let x = k / 10.0;
+        let mut u = [0.0; 2];
+        for j in 0..=p {
+            let j_f = j as f64;
+            u[0] += (0.5 + 0.1 * j_f) * x.powi(j as i32);
+            u[1] -= (0.7 - 0.05 * j_f) * x.powi(j as i32);
+        }
+        u
+    }
+
+    /// Records the solution `u` at the step `k`, as `advance` does.
+    fn push(points: &mut Points, k: usize, u: Vec2) {
+        points.rotate_right(1);
+        points[0] = Some((k as f64 * H, u));
+    }
+
+    fn worst(a: Vec2, b: Vec2) -> f64 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
+    }
+
+    #[test]
+    fn every_order_continues_its_polynomial_exactly() {
+        for p in 0..=MAX_ORDER {
+            // The newest first: the steps 7, 6, ... 0.
+            let u: Vec<Vec2> = (0..MEMORY).map(|j| polynomial(p, (7 - j) as f64)).collect();
+            let guess = extrapolate(&u, p);
+            let next = polynomial(p, 8.0);
+            assert!(worst(guess, next) < 1e-12, "order {p}: {guess:?} {next:?}");
+        }
+    }
+
+    #[test]
+    fn the_search_finds_the_order_of_a_smooth_sequence() {
+        // With eight points an order up to 5 can check itself on the newest two.
+        for p in 0..=5 {
+            let mut points = Points::default();
+            let mut order = 2;
+            for k in 0..MEMORY {
+                push(&mut points, k, polynomial(p, k as f64));
+            }
+            let t = MEMORY as f64 * H;
+            let (guess, chosen) = predict(&points, t, H, order).unwrap();
+            order = chosen;
+            let next = polynomial(p, MEMORY as f64);
+            assert!(worst(guess, next) < 1e-12, "order {p}: {guess:?} {next:?}");
+            assert!(order >= p, "order {p} chosen {order}");
+        }
+    }
+
+    #[test]
+    fn a_jump_lowers_the_order_and_it_recovers() {
+        let p = 3;
+        let jump = 1.0;
+        let at = 20;
+        let mut points = Points::default();
+        let mut order = 2;
+        let mut first_exact_after = None;
+        let mut lowest = usize::MAX;
+        for k in 0..at + 12 {
+            if k >= 8 {
+                let (guess, chosen) = predict(&points, k as f64 * H, H, order).unwrap();
+                order = chosen;
+                let mut truth = polynomial(p, k as f64);
+                if k >= at {
+                    truth[0] += jump;
+                }
+                if k < at {
+                    assert!(order >= p, "step {k}: order {order}");
+                    assert!(worst(guess, truth) < 1e-12);
+                } else {
+                    lowest = lowest.min(order);
+                    if first_exact_after.is_none() && worst(guess, truth) < 1e-12 {
+                        first_exact_after = Some(k - at);
+                    }
+                }
+            }
+            let mut u = polynomial(p, k as f64);
+            if k >= at {
+                u[0] += jump;
+            }
+            push(&mut points, k, u);
+        }
+        assert!(lowest <= 1, "lowest order after the jump {lowest}");
+        // The jump has left the points that the order needs (p + 1) and
+        // checks itself against (2 more).
+        let after = first_exact_after.expect("the guess never recovered");
+        assert!(after <= p + 3, "recovered {after} steps after the jump");
+        assert!(order >= p, "order {order}");
+    }
+
+    #[test]
+    fn noise_does_not_lead_to_a_high_order() {
+        // A quadratic with 1e-10 of noise on each value: the order that
+        // fits the noise would amplify it past 1e-9 (31 times for order 4).
+        let mut seed = 12345_u64;
+        let mut noise = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * 1e-10
+        };
+        let mut points = Points::default();
+        let mut order = 2;
+        let mut worst_error = 0.0_f64;
+        let mut highest = 0;
+        for k in 0..400 {
+            if k >= MEMORY {
+                let (guess, chosen) = predict(&points, k as f64 * H, H, order).unwrap();
+                order = chosen;
+                highest = highest.max(order);
+                worst_error = worst_error.max(worst(guess, polynomial(2, k as f64)));
+            }
+            let mut u = polynomial(2, k as f64);
+            u[0] += noise();
+            u[1] += noise();
+            push(&mut points, k, u);
+        }
+        println!("highest order {highest}, worst error {worst_error:e}");
+        assert!(highest <= 3, "order {highest}");
+        assert!(worst_error < 1e-9, "{worst_error:e}");
+    }
+
+    #[test]
+    fn points_that_are_not_one_step_apart_give_a_low_order() {
+        let mut points = Points::default();
+        for k in 0..MEMORY {
+            push(&mut points, k, polynomial(5, k as f64));
+        }
+        // A smooth sequence takes the highest order.
+        let t = MEMORY as f64 * H;
+        let (_, full) = predict(&points, t, H, 2).unwrap();
+        assert_eq!(full, 5);
+        // An event leaves a gap: the point three before the newest is half
+        // a step off, so only the newest three are in a chain.
+        let mut gap = points;
+        gap[3] = gap[3].map(|(t, u)| (t + 0.5 * H, u));
+        let (guess, order) = predict(&gap, t, H, 5).unwrap();
+        assert_eq!(order, 0);
+        assert_eq!(guess, polynomial(5, 7.0));
+        // Two points in a chain make a line, one point a hold.
+        gap[2] = gap[2].map(|(t, u)| (t + 0.5 * H, u));
+        let (guess, order) = predict(&gap, t, H, 5).unwrap();
+        assert_eq!(order, 1);
+        let [a, b] = [polynomial(5, 7.0), polynomial(5, 6.0)];
+        assert!(worst(guess, [2.0 * a[0] - b[0], 2.0 * a[1] - b[1]]) < 1e-15);
+        gap[1] = gap[1].map(|(t, u)| (t + 0.5 * H, u));
+        assert_eq!(predict(&gap, t, H, 5).unwrap().0, polynomial(5, 7.0));
+        // The step the guess is for is not one after the newest: hold the
+        // newest, and keep the order the last guess used.
+        let (guess, order) = predict(&points, t + 3.0 * H, H, 4).unwrap();
+        assert_eq!((guess, order), (polynomial(5, 7.0), 4));
+        // Without any point there is no guess.
+        assert!(predict(&Points::default(), t, H, 2).is_none());
     }
 }

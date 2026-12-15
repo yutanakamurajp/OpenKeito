@@ -19,6 +19,10 @@ pub(crate) struct Resistor {
 }
 
 impl Element for Resistor {
+    fn acts_at_steps(&self) -> bool {
+        // Acts only at the times of its schedule.
+        !self.changes.is_empty()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -69,6 +73,9 @@ pub(crate) struct ControlledResistor {
 }
 
 impl Element for ControlledResistor {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -132,6 +139,10 @@ impl Inductor {
 }
 
 impl Element for Inductor {
+    fn acts_at_steps(&self) -> bool {
+        // Acts only at the times of its schedule.
+        !self.changes.is_empty()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -224,6 +235,9 @@ impl Capacitor {
 }
 
 impl Element for Capacitor {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -457,6 +471,9 @@ impl ControlledInductor {
 }
 
 impl Element for ControlledInductor {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -637,6 +654,9 @@ impl ControlledCapacitor {
 }
 
 impl Element for ControlledCapacitor {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -986,6 +1006,10 @@ impl<const M: usize> CoupledRl<M> {
 }
 
 impl<const M: usize> Element for CoupledRl<M> {
+    fn acts_at_steps(&self) -> bool {
+        // Acts only at the times of its schedule.
+        !self.change_times.is_empty()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -1170,6 +1194,9 @@ impl<const M: usize> CapacitanceMatrix<M> {
 }
 
 impl<const M: usize> Element for CapacitanceMatrix<M> {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

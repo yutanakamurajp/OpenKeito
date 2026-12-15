@@ -14,7 +14,7 @@ use numpy::{PyArray1, PyArray2};
 use openkeito_cli::output::{RUN_SUMMARY, SCAN_SUMMARY};
 use openkeito_cli::{
     batch, clear_stale_results, load_text, request_error, run_loaded, run_loaded_with_controller,
-    scan_loaded, validate_report, validate_report_in, RunOptions, RunOutput,
+    scan_loaded, validate_report, validate_report_in, ResultFormat, RunOptions, RunOutput,
 };
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
@@ -114,6 +114,13 @@ fn components() -> String {
     serde_json::to_string(&openkeito_model::component_catalog()).expect("catalog serializes")
 }
 
+/// `result_format` of the functions below: "csv" or "binary".
+fn parse_result_format(text: &str) -> PyResult<ResultFormat> {
+    text.parse::<ResultFormat>().map_err(|e| {
+        PyValueError::new_err(format!("result_format must be \"csv\" or \"binary\": {e}"))
+    })
+}
+
 /// A run's output as a dict: "summary" (JSON text), "code", and with rows
 /// "axis" (1-D array), "names" (list) and "values" (2-D array, one row per
 /// column).
@@ -135,6 +142,7 @@ fn to_dict<'py>(py: Python<'py>, o: RunOutput) -> PyResult<Bound<'py, PyDict>> {
     Ok(d)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_or_scan<'py>(
     py: Python<'py>,
     model: &str,
@@ -143,7 +151,10 @@ fn run_or_scan<'py>(
     threads: Option<usize>,
     scan: bool,
     model_dir: Option<PathBuf>,
+    keep_rows: bool,
+    result_format: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let result_format = parse_result_format(result_format)?;
     let model = model.to_string();
     // The run does not touch Python objects: let other Python threads run.
     let output = py.detach(move || match load_text(&model) {
@@ -151,7 +162,8 @@ fn run_or_scan<'py>(
             let opts = RunOptions {
                 out,
                 force,
-                keep_rows: true,
+                keep_rows,
+                result_format,
                 threads,
                 model_dir,
             };
@@ -180,7 +192,8 @@ fn run_or_scan<'py>(
 /// `openkeito run` there. The paths of dll blocks are relative to
 /// `model_dir`, or to the current directory.
 #[pyfunction]
-#[pyo3(signature = (model, out=None, force=false, threads=None, model_dir=None))]
+#[pyo3(signature = (model, out=None, force=false, threads=None, model_dir=None, keep_rows=true, result_format="csv"))]
+#[allow(clippy::too_many_arguments)]
 fn run<'py>(
     py: Python<'py>,
     model: &str,
@@ -188,8 +201,20 @@ fn run<'py>(
     force: bool,
     threads: Option<usize>,
     model_dir: Option<PathBuf>,
+    keep_rows: bool,
+    result_format: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    run_or_scan(py, model, out, force, threads, false, model_dir)
+    run_or_scan(
+        py,
+        model,
+        out,
+        force,
+        threads,
+        false,
+        model_dir,
+        keep_rows,
+        result_format,
+    )
 }
 
 struct PyControllerCache {
@@ -315,7 +340,7 @@ impl PyControllerRunner {
 
 /// Runs a model (JSON text) with a Python controller callback.
 #[pyfunction]
-#[pyo3(signature = (model, controller, out=None, force=false, threads=None, control_period_s=None, control_interval_steps=None, model_dir=None))]
+#[pyo3(signature = (model, controller, out=None, force=false, threads=None, control_period_s=None, control_interval_steps=None, model_dir=None, keep_rows=true, result_format="csv"))]
 #[allow(clippy::too_many_arguments)]
 fn run_with_controller<'py>(
     py: Python<'py>,
@@ -327,7 +352,10 @@ fn run_with_controller<'py>(
     control_period_s: Option<f64>,
     control_interval_steps: Option<u64>,
     model_dir: Option<PathBuf>,
+    keep_rows: bool,
+    result_format: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let result_format = parse_result_format(result_format)?;
     if !controller.bind(py).is_callable() {
         return Err(PyValueError::new_err("controller must be callable"));
     }
@@ -373,7 +401,8 @@ fn run_with_controller<'py>(
                 let opts = RunOptions {
                     out,
                     force,
-                    keep_rows: true,
+                    keep_rows,
+                    result_format,
                     threads,
                     model_dir,
                 };
@@ -418,14 +447,26 @@ fn run_with_controller<'py>(
 /// Computes the frequency scan of a model (JSON text). With `out`, also
 /// writes the files of `openkeito scan` there.
 #[pyfunction]
-#[pyo3(signature = (model, out=None, force=false))]
+#[pyo3(signature = (model, out=None, force=false, keep_rows=true, result_format="csv"))]
 fn scan<'py>(
     py: Python<'py>,
     model: &str,
     out: Option<PathBuf>,
     force: bool,
+    keep_rows: bool,
+    result_format: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    run_or_scan(py, model, out, force, None, true, None)
+    run_or_scan(
+        py,
+        model,
+        out,
+        force,
+        None,
+        true,
+        None,
+        keep_rows,
+        result_format,
+    )
 }
 
 /// Runs cases [(name, model JSON text)] on `jobs` threads. Returns a dict
@@ -434,7 +475,7 @@ fn scan<'py>(
 /// cannot be directory names or are not unique run nothing: "cases" is
 /// empty and the summary holds the errors.
 #[pyfunction]
-#[pyo3(signature = (cases, out=None, jobs=None, force=false, keep_rows=false))]
+#[pyo3(signature = (cases, out=None, jobs=None, force=false, keep_rows=false, result_format="csv"))]
 fn run_batch<'py>(
     py: Python<'py>,
     cases: Vec<(String, String)>,
@@ -442,9 +483,12 @@ fn run_batch<'py>(
     jobs: Option<usize>,
     force: bool,
     keep_rows: bool,
+    result_format: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (summary, code, outputs) =
-        py.detach(move || batch::run_batch_texts(cases, out.as_deref(), force, jobs, keep_rows));
+    let result_format = parse_result_format(result_format)?;
+    let (summary, code, outputs) = py.detach(move || {
+        batch::run_batch_texts(cases, out.as_deref(), force, jobs, keep_rows, result_format)
+    });
     let d = PyDict::new(py);
     d.set_item("summary", summary.to_string())?;
     d.set_item("code", code)?;

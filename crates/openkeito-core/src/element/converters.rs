@@ -26,6 +26,9 @@ pub(crate) struct ConverterSource {
 }
 
 impl Element for ConverterSource {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         self.source.name()
     }
@@ -123,6 +126,9 @@ impl ConverterDcSource {
 }
 
 impl Element for ConverterDcSource {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         self.source.name()
     }

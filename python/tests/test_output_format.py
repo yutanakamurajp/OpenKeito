@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -12,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import openkeito
-from openkeito import _output
+from openkeito import _binary, _output
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples"
@@ -38,9 +39,21 @@ def test_the_names_are_those_of_the_command():
     source = (ROOT / "crates" / "openkeito-cli" / "src" / "output.rs").read_text(encoding="utf-8")
     constants = dict(re.findall(r'^pub const (\w+): &str = "([^"]+)";', source, re.MULTILINE))
     assert constants.pop("FORMAT_VERSION") == _output.FORMAT_VERSION
-    assert set(constants) == {"RUN_SUMMARY", "SCAN_SUMMARY", "BATCH_SUMMARY", "TOPOLOGY", "VALIDATE"}
+    assert set(constants) == {"RUN_SUMMARY", "SCAN_SUMMARY", "BATCH_SUMMARY", "TOPOLOGY", "VALIDATE",
+                              "RESULT_BINARY"}
     for name, value in constants.items():
         assert getattr(_output, name) == value
+    assert _binary.RESULT_BINARY == _output.RESULT_BINARY
+
+
+def test_the_binary_layout_is_that_of_the_command():
+    source = (ROOT / "crates" / "openkeito-cli" / "src" / "binary.rs").read_text(encoding="utf-8")
+    assert 'pub const MAGIC: [u8; 8] = *b"OKBIN\\r\\n\\x1a";' in source
+    assert _binary.MAGIC == b"OKBIN\r\n\x1a"
+    constants = dict(re.findall(r"^pub const (\w+): (?:u16|usize) = ([^;]+);", source, re.MULTILINE))
+    assert int(constants["BINARY_VERSION"]) == _binary.BINARY_VERSION
+    assert int(constants["PREFIX_LEN"]) == _binary.PREFIX_LEN
+    assert math.prod(int(n) for n in constants["MAX_HEADER_LEN"].split("*")) == _binary.MAX_HEADER_LEN
 
 
 def test_the_documents_of_the_package(tmp_path):

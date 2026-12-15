@@ -1933,6 +1933,9 @@ impl<const M: usize> BergeronLine<M> {
 }
 
 impl<const M: usize> Element for BergeronLine<M> {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

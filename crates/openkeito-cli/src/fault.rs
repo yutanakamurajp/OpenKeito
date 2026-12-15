@@ -157,7 +157,10 @@ mod injected {
 mod tests {
     use super::injected::MESSAGE;
     use super::{Inject, Op};
-    use crate::{load_file, output, run_loaded, scan_loaded, topology_file, RunOptions, RunOutput};
+    use crate::{
+        binary, load_file, output, run_loaded, scan_loaded, topology_file, ResultFormat,
+        RunOptions, RunOutput,
+    };
     use crate::{EXIT_FAILED, EXIT_INVALID};
     use serde_json::Value;
     use std::fs;
@@ -204,10 +207,15 @@ mod tests {
     }
 
     fn run(model: &str, out: &Path, force: bool) -> RunOutput {
+        run_as(model, out, force, ResultFormat::Csv)
+    }
+
+    fn run_as(model: &str, out: &Path, force: bool, result_format: ResultFormat) -> RunOutput {
         let (loaded, sha256) = load_file(&example(model)).unwrap();
         let opts = RunOptions {
             out: Some(out.to_path_buf()),
             force,
+            result_format,
             ..RunOptions::default()
         };
         run_loaded(model, &loaded, &sha256, &opts)
@@ -335,6 +343,123 @@ mod tests {
         assert_eq!(output.summary["result"]["rows"], 10);
         let csv = fs::read_to_string(out.join("scan.csv")).unwrap();
         assert_eq!(csv.lines().count(), 11);
+    }
+
+    /// The binary file cannot be made: nothing runs, as with the csv file.
+    #[test]
+    fn a_binary_result_file_that_cannot_be_made_runs_nothing() {
+        let dir = scratch("create-okbin");
+        let out = dir.join("out");
+        let _inject = Inject::new().fail(Op::Create, "result.okbin");
+        let output = run_as("rlc.json", &out, false, ResultFormat::Binary);
+        assert_eq!(output.code, EXIT_INVALID);
+        assert_error(&output.summary, "E300", "the result file cannot be written");
+        assert!(names(&out).is_empty());
+
+        let (loaded, sha256) = load_file(&example("three_phase_fault.json")).unwrap();
+        let opts = RunOptions {
+            out: Some(out.clone()),
+            result_format: ResultFormat::Binary,
+            ..RunOptions::default()
+        };
+        let _inject = Inject::new().fail(Op::Create, "scan.okbin");
+        let scanned = scan_loaded("scan", &loaded, &sha256, &opts);
+        assert_eq!(scanned.code, EXIT_INVALID);
+        assert_error(
+            &scanned.summary,
+            "E300",
+            "the result file cannot be written",
+        );
+        assert!(names(&out).is_empty());
+    }
+
+    /// The disk becomes full after the header and three chunks of rows: the
+    /// run stops with E210 and the rows of the chunk that was lost are not
+    /// in `result.rows`, so that the file holds exactly the rows counted.
+    #[test]
+    fn a_full_disk_stops_a_binary_run_with_e210_and_counts_the_rows_in_the_file() {
+        let dir = scratch("full-disk-okbin");
+        let out = dir.join("out");
+        old_result(&out);
+        // 3 columns of 8 bytes: a chunk of 64 KiB is 2731 rows.
+        let _inject = Inject::new().fail_after(Op::Write, "result.okbin", 3);
+        let output = run_as("rlc.json", &out, true, ResultFormat::Binary);
+        assert_eq!(output.code, EXIT_FAILED);
+        assert_error(&output.summary, "E210", "writing the result failed");
+        assert_same_summary(&out, &output.summary);
+        assert_eq!(output.summary["result"]["rows"], 2 * 2731);
+        let bytes = fs::read(out.join("result.okbin")).unwrap();
+        let parsed = binary::parse(&bytes).unwrap();
+        assert_eq!((parsed.complete_rows, parsed.trailing_bytes), (2 * 2731, 0));
+        assert_eq!(names(&out), ["events.csv", "result.okbin", "summary.json"]);
+    }
+
+    /// The rows that are left in the last chunk cannot be written when the
+    /// run ends: E210, and the rows of that chunk are not counted.
+    #[test]
+    fn a_binary_run_whose_last_rows_cannot_be_written_says_so() {
+        let dir = scratch("last-chunk-okbin");
+        let out = dir.join("out");
+        // The header, three chunks of 2731 rows; then the last 1808 rows.
+        let _inject = Inject::new().fail_after(Op::Write, "result.okbin", 4);
+        let output = run_as("rlc.json", &out, false, ResultFormat::Binary);
+        assert_eq!(output.code, EXIT_FAILED);
+        assert_error(&output.summary, "E210", "writing the result failed");
+        assert_eq!(output.summary["result"]["rows"], 3 * 2731);
+        let parsed = binary::parse(&fs::read(out.join("result.okbin")).unwrap()).unwrap();
+        assert_eq!((parsed.complete_rows, parsed.trailing_bytes), (3 * 2731, 0));
+    }
+
+    #[test]
+    fn a_full_disk_stops_a_binary_scan_with_e210() {
+        let dir = scratch("full-disk-scan-okbin");
+        let out = dir.join("out");
+        let (loaded, sha256) = load_file(&example("three_phase_fault.json")).unwrap();
+        let opts = RunOptions {
+            out: Some(out.clone()),
+            result_format: ResultFormat::Binary,
+            ..RunOptions::default()
+        };
+        // Only the header and the last chunk (all 250 rows) are written.
+        let _inject = Inject::new().fail_after(Op::Write, "scan.okbin", 1);
+        let output = scan_loaded("scan", &loaded, &sha256, &opts);
+        assert_eq!(output.code, EXIT_FAILED);
+        assert_error(&output.summary, "E210", "writing the result failed");
+        assert_same_summary(&out, &output.summary);
+        assert_eq!(output.summary["result"]["rows"], 0);
+        let parsed = binary::parse(&fs::read(out.join("scan.okbin")).unwrap()).unwrap();
+        assert_eq!(parsed.complete_rows, 0);
+    }
+
+    /// With --force in the other format, an old result that cannot be
+    /// removed (the file of the other format too): nothing runs, and the
+    /// summary goes first.
+    #[test]
+    fn an_old_binary_result_that_cannot_be_removed_loses_its_summary_first() {
+        let dir = scratch("stale-okbin");
+        let out = dir.join("out");
+        assert_eq!(
+            run_as("rlc.json", &out, false, ResultFormat::Binary).code,
+            0
+        );
+        let _inject = Inject::new().fail(Op::Remove, "result.okbin");
+        let output = run_as("rlc.json", &out, true, ResultFormat::Csv);
+        assert_eq!(output.code, EXIT_INVALID);
+        assert_error(&output.summary, "E300", "the old result cannot be removed");
+        assert_eq!(names(&out), ["events.csv", "result.okbin"]);
+    }
+
+    /// A panic in the middle of a binary run leaves no summary.
+    #[test]
+    fn a_panic_in_the_middle_of_a_binary_run_leaves_no_summary() {
+        let dir = scratch("panic-okbin");
+        let out = dir.join("out");
+        old_result(&out);
+        let _inject = Inject::new().panic_after(Op::Write, "result.okbin", 2);
+        let caught =
+            std::panic::catch_unwind(|| run_as("rlc.json", &out, true, ResultFormat::Binary));
+        assert!(caught.is_err());
+        assert_eq!(names(&out), ["result.okbin"]);
     }
 
     /// events.csv or phasors.csv cannot be written after the run: it

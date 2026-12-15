@@ -381,6 +381,9 @@ fn square_sum(v: [f64; 3]) -> f64 {
 }
 
 impl Element for VoltageDependentLoad {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

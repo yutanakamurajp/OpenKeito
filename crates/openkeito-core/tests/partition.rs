@@ -703,8 +703,17 @@ fn switching_steps_with_and_without_the_threads_in_turn_change_nothing() {
     let sim = simulator(&model, Some("every_line"));
     let h = model["simulation"]["time_step_s"].as_f64().unwrap();
     let asked = run_sim(sim, h);
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    assert_eq!(asked.stats.threads, cores.min(3));
+    let cores = openkeito_core::available_threads();
+    // The warm-up is on the most threads of the candidates, which leave out a
+    // number that does not relieve the heaviest part (the three parts are
+    // very different in size).
+    if cores >= 2 {
+        let choice = asked.stats.thread_choice.as_ref().expect("a search");
+        assert_eq!(asked.stats.threads, *choice.candidates.last().unwrap());
+        assert!(asked.stats.threads >= 2 && asked.stats.threads <= cores.min(3));
+    } else {
+        assert_eq!(asked.stats.threads, 1);
+    }
     assert!(fingerprint(&asked) == fingerprint(&one));
     same_events(&asked, &one);
 }

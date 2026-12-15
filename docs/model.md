@@ -119,7 +119,7 @@ complete list (42 components and 41 control blocks in format version `"0.21"`).
 
 | File | Content |
 |---|---|
-| `result.csv` | `time_s` and one column per output |
+| `result.csv` | `time_s` and one column per output (with `--result-format binary`, `result.okbin` instead: [binary result files](#binary-result-files)) |
 | `events.csv` | every switching action: time, component, `close`/`open`/`step`, interrupted current |
 | `phasors.csv` | with steady-state initialization: the phasors of every node voltage and recorded quantity |
 | `summary.json` | the document that the command also prints |
@@ -156,21 +156,33 @@ complete list (42 components and 41 control blocks in format version `"0.21"`).
   old result are removed before the run starts (other files in the directory stay).
 - `openkeito scan <model> --out <dir>` writes `scan.csv` and `summary.json` in the same way
   (see [Frequency scan](#frequency-scan)).
+- `--result-format csv|binary` (`run`, `scan` and `batch`; default `csv`) chooses the file of
+  the rows: text (`result.csv`, `scan.csv`) or [binary](#binary-result-files) (`result.okbin`,
+  `scan.okbin`). Without the option nothing changes: the CSV files are the same bytes as before.
+  `events.csv`, `phasors.csv`, `batch-metrics.csv` and the JSON documents are always text.
+  `result.result_format` of the summary names the format and `result.csv_path` or
+  `result.binary_path` the file (the other is `null`; both are `null` when nothing is written
+  into a directory).
 
 ### What a summary.json means
 
 `summary.json` is the commit record of a run or a scan: it says how the run ended.
 
-- The CSV files are written while the run goes on (`result.csv` and `scan.csv` row by row).
-  `summary.json` is written last, after they are closed.
+- The result files are written while the run goes on (`result.csv` and `scan.csv` row by row,
+  `result.okbin` and `scan.okbin` in chunks of rows). `summary.json` is written last, after they
+  are closed.
 - It is never there in part. It is written into a temporary file in the same directory
   (`.summary.json.tmp.<process>.<number>`), synced to the disk, and only then renamed to
   `summary.json`.
 - With it, the run has ended: `status` says how. With `completed`, the CSV files are the
   whole result. With `failed`, they hold what was computed before the failure
   (`result.rows` rows).
-  When writing the CSV itself failed (a full disk, say), the file can hold fewer rows than
-  `result.rows`.
+  When writing a result file itself failed (a full disk, say), the file can hold fewer rows than
+  `result.rows`, as the CSV file does: the rows that were still in the buffer of the writer
+  (256 KiB for a binary file) are not on the disk, and the file can end inside a row. A binary
+  file is read by its length ([partial files](#binary-result-files)): after a failure of the
+  run its rows are whole, and after a failed write the rows of the chunk that could not be
+  handed to the writer are not in `result.rows`.
 - Without it, there is no result: the run is still going on, was killed, or could not
   write its files. What the CSV files hold then is not a result, however complete it looks.
   A killed process can leave the temporary file behind; it can be deleted.
@@ -182,6 +194,69 @@ complete list (42 components and 41 control blocks in format version `"0.21"`).
 - This holds against a process that ends at any point. The CSV files are not synced, so
   after a crash of the system or a loss of power, check the number of rows of the CSV
   against `result.rows`.
+
+### Binary result files
+
+A text file of a million rows takes seconds to write and to read: every number is turned into
+digits and back. `--result-format binary` (`result_format="binary"` in Python and in the MCP
+tools `run_model` and `scan_frequency`) writes the rows of a run as `result.okbin`, and those of
+a scan as `scan.okbin`: the numbers as they are in memory, 8 bytes each. The file is
+about half the size of the CSV file for a typical row, writes in a twentieth of the time and
+reads without parsing (numbers in [Performance](performance.md#binary-result-files)).
+The values are bit for bit those of the run in memory; the CSV file holds the shortest text that
+reads back to the same bits, so the two files agree to the last bit.
+
+**Layout of version 1.** Everything is little-endian. The rows are written in one pass,
+without a seek back, and their number is not stored: it is what the length of the file says.
+
+| Offset | Size | Type | Field | Content |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `OKBIN\r\n\x1a`. A copy that changed line ends or stopped at the end-of-file character does not pass for a file |
+| 8 | 2 | `u16` | `binary_version` | `1`. A reader refuses a version it does not know |
+| 10 | 2 | `u16` | `flags` | `0`, reserved. A reader refuses a bit that is set |
+| 12 | 4 | `u32` | `header_json_len` | `H`, the length of the header in bytes (at most 16 MiB) |
+| 16 | 4 | `u32` | `column_count` | `M = 1 + C`: values per row, the axis and `C` columns (at least 1) |
+| 20 | 4 | `u32` | `data_offset` | `align8(24 + H)`: where the rows start. A multiple of 8, at least `24 + H` |
+| 24 | `H` | UTF-8 | header | JSON, below |
+| `24 + H` | 0 to 7 | bytes | padding | `0x00` up to `data_offset` |
+| `data_offset` | `N * M * 8` | `f64` | rows | `N` rows, each `[axis, column 0, ..., column C-1]`, IEEE 754 binary64 |
+
+The header is a JSON document like the others (see [Output formats](#output-formats)):
+
+```json
+{"format": "openkeito-result-binary", "format_version": "1", "tool": "openkeito", "version": "0.x.y",
+ "kind": "run", "dtype": "f64", "endianness": "little", "layout": "row_major",
+ "axis": {"name": "time_s", "unit": "s"},
+ "columns": [{"name": "V(out)", "kind": "node_voltage", "unit": "V", "target": "out"}]}
+```
+
+- `kind` is `run` (axis `time_s`, unit `s`) or `scan` (axis `frequency_hz`, unit `Hz`). `columns`
+  are the columns after the axis, as `result.columns` of `summary.json` lists them, and
+  `1 + len(columns)` is `column_count`; a reader checks it.
+- A value that does not exist (an impedance at a frequency where the circuit is singular: an
+  empty cell in `scan.csv`) is the quiet NaN `0x7ff8000000000000`, which is also what the run
+  in memory holds.
+- A reader that does not know a `format_version` of the header, or a value of `dtype`,
+  `endianness` or `layout` that is not `f64`, `little` and `row_major`, should refuse the file.
+
+**Rows and partial files.** With `row_bytes = column_count * 8` and `payload = file_size -
+data_offset`, the file holds `complete_rows = payload // row_bytes` rows and
+`trailing_bytes = payload % row_bytes` bytes after them.
+
+- A file that was written to its end has `trailing_bytes` 0 and, with `summary.json`,
+  `complete_rows == result.rows`.
+- A run that failed (`status` `failed`, E200 for example) closes the file after the rows it
+  computed, so it is a whole file of `result.rows` rows (the file of a failed run is read like any other).
+- A run that was killed, or a full disk (E210), can leave bytes of a row at the end, or fewer
+  rows than `result.rows` (or no `summary.json`). `openkeito.load_result` refuses such a file
+  unless `allow_partial=True`, which reads the whole rows and drops the bytes after them; the
+  Result then has `summary["result"]["truncated_bytes"]`.
+- A file shorter than `data_offset`, with a wrong `magic`, an unknown version or flag, or a
+  header that does not match `column_count`, is not a binary result file.
+
+`--force` removes the files of both formats before the run, so that a directory never holds a
+`result.csv` next to a `result.okbin`. A directory with either one counts as holding a result.
+The browser page and the WebAssembly module write and read text only.
 
 `batch-summary.json` is the same record for a whole batch, written after
 `batch-metrics.csv` and after every case. In a batch with `--force`, the directory of a
@@ -215,7 +290,8 @@ ending with `.`, and unique also when upper and lower case are not told apart (E
 `--force`, the directories of cases that the new batch does not have are left as they are;
 they are not in the new summary. The `sha256` of a written-out model is that of its JSON
 text as the tool writes it again, not of its lines in the batch file. Cases that run at the
-same time use one thread each. A batch starts `--jobs` threads, but no more than it has
+same time use one thread each. A batch starts `--jobs` threads (default: the logical
+processors that the process may run on, as for `"threads": "auto"`), but no more than it has
 cases (and 65535 at most on 64-bit systems); on one thread (`--jobs 1`, or a single case) it
 starts none and runs the cases one after the other. The threads are started before the output
 directory is made: when the system refuses them (a limit of threads or of memory), no case
@@ -324,6 +400,7 @@ Every structured document that the tool writes names itself at its top level:
 
 | `format` (version `"1"`) | Document | CLI | Python | WASM | MCP |
 |---|---|---|---|---|---|
+| `openkeito-result-binary` | header of the binary result files `result.okbin`, `scan.okbin` | `run`, `scan`, `batch` with `--result-format binary` | `run`, `scan`, `run_batch` with `result_format="binary"`; `load_result` | | `run_model`, `scan_frequency` |
 | `openkeito-run-summary` | summary of a run, `summary.json` | `run` | `run`, a case of `run_batch` | `run` | `run_model` |
 | `openkeito-scan-summary` | summary of a frequency scan, `summary.json` | `scan` | `scan` | `scan` | `scan_frequency` |
 | `openkeito-batch-summary` | summary of a batch, `batch-summary.json` | `batch` | `run_batch` | | written by `run_time_slices` and `run_transitions` |
@@ -347,7 +424,11 @@ Every structured document that the tool writes names itself at its top level:
   WebAssembly module, and the files that are read as inputs, which have their own `format`
   and `version` (models, batch, schedule, requirement and layout files).
 - CSV files have no version of their own: their columns are listed in the summary
-  (`result.columns`).
+  (`result.columns`). A [binary result file](#binary-result-files) names its header
+  `openkeito-result-binary`, with `format_version` `"1"` like the other documents, and has a
+  `binary_version` of its own for the layout of its prefix and rows.
+- `summary.json` of a run and of a scan gained `result.result_format` and `result.binary_path`
+  with the binary files; nothing was removed or renamed, so `format_version` stays `"1"`.
 
 ## Conventions
 
@@ -450,7 +531,10 @@ Every structured document that the tool writes names itself at its top level:
   results by 19 to 24 % of the largest values (the same number of parts); `every_line`
   does not depend on it. `threads` (default 1) is the
   largest number of threads that solve the parts side by side, or `"auto"` (format
-  `"0.21"`) for as many as the machine offers; the solver uses fewer when the parts are few
+  `"0.21"`) for as many as the machine offers (the logical processors that the process may
+  run on: on Windows those of its affinity mask, as `start /affinity` sets it, within one
+  processor group, so 64 at most; on Linux those of its affinity and the CPU limit of its
+  cgroup; on macOS, which has no affinity masks of processes, every logical processor); the solver uses fewer when the parts are few
   or small, and measures during the run whether the threads gain in the steps with
   switching actions (they do when the parts have much to do in a step, such as converters
   with many switching instants, and not when they have little). `openkeito run --threads N`
@@ -475,7 +559,40 @@ Every structured document that the tool writes names itself at its top level:
   when `threads` asks for more than one thread in a circuit that is one part. In
   `openkeito batch`, cases that run at the same time use one thread each (also with
   `"auto"`). `simulation.threads` in the summary is what was asked for (a number or
-  `"auto"`), `solver.threads` what the run used. See
+  `"auto"`), `solver.threads` what the run used: the most threads that solved a step,
+  which is the most the search tried, not the number it chose.
+  How the run chose its threads is in `timing.thread_choice`, present only in a run that
+  searched (the parts take their own switching actions, the run has more than one thread
+  and does not use `OPENKEITO_EXACT_THREADS`, and it ran long enough to end a search;
+  otherwise the key is absent, not `null`). It is in `timing` because it depends on the
+  machine and on the moment, like the times, and it is not among the counts of `solver`.
+  Its fields:
+
+  | Field | Content |
+  |---|---|
+  | `candidates` | The numbers of threads that could be chosen, from 1 to the threads of the run (a number that leaves the heaviest thread as busy as a smaller one is left out) |
+  | `guess` | The number the first search started from (the work of the parts) |
+  | `threads` | The number chosen by the last search |
+  | `searches` | Searches made: one after the first 64 steps, then every 16384 steps |
+  | `measured_steps` | Steps spent measuring candidates |
+  | `decisions` | The first 8 searches: `step` (steps solved by parts when it ended), `threads` chosen, `us_per_step` (microseconds per step of every candidate measured, each with the smaller of its measurements) and `stopped` (candidates whose measurement ended early because they were much slower) |
+  | `decisions_truncated` | `true` when there were more than 8 searches |
+
+  ```json
+  "thread_choice": {
+    "candidates": [1, 2, 4, 6, 8, 12, 16, 24], "guess": 24, "threads": 16,
+    "searches": 2, "measured_steps": 672,
+    "decisions": [
+      {"step": 400, "threads": 16, "us_per_step": {"1": 286.4, "12": 77.1, "16": 69.6, "24": 75.6}, "stopped": [1]},
+      {"step": 17168, "threads": 16, "us_per_step": {"1": 293.6, "16": 65.4, "24": 70.4}, "stopped": [1]}
+    ],
+    "decisions_truncated": false
+  }
+  ```
+
+  The times are those of the search, a few dozen to a few hundred steps each, not of the
+  run. The variable `OPENKEITO_THREAD_LOG` (set to anything but `""` or `0`) also writes every
+  segment and decision to the standard error stream. See
   [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)
   and the times in [performance.md](performance.md); `examples/line_areas.json`
   is three areas joined by two lines.

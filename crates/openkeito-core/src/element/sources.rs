@@ -97,6 +97,10 @@ pub(crate) struct VoltageSource {
 }
 
 impl Element for VoltageSource {
+    fn acts_at_steps(&self) -> bool {
+        // Only a step waveform acts (`step_due`).
+        matches!(self.waveform, model::Waveform::Step { .. })
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -155,6 +159,10 @@ pub(crate) struct CurrentSource {
 }
 
 impl Element for CurrentSource {
+    fn acts_at_steps(&self) -> bool {
+        // Only a step waveform acts (`step_due`).
+        matches!(self.waveform, model::Waveform::Step { .. })
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -350,6 +358,9 @@ pub(crate) struct ControlledVoltageSource {
 }
 
 impl Element for ControlledVoltageSource {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -401,6 +412,9 @@ pub(crate) struct ControlledCurrentSource {
 }
 
 impl Element for ControlledCurrentSource {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

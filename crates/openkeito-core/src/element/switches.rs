@@ -651,6 +651,9 @@ impl TwoState {
 }
 
 impl Element for TwoState {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

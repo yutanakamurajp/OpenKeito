@@ -17,7 +17,7 @@ use crate::fault::{self, Op};
 use crate::output::{self, FORMAT_VERSION};
 use crate::{
     clear_stale_results, failed_batch, load_file, load_text, number, request_error, run_loaded,
-    RunOptions, RunOutput, EXIT_FAILED, EXIT_INVALID,
+    ResultFormat, RunOptions, RunOutput, EXIT_FAILED, EXIT_INVALID,
 };
 
 const SUMMARY_FILE: &str = "batch-summary.json";
@@ -36,11 +36,10 @@ pub struct CaseInput {
     pub dir: PathBuf,
 }
 
-/// Number of threads when none is given: the available parallelism.
+/// Number of threads when none is given: the logical processors that the
+/// process may run on (`openkeito_core::available_threads`).
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    openkeito_core::available_threads()
 }
 
 /// The number of threads a batch runs on: `jobs`, at least 1.
@@ -186,6 +185,7 @@ pub fn run_cases(
     force: bool,
     jobs: usize,
     keep_rows: bool,
+    result_format: ResultFormat,
 ) -> Result<Vec<RunOutput>, Vec<Diagnostic>> {
     let pool = thread_pool(jobs, cases.len())?;
     Ok(run_cases_on(
@@ -195,6 +195,7 @@ pub fn run_cases(
         force,
         jobs,
         keep_rows,
+        result_format,
     ))
 }
 
@@ -207,6 +208,7 @@ fn run_cases_on(
     force: bool,
     jobs: usize,
     keep_rows: bool,
+    result_format: ResultFormat,
 ) -> Vec<RunOutput> {
     let run_case = |c: &CaseInput| -> RunOutput {
         match &c.loaded {
@@ -220,6 +222,7 @@ fn run_cases_on(
                         out: case_out.clone(),
                         force,
                         keep_rows,
+                        result_format,
                         // The cases share the threads of the batch: a case that
                         // runs beside others solves its parts on one thread.
                         threads: (jobs > 1 && cases.len() > 1).then_some(1),
@@ -388,9 +391,18 @@ fn run_and_report(
     cases: &[CaseInput],
     force: bool,
     keep_rows: bool,
+    result_format: ResultFormat,
 ) -> (Value, u8, Vec<RunOutput>) {
     let started = Stopwatch::start();
-    let outputs = run_cases_on(pool, cases, info.out, force, info.jobs, keep_rows);
+    let outputs = run_cases_on(
+        pool,
+        cases,
+        info.out,
+        force,
+        info.jobs,
+        keep_rows,
+        result_format,
+    );
     let info = BatchInfo {
         elapsed_s: started.elapsed_s(),
         ..info
@@ -459,7 +471,13 @@ fn read_batch_file(path: &Path) -> Result<(String, Batch, Vec<CaseInput>), Vec<D
 }
 
 /// `openkeito batch <file> --out <dir>`.
-pub fn run_batch_file(path: &Path, out: &Path, force: bool, jobs: Option<usize>) -> (Value, u8) {
+pub fn run_batch_file(
+    path: &Path,
+    out: &Path,
+    force: bool,
+    jobs: Option<usize>,
+    result_format: ResultFormat,
+) -> (Value, u8) {
     let label = path.display().to_string();
     let (sha256, batch, cases) = match read_batch_file(path) {
         Ok(b) => b,
@@ -483,7 +501,8 @@ pub fn run_batch_file(path: &Path, out: &Path, force: bool, jobs: Option<usize>)
         jobs,
         elapsed_s: 0.0,
     };
-    let (summary, code, _) = run_and_report(info, pool.as_ref(), &cases, force, false);
+    let (summary, code, _) =
+        run_and_report(info, pool.as_ref(), &cases, force, false, result_format);
     (summary, code)
 }
 
@@ -553,6 +572,7 @@ pub fn run_batch_texts(
     force: bool,
     jobs: Option<usize>,
     keep_rows: bool,
+    result_format: ResultFormat,
 ) -> (Value, u8, Vec<RunOutput>) {
     let errors = openkeito_model::check_case_names(cases.iter().map(|(name, _)| name.as_str()));
     if !errors.is_empty() {
@@ -589,7 +609,14 @@ pub fn run_batch_texts(
         jobs,
         elapsed_s: 0.0,
     };
-    run_and_report(info, pool.as_ref(), &inputs, force, keep_rows)
+    run_and_report(
+        info,
+        pool.as_ref(),
+        &inputs,
+        force,
+        keep_rows,
+        result_format,
+    )
 }
 
 #[cfg(test)]
@@ -654,23 +681,30 @@ mod tests {
         let texts = vec![("a".to_string(), text.clone()), ("b".to_string(), text)];
         let refused = refused();
 
-        let (summary, code) = run_batch_file(&batch, &out, false, Some(4));
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(4), ResultFormat::Csv);
         assert_e302(&summary, code);
         // The threads come before the output directory: nothing was made.
         assert!(!out.exists());
 
         // The Python package gets the same document, without cases.
-        let (inline, inline_code, outputs) =
-            run_batch_texts(texts.clone(), None, false, Some(4), false);
+        let (inline, inline_code, outputs) = run_batch_texts(
+            texts.clone(),
+            None,
+            false,
+            Some(4),
+            false,
+            ResultFormat::Csv,
+        );
         assert_e302(&inline, inline_code);
         assert!(outputs.is_empty());
 
         // As the hint says, --jobs 1 starts no thread and runs the cases.
-        let (summary, code) = run_batch_file(&batch, &out, false, Some(1));
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(1), ResultFormat::Csv);
         assert_eq!(code, 0, "{summary}");
         assert_eq!(summary["counts"]["completed"], 2);
         assert_eq!(summary["jobs"], 1);
-        let (inline, inline_code, outputs) = run_batch_texts(texts, None, false, Some(1), false);
+        let (inline, inline_code, outputs) =
+            run_batch_texts(texts, None, false, Some(1), false, ResultFormat::Csv);
         assert_eq!(inline_code, 0, "{inline}");
         assert_eq!(outputs.len(), 2);
 
@@ -679,13 +713,19 @@ mod tests {
         let mut single: Value = serde_json::from_str(&fs::read_to_string(&batch).unwrap()).unwrap();
         single["cases"].as_array_mut().unwrap().truncate(1);
         fs::write(&one, single.to_string()).unwrap();
-        let (summary, code) = run_batch_file(&one, &out.with_file_name("one"), false, Some(4));
+        let (summary, code) = run_batch_file(
+            &one,
+            &out.with_file_name("one"),
+            false,
+            Some(4),
+            ResultFormat::Csv,
+        );
         assert_eq!(code, 0, "{summary}");
         assert_eq!(summary["counts"]["completed"], 1);
 
         // The same batch on four threads runs once the threads start.
         drop(refused);
-        let (summary, code) = run_batch_file(&batch, &out, true, Some(4));
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(4), ResultFormat::Csv);
         assert_eq!(code, 0, "{summary}");
         assert_eq!(summary["counts"]["completed"], 2);
         assert_eq!(summary["jobs"], 4);
@@ -694,7 +734,7 @@ mod tests {
     #[test]
     fn a_forced_batch_whose_threads_cannot_start_keeps_the_old_result() {
         let (batch, out) = rlc_batch("pool-failure-force");
-        let (summary, code) = run_batch_file(&batch, &out, false, Some(2));
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(2), ResultFormat::Csv);
         assert_eq!(code, 0, "{summary}");
         let files = [
             out.join(SUMMARY_FILE),
@@ -705,7 +745,7 @@ mod tests {
         let before: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
 
         let refused = refused();
-        let (summary, code) = run_batch_file(&batch, &out, true, Some(4));
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(4), ResultFormat::Csv);
         drop(refused);
         assert_e302(&summary, code);
         for (f, old) in files.iter().zip(&before) {
@@ -780,7 +820,7 @@ mod tests {
 
     /// A completed batch in `out` (on two threads, without failures).
     fn old_batch(batch: &Path, out: &Path) {
-        let (summary, code) = run_batch_file(batch, out, false, Some(2));
+        let (summary, code) = run_batch_file(batch, out, false, Some(2), ResultFormat::Csv);
         assert_eq!(code, 0, "{summary}");
     }
 
@@ -798,7 +838,7 @@ mod tests {
             old_batch(&batch, &out);
             let _inject = Inject::new().fail(op, file);
             // One job: the cases run on this thread, which sees the failure.
-            let (summary, code) = run_batch_file(&batch, &out, true, Some(1));
+            let (summary, code) = run_batch_file(&batch, &out, true, Some(1), ResultFormat::Csv);
             assert_eq!(code, EXIT_FAILED, "{file}");
             assert_error(&summary, "E300", "the batch summary cannot be written");
             assert_eq!(summary["counts"]["completed"], 2);
@@ -820,7 +860,7 @@ mod tests {
         let metrics = fs::read(out.join(METRICS_FILE)).unwrap();
         let case = fs::read(out.join("a").join("summary.json")).unwrap();
         let _inject = Inject::new().fail(Op::Remove, METRICS_FILE);
-        let (summary, code) = run_batch_file(&batch, &out, true, Some(1));
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(1), ResultFormat::Csv);
         assert_eq!(code, EXIT_INVALID);
         assert_error(&summary, "E300", "the output directory cannot be cleared");
         assert!(summary.get("cases").is_none());
@@ -835,7 +875,7 @@ mod tests {
     fn a_case_model_that_cannot_be_written_is_a_warning_in_both_summaries() {
         let (batch, out) = rlc_batch("case-model");
         let _inject = Inject::new().fail(Op::Rename, "model.json");
-        let (summary, code) = run_batch_file(&batch, &out, false, Some(1));
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(1), ResultFormat::Csv);
         assert_eq!(code, 0, "{summary}");
         for (k, case) in ["a", "b"].iter().enumerate() {
             assert_eq!(summary["cases"][k]["warnings"], 1, "{summary}");
@@ -858,7 +898,7 @@ mod tests {
         let _inject = Inject::new()
             .fail(Op::Create, "events.csv")
             .fail(Op::Rename, "model.json");
-        let (summary, code) = run_batch_file(&batch, &out, false, Some(1));
+        let (summary, code) = run_batch_file(&batch, &out, false, Some(1), ResultFormat::Csv);
         assert_eq!(code, EXIT_FAILED, "{summary}");
         assert_eq!(summary["counts"]["failed"], 2, "{summary}");
         for (k, case) in ["a", "b"].iter().enumerate() {
@@ -882,7 +922,7 @@ mod tests {
         text["cases"][1]["model"]["components"][1]["resistance_ohm"] = json!(-1.0);
         fs::write(&batch, text.to_string()).unwrap();
         let _inject = Inject::new().fail(Op::Remove, "model.json");
-        let (summary, code) = run_batch_file(&batch, &out, true, Some(1));
+        let (summary, code) = run_batch_file(&batch, &out, true, Some(1), ResultFormat::Csv);
         assert_eq!(code, EXIT_FAILED, "{summary}");
         assert_eq!(summary["counts"]["invalid"], 1, "{summary}");
         let errors = summary["cases"][1]["errors"].as_array().unwrap();
@@ -904,7 +944,9 @@ mod tests {
         let (batch, out) = rlc_batch("case-panic");
         old_batch(&batch, &out);
         let _inject = Inject::new().panic_after(Op::Write, "result.csv", 50);
-        let caught = std::panic::catch_unwind(|| run_batch_file(&batch, &out, true, Some(1)));
+        let caught = std::panic::catch_unwind(|| {
+            run_batch_file(&batch, &out, true, Some(1), ResultFormat::Csv)
+        });
         assert!(caught.is_err());
         assert!(!out.join(SUMMARY_FILE).exists());
         assert!(!out.join(METRICS_FILE).exists());

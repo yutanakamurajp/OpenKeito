@@ -200,6 +200,29 @@ def test_run_threads_argument_and_schedule_validate_hint():
     assert "validate_schedule" in report["errors"][0]["hint"]
 
 
+def test_the_summary_tells_how_the_threads_of_a_divided_run_were_chosen():
+    model = json.loads((EXAMPLES / "line_areas.json").read_text(encoding="utf-8"))
+    model["version"] = "0.21"
+    model["simulation"]["threads"] = "auto"
+    auto = openkeito.run(model)
+    one = openkeito.run(model, threads=1)
+    assert auto.ok and one.ok
+    # Only a run that searched has the key; the rows do not depend on it.
+    assert "thread_choice" not in one.summary["timing"]
+    for col in one.columns:
+        assert np.array_equal(one[col], auto[col])
+    if auto.summary["solver"]["threads"] > 1:
+        # The threads of the run were measured (a machine with one core has
+        # no pool, and no key).
+        choice = auto.summary["timing"]["thread_choice"]
+        assert choice["threads"] in choice["candidates"]
+        assert choice["guess"] in choice["candidates"]
+        assert choice["searches"] >= 1
+        assert 1 <= len(choice["decisions"]) <= 8
+        assert choice["measured_steps"] <= auto.summary["solver"]["steps"]
+        assert choice["decisions_truncated"] is (choice["searches"] > 8)
+
+
 def test_a_package_without_the_feature_dll_refuses_a_dll_block(tmp_path):
     model = {
         "format": "openkeito-model", "version": "0.11",

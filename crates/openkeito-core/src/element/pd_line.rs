@@ -387,6 +387,9 @@ impl<const M: usize> PdEnd<M> {
 }
 
 impl<const M: usize> Element for PdEnd<M> {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -890,6 +893,9 @@ impl<const M: usize> PdLink<M> {
 }
 
 impl<const M: usize> Element for PdLink<M> {
+    fn acts_at_steps(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }

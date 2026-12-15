@@ -79,7 +79,10 @@ Validate a model, then run it into a new directory:
 `run` writes `result.csv`, `events.csv` (every switching action) and `summary.json`. A run
 is good when the summary's `status` is `"completed"`; then read its `warnings` and `events`
 before the CSV. Exit codes: 0 success, 1 the simulation failed, 2 the model or the request
-is invalid. The [tutorials](docs/tutorial/README.md) go on from here step by step
+is invalid. For runs of millions of rows, `--result-format binary` writes `result.okbin` instead
+of `result.csv` (about twice as small, much faster to write and to read;
+[format](docs/model.md#binary-result-files), `openkeito.load_result` in Python). The
+[tutorials](docs/tutorial/README.md) go on from here step by step
 (`python -m pip install ".[paper]"` adds matplotlib for their figures).
 
 | Command | Does |

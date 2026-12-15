@@ -1,6 +1,8 @@
 //! What a run reports: its columns, its switching events and its counts.
 
 use openkeito_model::Diagnostic;
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::element::SwitchAction;
@@ -52,6 +54,44 @@ pub struct Timing {
     pub action_steps_s: f64,
 }
 
+/// One decision of the search for the threads of a divided circuit
+/// (`ThreadChoiceReport`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadDecision {
+    /// How many steps of the run had been solved part by part when the
+    /// search ended.
+    pub step: u64,
+    /// The threads chosen.
+    pub threads: usize,
+    /// The time of a step in microseconds, per number of threads measured in
+    /// the search (the smaller of two measurements when it was made twice).
+    pub us_per_step: BTreeMap<usize, f64>,
+    /// The numbers of threads whose measurement was stopped early because
+    /// they were much slower than the best so far.
+    pub stopped: Vec<usize>,
+}
+
+/// How a run chose the threads that solve its steps part by part
+/// (`sim/each.rs`, `ThreadChoice`), for `timing.thread_choice` of the
+/// summary. Only a run that searched has it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadChoiceReport {
+    /// The numbers of threads the search could take, from 1 to the pool.
+    pub candidates: Vec<usize>,
+    /// The number of threads at which the first search started (from the
+    /// work of the parts).
+    pub guess: usize,
+    /// The threads chosen by the last search.
+    pub threads: usize,
+    /// Searches made, and the steps spent measuring (after the first
+    /// `WARMUP` steps of the run).
+    pub searches: u64,
+    pub measured_steps: u64,
+    /// The first decisions (at most `ThreadChoice::DECISIONS`).
+    pub decisions: Vec<ThreadDecision>,
+    pub decisions_truncated: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RunStats {
     pub unknowns: usize,
@@ -67,6 +107,11 @@ pub struct RunStats {
     pub links: usize,
     /// Number of threads that solved the parts.
     pub threads: usize,
+    /// How the threads of the steps solved part by part were chosen; none
+    /// when the run did not search (one part, exact threads, the steps with
+    /// actions over the whole circuit, or a run too short for a search).
+    #[serde(skip)]
+    pub thread_choice: Option<ThreadChoiceReport>,
     /// Largest condition estimate (reciprocal of the smallest scaled pivot)
     /// of the factorizations. Rounding errors in the solutions are about
     /// this many times the machine epsilon (2.2e-16), relative to their

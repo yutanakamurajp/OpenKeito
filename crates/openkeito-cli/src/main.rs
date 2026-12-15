@@ -13,8 +13,8 @@ use clap::{Parser, Subcommand};
 use openkeito_cli::output::{RUN_SUMMARY, SCAN_SUMMARY};
 use openkeito_cli::{
     batch, clear_stale_results, failed, load_file, load_text, run_loaded, scan_loaded,
-    validate_report, validate_report_in, validate_schedule_report, RunOptions, EXIT_FAILED,
-    EXIT_INVALID,
+    validate_report, validate_report_in, validate_schedule_report, ResultFormat, RunOptions,
+    EXIT_FAILED, EXIT_INVALID,
 };
 use openkeito_model::{BATCH_FORMAT, SCHEDULE_FORMAT};
 use serde_json::{json, Value};
@@ -38,7 +38,7 @@ enum Command {
         /// Model, schedule or batch file (JSON).
         model: PathBuf,
     },
-    /// Run a model and write result.csv and summary.json.
+    /// Run a model and write result.csv (or result.okbin) and summary.json.
     Run {
         /// Model file (JSON).
         model: PathBuf,
@@ -53,9 +53,13 @@ enum Command {
         /// machine offers, instead of `simulation.threads` of the model.
         #[arg(long, value_parser = parse_threads)]
         threads: Option<usize>,
+        /// Format of the rows: "csv" (result.csv, text) or "binary"
+        /// (result.okbin: 8 bytes per value, much smaller and faster).
+        #[arg(long, value_parser = parse_result_format, default_value = "csv")]
+        result_format: ResultFormat,
     },
-    /// Compute the impedances of `frequency_scan` and write scan.csv and
-    /// summary.json.
+    /// Compute the impedances of `frequency_scan` and write scan.csv (or
+    /// scan.okbin) and summary.json.
     Scan {
         /// Model file (JSON) with a frequency_scan.
         model: PathBuf,
@@ -65,6 +69,9 @@ enum Command {
         /// Overwrite an existing result in the output directory.
         #[arg(long)]
         force: bool,
+        /// Format of the rows: "csv" (scan.csv) or "binary" (scan.okbin).
+        #[arg(long, value_parser = parse_result_format, default_value = "csv")]
+        result_format: ResultFormat,
     },
     /// Run the cases of a batch file, in parallel, each into its own
     /// directory, and write batch-summary.json and batch-metrics.csv.
@@ -74,12 +81,17 @@ enum Command {
         /// Output directory. Must not already hold a batch result unless --force is given.
         #[arg(long)]
         out: PathBuf,
-        /// Number of cases run at the same time. Default: the available parallelism.
+        /// Number of cases run at the same time. Default: the logical processors
+        /// that the process may run on.
         #[arg(long)]
         jobs: Option<usize>,
         /// Overwrite existing results in the output directory.
         #[arg(long)]
         force: bool,
+        /// Format of the rows of every case: "csv" (result.csv) or "binary"
+        /// (result.okbin). batch-metrics.csv stays CSV.
+        #[arg(long, value_parser = parse_result_format, default_value = "csv")]
+        result_format: ResultFormat,
     },
     /// Print the JSON Schema of the model format (or of the batch or the
     /// schedule format).
@@ -120,12 +132,18 @@ fn parse_threads(text: &str) -> Result<usize, String> {
     }
 }
 
+/// `--result-format`: "csv" or "binary".
+fn parse_result_format(text: &str) -> Result<ResultFormat, String> {
+    text.parse()
+}
+
 fn file_command(
     model: &std::path::Path,
     out: PathBuf,
     force: bool,
     scan: bool,
     threads: Option<usize>,
+    result_format: ResultFormat,
 ) -> (Value, u8) {
     let label = model.display().to_string();
     match load_file(model) {
@@ -134,6 +152,7 @@ fn file_command(
                 out: Some(out),
                 force,
                 keep_rows: false,
+                result_format,
                 threads,
                 model_dir: model.parent().map(Path::to_path_buf),
             };
@@ -184,14 +203,21 @@ fn main() -> ExitCode {
             out,
             force,
             threads,
-        } => file_command(&model, out, force, false, threads),
-        Command::Scan { model, out, force } => file_command(&model, out, force, true, None),
+            result_format,
+        } => file_command(&model, out, force, false, threads, result_format),
+        Command::Scan {
+            model,
+            out,
+            force,
+            result_format,
+        } => file_command(&model, out, force, true, None, result_format),
         Command::Batch {
             batch,
             out,
             jobs,
             force,
-        } => batch::run_batch_file(&batch, &out, force, jobs),
+            result_format,
+        } => batch::run_batch_file(&batch, &out, force, jobs, result_format),
         Command::Schema { batch, schedule } => {
             if batch {
                 (openkeito_model::batch_json_schema(), 0)

@@ -18,8 +18,10 @@ use openkeito_model::{Diagnostic, Loaded};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub mod binary;
 mod fault;
 pub mod output;
+pub use binary::ResultFormat;
 use fault::Op;
 use output::{FORMAT_VERSION, RUN_SUMMARY, SCAN_SUMMARY};
 
@@ -475,6 +477,16 @@ impl Sink {
         ))
     }
 
+    /// As [`Sink::create`], with a buffer of `capacity` bytes (the binary
+    /// result files, 8 bytes per value, take a larger one than text).
+    fn create_with_capacity(path: &Path, capacity: usize) -> std::io::Result<Sink> {
+        fault::check(Op::Create, path)?;
+        Ok(Sink::File(
+            BufWriter::with_capacity(capacity, fs::File::create(path)?),
+            path.to_path_buf(),
+        ))
+    }
+
     fn memory() -> Sink {
         Sink::Memory(Vec::new())
     }
@@ -588,6 +600,9 @@ pub struct RunOptions {
     pub force: bool,
     /// Keep every row in memory (for the Python package).
     pub keep_rows: bool,
+    /// How the rows go into the output directory: `result.csv` (or
+    /// `scan.csv`), or the binary `result.okbin` (`scan.okbin`).
+    pub result_format: ResultFormat,
     /// Largest number of threads of the run, instead of `simulation.threads`
     /// of the model: `--threads` of `openkeito run`, and 1 for the cases of
     /// a batch that runs several cases at the same time.
@@ -746,12 +761,14 @@ impl Statistics {
 
 /// The files of a result (of a run or of a scan), `summary.json` first:
 /// without it, what is left of an interrupted run does not pass for a result.
-const RESULT_FILES: [&str; 5] = [
+const RESULT_FILES: [&str; 7] = [
     "summary.json",
     "result.csv",
+    "result.okbin",
     "events.csv",
     "phasors.csv",
     "scan.csv",
+    "scan.okbin",
 ];
 
 fn not_writable(path: &Path, what: &str, e: &std::io::Error) -> Vec<Diagnostic> {
@@ -763,7 +780,8 @@ fn not_writable(path: &Path, what: &str, e: &std::io::Error) -> Vec<Diagnostic> 
 }
 
 /// Removes any existing result files (`summary.json`, `result.csv`,
-/// `events.csv`, `phasors.csv`, `scan.csv`) from `out` so a `--force` run
+/// `result.okbin`, `events.csv`, `phasors.csv`, `scan.csv`, `scan.okbin`) from
+/// `out` so a `--force` run
 /// never leaves an old completed result behind when the new run is invalid.
 pub fn clear_stale_results(out: &Path) -> Result<(), Vec<Diagnostic>> {
     for path in RESULT_FILES
@@ -828,45 +846,70 @@ impl OutDir {
     }
 }
 
-/// The rows of a result on their way to the CSV file (or its text in
+/// Bytes of binary rows collected before they are handed to the file.
+const BINARY_CHUNK: usize = 64 * 1024;
+/// The buffer of the file of a binary result.
+const BINARY_BUFFER: usize = 256 * 1024;
+
+/// The rows of a result on their way to the result file (or its text in
 /// memory) and, if asked for, into memory as numbers.
 struct Table {
     writer: Option<Sink>,
     rows: Option<Rows>,
+    /// Rows go to the file as 8-byte values, not as text.
+    binary: bool,
     line: String,
+    /// The rows of a binary file that are not yet handed to the writer.
+    chunk: Vec<u8>,
+    /// How many rows `chunk` holds.
+    pending: u64,
     written: u64,
 }
 
 impl Table {
-    /// Creates `file` in `dir` (when there is one; without one, with
-    /// `keep_text`, its text in memory) and writes its header: `axis` and
-    /// the column names.
+    /// Creates the file of the rows (`result.csv`, `result.okbin`, or for
+    /// `scan` `scan.csv`, `scan.okbin`) in `dir` (when there is one; without
+    /// one, with `keep_text`, the text of a csv file in memory) and writes its
+    /// header: for csv the axis and the column names, for binary the prefix
+    /// and the description of the columns (`columns` as summary.json lists
+    /// them).
     fn create(
         dir: Option<&OutDir>,
-        file: &str,
-        axis: &str,
+        format: ResultFormat,
+        scan: bool,
+        columns: &Value,
         names: &[String],
         keep_rows: bool,
         keep_text: bool,
     ) -> Result<Table, Vec<Diagnostic>> {
-        let mut line = String::from(axis);
+        let binary = format == ResultFormat::Binary;
+        let mut line = String::from(if scan { "frequency_hz" } else { "time_s" });
         for n in names {
             line.push(',');
             line.push_str(n);
         }
         line.push('\n');
+        let header = if binary {
+            binary::header_bytes(scan, columns)
+        } else {
+            line.clone().into_bytes()
+        };
         let writer = match dir {
             Some(d) => {
-                let path = d.path(file);
-                let mut w =
-                    Sink::create(&path).map_err(|e| not_writable(&path, "the result file", &e))?;
-                w.write_all(line.as_bytes())
+                let path = d.path(format.file_name(scan));
+                let created = if binary {
+                    Sink::create_with_capacity(&path, BINARY_BUFFER)
+                } else {
+                    Sink::create(&path)
+                };
+                let mut w = created.map_err(|e| not_writable(&path, "the result file", &e))?;
+                w.write_all(&header)
                     .map_err(|e| not_writable(&path, "the result file", &e))?;
                 Some(w)
             }
-            None if keep_text => {
+            None if keep_text && !binary => {
                 let mut w = Sink::memory();
-                w.write_all(line.as_bytes()).expect("memory is writable");
+                w.write_all(&header).expect("memory is writable");
                 Some(w)
             }
             None => None,
@@ -878,29 +921,53 @@ impl Table {
                 names: names.to_vec(),
                 values: vec![Vec::new(); names.len()],
             }),
+            binary,
             line,
+            chunk: Vec::new(),
+            pending: 0,
             written: 0,
         })
     }
 
     /// Adds one row. A value that does not exist is an empty cell in the
-    /// file and NaN in memory.
+    /// file and NaN in memory (and in a binary file).
     fn row(
         &mut self,
         axis: f64,
         values: impl Iterator<Item = Option<f64>> + Clone,
     ) -> std::io::Result<()> {
         if let Some(w) = self.writer.as_mut() {
-            self.line.clear();
-            self.line.push_str(&number(axis));
-            for v in values.clone() {
-                self.line.push(',');
-                if let Some(v) = v {
-                    self.line.push_str(&number(v));
+            if self.binary {
+                self.chunk.extend_from_slice(&axis.to_le_bytes());
+                for v in values.clone() {
+                    self.chunk
+                        .extend_from_slice(&v.unwrap_or(f64::NAN).to_le_bytes());
                 }
+                self.pending += 1;
+                if self.chunk.len() >= BINARY_CHUNK {
+                    if let Err(e) = w.write_all(&self.chunk) {
+                        // The rows of the chunk are not in the file, and not
+                        // counted (the row that failed is not counted either).
+                        self.written -= self.pending - 1;
+                        self.chunk.clear();
+                        self.pending = 0;
+                        return Err(e);
+                    }
+                    self.chunk.clear();
+                    self.pending = 0;
+                }
+            } else {
+                self.line.clear();
+                self.line.push_str(&number(axis));
+                for v in values.clone() {
+                    self.line.push(',');
+                    if let Some(v) = v {
+                        self.line.push_str(&number(v));
+                    }
+                }
+                self.line.push('\n');
+                w.write_all(self.line.as_bytes())?;
             }
-            self.line.push('\n');
-            w.write_all(self.line.as_bytes())?;
         }
         if let Some(r) = self.rows.as_mut() {
             r.axis.push(axis);
@@ -914,8 +981,18 @@ impl Table {
 
     /// Flushes and closes the file; returns the text kept in memory.
     fn finish(&mut self) -> std::io::Result<Option<String>> {
+        let rows = std::mem::take(&mut self.pending);
         match self.writer.take() {
-            Some(w) => w.finish(),
+            Some(mut w) => {
+                if !self.chunk.is_empty() {
+                    let chunk = std::mem::take(&mut self.chunk);
+                    if let Err(e) = w.write_all(&chunk) {
+                        self.written -= rows;
+                        return Err(e);
+                    }
+                }
+                w.finish()
+            }
             None => Ok(None),
         }
     }
@@ -1063,10 +1140,12 @@ where
     };
     let columns = simulator.columns().to_vec();
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let columns_json = json!(columns);
     let mut table = match Table::create(
         dir.as_ref(),
-        "result.csv",
-        "time_s",
+        opts.result_format,
+        false,
+        &columns_json,
         &names,
         opts.keep_rows,
         keep_text,
@@ -1114,7 +1193,11 @@ where
     let result = result.and_then(|_| finished.map_err(openkeito_core::SimError::Output));
     let elapsed_s = started.elapsed_s();
 
-    let path_of = |name: &str| dir.as_ref().map(|d| d.display(name));
+    let path_of_format = |format: ResultFormat| {
+        dir.as_ref()
+            .filter(|_| format == opts.result_format)
+            .map(|d| d.display(format.file_name(false)))
+    };
     let mut warnings = loaded.warnings.clone();
     warnings.extend(stats.warnings.iter().cloned());
     let mut counts: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
@@ -1149,7 +1232,9 @@ where
             },
         },
         "result": {
-            "csv_path": path_of("result.csv"),
+            "result_format": opts.result_format.as_str(),
+            "csv_path": path_of_format(ResultFormat::Csv),
+            "binary_path": path_of_format(ResultFormat::Binary),
             "rows": table.written,
             "last_time_s": last_time,
             "time_column": "time_s",
@@ -1216,6 +1301,13 @@ where
         "event_counts": counts,
     });
     let object = summary.as_object_mut().expect("summary is an object");
+    if let Some(choice) = &stats.thread_choice {
+        // How the run chose the threads of its steps solved part by part
+        // (only a run that searched: not one part, exact threads, one
+        // thread or the steps with actions over the whole circuit). The
+        // search is timed, so this is not among the counts of `solver`.
+        object["timing"]["thread_choice"] = json!(choice);
+    }
     if !stats.dlls.is_empty() {
         // The DLLs of the dll blocks: what they are, their calls and messages.
         object.insert("control_dlls".into(), json!(stats.dlls));
@@ -1345,10 +1437,12 @@ fn scan_to(
     let columns = scanner.columns().to_vec();
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let frequencies = scanner.frequencies().to_vec();
+    let columns_json = json!(columns);
     let mut table = match Table::create(
         dir.as_ref(),
-        "scan.csv",
-        "frequency_hz",
+        opts.result_format,
+        true,
+        &columns_json,
         &names,
         opts.keep_rows,
         keep_text,
@@ -1368,6 +1462,11 @@ fn scan_to(
             .map_err(openkeito_core::SimError::Output)
     });
     let elapsed_s = started.elapsed_s();
+    let path_of_format = |format: ResultFormat| {
+        dir.as_ref()
+            .filter(|_| format == opts.result_format)
+            .map(|d| d.display(format.file_name(true)))
+    };
     let mut summary = json!({
         "format": SCAN_SUMMARY,
         "format_version": FORMAT_VERSION,
@@ -1381,7 +1480,9 @@ fn scan_to(
             "last_hz": frequencies.last(),
         },
         "result": {
-            "csv_path": dir.as_ref().map(|d| d.display("scan.csv")),
+            "result_format": opts.result_format.as_str(),
+            "csv_path": path_of_format(ResultFormat::Csv),
+            "binary_path": path_of_format(ResultFormat::Binary),
             "rows": table.written,
             "frequency_column": "frequency_hz",
             "columns": columns,

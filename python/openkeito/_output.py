@@ -22,6 +22,8 @@ SCAN_SUMMARY = "openkeito-scan-summary"
 BATCH_SUMMARY = "openkeito-batch-summary"
 TOPOLOGY = "openkeito-topology"
 VALIDATE = "openkeito-validate"
+# The JSON header of the binary result files (result.okbin, scan.okbin).
+RESULT_BINARY = "openkeito-result-binary"
 
 # The answers of the other tools of the MCP server.
 COMPONENTS = "openkeito-components"
