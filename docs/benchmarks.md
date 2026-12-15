@@ -51,19 +51,18 @@ or save a pass. Over the 50 models, Windows, Linux (WSL) and WebAssembly gave th
 counts but in seven, and there only `solves` and `operating_point_iterations` differed, by a
 few passes that do not grow with the length of the run. macOS (the CI of the public
 repository, Apple silicon) differed from Windows in two more, by one pass of `solves`, and
-was within the tolerances of the seven (the cases with a machine, written again for the first
-guess of a machine, have not been measured on macOS yet). The record is that of Windows for
+gave a difference in three of the cases with a machine (below), which the tolerances now cover. The record is that of Windows for
 `ring_100_bergeron_divided` and `line_areas` and of Linux for the others:
 
 | Case | Measured (against the record) | Where it arises | Tolerance |
 |---|---|---|---|
 | `ring_100_bergeron_divided` | `solves` +9 | the start from the steady state: the same 9 after 10 steps, a quarter, a half and all of the run | `solves` 12 |
 | `line_areas` | `solves` −1 | the start: the same 1 after 10 steps and to the end | `solves` 3 |
-| `load_frequency` | both −1 (Windows; WebAssembly 0) | the iterations of a few steps | both 2 |
+| `load_frequency` | both −1 (Windows), −3 (macOS); WebAssembly 0 | the iterations of a few steps | both 4 |
 | `load_step` | both −1 (WebAssembly; Windows 0) | the iterations of a few steps | both 2 |
 | `machine_avr_governor` | none (Windows and WebAssembly 0) | the iterations of a few steps | both 2 |
-| `synchronous_machine` | both −3 (Windows), +1 (WebAssembly) | the order of the first guess of the machine, chosen at a threshold, in a few steps | both 4 |
-| `torsional_shaft` | both +20 (Windows), +9 (WebAssembly) | the same | both 27 |
+| `synchronous_machine` | both −3 (Windows), +1 (WebAssembly), −8 (macOS) | the order of the first guess of the machine, chosen at a threshold, in a few steps | both 11 |
+| `torsional_shaft` | both +20 (Windows), +9 (WebAssembly), +32 (macOS) | the same | both 43 |
 | `induction_motor_start` | both +1 (WebAssembly; Windows 0) | the same | both 2 |
 | `held_injection` | `solves` +1 (macOS; Linux and WebAssembly 0) | not looked into (macOS runs only in the CI) | `solves` 2 |
 | `wecc_ibr` | `solves` −1 (macOS; Linux and WebAssembly 0) | not looked into (macOS runs only in the CI) | `solves` 2 |
@@ -99,7 +98,7 @@ These are what the run times (below) are for.
 
 The record was made on Windows and checked on Linux (WSL), against WebAssembly and, in the CI
 of the public repository, on macOS (Apple silicon), whose first run gave the two cases of
-one pass above. If it fails on another system, by a few passes of `solves` or of
+one pass above and, with the first guess of a machine of 0.32.0, three cases with a machine (3, 8 and 32 passes). If it fails on another system, by a few passes of `solves` or of
 `operating_point_iterations` in one case, read the lines `case: count recorded -> now` of the
 log of the failed job; give that case (or raise) a `tolerance` of that count, the difference
 with a third more (at least 2), and add the system and its counts to its `tolerance_note`.

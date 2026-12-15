@@ -877,8 +877,8 @@
     {
       "name": "load_frequency",
       "model": "examples/load_frequency.json",
-      "tolerance": {"operating_point_iterations":2,"solves":2},
-      "tolerance_note": "solves and operating_point_iterations: 1 fewer on Windows (964414, 764378) than the record (Linux, WebAssembly 0); from the steps, not the start",
+      "tolerance": {"operating_point_iterations":4,"solves":4},
+      "tolerance_note": "solves and operating_point_iterations: 1 fewer on Windows (964414, 764378) than the record (Linux, WebAssembly 0); from the steps, not the start; 3 fewer on macOS (764376, 964412)",
       "counts": {
         "control_loop_iterations": 0,
         "cycle_fallbacks": 0,
@@ -1153,8 +1153,8 @@
     {
       "name": "synchronous_machine",
       "model": "examples/synchronous_machine.json",
-      "tolerance": {"operating_point_iterations":4,"solves":4},
-      "tolerance_note": "solves and operating_point_iterations: 3 fewer on Windows (61794, 1788) and 1 more in WebAssembly than the record (Linux); from the steps, where the order of the first guess of the machine is chosen at a threshold",
+      "tolerance": {"operating_point_iterations":11,"solves":11},
+      "tolerance_note": "solves and operating_point_iterations: 3 fewer on Windows (61794, 1788) and 1 more in WebAssembly than the record (Linux); from the steps, where the order of the first guess of the machine is chosen at a threshold; 8 fewer on macOS (1783, 61789)",
       "counts": {
         "control_loop_iterations": 0,
         "cycle_fallbacks": 0,
@@ -1236,8 +1236,8 @@
     {
       "name": "torsional_shaft",
       "model": "examples/torsional_shaft.json",
-      "tolerance": {"operating_point_iterations":27,"solves":27},
-      "tolerance_note": "solves and operating_point_iterations: 20 more on Windows (64019, 3989) and 9 more in WebAssembly than the record (Linux); from the steps, where the order of the first guess of the machine is chosen at a threshold",
+      "tolerance": {"operating_point_iterations":43,"solves":43},
+      "tolerance_note": "solves and operating_point_iterations: 20 more on Windows (64019, 3989) and 9 more in WebAssembly than the record (Linux); from the steps, where the order of the first guess of the machine is chosen at a threshold; 32 more on macOS (4001, 64031)",
       "counts": {
         "control_loop_iterations": 0,
         "cycle_fallbacks": 0,
