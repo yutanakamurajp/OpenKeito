@@ -227,10 +227,11 @@ passed; they are not signed yet. What ties a release to this repository today:
 - `git rev-parse 'vX.Y.Z^{commit}'` in a clone of this repository and the commit of the
   attestation must be the same.
 
-The tags `v*` are not yet protected by a ruleset of the repository (a rule that no one can
-move or delete them); the maintainer sets one in the settings of the repository. Until
-then the attestations, which name the commit, are what shows that a tag still points where
-it did when the release was built.
+Since 2026-12-16 a ruleset of the repository protects the tags `v*`: no one can delete
+one or move it to another commit, the maintainer included
+([Protection of `main` and the tags](#protection-of-main-and-the-tags)). The attestations,
+which name the commit, still show independently that a tag points where it did when the
+release was built, also for the tags made before that date.
 
 ### Signing the tags (open)
 
@@ -249,13 +250,32 @@ used. None of this changes the release workflow: it runs on the tag either way.
 
 ## Making a release (for the maintainer)
 
-1. Tag the release commit (`vX.Y.Z`, annotated or signed) after its CI has passed, and
+1. Push the release commit to a branch of its own, not to `main`:
+
+   ```sh
+   git push origin <commit>:refs/heads/release/vX.Y.Z
+   ```
+
+   The workflow `CI` runs on it. Wait until its ten jobs (the
+   [required checks](#protection-of-main-and-the-tags)) have passed. If one fails, fix it
+   on that branch (a new commit, or the commit made again and the branch force-pushed);
+   `main` is not touched. When all ten have passed on the commit, move `main` to it, which
+   is a fast-forward to the same commit:
+
+   ```sh
+   git push origin release/vX.Y.Z:main
+   git push origin --delete release/vX.Y.Z
+   ```
+
+   The ruleset of `main` accepts the push because the commit has passed the checks on the
+   other branch; a commit whose checks have not passed is refused.
+2. Tag the release commit (`vX.Y.Z`, annotated or signed), now the head of `main`, and
    push the tag. The workflow `Release` starts on it. Do not create the release with
    `gh release create`: the workflow makes it.
-2. The workflow builds the programs on Linux, Windows and macOS, writes the source
+3. The workflow builds the programs on Linux, Windows and macOS, writes the source
    archive, the SBOMs, the build inputs and `SHA256SUMS`, attests them, and puts them on
    a new **draft** release of the tag (or on the release of the tag, if one exists).
-3. When it has finished, write the title and the notes of the draft and publish it:
+4. When it has finished, write the title and the notes of the draft and publish it:
 
    ```sh
    gh release edit vX.Y.Z --draft=false --title "OpenKeito vX.Y.Z (...)" --notes-file notes.md
@@ -272,3 +292,48 @@ switched on in the settings of the repository, files can no longer be added afte
 publishing, so publish only once the workflow has put them on the draft. The workflow can
 be started again on a tag by hand (`gh workflow run Release --ref vX.Y.Z`); it then
 builds and attests again and replaces the files of the release.
+
+## Protection of `main` and the tags
+
+Two rulesets of the repository (Settings → Rules → Rulesets) protect what a release rests
+on. They have been active since 2026-12-16.
+
+| Ruleset | Applies to | Rules | Bypass |
+| --- | --- | --- | --- |
+| `main` | the default branch, `main` | no deletion; no force-push (non-fast-forward); the required status checks below | Repository admin, only when merging a pull request |
+| `release tags` | the tags `refs/tags/v*` | no deletion; no update (a tag cannot be moved to another commit) | none |
+
+The required status checks are the ten jobs of the workflow `CI`
+([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)), each required from GitHub
+Actions, so that no other app or commit status of the same name can stand in for it:
+
+- `test (ubuntu-latest)`, `test (windows-latest)`, `test (macos-latest)`
+- `msrv`, `licenses`, `wasm`
+- `python (ubuntu-latest, 3.11)`, `python (windows-latest, 3.11)`,
+  `python (macos-latest, 3.11)`, `python (ubuntu-latest, 3.10)`
+
+A commit can become the head of `main` only when these have passed on it, on `main` or on
+another branch (as in [Making a release](#making-a-release-for-the-maintainer)). The checks
+need not have run against the latest `main`: the push of a release is a fast-forward
+anyway. No pull request is required; contributors without write access open one as
+before, and it is merged once the checks have passed.
+
+The names of the checks come from the jobs and their matrix: changing a job's name, an
+operating system or a Python version in `ci.yml` changes them, and `main` then waits for a
+check that never comes. A change of the matrix therefore changes the list of the ruleset
+`main`, and this page, in the same step.
+
+The bypass is for emergencies only, and a normal release never uses it:
+
+1. It may be used for a fix of a serious defect or a vulnerability of the published
+   version when the ten checks cannot be waited for, or when a correct change cannot get
+   through because of the CI itself (runners down, a check that GitHub does not deliver).
+2. The fix goes on a branch, into a pull request, which the maintainer merges with the
+   bypass (in the page of the pull request, or `gh pr merge --admin`). A direct push to
+   `main` is refused even for the maintainer. Only when a force-push or a deletion is
+   unavoidable (for example a tag pushed by mistake, which the ruleset of the tags does
+   not let anyone delete) is the ruleset switched to `disabled` for that one step and
+   switched back to `active` right after it.
+3. The pull request (or an issue opened right after) says why and which checks did not
+   pass. The CI is then run again on `main` (`gh workflow run CI --ref main`), and no tag
+   is made until it has passed.

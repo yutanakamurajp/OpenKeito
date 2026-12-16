@@ -941,6 +941,50 @@ A signal that is not a finite number (a division by 0 without `minimum_denominat
 square root of a negative number, a non-finite result from `expression`, or a non-finite
 signal limit) stops the run with E251.
 
+### Evaluation as a program
+
+The plan above (groups in the order of their inputs, the blocks of a loop in turn) is
+compiled once, when the model is loaded, into a flat program of nodes in the order of the
+plan. A stateless block that is cheap and common (`constant`, `gain`, `sum`, `product`,
+`quotient`, `comparator`, `limiter`, `dead_band`, the measurements, `initial_value`, `step`,
+`ramp`, `sine_wave`, `triangle_wave`) becomes a node that holds the indices of its inputs and
+its parameters and writes its value straight into the signals. Every other block (those with a
+state, the transforms, `expression`, `function`, `selector`, the tables, the logic blocks and
+the DLLs) stays a node that calls the block as before, so that its state, `commit`, latching,
+vertices and DLL calls are those of the blocks. The program changes how the plan is walked
+and nothing of what it computes:
+
+- **The same bits.** A node calls the very function that the `evaluate` and `preview` of its
+  block call, with the operations in the same order: no fused multiply-add, no reassociation,
+  no coefficients combined beforehand.
+  The values, the passes of a loop (`control_loop_iterations`), the events and the
+  results are those of the walk over the blocks to the last bit. The tests compare the two on
+  every example and benchmark model, on a control system of the size of the benchmark, on
+  random graphs of every type of block with loops, limits from signals and values that are not
+  finite, and in the order in which the solver calls (evaluation without committing, then
+  with, previews at several times within a step), by `f64::to_bits`.
+- **The same diagnostics.** The program keeps the index of the block of every node. The
+  loop test (1e-12 of the largest output) and the 100 passes are those above, a value that
+  is not finite still ends the loop, and E250 and E251 name the same blocks and the same signal
+  as before (the first signal that is not finite, by index). The signals are scanned for a
+  value that is not finite in one pass, and the first one is looked for only when there is one.
+- **The preview.** With `simulation.switching` = "interpolated" the signals are needed at times
+  within a step (the gate signals of the switches). The preview copies the signals of the last
+  grid point once and computes only the blocks that have a preview (`Block::has_preview`: the
+  ones that are functions of time or of their inputs, the carriers, comparators, limiters,
+  logic blocks and so on); the blocks that hold their outputs (measurements, blocks with a
+  state) are already in the copy. This is the walk over the plan, which writes every block,
+  as long as no block that is previewed reads a signal that the plan writes after it, which
+  holds for every block type that there is (a block that is previewed reads direct inputs only,
+  and the plan puts a block after the blocks it reads directly); the program checks it when
+  it is compiled and, if it did not hold, the preview would be the walk over the plan. The
+  walk is also used when a controller holds overrides.
+- **Time of the run.** With detail timing, the summary of the run in memory has the time of
+  the evaluation at the grid points (`control_s`) and, apart from it, the time of the
+  previews (`control_preview_s`; one preview in 64 is timed and counted 64 times, as a clock
+  reading costs more than a preview) and the number of previews; neither is written to
+  `summary.json`.
+
 ### Rotating frame and phase-locked loop
 
 With θ the angle of the d axis ahead of the axis of phase a and the q axis 90° ahead of the
@@ -4362,13 +4406,47 @@ them its groups by storing one number, and the thread of the time loop takes gro
 well. In a step with switching actions whose parts take their own actions, the parts are
 dealt out in one group per thread, balanced by their size (the largest first, each to the
 group with the least so far), and a group is always solved by the same thread, so that
-the data of its parts stay in the caches of one core. Each part takes its grid point and
-the rest of its step in one task, so that the step hands the parts over once; when a part
-could still turn out to have nothing to do in the step (no part then reads control
-signals, and nothing in the circuit iterates), the grid points are handed over first and
-the rest after them, since such a part solves the step from the currents of the lines
-computed for all parts at once. A grid point that fails ends the step after the grid
-points, as with two hand-overs: what the parts did after theirs is not counted. Each
+the data of its parts stay in the caches of one core. The size of a part does not say how
+often it switches: a PWM inverter whose carrier is four times as fast takes about three
+times as long per step, and two such parts in one group hold every step up. With at least
+three parts per thread, while the threads stay the same (the choice of the threads below
+holds, or the run has its threads exactly), each part therefore counts its switching
+events, and at the end of a window of 512 steps the weight of a part is its size times
+1 + 4 e, e its events per step in the window (in rings of PWM inverters with carriers of
+different frequencies the time of a part followed its events with a correlation of 0.96
+to 0.995). When the groups made by these weights, in the same way, have a largest weight
+below 0.9 times that of the groups in use (by the same weights), they solve the following
+steps: at most one change per window, and the threads are not searched again for it. A
+search for the threads or a change of the threads ends the window, and the next one starts
+from nothing. Groups made later for another number of threads take the weights of the
+last change, and so does the next search for the threads (below). No clock is read, so the
+counts, and with them the groups and the steps at which they change, are the same in
+every run on the same threads; a group decides only which thread solves a part, not what
+the part computes or the order in which the step takes in what the parts did, so the rows,
+events and counts are those of one thread to the last bit whatever the groups. With one or
+two parts per thread the heaviest part of a step decides, and which part that is changes
+from step to step with the carriers, so moving parts between groups does not help; and on
+cores of different speeds, where `"auto"` takes many threads, one part per fast core gained
+nothing. Each part takes its grid point and
+the rest of its step in one task, so that the step hands the parts over once. Where a part
+could still turn out to have nothing to do in the step (it reads no control signals, and
+nothing in the circuit iterates), the grid points are handed over first and the rest after
+them: such a part then solves the regular stages of the step from the currents of the
+lines that the thread of the time loop computed between the two, for all parts at once.
+On the threads, with `interpolated` switching, a step is one hand-over all the same when
+some part looks for zero crossings (a fault, a diode, a gap) or reads control signals in
+every step, so that no step can be one without actions over the whole circuit (issue
+#19): a part in which nothing happens then takes its step as the others do and reads the
+currents of its own line ends, from the same samples at the same places as the thread of
+the time loop does, so the rows are the same bits either way. The second hand-over and
+the currents of all lines computed on one thread between the two cost more than the
+reading in the parts (a ring of 1000 buses on eight threads: about a quarter of its step,
+[performance.md](performance.md#one-hand-over-per-step-on-the-threads-issue-19)). One
+thread keeps the two calls: it hands nothing over, and there the currents read once for
+both ends of a line cost less than each end reading its own (one call took 0.7 to
+5.4 % longer). So do `grid` switching and circuits whose steps can be without actions. A grid point that
+fails ends the step after the grid points, as with two hand-overs: what the parts did after
+theirs is not counted. Each
 end of a line between parts then reads the other end as it was at the start of the step
 (a copy that the other end brings up to date when it has solved the step, one for even and
 one for odd steps), so that no end reads what another thread writes. One thread that solves
@@ -4395,7 +4473,9 @@ elements) and its number of steps. The candidates are the ladder 1, 2, 4, 6, 8, 
 number that leaves the heaviest thread as busy as a smaller one does (the groups of parts
 are those of the run: a number whose largest group has no less work than that of the
 number before it is left out, as 6 threads for 8 parts of equal work, which leave 2 parts
-to a thread as 4 do). The first 64 steps are solved on the most threads. The search then
+to a thread as 4 do; after the groups were made again from the switching events, the
+searches that follow make the groups and their loads by those weights, and start from the
+choice or the most threads of the new ladder below it). The first 64 steps are solved on the most threads. The search then
 measures three anchors, in this order: the number of threads that the work of the parts
 pays for (the same as for the steps without an action), the most threads, and one thread;
 the most threads is not first because the first steps of a run make many threads look
@@ -4432,12 +4512,15 @@ a run uses exactly the threads it is given (for measurements of the time per num
 the most threads that solved a step, which can therefore
 differ between runs of the same model, while the rows cannot (see
 `docs/performance.md`). Sequential and parallel runs give the same rows, events and counts
-to the last bit, on any number of threads (tests: a ring with a fault under both methods;
+to the last bit, on any number of threads (tests: a ring with a fault under both methods,
+also on one, two, three and eight threads in three orders of the parts, where the steps on
+the threads are one hand-over and those on one thread two;
 diodes with switching at grid points and within steps; a synchronous machine with surge
 arresters; a machine with a grid-following converter; 480 random rings of two to five PWM
 inverters, more than 300 of them divided, with `grid` and `interpolated` switching, lines
 of one to two steps and faults, each in the order of the model and the reverse, on one,
-two and three threads). WebAssembly has no threads; there,
+two and three threads, and the first 40 of them again with the groups made anew every two steps,
+on two and three threads exactly and with the search for the threads). WebAssembly has no threads; there,
 and with `threads` 1, the same code runs the groups one after the other.
 
 **Divided against undivided.** Solved over the whole circuit at every action, the

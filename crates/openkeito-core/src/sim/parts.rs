@@ -313,13 +313,17 @@ impl Layout {
 
     /// The entries the links write into the matrix of part `p`: `stamp(l,
     /// m)` stamps link `l` (one with ports in the part) into `m`.
-    pub fn boundary_of_part(
+    /// The entries go into `entries` (emptied first); `scratch` holds those
+    /// of one link: no allocation once both are large enough (issue #19).
+    pub fn boundary_of_part_into(
         &self,
         p: usize,
         mut stamp: impl FnMut(usize, &mut dyn Stamp),
-    ) -> Vec<Entry> {
-        let mut entries = Vec::new();
-        let mut collect = Collect(Vec::new());
+        entries: &mut Vec<Entry>,
+        scratch: &mut Vec<(usize, usize, f64)>,
+    ) {
+        entries.clear();
+        let mut collect = Collect(std::mem::take(scratch));
         let first = self.first[p];
         for (l, link) in self.links.iter().enumerate() {
             if !link
@@ -338,7 +342,7 @@ impl Layout {
                 }
             }
         }
-        entries
+        *scratch = collect.0;
     }
 
     /// The entries the links write into the matrix of every part for the
@@ -383,6 +387,9 @@ pub(super) struct PartLu {
     /// at t = 0+ may make it regular (`Simulator::solve_initial` sets it for
     /// every interval but the widest, where the nodal equations stay).
     pub second_needed: bool,
+    /// Factors no longer in use, whose vectors the next factorization of
+    /// the part takes (issue #19).
+    pub spare: Option<Factors<f64>>,
     /// The factors of the nodal equations at t = 0+ (`Simulator::start`):
     /// the uniqueness of their solution is not examined. There C / eps and
     /// eps / L stand side by side, and the componentwise condition of a
@@ -411,11 +418,15 @@ impl PartLu {
     }
 
     fn set(&mut self, other: bool, slot: Slot) {
-        if other {
-            self.other = Some(slot);
+        let old = if other {
+            self.other.replace(slot)
         } else {
-            self.regular = Some(slot);
-        }
+            self.regular.replace(slot)
+        };
+        // Only dense factors have vectors to reuse; a sparse one is dropped.
+        self.spare = old
+            .map(|s| s.factors)
+            .filter(|f| matches!(f, Factors::Dense(_)));
     }
 }
 
@@ -526,13 +537,15 @@ pub(super) struct NotUnique {
 
 /// Factorizes the matrix of a part for `alpha`; `boundary` holds the entries
 /// of the links. With `examine`, the factors are also examined for the
-/// uniqueness of the solution they give (`crate::unique`).
-pub(super) fn factor_part(
+/// uniqueness of the solution they give (`crate::unique`). The factors
+/// are made in the vectors of `reuse` (`PartLu::spare`) when it is given.
+pub(super) fn factor_part_reusing(
     part: &Part,
     elements: &[Box<dyn Element>],
     boundary: &[Entry],
     alpha: f64,
     examine: bool,
+    reuse: Option<Factors<f64>>,
 ) -> Result<Factors<f64>, PartError> {
     let assemble = |m: &mut dyn Stamp| {
         for e in elements {
@@ -543,7 +556,7 @@ pub(super) fn factor_part(
         }
     };
     let factors = if examine {
-        part.solver.factor_unique(assemble)
+        part.solver.factor_unique_reusing(assemble, reuse)
     } else {
         part.solver.factor(assemble).map_err(FactorError::Singular)
     };
@@ -608,7 +621,15 @@ impl PartRun<'_> {
         let other = alpha != self.alpha_regular;
         if !self.lu.holds(other, alpha, *self.version) {
             let examine = !self.lu.nodal_start;
-            let factors = factor_part(self.part, self.elements, self.boundary, alpha, examine);
+            let spare = self.lu.spare.take();
+            let factors = factor_part_reusing(
+                self.part,
+                self.elements,
+                self.boundary,
+                alpha,
+                examine,
+                spare,
+            );
             counts.factorizations += 1;
             if let Ok(f) = &factors {
                 counts.factorized(f, !other);

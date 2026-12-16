@@ -7,7 +7,36 @@ use super::{Block, Context};
 
 /// Rounding allowed when a time is compared with a grid point, as a fraction
 /// of the time step (as for the switching actions of the circuit).
-const GRID_TOLERANCE: f64 = 1e-9;
+pub(super) const GRID_TOLERANCE: f64 = 1e-9;
+
+/// The value of a step at `t`: `after` from `time_s` on. The grid points
+/// (`step_on_grid`) allow for rounding, the previews do not.
+#[inline]
+pub(super) fn step_at(t: f64, time_s: f64, before: f64, after: f64) -> f64 {
+    if t >= time_s {
+        after
+    } else {
+        before
+    }
+}
+
+/// The value of a step at the grid point `t` of a time step `h`.
+#[inline]
+pub(super) fn step_on_grid(t: f64, h: f64, time_s: f64, before: f64, after: f64) -> f64 {
+    step_at(t, time_s - GRID_TOLERANCE * h, before, after)
+}
+
+/// The value of a ramp at `t`.
+#[inline]
+pub(super) fn ramp_at(start_time_s: f64, slope_per_s: f64, initial: f64, t: f64) -> f64 {
+    initial + slope_per_s * (t - start_time_s).max(0.0)
+}
+
+/// The value of a sine wave at `t`.
+#[inline]
+pub(super) fn sine_at(offset: f64, amplitude: f64, omega: f64, phase_rad: f64, t: f64) -> f64 {
+    offset + amplitude * (omega * t + phase_rad).sin()
+}
 
 pub(super) struct Step {
     time_s: f64,
@@ -27,18 +56,13 @@ impl Step {
 
 impl Block for Step {
     fn evaluate(&mut self, ctx: &Context, _signals: &[f64], out: &mut [f64]) {
-        out[0] = if ctx.t >= self.time_s - GRID_TOLERANCE * ctx.h {
-            self.after
-        } else {
-            self.before
-        };
+        out[0] = step_on_grid(ctx.t, ctx.h, self.time_s, self.before, self.after);
     }
     fn preview(&self, t: f64, _signals: &[f64], out: &mut [f64]) {
-        out[0] = if t >= self.time_s {
-            self.after
-        } else {
-            self.before
-        };
+        out[0] = step_at(t, self.time_s, self.before, self.after);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -61,7 +85,7 @@ impl Ramp {
 impl Ramp {
     #[inline]
     fn at(&self, t: f64) -> f64 {
-        self.initial + self.slope_per_s * (t - self.start_time_s).max(0.0)
+        ramp_at(self.start_time_s, self.slope_per_s, self.initial, t)
     }
 }
 
@@ -71,6 +95,9 @@ impl Block for Ramp {
     }
     fn preview(&self, t: f64, _signals: &[f64], out: &mut [f64]) {
         out[0] = self.at(t);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -96,7 +123,7 @@ impl SineWave {
 impl SineWave {
     #[inline]
     fn at(&self, t: f64) -> f64 {
-        self.offset + self.amplitude * (self.omega * t + self.phase_rad).sin()
+        sine_at(self.offset, self.amplitude, self.omega, self.phase_rad, t)
     }
 }
 
@@ -106,6 +133,9 @@ impl Block for SineWave {
     }
     fn preview(&self, t: f64, _signals: &[f64], out: &mut [f64]) {
         out[0] = self.at(t);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -158,5 +188,8 @@ impl Block for TimeSeries {
     fn preview(&self, t: f64, _signals: &[f64], out: &mut [f64]) {
         let k = self.times.partition_point(|&x| x <= t).saturating_sub(1);
         out[0] = self.value(t, t, k);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }

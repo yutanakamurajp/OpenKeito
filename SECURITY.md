@@ -9,7 +9,9 @@ and how to reproduce it.
 
 Only the latest release is supported: fixes are made on the main branch and released from
 there. How to check that a file of a release was built by this repository's workflow from
-the tag it names is in [docs/releases.md](docs/releases.md).
+the tag it names is in [docs/releases.md](docs/releases.md). A fix that cannot wait for the
+checks that protect `main` follows the bypass policy there
+([Protection of `main` and the tags](docs/releases.md#protection-of-main-and-the-tags)).
 
 ## What to expect from the parts
 

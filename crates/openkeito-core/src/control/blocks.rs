@@ -5,6 +5,38 @@ use openkeito_model as model;
 
 use super::{apply_limits, Block, Bound, Build, Context};
 
+/// The output of a gain block. The expressions of this and the other plain
+/// blocks are functions of their own, which the blocks (`evaluate`,
+/// `preview`) and the compiled program of `ir.rs` both call: there is one
+/// formula of each, and the same rounding.
+#[inline]
+pub(super) fn gain(k: f64, x: f64) -> f64 {
+    k * x
+}
+
+/// Sum of sign * input, from `(sign, input)` pairs.
+#[inline]
+pub(super) fn sum_of(terms: impl Iterator<Item = (f64, f64)>) -> f64 {
+    terms.map(|(s, x)| s * x).sum()
+}
+
+/// 1 when `a` is above `b`, otherwise 0.
+#[inline]
+pub(super) fn compare(a: f64, b: f64) -> f64 {
+    if a > b {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Value of a triangular carrier between `min` and `max`, of frequency `f`
+/// and `phase` (periods), at time `t`.
+#[inline]
+pub(super) fn carrier(min: f64, max: f64, f: f64, phase: f64, t: f64) -> f64 {
+    min + (max - min) * triangle(f * t + phase)
+}
+
 pub(super) struct Constant(f64);
 
 impl Constant {
@@ -35,10 +67,13 @@ impl Gain {
 
 impl Block for Gain {
     fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
-        out[0] = self.gain * signals[self.input];
+        out[0] = gain(self.gain, signals[self.input]);
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
-        out[0] = self.gain * signals[self.input];
+        out[0] = gain(self.gain, signals[self.input]);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -81,10 +116,13 @@ impl Sum {
 
 impl Block for Sum {
     fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
-        out[0] = self.terms().iter().map(|(k, s)| s * signals[*k]).sum();
+        out[0] = sum_of(self.terms().iter().map(|&(k, s)| (s, signals[k])));
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
-        out[0] = self.terms().iter().map(|(k, s)| s * signals[*k]).sum();
+        out[0] = sum_of(self.terms().iter().map(|&(k, s)| (s, signals[k])));
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -120,12 +158,19 @@ impl Triangle {
 
 impl Block for Triangle {
     fn evaluate(&mut self, ctx: &Context, _signals: &[f64], out: &mut [f64]) {
-        out[0] = self.minimum
-            + (self.maximum - self.minimum) * triangle(self.frequency_hz * ctx.t + self.phase);
+        out[0] = carrier(
+            self.minimum,
+            self.maximum,
+            self.frequency_hz,
+            self.phase,
+            ctx.t,
+        );
     }
     fn preview(&self, t: f64, _signals: &[f64], out: &mut [f64]) {
-        out[0] = self.minimum
-            + (self.maximum - self.minimum) * triangle(self.frequency_hz * t + self.phase);
+        out[0] = carrier(self.minimum, self.maximum, self.frequency_hz, self.phase, t);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
     fn has_vertices(&self) -> bool {
         self.frequency_hz > 0.0 && self.maximum != self.minimum
@@ -156,18 +201,13 @@ impl Comparator {
 
 impl Block for Comparator {
     fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
-        out[0] = if signals[self.0] > signals[self.1] {
-            1.0
-        } else {
-            0.0
-        };
+        out[0] = compare(signals[self.0], signals[self.1]);
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
-        out[0] = if signals[self.0] > signals[self.1] {
-            1.0
-        } else {
-            0.0
-        };
+        out[0] = compare(signals[self.0], signals[self.1]);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 

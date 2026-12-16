@@ -52,7 +52,8 @@ use super::parts::{
     PartGroup, PartLu, PartRun, Plain, Version,
 };
 use super::report::{
-    cancel_reversals, push_event, Events, SwitchEvent, ThreadChoiceReport, ThreadDecision,
+    cancel_reversals_by, push_event, Events, PartBalanceReport, SwitchEvent, ThreadChoiceReport,
+    ThreadDecision,
 };
 use super::split::{
     scheduled_times, shortest_part, time_tolerance, At, Crossings, Scheduled, SAFE_PART,
@@ -148,6 +149,18 @@ pub(super) struct PartState {
     grid_mark: StatsMark,
     rest_steady_off: bool,
     rest_error: Option<SimError>,
+    /// Vectors that the grid point, the instants and the trial solutions of
+    /// the part work in, taken and given back (`PartCtx::states`): a step
+    /// allocates nothing once they are large enough (issue #19).
+    spare_states: Vec<Vec<i8>>,
+    spare_currents: Vec<Vec<f64>>,
+    spare_indices: Vec<Vec<usize>>,
+    /// The diode states tried by `settle`, one after the other, and the
+    /// diodes it changed.
+    visited: Vec<i8>,
+    settle_changed: Vec<bool>,
+    /// The entries of one link while `boundary_other` is made.
+    boundary_scratch: Vec<(usize, usize, f64)>,
 }
 
 /// The counts of `PartStats` and the number of gaps capped at one moment.
@@ -306,6 +319,293 @@ pub(super) struct Each {
     /// The tally of every part, when they are not solved in the order of
     /// the model.
     tallies: Vec<Tally>,
+    /// The weights the groups are made from, learned from the switching
+    /// events of the parts.
+    balance: PartBalance,
+    /// Some part looks for zero crossings or reads control signals in every
+    /// step, so that no step is one without actions over the whole circuit
+    /// (`Simulator::nothing_scheduled`): with `interpolated` switching such
+    /// a step on the threads is one hand-over (`Simulator::one_call`).
+    never_quiet: bool,
+}
+
+/// The weights of the parts for their groups on the threads (issue #24).
+/// The groups (`groups_of`) are first made by the work of the parts
+/// (`parts::work`), which does not see how often a part switches: a part
+/// with a carrier four times as fast takes three times as long per step,
+/// and two of them in one group hold every step up. While the threads stay
+/// the same (the choice holds, or the run has its threads exactly), each
+/// part counts its switching events (no clock is read: the counts and so
+/// the groups are the same in every run), and at the end of a window of
+/// `WINDOW` steps the weight of part p is `work_p x (1 + EVENT_WEIGHT x
+/// e_p)`, e_p its events per step in the window. When the groups made by
+/// these weights have a largest load below 1 - `GAIN_TENTHS` / 10 times
+/// that of the groups in use (both by these weights), they solve the
+/// following steps (at most once a window; the threads are not searched
+/// again for it). Groups made for another number of threads,
+/// and the candidates of the next search of the threads
+/// (`ThreadChoice::reladder`), take the weights of the last change.
+///
+/// Only with at least `PARTS_PER_THREAD` parts per thread: with one or two
+/// parts per group the heaviest part of a step decides, which changes from
+/// step to step, and on cores of different speeds one part per fast core
+/// gained nothing. A group decides only which thread solves a part; the
+/// rows, events and counts are those of one thread to the last bit
+/// whatever the groups.
+pub(super) struct PartBalance {
+    /// `parts::work` of every part.
+    work: Vec<usize>,
+    /// The switching events of every part in the present window, each
+    /// added to by the thread that solves the part.
+    events: Vec<EventSlot>,
+    /// Whether the parts of the present step count their events.
+    counting: bool,
+    /// Steps of the present window and the threads that solved them (0: no
+    /// window).
+    steps: u32,
+    threads: usize,
+    /// The weights of the last change of the groups, if any.
+    learned: Option<Vec<usize>>,
+    /// Whether the groups in use were made from `learned`.
+    by_events: bool,
+    /// The load of every group after the last window (`PartBalanceReport`).
+    loads: Vec<f64>,
+    regroups: u64,
+    windows: u64,
+    /// A step was counted.
+    used: bool,
+    log: bool,
+    /// The length of the windows of a test, in which the groups change at
+    /// the end of every window, by weights turned around the parts.
+    #[cfg(test)]
+    forced: Option<u32>,
+    /// The groups made at every change, with the step.
+    #[cfg(test)]
+    history: Vec<(u64, Vec<Vec<usize>>)>,
+}
+
+/// The events of one part on a cache line of its own. Only the thread that
+/// solves the part in a call writes it; the time loop reads it between
+/// calls.
+#[repr(align(128))]
+#[derive(Default)]
+struct EventSlot(std::sync::atomic::AtomicU64);
+
+#[cfg(test)]
+thread_local! {
+    /// The windows that the next `Simulator::prepare_each` of this thread
+    /// takes (`PartBalance::forced`).
+    static FORCED_BALANCE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl PartBalance {
+    const WINDOW: u32 = 512;
+    const EVENT_WEIGHT: usize = 4;
+    /// The groups change when their largest load drops by this fraction
+    /// (in tenths).
+    const GAIN_TENTHS: u64 = 1;
+    const PARTS_PER_THREAD: usize = 3;
+
+    fn new(work: Vec<usize>, log: bool) -> PartBalance {
+        PartBalance {
+            events: work.iter().map(|_| EventSlot::default()).collect(),
+            work,
+            counting: false,
+            steps: 0,
+            threads: 0,
+            learned: None,
+            by_events: false,
+            loads: Vec::new(),
+            regroups: 0,
+            windows: 0,
+            used: false,
+            log,
+            #[cfg(test)]
+            forced: FORCED_BALANCE.with(std::cell::Cell::get),
+            #[cfg(test)]
+            history: Vec::new(),
+        }
+    }
+
+    /// Whether the groups of `threads` threads are made by the events: at
+    /// least two threads and `PARTS_PER_THREAD` parts for each.
+    fn applies(&self, threads: usize) -> bool {
+        #[cfg(test)]
+        if self.forced.is_some() {
+            return threads >= 2 && self.work.len() >= 2;
+        }
+        threads >= 2 && self.work.len() >= Self::PARTS_PER_THREAD * threads
+    }
+
+    /// The weights that the groups of `threads` threads are made from.
+    fn weights_for(&self, threads: usize) -> &[usize] {
+        match &self.learned {
+            Some(w) if self.applies(threads) => w,
+            _ => &self.work,
+        }
+    }
+
+    /// The groups of `threads` threads.
+    fn groups(&mut self, threads: usize) -> Vec<Vec<usize>> {
+        self.by_events = self.learned.is_some() && self.applies(threads);
+        groups_of(self.weights_for(threads), threads)
+    }
+
+    /// The load of every group of `groups` by `weights`.
+    fn loads_of(groups: &[Vec<usize>], weights: &[usize]) -> Vec<u64> {
+        groups
+            .iter()
+            .map(|g| g.iter().map(|&p| weights[p] as u64).sum())
+            .collect()
+    }
+
+    /// Starts a window anew: no steps, no events.
+    fn reset(&mut self) {
+        self.steps = 0;
+        self.threads = 0;
+        for slot in &self.events {
+            slot.0.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The weights of the window that ends, `work x (WINDOW + EVENT_WEIGHT
+    /// x events)` (in integers: `WINDOW` times `work x (1 + EVENT_WEIGHT x
+    /// events per step)`), and a new window.
+    fn window_weights(&mut self, window: u32) -> Vec<usize> {
+        let weights = self
+            .work
+            .iter()
+            .zip(&self.events)
+            .map(|(&work, slot)| {
+                let events = slot.0.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let events = usize::try_from(events).unwrap_or(usize::MAX);
+                work.max(1).saturating_mul(
+                    (window as usize).saturating_add(Self::EVENT_WEIGHT.saturating_mul(events)),
+                )
+            })
+            .collect();
+        self.steps = 0;
+        weights
+    }
+
+    /// After a step of the parts: `threads` the threads that solved it when
+    /// its events were counted (`counting`), else none, and `groups` the
+    /// groups in use. At the end of a window, new groups when they pay;
+    /// whether they changed.
+    fn end_step(
+        &mut self,
+        step: u64,
+        threads: Option<usize>,
+        groups: &mut Vec<Vec<usize>>,
+    ) -> bool {
+        self.counting = false;
+        let Some(n) = threads else {
+            if self.threads != 0 {
+                self.reset();
+            }
+            return false;
+        };
+        if n != self.threads {
+            self.reset();
+            self.threads = n;
+        }
+        if groups.len() != n {
+            *groups = self.groups(n);
+        }
+        if !self.used {
+            self.used = true;
+            self.loads = Self::loads_of(groups, &self.work)
+                .into_iter()
+                .map(|l| l as f64)
+                .collect();
+        }
+        self.steps += 1;
+        let window = self.window();
+        if self.steps < window {
+            return false;
+        }
+        self.windows += 1;
+        let weights = self.window_weights(window);
+        let largest = |groups: &[Vec<usize>]| {
+            Self::loads_of(groups, &weights)
+                .into_iter()
+                .max()
+                .unwrap_or(0)
+        };
+        let made = self.made(&weights, n);
+        let (old, new) = (largest(groups), largest(&made));
+        let pays =
+            self.forced() || new.saturating_mul(10) < old.saturating_mul(10 - Self::GAIN_TENTHS);
+        let changed = pays && made != *groups;
+        if changed {
+            if self.log {
+                let per_step = |l: u64| l as f64 / f64::from(window);
+                ThreadChoice::note(format_args!(
+                    "part balance: step {} threads {n} largest group {:.1} -> {:.1} \
+                     (work x (1 + {} x events per step)), groups made again",
+                    step + 1,
+                    per_step(old),
+                    per_step(new),
+                    Self::EVENT_WEIGHT,
+                ));
+            }
+            *groups = made;
+            self.by_events = true;
+            self.regroups += 1;
+            #[cfg(test)]
+            self.history.push((step, groups.clone()));
+        }
+        self.loads = Self::loads_of(groups, &weights)
+            .into_iter()
+            .map(|l| l as f64 / f64::from(window))
+            .collect();
+        if changed {
+            self.learned = Some(weights);
+        }
+        changed
+    }
+
+    /// The steps of a window.
+    fn window(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(w) = self.forced {
+            return w;
+        }
+        Self::WINDOW
+    }
+
+    /// Whether a test makes the groups change at every window.
+    fn forced(&self) -> bool {
+        #[cfg(test)]
+        return self.forced.is_some();
+        #[cfg(not(test))]
+        false
+    }
+
+    /// The groups of `threads` threads by `weights`; in a test that forces
+    /// changes, by weights 1 to the number of parts turned around the parts
+    /// once more at every window.
+    fn made(&self, weights: &[usize], threads: usize) -> Vec<Vec<usize>> {
+        #[cfg(test)]
+        if self.forced.is_some() {
+            let parts = weights.len();
+            let k = self.windows as usize;
+            let turned: Vec<usize> = (0..parts).map(|p| (p + k) % parts + 1).collect();
+            return groups_of(&turned, threads);
+        }
+        groups_of(weights, threads)
+    }
+
+    /// What the run did, when it counted a step.
+    fn report(&self) -> Option<PartBalanceReport> {
+        self.used.then(|| PartBalanceReport {
+            weights: if self.by_events { "events" } else { "work" },
+            regroups: self.regroups,
+            windows: self.windows,
+            last_group_loads: self.loads.clone(),
+        })
+    }
 }
 
 /// How many threads of the pool solve the steps of a divided circuit. More
@@ -473,8 +773,7 @@ impl ThreadChoice {
         let schedule = FORCED_SCHEDULE
             .with(std::cell::Cell::get)
             .unwrap_or(schedule);
-        let log =
-            std::env::var_os("OPENKEITO_THREAD_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+        let log = Self::log_asked();
         let mut choice = ThreadChoice::new(Self::ladder_of(threads, work), guess, schedule, log);
         // The pool is what `step_each` compares, the top of the ladder may
         // be below it.
@@ -484,15 +783,26 @@ impl ThreadChoice {
 
     /// The candidates for a pool of `threads` threads over parts of `work`.
     fn ladder_of(threads: usize, work: &[usize]) -> Vec<usize> {
-        let max_load = |n: usize| -> usize {
-            groups_of(work, n)
+        Self::ladder_by(threads, work, |n| groups_of(work, n))
+    }
+
+    /// The candidates for a pool of `threads` threads whose groups of `n`
+    /// threads are `groups(n)`, the load of a group the sum of `cost` over
+    /// its parts.
+    fn ladder_by(
+        threads: usize,
+        cost: &[usize],
+        groups: impl Fn(usize) -> Vec<Vec<usize>>,
+    ) -> Vec<usize> {
+        let max_load = |n: usize| -> u64 {
+            groups(n)
                 .iter()
-                .map(|g| g.iter().map(|&p| work[p]).sum::<usize>())
+                .map(|g| g.iter().map(|&p| cost[p] as u64).sum::<u64>())
                 .max()
                 .unwrap_or(0)
         };
         let mut ladder = Vec::new();
-        let mut last = usize::MAX;
+        let mut last = u64::MAX;
         for n in Self::LADDER
             .into_iter()
             .filter(|&n| n < threads)
@@ -541,6 +851,12 @@ impl ThreadChoice {
         }
     }
 
+    /// Whether the variable OPENKEITO_THREAD_LOG asks for the lines of
+    /// `note`.
+    fn log_asked() -> bool {
+        std::env::var_os("OPENKEITO_THREAD_LOG").is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
     /// A line for the developer on the standard error stream. A stream that
     /// cannot be written (closed, a pipe nobody reads) is no reason to stop
     /// the run, which `eprintln!` would.
@@ -564,6 +880,32 @@ impl ThreadChoice {
     /// The threads of the pool the choice was made for.
     pub fn pool(&self) -> usize {
         self.pool
+    }
+
+    /// Takes `ladder` (not empty, increasing) as the candidates from the
+    /// next search on, the weights of the parts having changed
+    /// (`PartBalance`). Only while the choice holds, between two searches:
+    /// the next search starts from the most threads of `ladder` up to the
+    /// choice, and the first guess is kept the same way.
+    pub fn reladder(&mut self, ladder: Vec<usize>) {
+        if ladder == self.ladder || self.step != 0 || self.means.iter().any(Option::is_some) {
+            return;
+        }
+        let place = |threads: usize| ladder.iter().rposition(|&n| n <= threads).unwrap_or(0);
+        self.cur = place(self.ladder[self.cur]);
+        self.guess = place(self.ladder[self.guess]);
+        self.at = self.cur;
+        self.anchors = Self::anchors_of(self.cur, ladder.len());
+        self.means = vec![None; ladder.len()];
+        self.again = vec![None; ladder.len()];
+        self.stopped = vec![false; ladder.len()];
+        if self.log {
+            Self::note(format_args!(
+                "thread choice: candidates {ladder:?} by the weights of the parts, from {} at the next search",
+                ladder[self.cur]
+            ));
+        }
+        self.ladder = ladder;
     }
 
     /// Decides how many threads solve the next step: `None` while the
@@ -1234,6 +1576,12 @@ impl Simulator {
                 rest_steady_off: false,
                 rest_error: None,
                 end_peaks: (0.0, 0.0),
+                spare_states: Vec::new(),
+                spare_currents: Vec::new(),
+                spare_indices: Vec::new(),
+                visited: Vec::new(),
+                settle_changed: Vec::new(),
+                boundary_scratch: Vec::new(),
             });
         }
         // At an instant over the whole circuit, the actions of the elements
@@ -1272,6 +1620,10 @@ impl Simulator {
             .two_state
             .iter()
             .all(|&e| self.layout.part_of(e).is_some());
+        // Both are fixed for the run (`nothing_scheduled_in`).
+        let never_quiet = state
+            .iter()
+            .any(|s| !s.crossings.is_empty() || !s.signal_readers.is_empty());
         self.each = Some(Each {
             peaks_by_part,
             parts: state,
@@ -1287,6 +1639,11 @@ impl Simulator {
             tallies: (0..parts).map(|_| Tally::default()).collect(),
             choice: ThreadChoice::default(),
             groups: Vec::new(),
+            balance: PartBalance::new(
+                self.layout.parts.iter().map(super::parts::work).collect(),
+                ThreadChoice::log_asked(),
+            ),
+            never_quiet,
         });
     }
 
@@ -1313,6 +1670,12 @@ impl Simulator {
     /// it searched (`ThreadChoice::report`).
     pub(super) fn thread_choice_report(&self) -> Option<ThreadChoiceReport> {
         self.each.as_ref().and_then(|e| e.choice.report())
+    }
+
+    /// How the run grouped the parts on the threads by their events, when
+    /// it counted them (`PartBalance::report`).
+    pub(super) fn part_balance_report(&self) -> Option<PartBalanceReport> {
+        self.each.as_ref().and_then(|e| e.balance.report())
     }
 
     fn each(&self) -> &Each {
@@ -1373,17 +1736,19 @@ impl Simulator {
             grid_links,
             choice,
             groups,
+            balance,
             ..
         } = each.as_mut().expect("switching steps part by part");
         let pool = pool.as_mut().filter(|_| choice.threads > 1);
         if let Some(pool) = &pool {
             let threads = choice.threads.min(pool.threads());
             if groups.len() != threads {
-                let work: Vec<usize> = layout.parts.iter().map(super::parts::work).collect();
-                *groups = groups_of(&work, threads);
+                *groups = balance.groups(threads);
             }
         }
         let groups = &*groups;
+        let counting = balance.counting;
+        let slots = &balance.events;
         let in_order = *in_order && pool.is_none();
         let outputs = outputs.as_ref().expect("a divided circuit");
         let Work {
@@ -1506,7 +1871,19 @@ impl Simulator {
                 for &p in &groups[k] {
                     let mut unit = units[p].0.lock().expect("no other thread");
                     let (ctx, ends) = &mut *unit;
+                    // The events of the part (`PartBalance`): only this
+                    // thread writes its slot in this call. One call of
+                    // `task`, so that it is not inlined twice.
+                    let before = counting.then_some(ctx.s.stats.events.len());
                     task(ctx, &shared, ends);
+                    if let Some(before) = before {
+                        let events = ctx.s.stats.events.len().saturating_sub(before) as u64;
+                        if events > 0 {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let slot = &slots[p].0;
+                            slot.store(slot.load(Relaxed) + events, Relaxed);
+                        }
+                    }
                 }
             };
             // A group always on the same thread (the data of its parts stay
@@ -1602,9 +1979,11 @@ impl Simulator {
             let steps = self.steps;
             self.each_mut().choice = ThreadChoice::for_pool(all, guess, &work, steps);
         }
+        let parts = self.layout.parts.len();
         if all == 1 || self.exact_threads {
             self.each_mut().choice.threads = all;
-            return self.step_parts(
+            let counted = self.balance_begin(Some(all.min(parts)));
+            let result = self.step_parts(
                 step,
                 call_controller,
                 stages,
@@ -1614,6 +1993,8 @@ impl Simulator {
                 controller,
                 stats,
             );
+            self.balance_end(step, counted, false);
+            return result;
         }
         let counted = self.each_mut().choice.begin();
         // The threads left out sleep at once.
@@ -1622,7 +2003,9 @@ impl Simulator {
             pool.keep(threads);
         }
         let Some(counted) = counted else {
-            return self.step_parts(
+            // The choice holds: the parts count their events.
+            let balanced = self.balance_begin(Some(threads.min(all).min(parts)));
+            let result = self.step_parts(
                 step,
                 call_controller,
                 stages,
@@ -1632,7 +2015,10 @@ impl Simulator {
                 controller,
                 stats,
             );
+            self.balance_end(step, balanced, true);
+            return result;
         };
+        self.balance_begin(None);
         let start = std::time::Instant::now();
         let result = self.step_parts(
             step,
@@ -1645,8 +2031,40 @@ impl Simulator {
             stats,
         );
         let seconds = start.elapsed().as_secs_f64();
-        self.each_mut().choice.end(counted, seconds);
+        let each = self.each_mut();
+        each.choice.end(counted, seconds);
+        // A search measures: no window counts its steps.
+        each.balance.end_step(step, None, &mut each.groups);
         result
+    }
+
+    /// Whether the parts of the next step, solved on `threads` threads
+    /// (none: a search measures it), count their events (`PartBalance`):
+    /// the threads when they do.
+    fn balance_begin(&mut self, threads: Option<usize>) -> Option<usize> {
+        let balance = &mut self.each_mut().balance;
+        let on = threads.filter(|&n| balance.applies(n));
+        balance.counting = on.is_some();
+        on
+    }
+
+    /// After a step that `balance_begin` started: the window, new groups
+    /// when they pay, and then, when the run `searches` for its threads,
+    /// the candidates of the next search by the new weights.
+    fn balance_end(&mut self, step: u64, threads: Option<usize>, searches: bool) {
+        let Each {
+            balance,
+            groups,
+            choice,
+            ..
+        } = self.each_mut();
+        if balance.end_step(step, threads, groups) && searches {
+            let cost = balance.learned.clone().expect("weights of the change");
+            let ladder = ThreadChoice::ladder_by(choice.pool(), &cost, |n| {
+                groups_of(balance.weights_for(n), n)
+            });
+            choice.reladder(ladder);
+        }
     }
 
     /// `step_each` with the threads or without, as `Each::choice` says.
@@ -1683,18 +2101,8 @@ impl Simulator {
         let mut points = std::mem::take(&mut w.points);
         points.clear();
         points.resize(parts, GridPoint::default());
-        // No part can be solved as a quiet part below, whatever its grid
-        // point: the grid point and the rest of the step in one task.
         let reads_signals = |e: &Each| e.parts.iter().any(|s| !s.signal_readers.is_empty());
-        let one_call = step > 0
-            && (!self.plain
-                || (interpolated
-                    && self
-                        .each()
-                        .parts
-                        .iter()
-                        .all(|s| !s.signal_readers.is_empty())));
-        if one_call {
+        if self.one_call(step, interpolated) {
             self.set_time(t0);
             // As below: the parts read only the controls, so the preview
             // is the same before their grid points as after.
@@ -1983,6 +2391,40 @@ impl Simulator {
         )
     }
 
+    /// Whether `step_parts` hands the parts of step `step` over once, each
+    /// with its grid point and the rest of its step in one task, rather than
+    /// twice: first the grid points, then the rest, in which a part where
+    /// nothing happens solves the regular stages from the currents of the
+    /// links that the thread of the time loop computed for all parts at
+    /// once (`PartCtx::quiet`).
+    ///
+    /// Once: when no part can be solved as a quiet part, whatever its grid
+    /// point (something iterates, or every part reads control signals); and
+    /// on the threads (issue #19), when the switching is `interpolated` and
+    /// no step can be one without actions over the whole circuit
+    /// (`Each::never_quiet`). A part in which nothing happens then takes the
+    /// step as the others do (`PartCtx::split`) and reads the currents of
+    /// its own link ends itself, in the same samples at the same places, so
+    /// the rows are the same bits either way. On one thread nothing is
+    /// handed over, and the currents of the links computed once for both
+    /// ends cost less than each end reading its own (docs/performance.md).
+    fn one_call(&self, step: u64, interpolated: bool) -> bool {
+        if step == 0 {
+            return false;
+        }
+        if !self.plain {
+            return true;
+        }
+        if !interpolated {
+            // A step with no action anywhere is solved as one without
+            // actions (`plain_step`).
+            return false;
+        }
+        let each = self.each();
+        each.parts.iter().all(|s| !s.signal_readers.is_empty())
+            || (each.never_quiet && self.steps_on_threads() > 1)
+    }
+
     /// True when no part has zero crossings to look for, elements that read
     /// control signals, or times of actions within the step from `t0` to
     /// `t1`: a step that is split nowhere.
@@ -2140,16 +2582,20 @@ impl PartCtx<'_> {
         if other && s.boundary_other.0 != alpha {
             let ends = &s.ends;
             let links = &*links;
-            s.boundary_other = (
-                alpha,
-                sh.layout.boundary_of_part(self.p, |l, m| {
+            let mut entries = std::mem::take(&mut s.boundary_other.1);
+            sh.layout.boundary_of_part_into(
+                self.p,
+                |l, m| {
                     let n = ends
                         .iter()
                         .position(|&(k, _)| k == l)
                         .expect("an end of the part");
                     links.stamp(n, l, alpha, m);
-                }),
+                },
+                &mut entries,
+                &mut s.boundary_scratch,
             );
+            s.boundary_other = (alpha, entries);
         }
         let mut run = PartRun {
             part: self.part,
@@ -2362,28 +2808,51 @@ impl PartCtx<'_> {
     }
 
     /// The diode states of the part.
-    fn diode_states(&self) -> Vec<i8> {
-        self.s
-            .diodes
-            .iter()
-            .map(|&i| {
-                let e = self.el(i);
-                if e.conducting().unwrap_or(false) {
-                    e.direction()
-                } else {
-                    0
-                }
-            })
-            .collect()
+    fn diode_states(&mut self) -> Vec<i8> {
+        let mut v = self.s.spare_states.pop().unwrap_or_default();
+        v.clear();
+        v.extend(self.s.diodes.iter().map(|&i| {
+            let e = self.el(i);
+            if e.conducting().unwrap_or(false) {
+                e.direction()
+            } else {
+                0
+            }
+        }));
+        v
+    }
+
+    /// Gives a vector of `diode_states` back.
+    fn give_states(&mut self, v: Vec<i8>) {
+        self.s.spare_states.push(v);
+    }
+
+    /// An empty vector of indices, to give back with `give_indices`.
+    fn indices(&mut self) -> Vec<usize> {
+        let mut v = self.s.spare_indices.pop().unwrap_or_default();
+        v.clear();
+        v
+    }
+
+    fn give_indices(&mut self, v: Vec<usize>) {
+        self.s.spare_indices.push(v);
     }
 
     /// The currents of the diodes of the part in its solution.
-    fn diode_currents(&self) -> Vec<f64> {
-        self.s
-            .diodes
-            .iter()
-            .map(|&i| self.el(i).conduction_current(self.x))
-            .collect()
+    fn diode_currents(&mut self) -> Vec<f64> {
+        let mut v = self.s.spare_currents.pop().unwrap_or_default();
+        v.clear();
+        v.extend(
+            self.s
+                .diodes
+                .iter()
+                .map(|&i| self.el(i).conduction_current(self.x)),
+        );
+        v
+    }
+
+    fn give_currents(&mut self, v: Vec<f64>) {
+        self.s.spare_currents.push(v);
     }
 
     /// Solves `stages` of the part from `ta` to `te` (`attempt_located`):
@@ -2516,7 +2985,7 @@ impl PartCtx<'_> {
         self.extend_damping(sh, t0);
         let start = self.diode_states();
         let start_current = self.diode_currents();
-        let mut reversed = Vec::new();
+        let mut reversed = self.indices();
         if !start.is_empty() {
             // The factors the step before left.
             let tol = self.tolerance(sh);
@@ -2557,7 +3026,11 @@ impl PartCtx<'_> {
             self.s.instant_states.clone_from(&start);
             let now = self.diode_states();
             opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
+            self.give_states(now);
         }
+        self.give_states(start);
+        self.give_currents(start_current);
+        self.give_indices(reversed);
         Ok(GridPoint {
             changed,
             opened_at_zero,
@@ -2667,8 +3140,14 @@ impl PartCtx<'_> {
         let start = self.diode_states();
         let n = start.len();
         let limit = 20 + 2 * n as u64;
-        let mut visited = vec![start.clone()];
-        let mut changed = vec![false; n];
+        // The states tried, `n` after `n` (none when there are no diodes:
+        // then the first solution settles).
+        let mut visited = std::mem::take(&mut self.s.visited);
+        visited.clear();
+        visited.extend_from_slice(&start);
+        let seen = |visited: &[i8], state: &[i8]| states_seen(visited, n, state);
+        let mut changed = std::mem::take(&mut self.s.settle_changed);
+        reset_flags(&mut changed, n);
         let mut single = false;
         let mut resolves = 0;
         let t_probe = t + 1.0 / probe.alpha;
@@ -2706,26 +3185,34 @@ impl PartCtx<'_> {
             }
             resolves += 1;
             let tol = self.tolerance(sh);
-            let bad: Vec<usize> = (0..n)
-                .filter(|&k| self.inconsistent(self.s.diodes[k], &tol))
-                .collect();
+            let mut bad = self.indices();
+            bad.extend((0..n).filter(|&k| self.inconsistent(self.s.diodes[k], &tol)));
             if bad.is_empty() {
                 let stats = &mut self.s.stats;
                 stats.resolves += resolves;
                 stats.max_resolves_per_step = stats.max_resolves_per_step.max(resolves);
+                self.give_indices(bad);
+                self.give_states(start);
+                self.s.visited = visited;
+                self.s.settle_changed = changed;
                 return Ok(());
             }
             if resolves >= limit {
                 return Err(self.not_settled(t, &changed, &bad, resolves));
             }
-            let flips: Vec<usize> = if single { vec![bad[0]] } else { bad.clone() };
+            let mut flips = self.indices();
+            if single {
+                flips.push(bad[0]);
+            } else {
+                flips.extend_from_slice(&bad);
+            }
             for &k in &flips {
                 let e = self.s.diodes[k];
                 self.el_mut(e).flip();
                 self.touch(sh, e);
             }
             let mut state = self.diode_states();
-            if visited.contains(&state) {
+            if seen(&visited, &state) {
                 if single {
                     return Err(self.not_settled(t, &changed, &bad, resolves));
                 }
@@ -2736,8 +3223,9 @@ impl PartCtx<'_> {
                 }
                 single = true;
                 self.s.stats.cycle_fallbacks += 1;
+                self.give_states(state);
                 state = self.diode_states();
-                if visited.contains(&state) {
+                if seen(&visited, &state) {
                     return Err(self.not_settled(t, &changed, &bad, resolves));
                 }
             }
@@ -2745,7 +3233,10 @@ impl PartCtx<'_> {
                 changed[k] |= now != before;
             }
             changed[bad[0]] = true;
-            visited.push(state);
+            visited.extend_from_slice(&state);
+            self.give_states(state);
+            self.give_indices(flips);
+            self.give_indices(bad);
         }
     }
 
@@ -2766,6 +3257,11 @@ impl PartCtx<'_> {
     /// `diode_events` for the diodes of the part.
     fn diode_events(&mut self, sh: &Shared, t: f64, start: &[i8], current: &[f64]) {
         let end = self.diode_states();
+        self.diode_events_to(sh, t, start, current, &end);
+        self.give_states(end);
+    }
+
+    fn diode_events_to(&mut self, sh: &Shared, t: f64, start: &[i8], current: &[f64], end: &[i8]) {
         let mut damp = false;
         for (k, (&now, &before)) in end.iter().zip(start).enumerate() {
             if now == before {
@@ -2905,7 +3401,7 @@ impl PartCtx<'_> {
         // What touched the zones since the last action (the diodes settled
         // after it) is not an action now.
         self.s.acted.fill(false);
-        let mut reversed = Vec::new();
+        let mut reversed = self.indices();
         let mut actions = std::mem::take(&mut self.s.actions);
         if let Some(max) = theta_max {
             let located = std::mem::take(&mut self.s.located);
@@ -2992,13 +3488,20 @@ impl PartCtx<'_> {
             let first = self.part.elements.start;
             let elements: &[Box<dyn Element>] = self.elements;
             let s = &mut *self.s;
-            let names: Vec<&str> = s
-                .diodes
-                .iter()
-                .map(|&i| elements[i - first].name())
-                .collect();
-            cancel_reversals(&mut s.stats, t, &names, &s.instant_states, &now);
+            let diodes = &s.diodes;
+            cancel_reversals_by(
+                &mut s.stats,
+                t,
+                diodes.len(),
+                |k| elements[diodes[k] - first].name(),
+                &s.instant_states,
+                &now,
+            );
+            self.give_states(now);
         }
+        self.give_states(start);
+        self.give_currents(start_current);
+        self.give_indices(reversed);
         Ok(out)
     }
 
@@ -3144,10 +3647,63 @@ impl PartCtx<'_> {
     }
 }
 
+/// `flags` as `n` flags all false, whatever the last step left in the vector
+/// (the diodes `settle` changed, which `not_settled` names).
+fn reset_flags(flags: &mut Vec<bool>, n: usize) {
+    flags.clear();
+    flags.resize(n, false);
+}
+
+/// Whether `state` (`n` diode states) is one of the states of `visited`,
+/// which holds the states tried by `settle` one after the other, `n` each.
+/// With no diodes (`n` = 0) every state is the one already tried.
+fn states_seen(visited: &[i8], n: usize, state: &[i8]) -> bool {
+    n == 0 || visited.chunks_exact(n).any(|v| v == state)
+}
+
+/// The random circuits of `tests/random_parts.rs`.
+#[cfg(test)]
+#[path = "../../tests/common/random_rings.rs"]
+mod random_rings;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn the_changed_diodes_of_a_step_do_not_carry_over_to_the_next() {
+        // A step that settled leaves flags set in the vector the part
+        // keeps; the next step names only the diodes it changes itself.
+        let mut flags = vec![true, false, true, true];
+        for n in [4, 2, 6, 0, 3] {
+            flags.iter_mut().for_each(|f| *f = true);
+            reset_flags(&mut flags, n);
+            assert_eq!(flags, vec![false; n], "n = {n}");
+        }
+    }
+
+    #[test]
+    fn the_flat_list_of_tried_states_finds_a_cycle_like_a_list_of_vectors() {
+        // Three diodes: the states tried are (0,1,0), (1,1,0) and (1,-1,0).
+        let tried: [[i8; 3]; 3] = [[0, 1, 0], [1, 1, 0], [1, -1, 0]];
+        let flat: Vec<i8> = tried.iter().flatten().copied().collect();
+        for state in &tried {
+            assert!(states_seen(&flat, 3, state), "{state:?}");
+        }
+        // States that are not there, also those that only match across the
+        // border of two states (1,0,1 is made of the end of the first state
+        // and the start of the second).
+        for state in [[0, 0, 0], [1, 0, 1], [-1, 1, 0], [1, -1, 1]] {
+            assert!(!states_seen(&flat, 3, &state), "{state:?}");
+            let by_vectors = tried.iter().any(|v| v[..] == state[..]);
+            assert_eq!(states_seen(&flat, 3, &state), by_vectors);
+        }
+        // No diodes: the empty state is the one tried.
+        assert!(states_seen(&[], 0, &[]));
+        // A single diode.
+        assert!(states_seen(&[1, 0], 1, &[0]) && !states_seen(&[1, 0], 1, &[-1]));
+    }
 
     /// The choice among `ladder` with the lengths of a run of `steps` steps.
     fn choice(ladder: &[usize], guess: usize, steps: u64) -> ThreadChoice {
@@ -3558,32 +4114,76 @@ mod tests {
         })
     }
 
-    /// Rows, events and counts of a run of `model` on one thread
-    /// (`exact`) or with the search for the threads, the search taking
-    /// `forced` as its lengths.
-    fn run_ring(
-        model: &Value,
+    /// How a run of the tests solves the parts of its steps.
+    #[derive(Clone, Copy)]
+    struct Way {
+        /// Exactly this many threads (`use_threads`), or up to this many as
+        /// the search for the threads chooses.
+        threads: usize,
         exact: bool,
-        forced: Option<Schedule>,
-    ) -> (String, Option<ThreadChoiceReport>) {
-        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
-        let mut sim = Simulator::from_model(&loaded.model).expect("circuit builds");
-        if exact {
-            sim.use_threads(1);
-        } else {
-            sim.set_threads(usize::MAX);
+        /// The lengths of the search (`FORCED_SCHEDULE`) and the windows
+        /// at the end of which the groups change (`FORCED_BALANCE`).
+        schedule: Option<Schedule>,
+        balance: Option<u32>,
+        /// The order of the parts (`Simulator::with_part_order`).
+        order: u64,
+    }
+
+    impl Way {
+        fn exact(threads: usize) -> Way {
+            Way {
+                threads,
+                exact: true,
+                schedule: None,
+                balance: None,
+                order: 0,
+            }
         }
-        FORCED_SCHEDULE.with(|f| f.set(forced));
+    }
+
+    /// The groups made at the changes of a run, with their steps.
+    type History = Vec<(u64, Vec<Vec<usize>>)>;
+
+    /// Rows, events and counts of a run of `model` in `way`, what the run
+    /// reports, and the groups made at its changes.
+    fn run_way(model: &Value, way: Way) -> (String, RunStats, History) {
+        let (rows, stats, sim) = run_kept(model, way);
+        let history = sim
+            .each
+            .as_ref()
+            .map(|e| e.balance.history.clone())
+            .unwrap_or_default();
+        (rows, stats, history)
+    }
+
+    /// `run_way` with the simulator after the run.
+    fn run_kept(model: &Value, way: Way) -> (String, RunStats, Simulator) {
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut sim = Simulator::from_model(&loaded.model)
+            .expect("circuit builds")
+            .with_part_order(way.order);
+        if way.exact {
+            sim.use_threads(way.threads);
+        } else {
+            sim.set_threads(way.threads);
+        }
+        FORCED_SCHEDULE.with(|f| f.set(way.schedule));
+        FORCED_BALANCE.with(|f| f.set(way.balance));
         let mut rows = Vec::new();
-        let stats = sim.run(|t, row| {
+        let mut sink = |t: f64, row: &[f64]| {
             rows.push((
                 t.to_bits(),
                 row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             ));
             Ok(())
-        });
+        };
+        // The loop of `Simulator::run`, which keeps the simulator.
+        let mut stats = RunStats::default();
+        let result =
+            sim.run_loop_with_controller(&mut sink, 1, &mut super::super::NoController, &mut stats);
         FORCED_SCHEDULE.with(|f| f.set(None));
-        let stats = stats.expect("the run completes");
+        FORCED_BALANCE.with(|f| f.set(None));
+        result.expect("the run completes");
         let events: Vec<_> = stats
             .events
             .iter()
@@ -3601,10 +4201,26 @@ mod tests {
             stats.max_condition_estimate.to_bits(),
             stats.parts,
         );
-        (
-            format!("{rows:?}\n{events:?}\n{counts:?}"),
-            stats.thread_choice,
-        )
+        (format!("{rows:?}\n{events:?}\n{counts:?}"), stats, sim)
+    }
+
+    /// Rows, events and counts of a run of `model` on one thread
+    /// (`exact`) or with the search for the threads, the search taking
+    /// `forced` as its lengths.
+    fn run_ring(
+        model: &Value,
+        exact: bool,
+        forced: Option<Schedule>,
+    ) -> (String, Option<ThreadChoiceReport>) {
+        let way = Way {
+            threads: if exact { 1 } else { usize::MAX },
+            exact,
+            schedule: forced,
+            balance: None,
+            order: 0,
+        };
+        let (rows, stats, _) = run_way(model, way);
+        (rows, stats.thread_choice)
     }
 
     #[test]
@@ -3653,5 +4269,391 @@ mod tests {
             assert_eq!(r.decisions.len(), 8);
             assert!(r.decisions_truncated);
         }
+    }
+
+    /// A balance over parts of `work`, with the windows of a run.
+    fn balance(work: &[usize]) -> PartBalance {
+        PartBalance::new(work.to_vec(), false)
+    }
+
+    /// Events of every part, as the threads that solve them add them.
+    fn add_events(b: &PartBalance, events: &[u64]) {
+        for (slot, &e) in b.events.iter().zip(events) {
+            slot.0.fetch_add(e, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Ends `steps` steps on `threads` threads (none: a search measures
+    /// them): the changes of the groups.
+    fn end_steps(
+        b: &mut PartBalance,
+        groups: &mut Vec<Vec<usize>>,
+        threads: Option<usize>,
+        steps: u32,
+    ) -> u32 {
+        (0..steps)
+            .filter(|&k| b.end_step(u64::from(k), threads, groups))
+            .count() as u32
+    }
+
+    #[test]
+    fn groups_are_made_by_weight_with_ties_in_the_order_of_the_parts() {
+        // Equal weights: in turn, in the order of the parts.
+        assert_eq!(groups_of(&[1; 6], 2), [vec![0, 2, 4], vec![1, 3, 5]]);
+        assert_eq!(groups_of(&[7; 5], 3), [vec![0, 3], vec![1, 4], vec![2]]);
+        // The heaviest first (the first of equal ones), each to the
+        // lightest group (the first of equal ones).
+        assert_eq!(
+            groups_of(&[1, 4, 1, 1, 4, 1], 2),
+            [vec![0, 1, 3], vec![2, 4, 5]]
+        );
+        // Fewer parts than threads: one group per part.
+        assert_eq!(groups_of(&[1, 2], 4), [vec![1], vec![0]]);
+    }
+
+    #[test]
+    fn the_events_count_with_three_parts_per_thread() {
+        let b = balance(&[1; 6]);
+        assert!(b.applies(2));
+        assert!(!b.applies(3));
+        assert!(!b.applies(1));
+        assert!(!balance(&[1; 5]).applies(2));
+        let b = balance(&[1; 24]);
+        assert!(b.applies(8) && !b.applies(9));
+        // Not a step counted: no report.
+        assert_eq!(b.report(), None);
+    }
+
+    #[test]
+    fn the_weight_of_a_part_is_its_work_times_one_and_four_events_per_step() {
+        let mut b = balance(&[3, 1, 2]);
+        add_events(&b, &[512, 0, 128]);
+        // In WINDOW steps: WINDOW x work x (1 + 4 x events per step).
+        assert_eq!(b.window_weights(512), [512 * 3 * 5, 512, 512 * 2 * 2]);
+        // The window after it has no events yet.
+        assert_eq!(b.window_weights(512), [512 * 3, 512, 512 * 2]);
+    }
+
+    #[test]
+    fn the_groups_change_when_the_largest_load_drops_by_more_than_a_tenth() {
+        // Parts 0 and 2 switch, a events each in the window, and are in the
+        // same group by work. The groups by the events put them apart: the
+        // largest load (x WINDOW) from 1536 + 8a to 1536 + 4a, which is
+        // below nine tenths from a = 49 on.
+        for (a, change) in [(48, false), (49, true)] {
+            let mut b = balance(&[1; 6]);
+            let mut groups = Vec::new();
+            assert!(!b.end_step(0, Some(2), &mut groups));
+            assert_eq!(groups, [vec![0, 2, 4], vec![1, 3, 5]]);
+            add_events(&b, &[a, 0, a, 0, 0, 0]);
+            let changes = end_steps(&mut b, &mut groups, Some(2), PartBalance::WINDOW - 1);
+            assert_eq!(changes, u32::from(change), "{a} events");
+            let r = b.report().expect("steps counted");
+            assert_eq!((r.windows, r.regroups), (1, u64::from(change)));
+            let a = a as f64;
+            if change {
+                assert_eq!(groups, [vec![0, 1, 4], vec![2, 3, 5]]);
+                assert_eq!(r.weights, "events");
+                assert_eq!(r.last_group_loads, [3.0 + a / 128.0; 2]);
+                assert!(b.learned.is_some());
+            } else {
+                assert_eq!(groups, [vec![0, 2, 4], vec![1, 3, 5]]);
+                assert_eq!(r.weights, "work");
+                assert_eq!(r.last_group_loads, [3.0 + a / 64.0, 3.0]);
+                assert!(b.learned.is_none());
+            }
+            // The next window has no events: the groups stay.
+            assert_eq!(
+                end_steps(&mut b, &mut groups, Some(2), PartBalance::WINDOW),
+                0
+            );
+            assert_eq!(b.windows, 2);
+        }
+    }
+
+    #[test]
+    fn a_window_counts_only_steps_on_the_same_threads_while_the_choice_holds() {
+        // Parts 0 and 2 would be put apart at the end of a window.
+        let heavy = [200, 0, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let zero = |b: &PartBalance| {
+            b.events
+                .iter()
+                .all(|s| s.0.load(std::sync::atomic::Ordering::Relaxed) == 0)
+        };
+        let window = PartBalance::WINDOW;
+        let mut b = balance(&[1; 12]);
+        let mut groups = Vec::new();
+        // A search measures a step in the middle of a window: the window
+        // starts again, without its events.
+        end_steps(&mut b, &mut groups, Some(2), 1);
+        add_events(&b, &heavy);
+        end_steps(&mut b, &mut groups, Some(2), 300);
+        end_steps(&mut b, &mut groups, None, 1);
+        assert_eq!((b.steps, b.threads), (0, 0));
+        assert!(zero(&b));
+        assert_eq!(end_steps(&mut b, &mut groups, Some(2), window - 1), 0);
+        assert_eq!(b.windows, 0);
+        assert_eq!(end_steps(&mut b, &mut groups, Some(2), 1), 0);
+        assert_eq!((b.windows, b.regroups), (1, 0));
+        // Other threads in the middle of a window: a new window on them.
+        end_steps(&mut b, &mut groups, Some(2), 1);
+        add_events(&b, &heavy);
+        end_steps(&mut b, &mut groups, Some(2), 300);
+        end_steps(&mut b, &mut groups, Some(4), 1);
+        assert_eq!((b.steps, b.threads, groups.len()), (1, 4, 4));
+        assert!(zero(&b));
+        assert_eq!(end_steps(&mut b, &mut groups, Some(4), window - 1), 0);
+        assert_eq!((b.windows, b.regroups), (2, 0));
+        // A whole window with the events: the groups change once.
+        add_events(&b, &heavy);
+        assert_eq!(end_steps(&mut b, &mut groups, Some(4), window), 1);
+        assert_eq!((b.windows, b.regroups), (3, 1));
+        // Groups made for other threads take the weights learned.
+        assert_eq!(b.groups(2), groups_of(b.learned.as_ref().unwrap(), 2));
+        assert_ne!(b.groups(2), groups_of(&b.work, 2));
+        assert!(b.by_events);
+        // Not for threads with fewer than three parts each.
+        assert_eq!(b.groups(6), groups_of(&b.work, 6));
+        assert!(!b.by_events);
+    }
+
+    #[test]
+    fn the_next_search_takes_the_candidates_of_the_learned_weights() {
+        // Eight parts alike: 6 threads leave 2 parts to a thread, as 4 do.
+        assert_eq!(ThreadChoice::ladder_of(8, &[1; 8]), [1, 2, 4, 8]);
+        // Parts 0 and 4 four times as heavy: 8 threads leave a thread as
+        // busy as 4 do.
+        let w = [4, 1, 1, 1, 4, 1, 1, 1];
+        assert_eq!(
+            ThreadChoice::ladder_by(8, &w, |n| groups_of(&w, n)),
+            [1, 2, 4]
+        );
+        let times = table(&[(1, 40.0), (2, 30.0), (4, 20.0), (8, 21.0)]);
+        let mut c = choice(&[1, 2, 4, 8], 2, 1_000_000);
+        drive(&mut c, 1, |n, _| times(n));
+        assert_eq!(c.threads, 4);
+        // While the choice holds: the candidates of the next search, which
+        // starts from the choice.
+        assert!(c.begin().is_none());
+        c.reladder(vec![1, 2, 4]);
+        assert_eq!(c.ladder, [1, 2, 4]);
+        assert_eq!(c.threads, 4);
+        let counted = loop {
+            if let Some(counted) = c.begin() {
+                break counted;
+            }
+        };
+        let mut seen = vec![c.threads];
+        c.end(counted, times(c.threads));
+        while c.step != 0 {
+            let counted = c.begin().expect("measuring");
+            c.end(counted, times(c.threads));
+        }
+        // In the middle of a search the candidates stay.
+        c.reladder(vec![1, 8]);
+        assert_eq!(c.ladder, [1, 2, 4]);
+        seen.push(segment(&mut c, &times).0);
+        assert_eq!(seen, [4, 1]);
+        drive(&mut c, 2, |n, _| times(n));
+        let r = c.report().expect("searches");
+        assert_eq!((r.threads, r.guess), (4, 2));
+        assert_eq!(r.candidates, [1, 2, 4]);
+        assert!(!r.decisions[1].us_per_step.contains_key(&8));
+        // A choice that is not a candidate any more: the next search
+        // starts from the most threads below it.
+        assert!(c.begin().is_none());
+        c.reladder(vec![1, 2, 8]);
+        while c.begin().is_none() {}
+        assert_eq!(c.threads, 2);
+    }
+
+    /// The model of `benchmarks/` with eight PWM inverters on lines, each a
+    /// part, solved for 1100 steps; the carriers of `fast` four times as
+    /// fast.
+    fn inverters(fast: &[usize]) -> Value {
+        let mut model: Value = serde_json::from_str(include_str!(
+            "../../../../benchmarks/models/pwm_inverters_8_divided.json"
+        ))
+        .expect("a model");
+        model["simulation"]["end_time_s"] = json!(0.011);
+        for k in fast {
+            let carrier = model["controls"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|c| c["name"] == format!("carrier{k}"))
+                .expect("a carrier");
+            carrier["frequency_hz"] = json!(9800.0);
+        }
+        model
+    }
+
+    #[test]
+    fn inverters_that_switch_more_are_put_apart_the_same_way_in_every_run() {
+        // Inverters 1, 2, 4 and 6 (and their parts) are one group by work.
+        let model = inverters(&[1, 2, 4, 6]);
+        let (one, stats, _) = run_way(&model, Way::exact(1));
+        assert_eq!(stats.part_balance, None);
+        let (rows, stats, history) = run_way(&model, Way::exact(2));
+        assert!(rows == one, "the rows on two threads");
+        let r = stats.part_balance.expect("eight parts on two threads");
+        assert_eq!((r.weights, r.windows), ("events", 2));
+        assert!(r.regroups >= 1, "{r:?}");
+        assert_eq!(r.last_group_loads.len(), 2);
+        assert_eq!(history.len() as u64, r.regroups);
+        // The same groups at the same steps in another run.
+        let (again, _, history_again) = run_way(&model, Way::exact(2));
+        assert!(again == one);
+        assert_eq!(history_again, history);
+        // Inverters alike: the groups by work stay.
+        let (_, stats, _) = run_way(&inverters(&[]), Way::exact(2));
+        let r = stats.part_balance.expect("eight parts on two threads");
+        assert_eq!((r.weights, r.windows, r.regroups), ("work", 2, 0));
+        // Eight parts on four threads: two parts per thread, no window.
+        let (_, stats, _) = run_way(&model, Way::exact(4));
+        assert_eq!(stats.part_balance, None);
+    }
+
+    #[test]
+    fn the_groups_of_a_ring_by_work_stay() {
+        // No part switches but the one with the fault.
+        let (_, stats, history) = run_way(&ring(24), Way::exact(2));
+        let r = stats.part_balance.expect("24 parts on two threads");
+        assert_eq!((r.weights, r.windows, r.regroups), ("work", 2, 0));
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn groups_that_change_at_every_window_change_nothing() {
+        // The random rings of `random_parts.rs`, with the groups made again
+        // every two steps (by weights turned around the parts, so that they
+        // do change): on two and three threads exactly, and with the search
+        // for the threads, whose candidates then change between searches.
+        let searching = Schedule {
+            warmup: 0,
+            settle: 0,
+            hold: 5,
+            seg_min: 3,
+            seg_max: 3,
+            seg_time: 0.0,
+        };
+        let (mut divided, mut changes) = (0, 0);
+        for seed in 0..40 {
+            let model = super::random_rings::circuit(seed);
+            let (one, stats, _) = run_way(&model, Way::exact(1));
+            if stats.parts < 2 {
+                continue;
+            }
+            divided += 1;
+            let ways = [
+                Way {
+                    balance: Some(2),
+                    ..Way::exact(2)
+                },
+                Way {
+                    balance: Some(2),
+                    ..Way::exact(3)
+                },
+                Way {
+                    threads: 3,
+                    exact: false,
+                    schedule: Some(searching),
+                    balance: Some(2),
+                    order: 0,
+                },
+            ];
+            for (k, way) in ways.into_iter().enumerate() {
+                let (rows, stats, history) = run_way(&model, way);
+                assert!(rows == one, "seed {seed}: way {k}");
+                // With the search the threads held depend on the times
+                // measured (one thread holds no window).
+                if way.exact && stats.threads > 1 {
+                    assert!(!history.is_empty(), "seed {seed}: way {k}");
+                }
+                changes += history.len();
+            }
+        }
+        assert!(divided >= 20, "{divided} divided");
+        assert!(changes >= 1000, "{changes} changes");
+    }
+
+    /// `ring(n)` under `method` with `switching`, with the fault or without.
+    fn ring_with(n: usize, method: &str, switching: &str, fault: bool) -> Value {
+        let mut model = ring(n);
+        model["simulation"]["method"] = json!(method);
+        model["simulation"]["switching"] = json!(switching);
+        if !fault {
+            let components = model["components"].as_array_mut().unwrap();
+            components.retain(|c| c["type"] != "fault");
+        }
+        model
+    }
+
+    #[test]
+    fn a_ring_never_quiet_gives_the_bits_of_one_thread_on_any_threads_in_any_order() {
+        // Issue #19: the fault looks for its zero crossings in every step,
+        // so on two threads and more every step is one hand-over, and the
+        // parts in which nothing happens read the currents of their own
+        // line ends; on one thread a step is two hand-overs, those parts
+        // solved from the currents of the links computed for all at once.
+        for method in ["2s-dirk", "trapezoidal"] {
+            let model = ring_with(12, method, "interpolated", true);
+            let (one, stats, sim) = run_kept(&model, Way::exact(1));
+            assert!(sim.each().never_quiet);
+            assert_eq!(stats.parts, 12);
+            assert!(stats.instants_within_steps > 0, "{method}");
+            for threads in [1, 2, 3, 8] {
+                for order in [0, 1, 7] {
+                    let way = Way {
+                        order,
+                        ..Way::exact(threads)
+                    };
+                    let (rows, stats, _) = run_kept(&model, way);
+                    assert!(rows == one, "{method}: {threads} threads, order {order}");
+                    assert_eq!(stats.threads, threads, "{method}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_is_one_hand_over_on_the_threads_only_when_never_quiet_and_interpolated() {
+        // The simulator after a run on `threads` threads, with the pool of
+        // such a run again (a run drops its threads at its end).
+        let kept = |model: &Value, threads: usize| {
+            let (_, _, mut sim) = run_kept(model, Way::exact(threads));
+            sim.pool = super::super::pool::Pool::new(threads);
+            sim.each_mut().choice.threads = threads;
+            sim
+        };
+        let ring = ring_with(12, "2s-dirk", "interpolated", true);
+        // One thread: two hand-overs, as before.
+        let sim = kept(&ring, 1);
+        assert!(sim.pool.is_none());
+        assert!(sim.each().never_quiet);
+        assert!(!sim.one_call(5, true));
+        // Two threads: one, from the second step on.
+        let mut sim = kept(&ring, 2);
+        assert_eq!(sim.steps_on_threads(), 2);
+        assert!(sim.one_call(5, true));
+        assert!(!sim.one_call(0, true));
+        // A step that the search for the threads measures on one thread of
+        // the pool: two.
+        sim.each_mut().choice.threads = 1;
+        assert!(!sim.one_call(5, true));
+        // Without the fault a step can be one without actions over the
+        // whole circuit: two hand-overs on the threads too.
+        let sim = kept(&ring_with(12, "2s-dirk", "interpolated", false), 2);
+        assert!(!sim.each().never_quiet);
+        assert!(!sim.one_call(5, true));
+        // `grid` switching: two.
+        let sim = kept(&ring_with(12, "2s-dirk", "grid", true), 2);
+        assert!(sim.each().never_quiet);
+        assert!(!sim.places_instants());
+        assert!(!sim.one_call(5, false));
+        // Every part reads control signals: one, on one thread too.
+        let sim = kept(&inverters(&[]), 1);
+        assert!(sim.pool.is_none());
+        assert!(sim.one_call(5, true));
     }
 }

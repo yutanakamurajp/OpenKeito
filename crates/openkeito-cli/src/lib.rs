@@ -1308,6 +1308,14 @@ where
         // search is timed, so this is not among the counts of `solver`.
         object["timing"]["thread_choice"] = json!(choice);
     }
+    if let Some(balance) = &stats.part_balance {
+        // How the parts were grouped on the threads by their switching
+        // events (only a run that solved steps part by part on two or more
+        // threads with three or more parts per thread). It decides which
+        // thread solves a part, not what a part computes, so it is not
+        // among the counts of `solver` either.
+        object["timing"]["part_balance"] = json!(balance);
+    }
     if !stats.dlls.is_empty() {
         // The DLLs of the dll blocks: what they are, their calls and messages.
         object.insert("control_dlls".into(), json!(stats.dlls));

@@ -596,6 +596,34 @@ Every structured document that the tool writes names itself at its top level:
   [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)
   and the times in [performance.md](performance.md); `examples/line_areas.json`
   is three areas joined by two lines.
+  How the run grouped its parts on the threads is in `timing.part_balance`, present only
+  in a run in which the groups could be made by the switching events of the parts: the
+  parts take their own switching actions and at least one step was solved on two or more
+  threads with at least three parts per thread while the threads stayed the same (the
+  choice of the threads held, or `OPENKEITO_EXACT_THREADS`). Otherwise the key is absent,
+  not `null`: one part, one thread, fewer than three parts per thread (8 parts on 4 or 8
+  threads), the steps with actions over the whole circuit, or a run whose threads were
+  only measured. Like `thread_choice` it is in `timing` and not among the counts of
+  `solver`: a group decides which thread solves a part, not what the part computes, so the
+  rows, events and counts do not depend on it. Its fields:
+
+  | Field | Content |
+  |---|---|
+  | `weights` | What the groups of the last steps on the threads were made from: `"work"` (the unknowns and elements of the parts) or `"events"` (that work times 1 + 4 × the switching events of the part per step in the window that made the groups again) |
+  | `regroups` | Times the groups were made again from the events, at most once per window |
+  | `windows` | Windows of 512 steps counted (on the same threads, while the choice of the threads held) |
+  | `last_group_loads` | The load of every group after the last window: the sum over its parts of work × (1 + 4 × events per step) in that window; before the end of the first window, the work of the groups of the first step counted |
+
+  ```json
+  "part_balance": {
+    "weights": "events", "regroups": 1, "windows": 2,
+    "last_group_loads": [568.546875, 594.484375]
+  }
+  ```
+
+  With `OPENKEITO_THREAD_LOG` every change of the groups also goes to the standard error
+  stream. See [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)
+  and [performance.md](performance.md#groups-of-parts-by-their-switching-events-issue-24).
 - `openkeito validate` rejects two kinds of circuits whose equations have no single
   solution, which a run would only find as E200. E142: a loop of ideal branches (voltage
   sources, three-phase sources without `impedance`, closed switches with

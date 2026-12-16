@@ -1487,3 +1487,310 @@ valuable the shorter the run: a run of 500 steps of the 1000-bus ring costs 21 %
   warm-up and a few segments); the run of 20 000 steps repeats it once, after 16 384 steps. Time-dependent
   numbers differ between machines and runs; `timing.thread_choice` of the summary shows
   what a run measured.
+
+## Groups of parts by their switching events (issue #24)
+
+In the steps whose parts take their own switching actions, the parts are dealt out in one
+group per thread, and each group stays on its thread. The groups were made by the size of
+the parts (unknowns plus elements), which does not see how often a part switches. They are
+now made again from the switching events of the parts when that lowers the largest group by
+more than 10 % (at most once per window of 512 steps, with at least three parts per thread;
+[numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own),
+`timing.part_balance` in [model.md](model.md#what-a-summaryjson-means)).
+
+- **Where groups cannot help.** The 8 inverters of the benchmark on 8 threads have one part per
+  group, and the slowest group of a step took 2.7 to 3.0 times the mean group (on the 8 P cores
+  and on all 24 alike; a probe of the time of every part, used only for this study). That is the
+  heaviest part of the step, and which part it is changes from step to step with the
+  carriers: the ranks of the parts in one window of 64 steps and in the next correlated by about
+  0.2, and the only lasting difference was the part with the grid source (+30 %). No grouping of
+  one part per thread can shorten that; what could is solving within a part in parallel, steps
+  that overlap, or another cut of the circuit. With more parts than threads but PWM carriers of
+  one frequency, the groups by size were already as good as any fixed groups: the best fixed
+  groups had 0.99 to 1.05 times their slowest group (replayed from the times of the parts on one
+  thread). The groups only gain
+  where some parts switch more than others for long, with several parts per thread.
+- **Fewer than three parts per thread.** With two parts per thread on all 24 cores (16 threads)
+  the prototype made the slowest models 1 to 3 % slower: one fast part per group is no help when
+  the system moves the thread of that group to an E core. `"auto"` on all 24 cores takes 12 to 24
+  threads for the rings of 16 to 32 inverters below, so they keep the groups by size there.
+
+Rings of PWM inverters made from the benchmark model of 8 inverters (each inverter a part,
+`interpolated`, 20 µs, 3000 steps; 1500 for 32 inverters; "long" three times as many steps), with
+carriers of 2450 Hz, every fourth inverter at 4 times that ("every 4th fast"), or each drawn from
+1225, 2450, 4900 and 9800 Hz ("random"); the 8 inverters at 2450 Hz, and the ring of 1000 buses
+(70 parts, 20 000 steps). Before (v0.32.0) and after, built with `codegen-units = 1`, run in turn,
+median of 7 rounds, 2026-12-16, microseconds per step without the output. Fixed threads with
+`OPENKEITO_EXACT_THREADS`; "8 P" is the mask `C03C03`. The ratio is after / before; the changes
+are those of every round (`timing.part_balance.regroups`), "–" where there are fewer than three
+parts per thread (no key):
+
+| Model | Parts | Threads | Before | After | Ratio | Changes |
+|---|---|---|---|---|---|---|
+| 16 inverters, every 4th fast | 16 | 4, 8 P | 128.68 | 116.84 | 0.908 | 1 |
+| 16 inverters, every 4th fast | 16 | 8, 8 P | 82.43 | 82.80 | 1.004 | – |
+| 24 inverters, random | 24 | 4, 8 P | 226.35 | 213.47 | 0.943 | 1 |
+| 24 inverters, random | 24 | 8, 8 P | 166.07 | 144.66 | 0.871 | 1 |
+| 32 inverters, every 4th fast | 32 | 4, 8 P | 430.75 | 358.73 | 0.833 | 1 |
+| 32 inverters, every 4th fast | 32 | 8, 8 P | 237.57 | 216.43 | 0.911 | 1 |
+| 24 inverters, random | 24 | `auto`, 8 P (8) | 168.74 | 147.59 | 0.875 | 1 |
+| 24 inverters, random, long | 24 | `auto`, 8 P (8) | 166.00 | 140.45 | 0.846 | 1 |
+| 32 inverters, every 4th fast | 32 | `auto`, 8 P (6, 8) | 263.29 | 227.56 | 0.864 | 1 |
+| 32 inverters, every 4th fast, long | 32 | `auto`, 8 P (6) | 258.46 | 241.02 | 0.933 | 1 |
+| 16 inverters, every 4th fast | 16 | `auto`, 8 P (8) | 84.28 | 85.76 | 1.018 | – |
+| 32 inverters, all alike | 32 | 8, 8 P | 147.62 | 149.43 | 1.012 | 0 |
+| 8 inverters, all alike | 8 | 4, 8 P | 35.14 | 35.49 | 1.010 | – |
+| 8 inverters, all alike | 8 | 8, 8 P | 27.13 | 27.11 | 0.999 | – |
+| 8 inverters, all alike | 8 | `auto`, 8 P (8) | 28.02 | 28.21 | 1.007 | – |
+| ring of 1000 buses, `auto` | 70 | 8, 8 P | 77.55 | 76.41 | 0.985 | 0 |
+| ring of 1000 buses, `auto` | 70 | 16, all 24 | 67.28 | 66.99 | 0.996 | 0 |
+| ring of 1000 buses, `auto` | 70 | `auto`, 8 P (8) | 78.49 | 77.27 | 0.984 | 0 |
+
+(The threads chosen by `"auto"` in brackets.) Where the groups changed, they changed once, at the
+end of the first window that counted (step 512 with fixed threads, steps 666 to 864 with `"auto"`,
+whose windows start after its first search), and the step took 5 to 17 % less; by the weights of
+the events, the largest group dropped by 12 to 45 %. The ring of 1000 buses and the inverters alike
+never change their groups: without switching, or with the same switching in every part, the
+weights order the parts as their sizes do. The counting reads no clock: the thread of a part
+reads the number of its events before and after its task.
+
+- **The models where nothing changes** are 0.98 to 1.02 times as fast as before. The 1 to 2 % on
+  the 32 inverters alike and the 16 inverters on 8 threads is not the counting: a build in which no
+  part ever counted (the same code otherwise) measured the same 1.020 and 1.010 in 9 rounds, and
+  v0.32.0 built in the same folder 1.003 and 1.000; it moves with where the code lies in the
+  program.
+- **Bits.** The rows, events and counts of all 252 runs of the table were those of one
+  fingerprint per model. The tests are in `each.rs` (the weights, the threshold, the windows,
+  the next search, the groups of every run alike, and the first 40 random rings of
+  `random_parts.rs` with the groups made anew every two steps on two and three threads and with
+  the search) and `cli.rs`; `benchmarks/work_counts.json` does not change.
+
+## Control blocks as a program (issue #22)
+
+The control blocks were evaluated as trait objects, one call and two copies for each, and the
+previews within a step (`simulation.switching` = "interpolated") walked all of them. The
+plan is now compiled to a flat program; the plain stateless blocks are evaluated in place and
+the others are called as before, and the preview computes only the blocks that have one
+([numerical-method.md](numerical-method.md#evaluation-as-a-program)). The results are the same
+bits: the rows, events, phasors and the counts of the solver of the models of `examples/`,
+`benchmarks/models/` and the control systems below were compared byte for byte with those of
+v0.32.0, and `benchmarks/work_counts.json` did not change.
+
+The times are those of the machine of this page (Windows, one thread pinned to one P core;
+4 and 8 threads on P cores), the two builds (v0.32.0 and this change) run in turn 14 times,
+median, `OPENKEITO_DETAIL_TIMING=1`. The control system `ctrl332` is the 332-block system of
+`control_breakdown_and_threads` (4 machines with AVR and governor, 5 grid-following
+converters), `pwm8` the 8 PWM inverters of `benchmarks/models/pwm_inverters_8_divided.json`.
+Times in ms; `control_s` is the evaluation at the grid points, `solve_s` contains the previews.
+The columns "after" were read with detail timing on, which also times one preview in 64; a run
+with the default (`detail_timing` off) does not pay for that, so its times are not above these.
+One thread:
+
+| Model | `control_s` before | after | `solve_s` before | after | `run_s` before | after | `run_s` change |
+|---|---|---|---|---|---|---|---|
+| ctrl332, 10 µs, `auto` | 65.6 | 54.0 | 457.5 | 442.7 | 461.0 | 446.4 | −3.2 % |
+| ctrl332, 10 µs, `off` | 65.3 | 53.5 | 498.6 | 490.0 | 502.8 | 494.2 | −1.7 % |
+| ctrl332, 20 µs | 33.3 | 27.3 | 226.1 | 218.8 | 228.4 | 221.5 | −3.0 % |
+| ctrl332, 50 µs | 13.5 | 11.1 | 92.5 | 89.4 | 93.9 | 90.7 | −3.4 % |
+| pwm8, 10 µs, `interpolated` | 0.48 | 0.34 | 53.0 | 35.7 | 65.2 | 47.9 | −26.6 % |
+| pwm8, 20 µs, `interpolated` | 0.24 | 0.17 | 45.0 | 27.5 | 56.5 | 39.3 | −30.4 % |
+| `load_step` | 24.9 | 20.4 | 215.6 | 192.0 | 219.1 | 195.5 | −10.8 % |
+| `load_frequency` | 25.6 | 20.9 | 296.3 | 272.0 | 300.5 | 276.1 | −8.1 % |
+| `two_level_bridge` | 1.16 | 1.02 | 30.1 | 24.1 | 84.4 | 78.9 | −6.5 % |
+| `data_center` | 1.41 | 1.38 | 15.2 | 15.1 | 29.3 | 29.3 | 0.0 % |
+
+Four and eight threads (`run_s`, ms):
+
+| Model | 4 threads before | after | change | 8 threads before | after | change |
+|---|---|---|---|---|---|---|
+| ctrl332, 10 µs, `auto` | 357.8 | 343.1 | −4.1 % | 356.0 | 339.5 | −4.6 % |
+| pwm8, 10 µs, `interpolated` | 49.5 | 36.5 | −26.3 % | 42.9 | 31.3 | −27.0 % |
+| pwm8, 20 µs, `interpolated` | 36.0 | 25.2 | −29.9 % | 28.2 | 20.4 | −27.7 % |
+
+- **What is faster.** A plain block costs 1.0 to 1.4 ns instead of 2.5 to 3 ns, so the systems
+  of many gains, sums and limits lose a sixth of `control_s` (18 % for ctrl332, whose
+  `control_s` is 14 % of the run on one thread and more on four to eight, where the serial
+  part counts for more: `run_s` −4 to −5 % there). The blocks with trigonometric functions
+  (the PLL, the transformations of the dq frame, 40 % of ctrl332's `control_s`) cost what they
+  did: a faster version would have to change the order of the operations, which this change
+  does not.
+- **The PWM models gain most**, in the previews, which `control_s` does not contain: with
+  `interpolated` the gate signals are previewed at every switching instant that is looked for
+  (about 100 000 times in `pwm8` at 10 µs), and a preview no longer calls the blocks that hold
+  their outputs. Detail timing gives these as `control_preview_s` and the number of previews
+  next to `control_s` (one preview in 64 is timed; neither is written to `summary.json`), and
+  `control_breakdown_and_threads` prints them with a PWM case. The previews are called from
+  the threads of the pool, so without detail timing they write nothing that is shared.
+- **`data_center`** (12 blocks, mostly `expression`, `timer`, `flip_flop` and `time_series`,
+  which are called as before) is unchanged in the run, and its `control_s` is 2 % lower.
+- **Models without control blocks** run the same code as before: `run_s` of `ring_100_pi` and
+  `rectifier` (one thread) and `ring_100_bergeron_divided` (1, 4 and 8 threads) differs by
+  at most 0.4 %.
+
+## One hand-over per step on the threads (issue #19)
+
+In a step whose parts take their own switching actions on the threads, the work of the parts,
+summed over them, is larger than the same work on one thread: by 25 % for the ring of 1000
+buses, 53 % for the ring of 300 buses, 41 % for the IEEE 39-bus system with `auto`, 194 % for
+it divided at every line and 37 % for the 8 inverters at 20 µs (8 P cores against one P core;
+a build with probes that time every task of a part, used only for this study, 5 rounds).
+
+**Where it comes from.** Little of it is the cores themselves. Eight independent processes of
+one thread each, on the 8 P cores at once (eight times the data, no data shared), took 2.7 to
+3.0 % longer per step than one alone for the inverters, 5 to 7 % for the IEEE system and 8.6 %
+for the ring of 300 buses; one thread with seven other P cores busy with a loop of arithmetic
+2.5 to 3.3 % longer (the clock of the processor under load; the eight processes add the shared
+cache and memory). The rest is data that crosses cores within the process, and it is a nearly
+fixed cost per task of a part, not a share of its work: a part on a thread of the pool took
+1.9 µs longer per task on 8 P cores than on one for the inverters at 20 µs and at 10 µs alike
+(1.1 µs for the part on the thread of the time loop), 1.1 to 1.8 µs for the rings and 1.3 µs
+for the IEEE system at every line. A cache line that moves from one core to another took 72 to
+87 ns here (one thread writing it, another reading it, in turn), so this is about 20 to 25
+lines per task: what the thread of the time loop builds and hands over at every call (the
+references of a step, the locks and views of the parts), the state of the parts and the tallies
+it reads and resets, the solutions and outputs of the parts it reads, and the control signals
+previewed for the end of the step (about a tenth of it). The smaller the parts, the larger the
+share, which is why the IEEE system at every line (27 parts, about 0.6 µs of work per task) loses most.
+
+**What did not help** (the same probes, each against the build before it, the rows the same
+bits):
+
+- Copies of the solution and the right-hand side of each part on cache lines of its own
+  (against neighbouring parts writing the same line): 2.6 points less of the 39.5 % of the
+  inverters at 20 µs, 1.4 % of the time per step on 8 threads.
+- The objects of the lines (histories and constants) aligned to 128 bytes: the same 42 %
+  (against 39.5 %; the noise of the measurement).
+- The time of the step written into the elements by the thread of their part rather than the
+  thread of the time loop, and the parts that read control signals marked by a flag: no change.
+- mimalloc in place of the system heap: the same 39.6 %; it makes every thread about a tenth
+  faster (the inverters 14 to 15 % on 8 threads, the rings 4 %), which is a cost of the
+  allocations on any number of threads, not of the cores sharing data. It would be a dependency
+  written in C, also for the Python module, and is left for a decision of its own.
+
+**The change.** A step was handed over twice when some part could turn out to have nothing to
+do in it: the grid points first; then, on the thread of the time loop, the currents of every
+line for those parts; then the rest of the step. With `interpolated` switching, when some part
+looks for zero crossings or reads control signals in every step (here the fault in each model),
+no step can be one without actions over the whole circuit, and on the threads the step is now
+handed over once: a part in which nothing happens takes the step as the others do and reads
+the currents of its own line ends, from the same samples at the same places
+([numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)).
+On one thread nothing is handed over and the steps keep the two calls: there, one call made
+the step 0.7 to 5.4 % slower (a build of the same change with one call on any number of
+threads and no probes, against the build before, 7 rounds: the rings 1.017 and 1.007, the IEEE
+system 1.013 with `auto` and 1.054 at every line; the currents of a line read once for both
+ends cost less than each end reading its own). `grid` switching and circuits whose steps can
+be without actions keep them too.
+
+Before (the version before this change) and after, both built with `codegen-units = 1`, run in
+turn, median of 7 rounds, 2026-12-16, microseconds per step without the output; "1 P" is one P
+core (mask `400`), "8 P" the 8 P cores (`C03C03`), "all 24" all cores (`FFFFFF`), fixed threads
+with `OPENKEITO_EXACT_THREADS` (at most one per part); `"auto"` on all 24 cores:
+
+| Model | Parts | Threads | Before | After | Ratio |
+|---|---|---|---|---|---|
+| ring of 300 buses, `auto` | 21 | 1, 1 P | 73.09 | 72.89 | 0.997 |
+| | | 8, 8 P | 27.41 | 20.23 | **0.738** |
+| | | 16, all 24 | 27.62 | 19.33 | 0.700 |
+| | | `"auto"`, all 24 | 23.15 | 14.41 | 0.623 |
+| ring of 1000 buses, `auto` | 70 | 1, 1 P | 301.15 | 299.62 | 0.995 |
+| | | 8, 8 P | 77.77 | 57.98 | **0.745** |
+| | | 16, all 24 | 66.83 | 46.07 | 0.689 |
+| | | `"auto"`, all 24 | 68.19 | 47.36 | 0.695 |
+| IEEE 39-bus system, `auto` | 4 | 1, 1 P | 16.95 | 16.86 | 0.995 |
+| | | 4, 8 P | 12.69 | 10.17 | **0.801** |
+| | | 4, all 24 | 13.06 | 10.30 | 0.789 |
+| | | `"auto"`, all 24 | 13.07 | 10.55 | 0.807 |
+| IEEE 39-bus system, `every_line` | 27 | 1, 1 P | 21.74 | 21.79 | 1.002 |
+| | | 8, 8 P | 23.28 | 12.88 | **0.553** |
+| | | 16, all 24 | 22.63 | 11.16 | 0.493 |
+| | | `"auto"`, all 24 | 22.30 | 13.13 | 0.589 |
+| 8 inverters, `interpolated`, 20 µs, `every_line` | 8 | 1, 1 P | 38.38 | 38.32 | 0.998 |
+| | | 8, 8 P | 19.19 | 18.94 | 0.987 |
+| | | 8, all 24 | 19.43 | 19.11 | 0.984 |
+| | | `"auto"`, all 24 | 20.00 | 19.77 | 0.989 |
+
+- On the threads the rings take a quarter to a third less time per step and the IEEE system a
+  fifth (`auto`) to a half (`every_line`, which now gains from the threads: 12.9 µs on 8 against
+  21.8 on one thread, where it was slower on 8 than on one before). On one thread the times are
+  those of before (0.995 to 1.002). The 8 inverters already took each step in one call (every
+  part reads control signals): their code is the same, and 0.98 to 0.99 is within the spread of
+  the rounds (18.7 to 20.2 µs before, 18.7 to 19.6 after, on 8 P cores).
+- The work moves, and the hand-over is paid once. With the probes, 8 P cores against one P
+  core, each path against itself on one thread:
+
+| Model | Hand-overs | Parts, 1 thread | Parts, 8 threads | Increase | Time loop alone, 8 threads | Step, 8 threads |
+|---|---|---|---|---|---|---|
+| ring of 300 buses | 2 (before) | 70.02 | 107.21 | +53.1 % | 8.86 | 27.99 |
+| | 1 (after) | 75.87 | 109.75 | +44.6 % | 3.11 | 21.15 |
+| ring of 1000 buses | 2 | 290.55 | 363.07 | +25.0 % | 26.06 | 83.30 |
+| | 1 | 314.92 | 369.45 | +17.3 % | 8.07 | 60.91 |
+| IEEE 39-bus system, `auto` | 2 | 16.45 | 23.18 | +40.9 % | 5.16 | 13.57 |
+| | 1 | 17.82 | 23.77 | +33.3 % | 3.13 | 11.04 |
+| IEEE 39-bus system, `every_line` | 2 | 17.88 | 52.53 | +193.7 % | 14.22 | 24.83 |
+| | 1 | 25.96 | 57.03 | +119.7 % | 5.56 | 15.61 |
+
+  ("Parts" is the time of all tasks of the parts summed, "time loop alone" the time of the step
+  on the thread of the time loop outside the calls of the pool, both µs per step; the build with
+  probes is slower than the build of the table above.) The parts now compute the currents of
+  their own lines, which the thread of the time loop computed alone before (on one thread the
+  parts take 8 % more for the rings and the IEEE system with `auto`, 45 % more at every line),
+  and on 8 threads that work is spread over the threads: the thread of the time loop is
+  alone for 8.1 instead of 26.1 µs of the step of the ring of 1000 buses. The increase of the
+  work of the parts on 8 threads falls from 25 to 17 % (ring of 1000 buses), 53 to 45 % (300
+  buses), 41 to 33 % and 194 to 120 % (IEEE system), as one call pays the fixed cost of a task
+  once instead of twice. What is left is the cost per task described above, which a part that
+  is solved on the same thread at every step still pays for what the thread of the time loop
+  writes and reads around the call. The 8 inverters, whose steps were one call before as
+  after, are not in this table: the two sets of runs of the same path gave +36.5 % and +48.0 %
+  (their 3000 steps on 8 threads took 20.2 to 25.7 µs per step from round to round), so the
+  probes do not resolve a difference of that size there.
+- **Bits.** The rows, events and counts of all runs of the table were those of one fingerprint
+  per model, and those of the 47 examples, the 3 models of `benchmarks/models/` and the 8 models
+  of this study (5 above and 3 more of the inverters) on 1 and 8 threads, before and after, are
+  the same bits (232 runs). `benchmarks/work_counts.json` does not change. Tests: the ring with
+  a fault of `each.rs` on 1, 2, 3 and 8 threads in three orders of the parts under both methods
+  against one thread, which path a step takes (one thread, the threads, a search measuring one
+  thread on the pool, `grid`, no fault), and the currents of a line read at both ends at once
+  and end by end, the same bits (`lines.rs`).
+
+## Steps of a part without allocation (issue #19)
+
+A switching step of a part (`simulation.switching` = "interpolated") made new vectors many
+times: the diode states and currents at the grid point and at every trial solution, the list
+of the diodes `settle` had visited (one vector per state), the indices that changed or
+flipped, the names for the cancelling of reversals, the entries of the links of the part
+(`boundary_other`, made again whenever `alpha` changes), and, at every factorization, a copy
+of the dense matrix, the pivots and the work vectors of `Lu::factor`. The 8 PWM inverters of
+`pwm_inverters_8_divided.json` with a time step of 20 µs or 10 µs and 0.06 s (called `inv8`
+below) made about 727 000 allocations in the 3 000 steps at 20 µs (one thread).
+
+Now the part keeps its vectors (`PartState`: states, currents, indices, the states of `settle`
+as one flat list of `n` entries per state, the diodes it changed, the entries of one link), takes
+them for a step and gives them back; the factors it replaces are kept (`PartLu::spare`) and the
+next factorization is made in their `lu` and `perm` (`Lu::factor_reusing`), in the assembly matrix
+and the work vectors of the thread. The operations and their order are those of `Lu::factor`,
+so the rows, the events and the counts of the solver are the same bits: the models of
+`examples/`, `benchmarks/models/` and the eight models of the measurements of this issue (58)
+gave the same `result.csv`, `events.csv` and `summary.json` (the solver counts, events,
+statistics and rows) with 1 and 8 threads, and `benchmarks/work_counts.json` did not
+change. The factorizations of the sparse solver (faer) are not covered, and the names of the
+events (`SwitchEvent::component`, about 7 events per step) are still `String`s: sharing them
+would change that type.
+
+In a prototype with the same code as this change the allocations of `inv8` fall from about
+727 000 to 460 000 at 20 µs (one thread; 733 000 to 467 000 on 8) and from 795 000 to 476 000 at
+10 µs. The prototype ran in turn with the build before it (7 runs each, median,
+`codegen-units = 1`, P cores) and took this much of the time of a step of the eight PWM
+inverters (`pwm_inverters_8_divided.json` itself in the last row):
+
+| Model | 1 thread | 8 threads |
+|---|---|---|
+| `inv8`, 20 µs | 0.905 | 0.946 |
+| `inv8`, 10 µs | 0.906 | 0.900 |
+| `pwm_inverters_8_divided.json` | 0.910 | 0.929 |
+
+The three-phase rings (300 and 1000 buses) and the IEEE 39-bus network change by at most 1 %:
+their parts make few allocations. The ratio of the work of 8 threads to that of 1 does not
+fall (the work of one thread falls, the cost of handing a part to another core does not), so
+this is a cheaper step, not a better division.

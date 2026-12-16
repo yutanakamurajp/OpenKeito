@@ -21,10 +21,17 @@
 //!
 //! A block type implements [`Block`] in a module here. To add one, write
 //! the block and add one line to the list of `build`.
+//!
+//! The evaluation does not walk the blocks as trait objects only: the plain
+//! stateless ones are compiled to a program of `ir.rs`, which calls the same
+//! functions of the blocks and gives the same bits (see there).
 
 mod blocks;
 mod dll;
 mod dynamic;
+mod ir;
+#[cfg(test)]
+mod ir_tests;
 mod logic;
 mod nonlinear;
 mod time;
@@ -35,6 +42,8 @@ use openkeito_model as model;
 
 #[cfg(test)]
 use blocks::triangle;
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Largest number of passes over the blocks of a loop at one grid point.
 pub const MAX_LOOP_ITERATIONS: u64 = 100;
@@ -87,6 +96,13 @@ pub(crate) trait Block: Sync {
     /// the instant within a step at which a gate signal changes
     /// (`simulation.switching` = "interpolated"). The block is not changed.
     fn preview(&self, _t: f64, _signals: &[f64], _out: &mut [f64]) {}
+
+    /// True for a block whose `preview` is not the default: the preview of
+    /// the other blocks leaves their outputs, and the compiled preview does
+    /// not call them. A block that implements `preview` must say so here.
+    fn has_preview(&self) -> bool {
+        false
+    }
 
     /// An instant `t` within a step at which the solver has switched
     /// elements on the signals previewed there (`signals`). A block that
@@ -309,7 +325,20 @@ pub(crate) struct Controls {
     pub values: Vec<f64>,
     /// Passes over the blocks of loops beyond the first, in the whole run.
     pub loop_iterations: u64,
+    /// The plan compiled to a program (`ir.rs`).
+    ir: ir::Program,
+    /// Measure the time of the previews (`PREVIEW_SAMPLE`).
+    detail_timing: bool,
+    /// Calls of `preview_with_overrides` (counted with `detail_timing` only).
+    preview_calls: AtomicU64,
+    /// Time in them, in nanoseconds: that of every `PREVIEW_SAMPLE`-th call
+    /// times `PREVIEW_SAMPLE`.
+    preview_ns: AtomicU64,
 }
+
+/// With the detail timing, one preview in this many is timed (a clock
+/// reading costs more than a preview does) and counted this many times.
+const PREVIEW_SAMPLE: u64 = 64;
 
 impl Controls {
     /// Builds the blocks `controls` (of the tests, without dll blocks) for
@@ -423,7 +452,12 @@ impl Controls {
                 .all(|(c, r)| r.1 <= MAX_OUTPUTS || matches!(c, model::Control::Dll(_))),
             "a block has more than {MAX_OUTPUTS} outputs"
         );
+        let ir = ir::compile(controls, &blocks, &ranges, &plan, &names, &measurement);
         Controls {
+            ir,
+            detail_timing: false,
+            preview_calls: AtomicU64::new(0),
+            preview_ns: AtomicU64::new(0),
             labels: controls
                 .iter()
                 .map(|c| (c.name().to_string(), c.type_name()))
@@ -484,6 +518,19 @@ impl Controls {
 
     #[inline(always)]
     fn evaluate_inner(
+        &mut self,
+        t: f64,
+        measured: &[f64],
+        overrides: &[(usize, f64)],
+        commit: bool,
+    ) -> Result<(), ControlError> {
+        self.evaluate_ir(t, measured, overrides, commit)
+    }
+
+    /// `evaluate_inner` by the blocks alone, without the compiled program:
+    /// the reference that the tests compare it with.
+    #[cfg(test)]
+    fn evaluate_reference(
         &mut self,
         t: f64,
         measured: &[f64],
@@ -640,6 +687,55 @@ impl Controls {
 
     /// Like `preview`, keeping any `overrides` held over the step.
     pub fn preview_with_overrides(&self, t: f64, out: &mut [f64], overrides: &[(usize, f64)]) {
+        // The workers of the pool call this in parallel, so without the detail
+        // timing nothing shared is written (a counter would lose counts and
+        // bounce its cache line between the cores): only `detail_timing`, which
+        // is not changed during a run, is read.
+        if !self.detail_timing {
+            self.preview_untimed(t, out, overrides);
+            return;
+        }
+        let calls = self.preview_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if calls % PREVIEW_SAMPLE == 0 {
+            let started = crate::clock::Stopwatch::start();
+            self.preview_untimed(t, out, overrides);
+            let ns = (started.elapsed_s() * 1e9) as u64 * PREVIEW_SAMPLE;
+            self.preview_ns.fetch_add(ns, Ordering::Relaxed);
+        } else {
+            self.preview_untimed(t, out, overrides);
+        }
+    }
+
+    /// Measures the time of the previews from now on (`preview_seconds`).
+    pub fn set_detail_timing(&mut self, enabled: bool) {
+        self.detail_timing = enabled;
+    }
+
+    /// Number of previews (`preview_with_overrides`) so far with the detail
+    /// timing; 0 without it.
+    pub fn preview_calls(&self) -> u64 {
+        self.preview_calls.load(Ordering::Relaxed)
+    }
+
+    /// Estimate of the time in the previews so far, in seconds, from one in
+    /// `PREVIEW_SAMPLE` timed; 0 without the detail timing.
+    pub fn preview_seconds(&self) -> f64 {
+        self.preview_ns.load(Ordering::Relaxed) as f64 * 1e-9
+    }
+
+    #[inline]
+    fn preview_untimed(&self, t: f64, out: &mut [f64], overrides: &[(usize, f64)]) {
+        if overrides.is_empty() && self.preview_ir(t, out) {
+            return;
+        }
+        self.preview_by_plan(t, out, overrides);
+    }
+
+    /// The preview by the walk over the plan, which calls the `preview` of
+    /// every block. It is that of a model whose previewed blocks read a
+    /// signal that the plan writes after them (the walk then reads what the
+    /// last preview left in `out`), and with overrides held over the step.
+    fn preview_by_plan(&self, t: f64, out: &mut [f64], overrides: &[(usize, f64)]) {
         let mut outputs = [0.0; MAX_OUTPUTS];
         for group in &self.plan {
             for &i in &group.blocks {
@@ -661,6 +757,15 @@ impl Controls {
                 }
             }
         }
+    }
+}
+
+impl Controls {
+    /// The preview by the walk over the plan alone: the reference that the
+    /// tests compare the compiled preview with.
+    #[cfg(test)]
+    fn preview_reference(&self, t: f64, out: &mut [f64], overrides: &[(usize, f64)]) {
+        self.preview_by_plan(t, out, overrides)
     }
 }
 

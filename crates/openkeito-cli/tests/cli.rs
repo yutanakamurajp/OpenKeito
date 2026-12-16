@@ -1275,6 +1275,111 @@ fn the_log_of_the_thread_choice_does_not_stop_a_run_whose_stderr_is_closed() {
     assert!(!String::from_utf8_lossy(&result.stderr).contains("thread choice"));
 }
 
+/// The model of `benchmarks/` with eight PWM inverters on lines (a part
+/// each) for 1100 steps, the carriers of inverters 1, 2, 4 and 6 four times
+/// as fast: their parts are one group by work on two threads. The file in
+/// `dir`.
+fn fast_inverters(dir: &Path) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/models/pwm_inverters_8_divided.json");
+    let mut model: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("the model")).expect("JSON");
+    model["simulation"]["end_time_s"] = 0.011.into();
+    for c in model["controls"].as_array_mut().expect("controls") {
+        let name = c["name"].as_str().unwrap_or_default().to_string();
+        if ["carrier1", "carrier2", "carrier4", "carrier6"].contains(&name.as_str()) {
+            c["frequency_hz"] = 9800.0.into();
+        }
+    }
+    let file = dir.join("fast_inverters.json");
+    std::fs::write(&file, model.to_string()).unwrap();
+    file.to_str().unwrap().to_string()
+}
+
+/// `openkeito run` of `model` into `out` with the given arguments and
+/// environment variables: the summary and the standard error stream.
+fn run_model(model: &str, out: &Path, more: &[&str], envs: &[(&str, &str)]) -> (Value, String) {
+    let result = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args(["run", model, "--out"])
+        .arg(out)
+        .args(more)
+        .envs(envs.iter().copied())
+        .output()
+        .expect("openkeito starts");
+    let summary: Value = serde_json::from_slice(&result.stdout).expect("a summary");
+    assert_eq!(result.status.code(), Some(0), "{summary}");
+    assert_eq!(summary["status"], "completed", "{summary}");
+    let log = String::from_utf8_lossy(&result.stderr).into_owned();
+    (summary, log)
+}
+
+#[test]
+fn the_summary_tells_how_the_parts_were_grouped_on_the_threads() {
+    let dir = scratch("part_balance");
+    let model = fast_inverters(&dir);
+    let exact = ("OPENKEITO_EXACT_THREADS", "1");
+    let (two, log) = run_model(
+        &model,
+        &dir.join("two"),
+        &["--threads", "2"],
+        &[exact, ("OPENKEITO_THREAD_LOG", "1")],
+    );
+    let balance = &two["timing"]["part_balance"];
+    assert_eq!(balance["weights"], "events", "{balance}");
+    assert_eq!(balance["windows"], 2, "{balance}");
+    assert!(balance["regroups"].as_u64().unwrap() >= 1, "{balance}");
+    let loads = balance["last_group_loads"].as_array().expect("loads");
+    assert_eq!(loads.len(), 2, "{balance}");
+    assert!(loads.iter().all(|l| l.as_f64().unwrap() > 0.0));
+    assert!(log.contains("part balance: step "), "{log}");
+    assert!(two["solver"].get("part_balance").is_none());
+    // A run that does not group parts by their events has no key (not
+    // null): one thread, fewer than three parts per thread, the steps with
+    // actions over the whole circuit, one part.
+    let (one, _) = run_model(&model, &dir.join("one"), &["--threads", "1"], &[]);
+    assert!(one["timing"].get("part_balance").is_none(), "{one}");
+    let (four, _) = run_model(&model, &dir.join("four"), &["--threads", "4"], &[exact]);
+    assert_eq!(four["solver"]["threads"], 4);
+    assert!(four["timing"].get("part_balance").is_none(), "{four}");
+    let (whole, _) = run_model(
+        &model,
+        &dir.join("whole"),
+        &["--threads", "2"],
+        &[exact, ("OPENKEITO_WHOLE_SWITCHING", "1")],
+    );
+    assert!(whole["timing"].get("part_balance").is_none(), "{whole}");
+    let (rlc, _) = run_model(&example("rlc.json"), &dir.join("rlc"), &[], &[]);
+    assert!(rlc["timing"].get("part_balance").is_none(), "{rlc}");
+    // The rows do not depend on it.
+    let rows = |name: &str| std::fs::read(dir.join(name).join("result.csv")).unwrap();
+    assert!(rows("two") == rows("one"));
+    assert!(rows("four") == rows("one"));
+    // The log goes on while the standard error stream cannot be written.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args(["run", &model, "--threads", "2", "--out"])
+        .arg(dir.join("closed"))
+        .env(exact.0, exact.1)
+        .env("OPENKEITO_THREAD_LOG", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("openkeito starts");
+    drop(child.stderr.take());
+    let mut text = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "{text}");
+    let closed: Value = serde_json::from_str(&text).expect("a summary");
+    assert_eq!(closed["status"], "completed");
+    assert_eq!(closed["timing"]["part_balance"], *balance);
+    assert!(rows("closed") == rows("one"));
+}
+
 /// A run in memory (for hosts without files, such as the browser) returns
 /// the files of a run into a directory, byte for byte.
 #[test]

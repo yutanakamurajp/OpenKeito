@@ -27,6 +27,13 @@ pub trait Scalar:
     /// x times a real number.
     fn scale(self, s: f64) -> Self;
     fn is_finite(self) -> bool;
+    /// A zero matrix of `n` unknowns to assemble for a factorization, and
+    /// its vector given back when the factorization is done (kept by the
+    /// thread for the next one where the type allows it).
+    fn dense_assembly(n: usize) -> DenseMatrix<Self> {
+        DenseMatrix::zeros(n)
+    }
+    fn give_back_assembly(_m: DenseMatrix<Self>) {}
 }
 
 impl Scalar for f64 {
@@ -40,6 +47,15 @@ impl Scalar for f64 {
     }
     fn is_finite(self) -> bool {
         f64::is_finite(self)
+    }
+    fn dense_assembly(n: usize) -> DenseMatrix<f64> {
+        let mut a = ASSEMBLY.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        a.clear();
+        a.resize(n * n, 0.0);
+        DenseMatrix { n, a }
+    }
+    fn give_back_assembly(m: DenseMatrix<f64>) {
+        ASSEMBLY.with(|c| *c.borrow_mut() = m.a);
     }
 }
 
@@ -127,10 +143,26 @@ impl<T: Scalar> Lu<T> {
     /// Factorizes `m`. On a singular matrix returns the index of the unknown
     /// (column) that cannot be determined.
     pub fn factor(m: &DenseMatrix<T>) -> Result<Lu<T>, usize> {
+        Self::factor_reusing(m, None)
+    }
+
+    /// `factor` in the vectors of `reuse` (factors no longer needed), with
+    /// the work vectors of the thread: the same arithmetic, without
+    /// allocating once the vectors are large enough (issue #19).
+    pub fn factor_reusing(m: &DenseMatrix<T>, reuse: Option<Lu<T>>) -> Result<Lu<T>, usize> {
         let n = m.n;
-        let mut a = m.a.clone();
-        let mut perm: Vec<usize> = (0..n).collect();
-        let mut scale = vec![0.0; n];
+        let (mut a, mut perm) = match reuse {
+            Some(lu) => (lu.lu, lu.perm),
+            None => (Vec::new(), Vec::new()),
+        };
+        a.clear();
+        a.extend_from_slice(&m.a);
+        perm.clear();
+        perm.extend(0..n);
+        let mut work = Work(LU_WORK.with(|c| std::mem::take(&mut *c.borrow_mut())));
+        let (scale, col_max) = (&mut work.0 .0, &mut work.0 .1);
+        scale.clear();
+        scale.resize(n, 0.0);
         let mut min_scaled_pivot = f64::INFINITY;
         for i in 0..n {
             let max = a[i * n..(i + 1) * n]
@@ -141,14 +173,15 @@ impl<T: Scalar> Lu<T> {
             }
             scale[i] = 1.0 / max;
         }
-        let mut col_max = vec![0.0_f64; n];
+        col_max.clear();
+        col_max.resize(n, 0.0);
         for i in 0..n {
             let s = scale[i];
             for j in 0..n {
                 col_max[j] = col_max[j].max(s * a[i * n + j].magnitude());
             }
         }
-        for c in &mut col_max {
+        for c in col_max.iter_mut() {
             *c = c.min(1.0);
         }
         for k in 0..n {
@@ -401,6 +434,16 @@ impl Solver {
         &self,
         assemble: impl Fn(&mut dyn Stamp<T>),
     ) -> Result<Factors<T>, FactorError> {
+        self.factor_unique_reusing(assemble, None)
+    }
+
+    /// `factor_unique` in the vectors of `reuse`, factors no longer needed
+    /// (dense factors only; others are dropped).
+    pub(crate) fn factor_unique_reusing<T: Scalar + faer::traits::ComplexField>(
+        &self,
+        assemble: impl Fn(&mut dyn Stamp<T>),
+        reuse: Option<Factors<T>>,
+    ) -> Result<Factors<T>, FactorError> {
         // The largest magnitude written into every row, in a buffer of the
         // thread that the factorizations share.
         let mut largest = Buffer(LARGEST.with(|c| std::mem::take(&mut *c.borrow_mut())));
@@ -408,13 +451,19 @@ impl Solver {
             Solver::Dense(n) => {
                 largest.0.clear();
                 largest.0.resize(*n, 0.0);
-                let mut m = DenseMatrix::<T>::zeros(*n);
+                let reuse = match reuse {
+                    Some(Factors::Dense(lu)) => Some(lu),
+                    _ => None,
+                };
+                let mut m = T::dense_assembly(*n);
                 let mut s = Largest {
                     m: &mut m,
                     largest: &mut largest.0,
                 };
                 assemble(&mut s);
-                let lu = Lu::factor(&m).map_err(FactorError::Singular)?;
+                let lu = Lu::factor_reusing(&m, reuse);
+                T::give_back_assembly(m);
+                let lu = lu.map_err(FactorError::Singular)?;
                 (Factors::Dense(lu), None)
             }
             Solver::Sparse(symbolic) => {
@@ -452,6 +501,25 @@ impl Solver {
             Ok(()) => Ok(factors),
             Err(e) => Err(FactorError::NotUnique(e)),
         }
+    }
+}
+
+thread_local! {
+    /// The work vectors of `Lu::factor_reusing` (the scales of the rows and
+    /// the largest scaled entries of the columns).
+    static LU_WORK: std::cell::RefCell<(Vec<f64>, Vec<f64>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// The dense matrix that `Solver::factor_unique_reusing` assembles.
+    static ASSEMBLY: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Gives the work vectors back to `LU_WORK` on every way out.
+struct Work((Vec<f64>, Vec<f64>));
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        LU_WORK.with(|c| *c.borrow_mut() = v);
     }
 }
 
@@ -807,5 +875,130 @@ mod tests {
         for (a, e) in x.iter().zip(expected) {
             assert!((a - e).norm() < 1e-14, "{x:?}");
         }
+    }
+    /// A matrix of `n` unknowns of pseudo-random entries (a generator of
+    /// its own: the same matrices on every run).
+    fn random_matrix(n: usize, seed: &mut u64) -> DenseMatrix<f64> {
+        let mut m = DenseMatrix::zeros(n);
+        for i in 0..n {
+            for j in 0..n {
+                *seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (*seed >> 11) as f64 / (1u64 << 53) as f64;
+                // Entries of widely different sizes, some of them zero.
+                let v = if u < 0.2 {
+                    0.0
+                } else {
+                    (u - 0.6) * 10f64.powi((j % 5) as i32 - 2)
+                };
+                m.add(i, j, v);
+            }
+        }
+        m
+    }
+
+    /// Whether the factors are the same to the last bit (the shortest text
+    /// that reads back as a number tells two numbers apart).
+    fn same_bits<T: Scalar>(a: &Lu<T>, b: &Lu<T>) -> bool {
+        a.n == b.n
+            && a.perm == b.perm
+            && a.min_scaled_pivot.to_bits() == b.min_scaled_pivot.to_bits()
+            && format!("{:?}", a.lu) == format!("{:?}", b.lu)
+    }
+
+    #[test]
+    fn factoring_in_reused_vectors_is_bit_for_bit_the_factorization() {
+        let mut seed = 7;
+        // Sizes that grow, shrink and repeat, so that the vectors of the
+        // factors and of the thread are too large, too small and just right.
+        let mut spare: Option<Lu<f64>> = None;
+        for n in [4, 9, 9, 2, 17, 1, 17, 6, 0, 5] {
+            let m = random_matrix(n, &mut seed);
+            let fresh = Lu::factor(&m);
+            let reused = Lu::factor_reusing(&m, spare.take());
+            match (fresh, reused) {
+                (Ok(a), Ok(b)) => {
+                    assert!(same_bits(&a, &b), "n = {n}");
+                    let rhs: Vec<f64> = (0..n).map(|i| 1.0 + i as f64).collect();
+                    let (mut xa, mut xb) = (vec![0.0; n], vec![0.0; n]);
+                    a.solve(&rhs, &mut xa);
+                    b.solve(&rhs, &mut xb);
+                    assert!(xa.iter().zip(&xb).all(|(p, q)| p.to_bits() == q.to_bits()));
+                    spare = Some(b);
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b, "n = {n}"),
+                (a, b) => panic!("n = {n}: {:?} against {:?}", a.is_ok(), b.is_ok()),
+            }
+        }
+    }
+
+    #[test]
+    fn factors_reused_after_a_singular_matrix_carry_nothing_of_it() {
+        let mut seed = 99;
+        let first = random_matrix(6, &mut seed);
+        let spare = Lu::factor(&first).unwrap();
+        // Singular: two equal rows. The factors given for reuse are gone,
+        // and the vectors of the thread must be back for the next one.
+        let mut singular = DenseMatrix::zeros(6);
+        for i in 0..6 {
+            // Rows 4 and 5 are the same.
+            let r = i.min(4);
+            for j in 0..6 {
+                singular.add(i, j, 1.0 + ((r + 1) * (j + 2) % 7) as f64);
+            }
+        }
+        let err = Lu::factor_reusing(&singular, Some(spare)).unwrap_err();
+        assert_eq!(err, Lu::factor(&singular).unwrap_err());
+        // The next factorizations, in no reused factors and in those of an
+        // earlier one, are those of a fresh thread.
+        let m = random_matrix(8, &mut seed);
+        let expected = Lu::factor(&m).unwrap();
+        let again = Lu::factor_reusing(&m, None).unwrap();
+        assert!(same_bits(&expected, &again));
+        let third = Lu::factor_reusing(&m, Some(again)).unwrap();
+        assert!(same_bits(&expected, &third));
+    }
+
+    #[test]
+    fn the_assembly_matrix_of_the_thread_comes_back_zero() {
+        let mut m = f64::dense_assembly(5);
+        assert_eq!(m.n(), 5);
+        for i in 0..5 {
+            for j in 0..5 {
+                m.add(i, j, 1.0 + (i + j) as f64);
+            }
+        }
+        f64::give_back_assembly(m);
+        // Smaller, larger and equal in size: all zero, of the right size.
+        for n in [3, 8, 5, 0] {
+            let m = f64::dense_assembly(n);
+            assert_eq!((m.n(), m.a.len()), (n, n * n));
+            assert!(m.a.iter().all(|&v| v.to_bits() == 0.0_f64.to_bits()));
+            let mut m = m;
+            if n > 0 {
+                m.add(n - 1, n - 1, 3.0);
+            }
+            f64::give_back_assembly(m);
+        }
+    }
+
+    #[test]
+    fn complex_factors_are_made_in_reused_vectors_too() {
+        let j = Complex64::new(0.0, 1.0);
+        let mut m = DenseMatrix::<Complex64>::zeros(3);
+        for i in 0..3 {
+            for k in 0..3 {
+                m.add(
+                    i,
+                    k,
+                    Complex64::new(1.0 + (i * k) as f64, (i + 2 * k) as f64) * j,
+                );
+            }
+            m.add(i, i, Complex64::new(5.0, 1.0));
+        }
+        let a = Lu::factor(&m).unwrap();
+        let b = Lu::factor_reusing(&m, Some(a.clone())).unwrap();
+        assert!(same_bits(&a, &b));
     }
 }

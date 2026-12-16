@@ -46,6 +46,15 @@ pub struct Timing {
     /// Evaluating control blocks when detail timing is enabled.
     #[serde(skip)]
     pub control_s: f64,
+    /// Previewing the control blocks within steps (`simulation.switching` =
+    /// "interpolated", which `control_s` does not contain) when detail timing
+    /// is enabled: one preview in 64 is timed, and the time counted 64 times.
+    #[serde(skip)]
+    pub control_preview_s: f64,
+    /// Number of previews of the control blocks (counted when detail timing is
+    /// enabled).
+    #[serde(skip)]
+    pub control_preview_calls: u64,
     /// Handing rows to the output sink (formatting and writing the CSV).
     pub output_s: f64,
     pub total_s: f64,
@@ -92,6 +101,30 @@ pub struct ThreadChoiceReport {
     pub decisions_truncated: bool,
 }
 
+/// How the parts of a divided circuit were grouped on the threads by their
+/// switching events (`sim/each.rs`, `PartBalance`), for
+/// `timing.part_balance` of the summary. Only a run that solved steps part
+/// by part on at least two threads with at least three parts per thread
+/// has it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PartBalanceReport {
+    /// What the groups of the last steps on the threads were made from:
+    /// "work" (the unknowns and elements of the parts) or "events" (that
+    /// work times 1 + 4 x the switching events of the part per step, over
+    /// the window that made the groups again).
+    pub weights: &'static str,
+    /// Times the groups were made again from the events of a window.
+    pub regroups: u64,
+    /// Windows of 512 steps counted (on the same threads, while the choice
+    /// of the threads held).
+    pub windows: u64,
+    /// The load of every group after the last window: the sum over its
+    /// parts of work x (1 + 4 x events per step) in that window. Before the
+    /// end of the first window, the work of the groups of the first step
+    /// counted.
+    pub last_group_loads: Vec<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RunStats {
     pub unknowns: usize,
@@ -112,6 +145,11 @@ pub struct RunStats {
     /// actions over the whole circuit, or a run too short for a search).
     #[serde(skip)]
     pub thread_choice: Option<ThreadChoiceReport>,
+    /// How the parts were grouped on the threads by their switching
+    /// events; none when no step was solved part by part on two or more
+    /// threads with three or more parts per thread.
+    #[serde(skip)]
+    pub part_balance: Option<PartBalanceReport>,
     /// Largest condition estimate (reciprocal of the smallest scaled pivot)
     /// of the factorizations. Rounding errors in the solutions are about
     /// this many times the machine epsilon (2.2e-16), relative to their
@@ -280,6 +318,19 @@ pub(super) fn cancel_reversals(
     before: &[i8],
     after: &[i8],
 ) {
+    cancel_reversals_by(stats, time_s, names.len(), |k| names[k], before, after);
+}
+
+/// `cancel_reversals` with the name of the k-th of `count` elements given
+/// by `name`, without a vector of names (issue #19).
+pub(super) fn cancel_reversals_by<'n>(
+    stats: &mut impl Events,
+    time_s: f64,
+    count: usize,
+    name: impl Fn(usize) -> &'n str,
+    before: &[i8],
+    after: &[i8],
+) {
     let events = stats.events();
     let first = events
         .iter()
@@ -288,16 +339,17 @@ pub(super) fn cancel_reversals(
     if events.len() - first < 2 {
         return;
     }
-    for (k, name) in names.iter().enumerate() {
-        let of_name = |e: &SwitchEvent| e.component == *name && e.action != "step";
-        let count = events[first..].iter().filter(|e| of_name(e)).count();
-        if count < 2 {
+    for k in 0..count {
+        let name = name(k);
+        let of_name = |e: &SwitchEvent| e.component == name && e.action != "step";
+        let changes = events[first..].iter().filter(|e| of_name(e)).count();
+        if changes < 2 {
             continue;
         }
         // An odd number of changes is one change: the first. An even
         // number is none, or a change of direction: the first two.
         let turned = before[k] != 0 && after[k] != 0 && before[k] != after[k];
-        let mut keep: usize = if count % 2 == 1 {
+        let mut keep: usize = if changes % 2 == 1 {
             1
         } else if turned {
             2
@@ -379,5 +431,67 @@ mod tests {
             .collect();
         assert_eq!(left, [("A1", "open"), ("A1", "close")]);
         assert_eq!(stats.events[0].interrupted_current_a, Some(0.5));
+    }
+    /// The events left at 2 s of a run, by one of the two ways to cancel.
+    fn left_after(by_names: bool, before: &[i8], after: &[i8]) -> Vec<(String, &'static str)> {
+        let mut stats = RunStats::default();
+        push_event(&mut stats, 1.0, "D1", SwitchAction::Close);
+        for (name, action) in [
+            ("D1", SwitchAction::Open(-0.01)),
+            ("D2", SwitchAction::Open(-0.02)),
+            ("D1", SwitchAction::Close),
+            ("D2", SwitchAction::Close),
+            ("D2", SwitchAction::Open(-0.03)),
+            ("D3", SwitchAction::Open(0.4)),
+            ("D3", SwitchAction::Close),
+            ("D3", SwitchAction::Open(0.5)),
+            ("D3", SwitchAction::Close),
+        ] {
+            push_event(&mut stats, 2.0, name, action);
+        }
+        // The names live in a table the diodes index, as in a part.
+        let table = ["X", "D1", "Y", "D2", "D3"];
+        let diodes = [1_usize, 3, 4];
+        if by_names {
+            let names: Vec<&str> = diodes.iter().map(|&i| table[i]).collect();
+            cancel_reversals(&mut stats, 2.0, &names, before, after);
+        } else {
+            cancel_reversals_by(
+                &mut stats,
+                2.0,
+                diodes.len(),
+                |k| table[diodes[k]],
+                before,
+                after,
+            );
+        }
+        stats
+            .events
+            .iter()
+            .map(|e| (e.component.clone(), e.action))
+            .collect()
+    }
+
+    #[test]
+    fn cancelling_by_a_function_of_the_index_is_cancelling_by_a_list_of_names() {
+        for (before, after) in [
+            ([1, 1, 1], [1, 0, 1]),
+            ([1, 1, 0], [0, 1, 0]),
+            ([0, 0, 0], [0, 0, 0]),
+            ([-1, 1, 1], [1, -1, -1]),
+        ] {
+            assert_eq!(
+                left_after(true, &before, &after),
+                left_after(false, &before, &after),
+                "{before:?} -> {after:?}"
+            );
+        }
+        // D1 and D3 end as they began, so their changes go; D2 keeps its
+        // first opening; the close of D1 at 1 s stays.
+        let left = left_after(false, &[1, 1, 1], &[1, 0, 1]);
+        assert_eq!(
+            left,
+            [("D1".to_string(), "close"), ("D2".to_string(), "open")]
+        );
     }
 }

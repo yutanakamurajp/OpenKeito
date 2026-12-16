@@ -69,6 +69,9 @@ impl Block for AbcToDq0 {
     fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }
+    fn has_preview(&self) -> bool {
+        true
+    }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }
@@ -104,6 +107,9 @@ impl Dq0ToAbc {
 impl Block for Dq0ToAbc {
     fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
@@ -313,6 +319,9 @@ impl Block for Pll {
     fn commit(&mut self, ctx: &Context, _signals: &[f64]) {
         [self.theta, self.integral, self.e_prev, self.omega_prev] = self.next;
         self.t_prev = ctx.t;
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
     fn preview(&self, t: f64, _signals: &[f64], out: &mut [f64]) {
         // out holds the outputs of the last grid point: advance the angle

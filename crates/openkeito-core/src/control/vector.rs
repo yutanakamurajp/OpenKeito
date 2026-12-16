@@ -84,6 +84,9 @@ impl Block for DqLimiter {
     fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }
+    fn has_preview(&self) -> bool {
+        true
+    }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }

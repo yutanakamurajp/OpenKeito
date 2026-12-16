@@ -98,6 +98,9 @@ impl Block for Timer {
         self.since = self.next_since;
         self.on = self.next_on;
     }
+    fn has_preview(&self) -> bool {
+        true
+    }
     fn preview(&self, t: f64, signals: &[f64], out: &mut [f64]) {
         let on = truth(signals[self.input]);
         // A run that begins within the step began at an instant that the
@@ -219,6 +222,9 @@ impl Block for FlipFlop {
     fn commit(&mut self, _ctx: &Context, _signals: &[f64]) {
         self.q = self.next;
     }
+    fn has_preview(&self) -> bool {
+        true
+    }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         out[0] = self.output(signals, self.q);
     }
@@ -270,6 +276,9 @@ impl Block for Hysteresis {
     }
     fn commit(&mut self, _ctx: &Context, _signals: &[f64]) {
         self.q = self.next;
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         out[0] = self.output(signals, self.q);
@@ -332,6 +341,9 @@ impl Block for SampleHold {
     fn commit(&mut self, _ctx: &Context, _signals: &[f64]) {
         self.y = self.next;
         self.held = self.next_held;
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         out[0] = if truth(signals[self.hold]) && self.held {

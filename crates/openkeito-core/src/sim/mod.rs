@@ -30,8 +30,8 @@ use parts::{
 use pool::Pool;
 use report::push_event;
 pub use report::{
-    Column, PhasorValue, RunStats, SteadyStateReport, SwitchEvent, ThreadChoiceReport,
-    ThreadDecision, Timing,
+    Column, PartBalanceReport, PhasorValue, RunStats, SteadyStateReport, SwitchEvent,
+    ThreadChoiceReport, ThreadDecision, Timing,
 };
 pub use stages::Stages;
 use steady::Steady;
@@ -1810,6 +1810,8 @@ impl Simulator {
         t.total_s = started.elapsed_s();
         t.solve_s = (t.total_s - t.factorize_s - t.output_s).max(0.0);
         if self.detail_timing {
+            t.control_preview_calls = self.controls.preview_calls();
+            t.control_preview_s = self.controls.preview_seconds();
             LAST_DETAIL_CONTROL_S.with(|c| c.set(t.control_s));
         }
         (stats, result)
@@ -1879,6 +1881,7 @@ impl Simulator {
         if std::env::var_os("OPENKEITO_DETAIL_TIMING").is_some() {
             self.detail_timing = true;
         }
+        self.controls.set_detail_timing(self.detail_timing);
         let h = self.h;
         let n = self.labels.len();
         stats.unknowns = n;
@@ -1979,6 +1982,7 @@ impl Simulator {
         self.pool = None;
         stats.threads = self.threads_used.get();
         stats.thread_choice = self.thread_choice_report();
+        stats.part_balance = self.part_balance_report();
         run_result?;
         flush_result?;
         self.growth_warning(&w.growth, stats);

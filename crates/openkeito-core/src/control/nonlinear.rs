@@ -5,6 +5,64 @@ use openkeito_model as model;
 
 use super::{apply_limits, Block, Bound, Build, Context};
 
+/// `input` limited to `[min, max]` (see `apply_limits`). The formulas of the
+/// blocks here that `ir.rs` compiles are functions of their own, which the
+/// blocks and the program both call.
+#[inline]
+pub(super) fn limit(
+    signals: &[f64],
+    input: usize,
+    min: &Option<Bound>,
+    max: &Option<Bound>,
+) -> f64 {
+    let min = min.as_ref().map(|b| b.get(signals));
+    let max = max.as_ref().map(|b| b.get(signals));
+    apply_limits(signals[input], min, max)
+}
+
+/// The output of a dead band of `[lower, upper]` for the input `u`.
+#[inline]
+pub(super) fn dead_band(u: f64, lower: f64, upper: f64) -> f64 {
+    if u > upper {
+        u - upper
+    } else if u < lower {
+        u - lower
+    } else {
+        0.0
+    }
+}
+
+/// Product of the inputs.
+#[inline]
+pub(super) fn product_of(inputs: impl Iterator<Item = f64>) -> f64 {
+    inputs.product()
+}
+
+/// `numerator / denominator`, the magnitude of the denominator at least
+/// `guard` when there is one.
+#[inline]
+pub(super) fn quotient(numerator: f64, denominator: f64, guard: Option<f64>) -> f64 {
+    let mut den = denominator;
+    if let Some(m) = guard {
+        if den.abs() < m {
+            den = if den < 0.0 { -m } else { m };
+        }
+    }
+    // Without a guard, a denominator of 0 gives a value that is not
+    // finite, which stops the run with the signal named.
+    numerator / den
+}
+
+/// The value of an initial-value block: the input at the first grid point
+/// (`start`), which `held` keeps afterwards.
+#[inline]
+pub(super) fn initial_value(start: bool, held: &mut f64, input: f64) -> f64 {
+    if start {
+        *held = input;
+    }
+    *held
+}
+
 pub(super) struct Limiter {
     input: usize,
     min: Option<Bound>,
@@ -24,9 +82,7 @@ impl Limiter {
 impl Limiter {
     /// The outputs for the inputs in `signals`.
     fn write(&self, signals: &[f64], out: &mut [f64]) {
-        let min = self.min.as_ref().map(|b| b.get(signals));
-        let max = self.max.as_ref().map(|b| b.get(signals));
-        out[0] = apply_limits(signals[self.input], min, max);
+        out[0] = limit(signals, self.input, &self.min, &self.max);
     }
 }
 
@@ -36,6 +92,9 @@ impl Block for Limiter {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -100,14 +159,7 @@ impl DeadBand {
 impl DeadBand {
     /// The outputs for the inputs in `signals`.
     fn write(&self, signals: &[f64], out: &mut [f64]) {
-        let u = signals[self.input];
-        out[0] = if u > self.upper {
-            u - self.upper
-        } else if u < self.lower {
-            u - self.lower
-        } else {
-            0.0
-        };
+        out[0] = dead_band(signals[self.input], self.lower, self.upper);
     }
 }
 
@@ -117,6 +169,9 @@ impl Block for DeadBand {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -151,7 +206,7 @@ impl Product {
 
     /// The outputs for the inputs in `signals`.
     fn write(&self, signals: &[f64], out: &mut [f64]) {
-        out[0] = self.inputs().iter().map(|&k| signals[k]).product();
+        out[0] = product_of(self.inputs().iter().map(|&k| signals[k]));
     }
 }
 
@@ -161,6 +216,9 @@ impl Block for Product {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -184,15 +242,11 @@ impl Quotient {
 impl Quotient {
     /// The outputs for the inputs in `signals`.
     fn write(&self, signals: &[f64], out: &mut [f64]) {
-        let mut den = signals[self.denominator];
-        if let Some(m) = self.guard {
-            if den.abs() < m {
-                den = if den < 0.0 { -m } else { m };
-            }
-        }
-        // Without a guard, a denominator of 0 gives a value that is not
-        // finite, which stops the run with the signal named.
-        out[0] = signals[self.numerator] / den;
+        out[0] = quotient(
+            signals[self.numerator],
+            signals[self.denominator],
+            self.guard,
+        );
     }
 }
 
@@ -202,6 +256,9 @@ impl Block for Quotient {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -261,6 +318,9 @@ impl Block for Function {
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }
+    fn has_preview(&self) -> bool {
+        true
+    }
 }
 
 pub(super) struct Selector {
@@ -296,6 +356,9 @@ impl Block for Selector {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -337,6 +400,9 @@ impl Block for PiecewiseLinear {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }
 
@@ -411,6 +477,9 @@ impl Block for Table2d {
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }
+    fn has_preview(&self) -> bool {
+        true
+    }
 }
 
 /// The value the input had at t = 0.
@@ -430,10 +499,7 @@ impl InitialValue {
 
 impl Block for InitialValue {
     fn evaluate(&mut self, ctx: &Context, signals: &[f64], out: &mut [f64]) {
-        if ctx.start {
-            self.value = signals[self.input];
-        }
-        out[0] = self.value;
+        out[0] = initial_value(ctx.start, &mut self.value, signals[self.input]);
     }
 }
 
@@ -477,5 +543,8 @@ impl Block for Expression {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn has_preview(&self) -> bool {
+        true
     }
 }

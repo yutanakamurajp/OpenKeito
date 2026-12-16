@@ -2623,6 +2623,88 @@ mod tests {
     }
 
     #[test]
+    fn an_end_reads_its_own_currents_as_the_line_read_at_both_ends_gives_them() {
+        // Issue #19: on the threads, a part in which nothing happens in a
+        // step reads the currents of its own line ends (`EndView::rhs`),
+        // where it took those that the thread of the time loop computed for
+        // both ends at once (`Element::rhs`, `Simulator::port_currents`).
+        // Two lines taken through the same steps through their ends, end 0
+        // split at 0.3 of every third step and acting there every sixth;
+        // at the start of every step the first is read at both ends at
+        // once, the second end by end: the same bits.
+        let h = 1e-5;
+        let v = |place: f64| (1.3 * place).sin() + 0.2 * place;
+        for method in [Method::TwoStageDirk, Method::Trapezoidal] {
+            for (tau, resistance) in [(2.4e-5, 0.0), (3.7e-5, 4.0), (3e-5 * (1.0 + 1e-13), 0.0)] {
+                let stages = Stages::new(method, h);
+                let mut lines = [line(tau, resistance), line(tau, resistance)];
+                for l in &mut lines {
+                    l.prepare(&stages).unwrap();
+                    assert!(l.apart());
+                    l.split();
+                    for stage in &stages.initial {
+                        let x = solution(l, stage, 1.0);
+                        l.advance(stage, &x);
+                    }
+                }
+                for s in 0..30 {
+                    let t0 = s as f64 * h;
+                    for stage in &stages.regular {
+                        let mut both = [0.0; 6];
+                        lines[0].rhs(t0, stage, &mut both);
+                        let [end0, end1] = lines[1].ends_apart();
+                        let mut each = [0.0; 6];
+                        end0.rhs(stage, &mut each);
+                        end1.rhs(stage, &mut each);
+                        assert_eq!(
+                            each.map(f64::to_bits),
+                            both.map(f64::to_bits),
+                            "{method:?}, tau {tau}, step {s} at {}",
+                            stage.time_fraction
+                        );
+                    }
+                    let parts: Vec<(f64, f64)> = if s % 3 == 0 {
+                        vec![(t0, t0 + 0.3 * h), (t0 + 0.3 * h, t0 + h)]
+                    } else {
+                        vec![(t0, t0 + h)]
+                    };
+                    for l in &mut lines {
+                        let [mut end0, mut end1] = l.ends_apart();
+                        for (k, &(ta, te)) in parts.iter().enumerate() {
+                            let split = parts.len() > 1;
+                            if split {
+                                end0.begin_part(ta, te, k + 1 == parts.len());
+                            }
+                            if k == 1 && s % 6 == 0 {
+                                end0.after_action();
+                            }
+                            let part = Stages::new(method, te - ta);
+                            let these = if split {
+                                &part.regular
+                            } else {
+                                &stages.regular
+                            };
+                            for stage in these {
+                                let place = (ta + stage.time_fraction * (te - ta)) / h;
+                                let mut x = [0.0; 6];
+                                x[0] = v(place);
+                                end0.advance(stage, &x);
+                            }
+                        }
+                        for stage in &stages.regular {
+                            let mut x = [0.0; 6];
+                            x[3] = 0.5 * v(s as f64 + 0.5 * stage.time_fraction);
+                            end1.advance(stage, &x);
+                        }
+                        end0.publish();
+                        end1.publish();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn restore_returns_to_the_saved_history() {
         let (mut l, stages) = started(2e-5, Method::TwoStageDirk, 1.0);
         // Solving t = 0+ again replaces the value at t = 0.

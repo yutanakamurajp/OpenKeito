@@ -29,7 +29,8 @@ pub use prepared::PreparedModel;
 #[doc(hidden)]
 pub use sim::last_detail_control_s;
 pub use sim::{
-    Column, Equations, PhasorValue, RunStats, SimError, Simulator, Stages, SteadyStateReport,
-    SwitchEvent, ThreadChoiceReport, ThreadDecision, Timing, MAX_OPERATING_POINT_ITERATIONS,
+    Column, Equations, PartBalanceReport, PhasorValue, RunStats, SimError, Simulator, Stages,
+    SteadyStateReport, SwitchEvent, ThreadChoiceReport, ThreadDecision, Timing,
+    MAX_OPERATING_POINT_ITERATIONS,
 };
 pub use sparse::{SparseLu, SparseSymbolic, Triplets};

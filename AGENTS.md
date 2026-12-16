@@ -169,8 +169,11 @@ contributors.
   when the workflow has finished, publish the draft with
   `gh release edit vX.Y.Z --draft=false --title ... --notes-file ...`. Zenodo archives the
   release when it is published, so the DOI comes after that step (docs/releases.md,
-  "Making a release"). Tags are not signed yet, and the ruleset that protects the tags
-  `v*` is for the maintainer to set in the settings of the repository; the options are
-  in the same page.
+  "Making a release"). Tags are not signed yet (the options are in the same page). On
+  the public repository two rulesets protect `main` (no deletion, no force-push, the ten
+  jobs of `ci.yml` required) and the tags `v*` (no deletion, no move): a release commit is
+  pushed to `release/vX.Y.Z` first and moved to `main` as a fast-forward once the CI has
+  passed on it, and a change of the matrix of `ci.yml` also changes the required checks
+  (docs/releases.md, "Protection of `main` and the tags").
 - Pushing tags, creating GitHub releases and publishing packages need the maintainer's
   approval.

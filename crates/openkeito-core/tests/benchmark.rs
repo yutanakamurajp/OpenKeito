@@ -877,10 +877,10 @@ fn control_breakdown_and_threads() {
     );
     println!(
         "| Step (us) | Partitioning | Mode | Asked threads | Actual threads | Parts (largest) | \
-         Per step (us) | solve_s | control_s | control / solve (%) | control_loop_iterations | \
-         operating_point_iterations | Departure from steady state |"
+         Per step (us) | solve_s | control_s | control_preview_s | control / solve (%) | \
+         control_loop_iterations | operating_point_iterations | Departure from steady state |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for (idx, &(h, part, threads, exact)) in configs.iter().enumerate() {
         let s = best_detail[idx].as_ref().unwrap();
         let mode = if exact { "use_threads" } else { "set_threads" };
@@ -894,7 +894,7 @@ fn control_breakdown_and_threads() {
             .as_ref()
             .map_or(0.0, |init| init.relative_voltage_deviation);
         println!(
-            "| {:.0} | {part} | {mode} | {threads} | {} | {} ({}) | {:.2} | {:.4} | {:.4} | {:.1} | {} | {} | {:.2e} |",
+            "| {:.0} | {part} | {mode} | {threads} | {} | {} ({}) | {:.2} | {:.4} | {:.4} | {:.4} | {:.1} | {} | {} | {:.2e} |",
             h * 1e6,
             s.threads,
             s.parts,
@@ -902,11 +902,48 @@ fn control_breakdown_and_threads() {
             best_plain[idx] * 1e6,
             s.timing.solve_s,
             s.timing.control_s,
+            s.timing.control_preview_s,
             pct,
             s.control_loop_iterations,
             s.operating_point_iterations,
             dev,
         );
+    }
+
+    // Eight PWM inverters with `switching: interpolated`: the previews of the
+    // gate signals within the steps (not in `control_s`), by one thread and
+    // by four.
+    println!();
+    println!(
+        "| PWM, interpolated: step (us) | Threads | Per step (us) | solve_s | control_s | \
+         control_preview_s | Previews | control_preview_s / solve_s (%) |"
+    );
+    println!("|---|---|---|---|---|---|---|---|");
+    for h in [10e-6, 20e-6] {
+        let model = pwm_inverters_on_lines(h, 0.02, "interpolated");
+        for threads in [1, 4] {
+            let mut best: Option<(f64, RunStats)> = None;
+            for _ in 0..ROUNDS {
+                let (per_step, stats) = run_control_bench(&model, "auto", threads, false, true);
+                if best
+                    .as_ref()
+                    .is_none_or(|b| stats.timing.solve_s < b.1.timing.solve_s)
+                {
+                    best = Some((per_step, stats));
+                }
+            }
+            let (per_step, s) = best.unwrap();
+            println!(
+                "| {:.0} | {threads} | {:.2} | {:.4} | {:.4} | {:.4} | {} | {:.1} |",
+                h * 1e6,
+                per_step * 1e6,
+                s.timing.solve_s,
+                s.timing.control_s,
+                s.timing.control_preview_s,
+                s.timing.control_preview_calls,
+                100.0 * s.timing.control_preview_s / s.timing.solve_s,
+            );
+        }
     }
 }
 

@@ -94,6 +94,9 @@ Windows, macOS and Linux (with the feature `dll` on Windows), the tests on the o
 supported Rust (1.85.0), the licenses, the WebAssembly module against the command and the
 browser page, and the Python checks on the three systems (Python 3.11, and 3.10 on Linux).
 Say in the pull request when a change is likely to behave differently on another system.
+On the public repository `main` is protected by a ruleset: a commit becomes its head only
+after the ten jobs of `ci.yml` have passed on it, and `main` cannot be force-pushed or
+deleted ([docs/releases.md](docs/releases.md#protection-of-main-and-the-tags)).
 Times are not compared there; the work of the solver is: `cargo test` runs every example
 and benchmark model and compares the counts of its summary (factorizations, solutions,
 iterations, split steps and the rest) with `benchmarks/work_counts.json`. A change that is
