@@ -37,22 +37,15 @@ mod threads {
     /// What a task that panicked left (`std::panic::catch_unwind`).
     type Payload = Box<dyn Any + Send + 'static>;
 
-    /// Bits of `Shared::call` that hold the number of tasks of a
-    /// `run_fixed` call; the number of the call is in the bits above them.
-    const TASK_BITS: u32 = 32;
-    const TASK_MASK: u64 = (1 << TASK_BITS) - 1;
-    /// The numbers of `run_fixed` calls go round modulo 2^32.
-    const NUMBER_MASK: u64 = u64::MAX >> TASK_BITS;
-
-    /// The most tasks of one call: their number fits in the low bits of
-    /// `Shared::call` (`run_fixed`), and in `Shared::unclaimed`, an `isize`
-    /// (`run_on`), on every target.
+    /// The most tasks of one call: their number fits in `Shared::unclaimed`,
+    /// an `isize` (`run_on`), and in a slot of `Fixed::tasks`, a `usize`
+    /// (`run_fixed`). It is also kept within `u32::MAX`, on every target.
     pub const MAX_TASKS: usize = if (u32::MAX as u64) < (isize::MAX as u64) {
         u32::MAX as usize
     } else {
         isize::MAX as usize
     };
-    const _: () = assert!(MAX_TASKS as u64 <= TASK_MASK);
+    const _: () = assert!(MAX_TASKS as u64 <= u32::MAX as u64);
     const _: () = assert!(MAX_TASKS as u64 <= isize::MAX as u64);
 
     /// Rounds of the waiting loop before a thread goes to sleep: some
@@ -74,6 +67,22 @@ mod threads {
     /// A flag on a cache line of its own.
     #[repr(align(128))]
     struct Flag(AtomicBool);
+
+    /// The present call of `run_fixed`: its generation and the number of its
+    /// tasks. Kept together on one cache line (24 bytes in 32), so that a
+    /// thread that sees a new generation finds its task count on the line it
+    /// has just read.
+    ///
+    /// The generation counts the `run_fixed` calls of the pool from 1 (a
+    /// `u64`: it does not go round in the life of a pool). The number of
+    /// tasks of generation `g` is in `tasks[g % 2]`: the call after it
+    /// stores into the other slot, so a thread that is late for generation
+    /// `g` reads the right count (`Shared::fixed_call`).
+    #[repr(C, align(32))]
+    struct Fixed {
+        generation: AtomicU64,
+        tasks: [AtomicUsize; 2],
+    }
 
     /// What the threads of a pool share.
     ///
@@ -104,11 +113,12 @@ mod threads {
         /// by the call when `panicked` is set.
         payload: Mutex<Option<Payload>>,
         stop: AtomicBool,
-        /// The present call of `run_fixed`: its number (from 1, modulo 2^32)
-        /// in the high 32 bits and the number of its tasks in the low ones,
-        /// stored in one word so that a thread reads both of the same call;
-        /// and the number of threads, the calling one included.
-        call: AtomicU64,
+        /// The present call of `run_fixed`. A call stores its number of
+        /// tasks before its generation, so a thread that reads a generation
+        /// reads the tasks and `job` of that call (or of a later one, which
+        /// `Shared::fixed_call` rules out).
+        fixed: Fixed,
+        /// The number of threads, the calling one included.
         threads: AtomicUsize,
         /// Thread k sleeps (is parked) until a call with work for it.
         asleep: Vec<Flag>,
@@ -247,6 +257,23 @@ mod threads {
             true
         }
 
+        /// The tasks of the `run_fixed` call of `generation`, when that is
+        /// still the present call; `None` when a later call has begun, which
+        /// the thread (not in the call: a call that has a task for a thread
+        /// does not end before the thread has run it) may ignore, and takes
+        /// up with the new generation. Without this check a thread late for
+        /// `generation` could read the tasks of the next call, run them, and
+        /// run them again when it comes to that generation.
+        #[inline(always)]
+        fn fixed_call(&self, generation: u64) -> Option<usize> {
+            let tasks = self.fixed.tasks[(generation % 2) as usize].load(SeqCst);
+            // The call after `generation` stores into the other slot, and the
+            // one after that into this slot only after it has stored its
+            // predecessor's generation: while the generation is still
+            // `generation`, `tasks` is the count of its call.
+            (self.fixed.generation.load(SeqCst) == generation).then_some(tasks)
+        }
+
         /// Tasks of `run_on` that thread `k` may claim.
         fn claimable(&self, k: usize) -> bool {
             self.unclaimed.load(SeqCst) > 0 && k < self.active.load(SeqCst)
@@ -255,19 +282,22 @@ mod threads {
         /// The loop of thread `k` of the pool.
         fn serve(&self, k: usize) {
             let mut idle = 0;
-            // Calls are numbered from 1: a thread that starts after one
-            // began takes its tasks. A call that has a task for this thread
-            // does not end before the thread has run it, so a thread that
-            // has not seen a call has no task in the calls that ended since
-            // it last looked. (Only after missing exactly 2^32 calls would
-            // it take a new call for one it saw: the call would then wait
-            // for ever, but no `job` would be read.)
+            // Generations are numbered from 1 and only grow: a thread that
+            // starts after one began takes its tasks, and a thread that
+            // missed any number of calls (it has no task in them: a call
+            // that has a task for a thread does not end before the thread
+            // has run it) never takes a new call for one it saw.
             let mut seen = 0;
             while !self.stop.load(SeqCst) {
-                let call = self.call.load(SeqCst);
-                if call >> TASK_BITS != seen {
-                    seen = call >> TASK_BITS;
-                    let tasks = (call & TASK_MASK) as usize;
+                let generation = self.fixed.generation.load(SeqCst);
+                if generation != seen {
+                    // SeqCst: the store of the generation came after those
+                    // of `tasks` and `job`, so they are seen with it.
+                    let Some(tasks) = self.fixed_call(generation) else {
+                        // A later call has begun: look again.
+                        continue;
+                    };
+                    seen = generation;
                     if k < tasks {
                         self.work_fixed(k, tasks);
                         idle = 0;
@@ -287,8 +317,9 @@ mod threads {
                     // the flag is set wakes it; one that came before is seen
                     // here.
                     self.asleep[k].0.store(true, SeqCst);
-                    let fixed = self.call.load(SeqCst);
-                    let mine = fixed >> TASK_BITS != seen && k < (fixed & TASK_MASK) as usize;
+                    let generation = self.fixed.generation.load(SeqCst);
+                    let mine = generation != seen
+                        && self.fixed_call(generation).is_none_or(|tasks| k < tasks);
                     if !mine && !self.claimable(k) && !self.stop.load(SeqCst) {
                         std::thread::park_timeout(Duration::from_millis(50));
                     }
@@ -418,7 +449,10 @@ mod threads {
                 panicked: AtomicBool::new(false),
                 payload: Mutex::new(None),
                 stop: AtomicBool::new(false),
-                call: AtomicU64::new(0),
+                fixed: Fixed {
+                    generation: AtomicU64::new(0),
+                    tasks: [AtomicUsize::new(0), AtomicUsize::new(0)],
+                },
                 threads: AtomicUsize::new(1),
                 asleep: (0..threads).map(|_| Flag(AtomicBool::new(false))).collect(),
                 kept: AtomicUsize::new(threads),
@@ -519,12 +553,33 @@ mod threads {
             assert!(tasks <= MAX_TASKS, "too many tasks");
             let s = &*self.shared;
             let call = Call::start(s, &job, tasks);
-            let number = ((s.call.load(SeqCst) >> TASK_BITS) + 1) & NUMBER_MASK;
-            // Exact: tasks <= MAX_TASKS <= TASK_MASK.
-            s.call.store(number << TASK_BITS | tasks as u64, SeqCst);
+            // Only this call writes `generation` (`&mut self`).
+            let generation = s.fixed.generation.load(SeqCst) + 1;
+            // The tasks first, then the generation that makes them visible.
+            s.fixed.tasks[(generation % 2) as usize].store(tasks, SeqCst);
+            s.fixed.generation.store(generation, SeqCst);
             self.wake(tasks);
             s.work_fixed(0, tasks);
             call.finish();
+        }
+
+        /// Makes the next `run_fixed` call generation `generation` plus one,
+        /// as if the pool had made that many calls (the pool is idle).
+        /// The slot of `generation` is cleared first: threads that wait for
+        /// a call see the new generation at once, and must find no tasks in
+        /// it (a count left there by an earlier call of the same parity
+        /// would send them to a `job` that no call has stored).
+        #[cfg(test)]
+        pub fn start_generation_at(&mut self, generation: u64) {
+            debug_assert!(self.is_idle());
+            self.shared.fixed.tasks[(generation % 2) as usize].store(0, SeqCst);
+            self.shared.fixed.generation.store(generation, SeqCst);
+        }
+
+        /// The generation of the last `run_fixed` call.
+        #[cfg(test)]
+        pub fn generation(&self) -> u64 {
+            self.shared.fixed.generation.load(SeqCst)
         }
 
         /// Whether the pool is crowded, the offers made by the thread of the
@@ -731,6 +786,100 @@ mod tests {
                 calls.fetch_add(1, Ordering::Relaxed);
             });
             assert_eq!(calls.load(Ordering::Relaxed), 4);
+        }
+    }
+
+    /// Runs `run_fixed(tasks)` and checks that every task ran exactly once.
+    fn fixed_runs_each_task_once(pool: &mut Pool, tasks: usize) {
+        let ran: Vec<AtomicU64> = (0..tasks).map(|_| AtomicU64::new(0)).collect();
+        pool.run_fixed(tasks, &|i| {
+            ran[i].fetch_add(1, Ordering::Relaxed);
+        });
+        for (i, n) in ran.iter().enumerate() {
+            assert_eq!(n.load(Ordering::Relaxed), 1, "task {i} of {tasks}");
+        }
+    }
+
+    #[test]
+    fn a_thread_that_missed_2_pow_32_calls_still_takes_the_next_one() {
+        // The generation of the calls is 64 bits: a thread that has seen
+        // generation g, then missed exactly 2^32 (or any number of) calls
+        // that had no task for it, does not take generation g + 2^32 + 1
+        // for one it saw. The jump is made while the pool is idle; threads
+        // 1 and 2 sleep (`keep`) so that they have not seen it.
+        let base = u64::from(u32::MAX) - 2;
+        for jump in [(1u64 << 32) - 1, 1 << 32, (1 << 32) + 1, 3 << 32] {
+            let mut pool = Pool::new(3).expect("threads start");
+            pool.keep(1);
+            pool.start_generation_at(base);
+            fixed_runs_each_task_once(&mut pool, 3);
+            // Longer than the waiting loop: threads 1 and 2 sleep.
+            std::thread::sleep(Duration::from_millis(120));
+            pool.start_generation_at(base + 1 + jump - 1);
+            // A call that has no task for them (tasks 0 only) ...
+            fixed_runs_each_task_once(&mut pool, 1);
+            // ... and then one that has.
+            fixed_runs_each_task_once(&mut pool, 3);
+            fixed_runs_each_task_once(&mut pool, 2);
+            assert!(pool.is_idle());
+        }
+    }
+
+    #[test]
+    fn jumping_to_a_generation_of_the_same_parity_leaves_no_stale_tasks() {
+        // Generation 1 left 3 in its slot; threads that wait for a call
+        // must not take it for the tasks of generation 5.
+        let mut pool = Pool::new(3).expect("threads start");
+        for _ in 0..200 {
+            // Generation g, with 3 tasks in its slot ...
+            fixed_runs_each_task_once(&mut pool, 3);
+            let g = pool.generation();
+            // ... then, while threads 1 and 2 still spin, a jump to g + 4.
+            pool.start_generation_at(g + 4);
+            fixed_runs_each_task_once(&mut pool, 3);
+            assert!(pool.is_idle());
+        }
+    }
+
+    #[test]
+    fn generations_go_on_over_the_32_bit_boundary() {
+        let mut pool = Pool::new(3).expect("threads start");
+        for start in [u64::from(u32::MAX) - 2, u64::from(u32::MAX) - 1] {
+            pool.start_generation_at(start);
+            // Calls with and without a task for each thread, across 2^32.
+            for round in 0..8 {
+                fixed_runs_each_task_once(&mut pool, 1 + round % 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_thread_left_out_for_many_calls_takes_the_next_one() {
+        let mut pool = Pool::new(4).expect("threads start");
+        pool.start_generation_at(u64::from(u32::MAX) - 5);
+        for _ in 0..3 {
+            for _ in 0..40 {
+                fixed_runs_each_task_once(&mut pool, 1);
+            }
+            fixed_runs_each_task_once(&mut pool, 4);
+        }
+    }
+
+    #[test]
+    fn the_pool_goes_on_after_a_panic_across_the_32_bit_boundary() {
+        let mut pool = Pool::new(3).expect("threads start");
+        pool.start_generation_at(u64::from(u32::MAX) - 1);
+        for _ in 0..4 {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.run_fixed(5, &|i| {
+                    if i == 2 {
+                        std::panic::panic_any(0u8);
+                    }
+                });
+            }));
+            assert!(result.is_err());
+            assert!(pool.is_idle());
+            fixed_runs_each_task_once(&mut pool, 3);
         }
     }
 

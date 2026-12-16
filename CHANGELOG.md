@@ -3,6 +3,16 @@
 OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもとに書き、バージョンは SemVer 2.0.0 に従う。
 バージョンの正は `Cargo.toml` の `[workspace.package]` の `version`。手順は `AGENTS.md` の「Versions and releases」を参照。
 
+## Unreleased
+
+## 0.33.1 (2026-12-17)
+
+モデル形式は `"0.21"` のまま。公開 issue #26 の修正 1 件のみ。結果・`benchmarks/work_counts.json` は v0.33.0 とビットまで同じ。
+
+### Bug Fixes
+
+* **core:** `run_fixed` の call generation を 32 bit の packing から 64 bit の単調増加カウンタに分け（task 数は別のスロット）、ちょうど 2^32 回の fixed call を対象外のまま見逃した worker が新しい call を既に見たものと誤認して `pending` が永久に残る経路をなくした（#26）。結果・`work_counts.json` は変わらない。
+
 ## 0.33.0 (2026-12-16)
 
 モデル形式は `"0.21"` のまま。高速化の 3 件（#19・#22・#24）を入れ、公開リポジトリの `main` とタグ `v*` を ruleset で守った（#12）。#22 は control ブロックを読込み時に 1 回、平坦な実行プログラムに compile する。#19 は、スレッドで解く step の part の引き渡しを 1 step 1 回にし、part ごとの switching step の割り当てをなくす。#24 は、part ごとの switching event 数を決定的に数えて group を作り直す。**どのモデルでも結果（行・events・counts）は v0.32.0 とビットまで同じで、スレッドの数と group の分け方にもよらない**（`benchmarks/work_counts.json` も変わらない）。以下は各項目の詳細。
