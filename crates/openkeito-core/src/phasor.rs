@@ -17,20 +17,25 @@ use crate::sim::SimError;
 
 /// Factorizes the complex nodal matrix at `omega`. Fails on a singular
 /// matrix, and where rounding errors alone fix the solution
-/// (`crate::unique`).
+/// (`crate::unique`); where the examination cannot decide, the factors are
+/// given and `doubt` holds what it found (W224).
 pub(crate) fn factor(
     solver: &Solver,
     elements: &[Box<dyn Element>],
     omega: f64,
+    doubt: &mut Option<Box<crate::unique::Inconclusive>>,
 ) -> Result<Factors<Complex64>, FactorError> {
     if let Some(k) = elements.iter().find_map(|e| e.phasor_singular(omega)) {
         return Err(FactorError::Singular(k));
     }
-    solver.factor_unique(|m| {
-        for e in elements {
-            e.stamp_phasor(omega, m);
-        }
-    })
+    solver.factor_unique(
+        |m| {
+            for e in elements {
+                e.stamp_phasor(omega, m);
+            }
+        },
+        doubt,
+    )
 }
 
 /// e^{j 120 deg}.
@@ -309,10 +314,21 @@ impl FrequencyScanner {
         // z[i][j]: voltage at injection node i per ampere into node j.
         let mut z = vec![vec![Complex64::ZERO; k]; k];
         let mut row = vec![None; self.columns.len()];
+        // The frequencies whose examination could not decide (W224), and
+        // what it found at the first.
+        let mut undecided: Vec<f64> = Vec::new();
+        let mut first_doubt = None;
         for &f in &self.frequencies {
             let omega = 2.0 * PI * f;
             let t = Stopwatch::start();
-            let lu = factor(&self.solver, &self.elements, omega);
+            let mut doubt = None;
+            let lu = factor(&self.solver, &self.elements, omega, &mut doubt);
+            if lu.is_ok() {
+                if let Some(found) = doubt {
+                    undecided.push(f);
+                    first_doubt.get_or_insert(found);
+                }
+            }
             stats.factorizations += 1;
             stats.factorize_s += t.elapsed_s();
             let t = Stopwatch::start();
@@ -385,6 +401,22 @@ impl FrequencyScanner {
                 "A lossless resonance at exactly a scanned frequency has infinite impedance: its \
                  admittances cancel to a rounding error, which alone would fix the impedance \
                  reported. Add a small resistance, or move the frequencies.",
+            ));
+        }
+        if let Some(found) = first_doubt {
+            let list: Vec<String> = undecided.iter().take(10).map(|f| format!("{f}")).collect();
+            let solution = format!(
+                "the network equations at {} frequencies ({} Hz{})",
+                undecided.len(),
+                list.join(", "),
+                if undecided.len() > 10 { ", ..." } else { "" }
+            );
+            let unknown = self.labels[found.unknown].clone();
+            stats.warnings.push(crate::unique::inconclusive_warning(
+                &solution,
+                "frequency_scan",
+                &unknown,
+                &found,
             ));
         }
         stats.total_s = started.elapsed_s();

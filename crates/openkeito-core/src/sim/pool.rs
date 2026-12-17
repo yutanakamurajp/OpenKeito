@@ -467,7 +467,15 @@ mod threads {
                 #[cfg(test)]
                 let spawned = match super::tests::refused(k) {
                     Some(e) => Err(e),
-                    None => builder.spawn(move || shared.serve(k)),
+                    None => {
+                        // A test that set the iterations of step 3 sets them
+                        // for the threads of its run too.
+                        let budget = crate::unique::test_budget();
+                        builder.spawn(move || {
+                            crate::unique::set_test_budget(budget);
+                            shared.serve(k)
+                        })
+                    }
                 };
                 #[cfg(not(test))]
                 let spawned = builder.spawn(move || shared.serve(k));

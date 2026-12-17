@@ -963,6 +963,7 @@ impl Simulator {
         stats.max_operating_point_iterations = stats
             .max_operating_point_iterations
             .max(counts.max_iterations);
+        stats.add_doubts(counts.inconclusive, counts.first_inconclusive.as_deref());
     }
 
     /// The error of part `p` as an error of the run at time `t`.
@@ -1015,8 +1016,9 @@ impl Simulator {
                 boundary: &boundary[p],
                 alpha_regular: self.alpha_regular,
                 ports: &part.ports,
+                index: p,
             };
-            if let Err(e) = run.refresh(alpha, &mut counts) {
+            if let Err(e) = run.refresh(alpha, t, &mut counts) {
                 failed = Some((p, e));
                 break;
             }
@@ -1112,6 +1114,7 @@ impl Simulator {
                 boundary: &boundary[p],
                 alpha_regular: self.alpha_regular,
                 ports: &part.ports,
+                index: p,
             };
             let (b, x) = (&mut w.b[unknowns.clone()], &mut w.x[unknowns]);
             let result = if initial {
@@ -1986,8 +1989,34 @@ impl Simulator {
         run_result?;
         flush_result?;
         self.growth_warning(&w.growth, stats);
+        self.inconclusive_warning(stats);
         self.finish(steady.as_ref(), stats);
         Ok(())
+    }
+
+    /// W224 for the factorizations of the run that the examination for a
+    /// unique solution could not decide (`crate::unique`): one warning of
+    /// the first and their number.
+    fn inconclusive_warning(&self, stats: &mut RunStats) {
+        let Some(first) = &stats.first_inconclusive else {
+            return;
+        };
+        let part = &self.layout.parts[first.part];
+        let unknown = first
+            .name
+            .clone()
+            .unwrap_or_else(|| self.labels[part.unknowns.start + first.found.unknown].clone());
+        let solution = if stats.inconclusive == 1 {
+            format!("the solution at t = {:e} s", first.time_s)
+        } else {
+            format!(
+                "the solutions of {} factorizations (the first at t = {:e} s)",
+                stats.inconclusive, first.time_s
+            )
+        };
+        let warning =
+            crate::unique::inconclusive_warning(&solution, "simulation", &unknown, &first.found);
+        stats.warnings.push(warning);
     }
 
     /// W223 for the output columns whose values were still growing fast at
@@ -2285,9 +2314,12 @@ impl Simulator {
         }
         match self.refresh(lu, stages.initial[0].alpha, 0.0, stats) {
             Ok(()) => {
+                // A trial that is dropped does not count for W224.
+                let doubts = stats.doubts();
                 match self.attempt_initial(lu, &stages.initial, stages.initial_interval, w, stats) {
                     Ok(()) => return Ok(None),
                     Err(SimError::Singular { .. }) => {
+                        stats.restore_doubts(doubts);
                         for e in self.elements.iter_mut() {
                             e.restore();
                         }
@@ -2308,6 +2340,10 @@ impl Simulator {
         let regular_res = self.refresh(&mut regular_lu, regular_alpha, 0.0, &mut probe_stats);
         stats.factorizations += probe_stats.factorizations;
         stats.timing.factorize_s += probe_stats.timing.factorize_s;
+        stats.add_doubts(
+            probe_stats.inconclusive,
+            probe_stats.first_inconclusive.as_deref(),
+        );
         regular_res?;
         let target_cond = split::MAX_PART_CONDITION.max(10.0 * regular_lu.condition_estimate());
 
@@ -2365,6 +2401,10 @@ impl Simulator {
                         .max(trial_stats.max_condition_estimate)
                         .max(attempt_stats.max_condition_estimate);
                     stats.timing.factorize_s += attempt_stats.timing.factorize_s;
+                    // Only the widened interval that was taken counts for W224.
+                    for s in [&trial_stats, &attempt_stats] {
+                        stats.add_doubts(s.inconclusive, s.first_inconclusive.as_deref());
+                    }
                     *lu = trial_lu;
                     return Ok(Some(eps));
                 }
@@ -2993,6 +3033,9 @@ pub fn last_detail_control_s() -> f64 {
 
 #[cfg(test)]
 mod ports_tests;
+
+#[cfg(test)]
+mod inconclusive_tests;
 
 /// `elements` (ascending indices) in the order of the model: `order[k]` is
 /// the `k`-th element made (`Simulator::made`); `None` when that is the

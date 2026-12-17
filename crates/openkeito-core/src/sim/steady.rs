@@ -222,19 +222,23 @@ impl Simulator {
             let factors = match lu.take() {
                 Some(factors) => factors,
                 None => {
+                    let mut doubt = None;
                     let factors = solver
-                        .factor_unique(|m| {
-                            layout.assemble_indexed(elements, m, |idx, e, m| {
-                                if !excluded[idx] {
-                                    e.stamp_phasor(omega, m);
+                        .factor_unique(
+                            |m| {
+                                layout.assemble_indexed(elements, m, |idx, e, m| {
+                                    if !excluded[idx] {
+                                        e.stamp_phasor(omega, m);
+                                    }
+                                });
+                                for (u, &seen) in touched.iter().enumerate() {
+                                    if !seen {
+                                        m.add(u, u, Complex64::new(1.0, 0.0));
+                                    }
                                 }
-                            });
-                            for (u, &seen) in touched.iter().enumerate() {
-                                if !seen {
-                                    m.add(u, u, Complex64::new(1.0, 0.0));
-                                }
-                            }
-                        })
+                            },
+                            &mut doubt,
+                        )
                         .map_err(|e| match e {
                             FactorError::Singular(k) => singular(k),
                             FactorError::NotUnique(e) => {
@@ -264,6 +268,15 @@ impl Simulator {
                         .max_condition_estimate
                         .max(factors.condition_estimate());
                     stats.factorizations += 1;
+                    // W224, in the wording of E208.
+                    if let Some(found) = doubt {
+                        stats.warnings.push(crate::unique::inconclusive_warning(
+                            &format!("the steady-state (phasor) solution at {frequency_hz} Hz"),
+                            "simulation.initialization",
+                            &self.labels[found.unknown],
+                            &found,
+                        ));
+                    }
                     factors
                 }
             };

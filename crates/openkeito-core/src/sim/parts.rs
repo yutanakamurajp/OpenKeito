@@ -462,7 +462,7 @@ impl Lu {
 }
 
 /// What the solution of parts counted.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Counts {
     /// Solutions beyond the first of each stage.
     pub solves: u64,
@@ -477,6 +477,34 @@ pub(super) struct Counts {
     pub max_iterations: u64,
     /// Largest node voltage and current of the solutions recorded.
     pub peaks: (f64, f64),
+    /// Factorizations that `unique::examine` could not decide (W224), and
+    /// the first of them: its time, its part and what it found. The doubt
+    /// is boxed.
+    pub inconclusive: u64,
+    pub first_inconclusive: Option<Box<Doubt>>,
+}
+
+/// An examination that could not decide (W224): the time of the
+/// factorization, the part, what `unique::examine` found (the unknown is
+/// numbered within the part) and the name of that unknown where it is not one
+/// of the part (the current of a capacitance in the second solution at t =
+/// 0+).
+#[derive(Debug, Clone)]
+pub(super) struct Doubt {
+    pub time_s: f64,
+    pub part: usize,
+    pub found: crate::unique::Inconclusive,
+    pub name: Option<String>,
+}
+
+impl Doubt {
+    /// True when `self` comes before `other`: the earlier time, then the
+    /// lower part, so that the first of a run does not depend on the threads
+    /// that solved the parts.
+    pub fn precedes(&self, other: &Doubt) -> bool {
+        (self.time_s, self.part).partial_cmp(&(other.time_s, other.part))
+            == Some(std::cmp::Ordering::Less)
+    }
 }
 
 impl Counts {
@@ -491,6 +519,27 @@ impl Counts {
             self.peaks.0.max(other.peaks.0),
             self.peaks.1.max(other.peaks.1),
         );
+        self.inconclusive += other.inconclusive;
+        if let Some(d) = &other.first_inconclusive {
+            self.keep_first(d);
+        }
+    }
+
+    /// Keeps `doubt` where it comes before the first one counted.
+    fn keep_first(&mut self, doubt: &Doubt) {
+        if self
+            .first_inconclusive
+            .as_ref()
+            .is_none_or(|first| doubt.precedes(first))
+        {
+            self.first_inconclusive = Some(Box::new(doubt.clone()));
+        }
+    }
+
+    /// Counts an examination that could not decide.
+    pub fn doubted(&mut self, doubt: Doubt) {
+        self.inconclusive += 1;
+        self.keep_first(&doubt);
     }
 
     fn factorized(&mut self, factors: &Factors<f64>, regular: bool) {
@@ -537,7 +586,8 @@ pub(super) struct NotUnique {
 
 /// Factorizes the matrix of a part for `alpha`; `boundary` holds the entries
 /// of the links. With `examine`, the factors are also examined for the
-/// uniqueness of the solution they give (`crate::unique`). The factors
+/// uniqueness of the solution they give (`crate::unique`), and what an
+/// examination that could not decide found is given with them. The factors
 /// are made in the vectors of `reuse` (`PartLu::spare`) when it is given.
 pub(super) fn factor_part_reusing(
     part: &Part,
@@ -546,7 +596,7 @@ pub(super) fn factor_part_reusing(
     alpha: f64,
     examine: bool,
     reuse: Option<Factors<f64>>,
-) -> Result<Factors<f64>, PartError> {
+) -> Result<(Factors<f64>, Option<Box<crate::unique::Inconclusive>>), PartError> {
     let assemble = |m: &mut dyn Stamp| {
         for e in elements {
             e.stamp(alpha, m);
@@ -555,12 +605,16 @@ pub(super) fn factor_part_reusing(
             m.add(row, col, value);
         }
     };
+    let mut doubt = None;
     let factors = if examine {
-        part.solver.factor_unique_reusing(assemble, reuse)
+        part.solver
+            .factor_unique_reusing(assemble, reuse, &mut doubt)
     } else {
         part.solver.factor(assemble).map_err(FactorError::Singular)
     };
-    factors.map_err(|e| factor_error(e, elements, |_, e, m| e.stamp(alpha, m)))
+    factors
+        .map(|f| (f, doubt))
+        .map_err(|e| factor_error(e, elements, |_, e, m| e.stamp(alpha, m)))
 }
 
 /// A failed factorization of the matrix that `elements` write with `stamp`
@@ -612,12 +666,14 @@ pub(super) struct PartRun<'a> {
     /// place of the port in the `port_b` given to `stage` (`Part::ports`,
     /// or the places of a buffer of the part's own).
     pub ports: &'a [(usize, usize)],
+    /// The part among the parts of the circuit.
+    pub index: usize,
 }
 
 impl PartRun<'_> {
     /// Makes the factors for `alpha` those of the present states of the
-    /// part, and the ones in use.
-    pub fn refresh(&mut self, alpha: f64, counts: &mut Counts) -> Result<(), PartError> {
+    /// part, and the ones in use. `t` is the time of the stage, for W224.
+    pub fn refresh(&mut self, alpha: f64, t: f64, counts: &mut Counts) -> Result<(), PartError> {
         let other = alpha != self.alpha_regular;
         if !self.lu.holds(other, alpha, *self.version) {
             let examine = !self.lu.nodal_start;
@@ -631,15 +687,23 @@ impl PartRun<'_> {
                 spare,
             );
             counts.factorizations += 1;
-            if let Ok(f) = &factors {
+            if let Ok((f, doubt)) = &factors {
                 counts.factorized(f, !other);
+                if let Some(found) = doubt {
+                    counts.doubted(Doubt {
+                        time_s: t,
+                        part: self.index,
+                        found: (**found).clone(),
+                        name: None,
+                    });
+                }
             }
             self.lu.set(
                 other,
                 Slot {
                     alpha,
                     version: *self.version,
-                    factors: factors?,
+                    factors: factors?.0,
                 },
             );
         }
@@ -757,7 +821,7 @@ impl PartRun<'_> {
                 // The factors kept for the other stage coefficient are
                 // those of the operating points before.
                 *self.version += 1;
-                self.refresh(stage.alpha, counts)?;
+                self.refresh(stage.alpha, t, counts)?;
             }
             self.solve(stage, t, port_b, b, x)?;
             counts.solves += 1;
@@ -1002,6 +1066,7 @@ impl PartGroup<'_> {
                 boundary: &s.boundary[p],
                 alpha_regular: s.alpha_regular,
                 ports: &part.ports,
+                index: p,
             };
             let b = &mut self.b[unknowns.clone()];
             for (k, stage) in s.stages.iter().enumerate() {

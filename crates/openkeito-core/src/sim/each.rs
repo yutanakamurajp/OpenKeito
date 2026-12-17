@@ -2609,8 +2609,9 @@ impl PartCtx<'_> {
             },
             alpha_regular: sh.alpha_regular,
             ports: &s.ports,
+            index: self.p,
         };
-        let result = run.refresh(alpha, &mut self.tally.counts);
+        let result = run.refresh(alpha, t, &mut self.tally.counts);
         s.alpha = alpha;
         self.tally.factorize_s += started.elapsed_s();
         result.map_err(|e| self.error(sh, e, t))
@@ -2909,6 +2910,7 @@ impl PartCtx<'_> {
                     },
                     alpha_regular: sh.alpha_regular,
                     ports: &s.ports,
+                    index: self.p,
                 };
                 self.tally.part_solves += 1;
                 let result = run.stage(stage, t, &s.port_b, self.b, self.x, &mut self.tally.counts);
@@ -3169,6 +3171,7 @@ impl PartCtx<'_> {
                     },
                     alpha_regular: sh.alpha_regular,
                     ports: &s.ports,
+                    index: self.p,
                 };
                 self.tally.part_solves += 1;
                 let result = run.stage(

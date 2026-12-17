@@ -21,7 +21,7 @@
 
 use super::dc::Sets;
 use super::operating_point::MAX_OPERATING_POINT_ITERATIONS;
-use super::parts::{factor_error, Counts, Entry, PartError, PartRun, Slot};
+use super::parts::{factor_error, Counts, Doubt, Entry, PartError, PartRun, Slot};
 use crate::element::Stage;
 use crate::linalg::{refine, Scales, Solver, Stamp};
 use crate::sparse::Triplets;
@@ -139,7 +139,7 @@ impl PartRun<'_> {
             }
             if matrix_changed {
                 *self.version += 1;
-                self.refresh(stage.alpha, counts)?;
+                self.refresh(stage.alpha, t, counts)?;
             }
             match self.second_solution(stage, t, port_b, counts) {
                 Ok(Some((next, _))) => y = next,
@@ -264,9 +264,19 @@ impl PartRun<'_> {
                 };
                 let sparse = matches!(self.part.solver, Solver::Sparse(_));
                 counts.factorizations += 1;
+                let mut doubt = None;
                 let factors = Solver::new(sparse, b.len(), assemble)
-                    .factor_unique(assemble)
+                    .factor_unique(assemble, &mut doubt)
                     .map_err(|e| self.second_error(e, stage, t))?;
+                if let Some(found) = doubt {
+                    let name = self.capacitance_name(found.unknown);
+                    counts.doubted(Doubt {
+                        time_s: t,
+                        part: self.index,
+                        found: *found,
+                        name,
+                    });
+                }
                 Slot {
                     alpha: stage.alpha,
                     version: *self.version,
@@ -283,6 +293,24 @@ impl PartRun<'_> {
         let settled = refined.stopped.is_none_or(|(_, c)| c <= REFINED);
         Ok((settled && y.iter().all(|v| v.is_finite()))
             .then_some((y, System { entries, b, scales })))
+    }
+
+    /// The name of the current of a capacitance that an unknown of the second
+    /// solution after those of the part stands for; none for an unknown of the
+    /// part.
+    fn capacitance_name(&self, unknown: usize) -> Option<String> {
+        let mut first = self.part.unknowns.len();
+        if unknown < first {
+            return None;
+        }
+        for e in self.elements.iter() {
+            let branches = e.capacitances();
+            if first <= unknown && unknown < first + branches {
+                return Some(format!("I({})", e.name()));
+            }
+            first += branches;
+        }
+        None
     }
 
     /// A failed factorization of the matrix of the second solution as an

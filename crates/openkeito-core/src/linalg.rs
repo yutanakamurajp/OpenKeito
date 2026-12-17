@@ -429,12 +429,16 @@ impl Solver {
     /// to working precision (`unique::examine`, E208). `assemble` writes the
     /// matrix as `factor` takes it; it is called a second time only where
     /// the pivots ask for the examination and the solver is dense. The
-    /// factors are those of `factor`, to the last bit.
+    /// factors are those of `factor`, to the last bit. Where the examination
+    /// cannot decide (`unique::Uniqueness::Inconclusive`), the factors are
+    /// given and `doubt` holds what it found (W224); otherwise `doubt` is
+    /// left as it was.
     pub(crate) fn factor_unique<T: Scalar + faer::traits::ComplexField>(
         &self,
         assemble: impl Fn(&mut dyn Stamp<T>),
+        doubt: &mut Option<Box<crate::unique::Inconclusive>>,
     ) -> Result<Factors<T>, FactorError> {
-        self.factor_unique_reusing(assemble, None)
+        self.factor_unique_reusing(assemble, None, doubt)
     }
 
     /// `factor_unique` in the vectors of `reuse`, factors no longer needed
@@ -443,6 +447,7 @@ impl Solver {
         &self,
         assemble: impl Fn(&mut dyn Stamp<T>),
         reuse: Option<Factors<T>>,
+        doubt: &mut Option<Box<crate::unique::Inconclusive>>,
     ) -> Result<Factors<T>, FactorError> {
         // The largest magnitude written into every row, in a buffer of the
         // thread that the factorizations share.
@@ -498,8 +503,12 @@ impl Solver {
         });
         let pivots: Vec<(usize, f64)> = (0..n).map(|k| factors.stamped_pivot(largest, k)).collect();
         match crate::unique::examine(&factors, &entries, &pivots) {
-            Ok(()) => Ok(factors),
-            Err(e) => Err(FactorError::NotUnique(e)),
+            crate::unique::Uniqueness::Unique => Ok(factors),
+            crate::unique::Uniqueness::Inconclusive(d) => {
+                *doubt = Some(Box::new(d));
+                Ok(factors)
+            }
+            crate::unique::Uniqueness::NotUnique(e) => Err(FactorError::NotUnique(e)),
         }
     }
 }

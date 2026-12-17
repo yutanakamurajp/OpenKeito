@@ -5,6 +5,19 @@ OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもと�
 
 ## Unreleased
 
+## 0.34.0 (2026-12-17)
+
+モデル形式は `"0.21"` のまま。`summary.json` の `solver` と `benchmarks/work_counts.json` は変えていない。
+
+### Bug Fixes
+
+* **core:** E208 の step 3（`ρ(|A⁻¹|E)` のべき乗法）が、予算を使い切ったときの最後の比 `‖y‖∞/‖x‖∞` を ρ として判定に使っていたのをやめた（公開 issue #27）。その値は ρ の上界でも下界でもなく、ρ が `1/(8ε)`（約 5.6e14）の 1.02〜18 倍の行列を通し（ρ が 2 つあり、大きいほうの固有ベクトルの成分が小さいとき。3 元で 300 回、2,003 元で 12 回）、ρ が 0.95〜0.999 倍の行列（Jordan 型）を E208 で止めていた。判定は、計算した `|A⁻¹|E` の保証された区間 `[lower, upper]` だけで行う。`upper` が限界以下なら unique、`lower` が限界を超える（または NaN）なら E208（`condition` は `lower`）、どちらでもなければ inconclusive とする。`hi − lo ≤ 1e-3·hi` での打ち切りもやめた。毎反復で 3 本のベクトル（`x`、前反復で比が限界を超えた行に切った `x`、`x²`）を掛け、下界は部分不変性（`M ≥ 0`、`v ≥ 0`、`Mv ≥ αv` ならば `ρ(M) ≥ α`）で、上界は `x²` の Collatz–Wielandt で得る。反復 1 は従来と同じ費用で、可約な集合（従属電源がネットワークを読む形）は 2 回、そのほかの合成行列・study・テストはすべて 4 回以内で確定した。予算は明示 `|A⁻¹|` が 300 → 100 回、solve が 12 → 32 回。dense solver は集合の大きさによらず明示 `|A⁻¹|` を使う。可約な大規模回路の run 全体で 9.5 s → 0.10 s（1,901 元）、2.5 s → 0.55 s（5,003 元、solve）で、1 反復で確定する回路の時間は変わらない（0.988〜1.014）。E208 の `condition` は保証された下界になる（study の 10 件で従来より大きく出る）。24,000 run の study（17,600 と near 6,400）は status・code・components が v0.33.1 と同じで、examples と benchmarks の 50 モデルは `result.csv`・`events.csv` がビットまで同じ。
+* **core:** 判定できなかった因数分解（予算内に上下界が限界の両側に残った）は、止めずに解を使い続け、新しい警告 **W224** を、step と `t = 0+` では 1 run に 1 件、dc・phasor 定常解・scan ではそれぞれ別に 1 件出す（件数、最初の時刻、未知数、`[lower, upper]`、集合の大きさ、反復数）。step・`t = 0+` の第 2 解と regular α・dc 定常解・phasor 定常解・周波数 scan のすべてで同じ符号で、`t = 0+` の幅を広げる試行は採用された ε の因数だけを数え、scan は行を空にせず（W193 とは別）周波数を 10 個まで挙げる。スレッドの数によらず、`(時刻, part の番号)` が最小のものを報告する。テスト用の `unique::with_budget` で予算を下げて確かめた（`sim/inconclusive_tests.rs`）。`Solver::factor_unique{,_reusing}` は判定不能を戻りの出力引数で返す。
+
+### Build・CI
+
+* リリースの workflow（`release.yml`）の先頭に job `verify` を足した（公開 issue #28）。タグが `vX.Y.Z` の形で、`Cargo.toml`（workspace と各 crate）・`CITATION.cff`・`CHANGELOG.md` の版と合い、その commit が `main` の祖先で、ruleset `main` が `ci.yml` の 10 ジョブを GitHub Actions から必須にしたままで、10 ジョブそれぞれが、まさにその commit での `ci.yml` の push か手動の run で `success` で完了していることを `scripts/verify_release_ref.py` で確かめ、通らなければ何もビルドしない（回避の入力はない）。`docs/releases.md` に「What each part guarantees」（attestation・`verify`・2 つの ruleset が何を保証するか、残る限界、`git merge-base --is-ancestor` による検証者の確認）を足した。ruleset は変えていない。
+
 ## 0.33.1 (2026-12-17)
 
 モデル形式は `"0.21"` のまま。公開 issue #26 の修正 1 件のみ。結果・`benchmarks/work_counts.json` は v0.33.0 とビットまで同じ。

@@ -12,6 +12,8 @@ there. How to check that a file of a release was built by this repository's work
 the tag it names is in [docs/releases.md](docs/releases.md). A fix that cannot wait for the
 checks that protect `main` follows the bypass policy there
 ([Protection of `main` and the tags](docs/releases.md#protection-of-main-and-the-tags)).
+The release workflow builds nothing for a tag whose commit is not on `main` or has not
+passed those checks ([What each part guarantees](docs/releases.md#what-each-part-guarantees)).
 
 ## What to expect from the parts
 

@@ -106,7 +106,9 @@ contributors.
   `.github/workflows/benchmark.yml` runs `scripts/benchmark.py` once a week and by hand: the
   run times of the representative models against the last release, a report (artifact
   `benchmark-report`) and not a check. `.github/workflows/release.yml` runs on a pushed tag
-  `v*` (and by hand on a tag): `scripts/release.py` builds the command for Linux, Windows
+  `v*` (and by hand on a tag): first its job `verify` (`scripts/verify_release_ref.py`) refuses
+  a tag whose commit is not on `main` or has not passed the ten checks of `ci.yml`, with no
+  input to skip it; then `scripts/release.py` builds the command for Linux, Windows
   and macOS and the source archive, each with a CycloneDX SBOM and its build inputs,
   writes `SHA256SUMS`, attests the provenance and the SBOMs, and puts the files on the
   GitHub release of the tag, or on a new draft ([docs/releases.md](docs/releases.md)).
@@ -174,6 +176,10 @@ contributors.
   jobs of `ci.yml` required) and the tags `v*` (no deletion, no move): a release commit is
   pushed to `release/vX.Y.Z` first and moved to `main` as a fast-forward once the CI has
   passed on it, and a change of the matrix of `ci.yml` also changes the required checks
-  (docs/releases.md, "Protection of `main` and the tags").
+  (docs/releases.md, "Protection of `main` and the tags"). The workflow `Release` refuses a
+  tag that is not on `main` or whose commit has not passed those ten checks (job `verify`;
+  the list is `REQUIRED_CHECKS` in `scripts/verify_release_ref.py`, which a test compares
+  with `ci.yml` and docs/releases.md), so a change of the matrix of `ci.yml` changes that
+  too.
 - Pushing tags, creating GitHub releases and publishing packages need the maintainer's
   approval.

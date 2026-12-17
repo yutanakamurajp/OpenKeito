@@ -4223,17 +4223,49 @@ the sum. E holds, for every entry, the sum of the magnitudes written into it.
    solution taken as unique here.
 3. Otherwise Bauer's componentwise condition, the spectral radius ρ of |A⁻¹| E (Bauer,
    "Genauigkeitsfragen bei der Lösung linearer Gleichungssysteme", ZAMM 46(7), 1966),
-   decides, set by set: |A⁻¹| of a set of up to 2000 unknowns is formed from its columns, a
-   larger set solves them again at every iteration. The power iteration from the vector of
-   ones ends as soon as the Collatz–Wielandt bounds, min and max of (|A⁻¹| E x)ᵢ / xᵢ, lie on
-   one side of τ or within 1e-3 of each other. ρ does not change with a scaling of the rows or
-   the columns and is at most Skeel's condition. It measures how near A is to a singular matrix
-   entry by entry: the least d for which some A + D with |D| ≤ d·E is singular lies between
-   1/ρ and (3 + 2√2)·n/ρ (Rump, "Ill-conditioned matrices are componentwise near to
-   singularity", SIAM Review 41(1), 1999). Above τ, a singular matrix lies within about
-   47·n·ε·E of A, a perturbation of the order of n times the rounding of the sums. The run stops with E208,
-   which names the unknown of the largest entry of the eigenvector and the elements whose
-   entries in its row and column cancel (the sum below 1e-3 of the magnitudes written).
+   decides, set by set: |A⁻¹| of a set is formed from its columns when the set has up to
+   2000 unknowns or the solver is dense (whose matrix is in memory anyway), and a larger
+   sparse set solves them again at every iteration. ρ does not change with a scaling of the
+   rows or the columns and is at most Skeel's condition. It measures how near A is to a
+   singular matrix entry by entry: the least d for which some A + D with |D| ≤ d·E is
+   singular lies between 1/ρ and (3 + 2√2)·n/ρ (Rump, "Ill-conditioned matrices are
+   componentwise near to singularity", SIAM Review 41(1), 1999). Above τ, a singular matrix
+   lies within about 47·n·ε·E of A, a perturbation of the order of n times the rounding of
+   the sums. The power iteration does not give ρ but an interval [lower, upper] that holds
+   it, and the decision is made by the interval alone: M = |A⁻¹| E is a non-negative matrix,
+   and for x > 0 the largest ratio Mx / x is at least ρ(M) (Collatz–Wielandt), so it is an
+   upper bound. For x ≥ 0 with x ≠ 0, the least of the ratios (Mx)ᵢ / xᵢ over the rows
+   where xᵢ > 0 is a lower bound: α is that least ratio, Mx ≥ αx, and since M ≥ 0 keeps the
+   inequality, Mᵏx ≥ αᵏx for every k, so ρ(M) ≥ α. Every iteration multiplies three
+   vectors: x, whose ratios give both bounds; x cut to the rows whose ratio was above τ in
+   the iteration before, whose lower bound finds the part of a reducible |A⁻¹| E that holds
+   ρ, where the rows of the other parts keep the least ratio of x low (a dependent source
+   fed by the network); and x², whose upper bound the entries of x that the power iteration
+   is still bringing down do not raise (a Jordan block, which the plain ratio approaches
+   only like ρ(1 + 1/k)). The first iteration has no cut and x² is x, so it costs what
+   it did. The lower bound is the greatest and the upper bound the least of the iterations.
+   The iteration ends as soon as the upper bound is at most τ (unique) or the lower bound is
+   above τ or NaN (E208, with the lower bound as the condition: it is a bound, not an
+   estimate), or after 100 iterations (32 where |A⁻¹| is not in memory). The value of the
+   last ratio is never taken for ρ, and neither is a small gap between the bounds. The
+   bounds are those of the computed |A⁻¹| E, the columns that the factors give with their
+   rounding, and not of an interval arithmetic: where ρ is within a few percent of τ the
+   rounding of |A⁻¹| itself decides. With several connected sets, one above τ stops the run
+   (the worst, NaN first); otherwise one that the iterations left between the bounds is
+   reported, the one with the largest upper bound.
+
+   E208 names the unknown of the largest entry of the vector that gave the lower bound and
+   the elements whose entries in its row and column cancel (the sum below 1e-3 of the
+   magnitudes written).
+4. Where the iterations run out with the bounds on both sides of τ, the examination is
+   inconclusive: the solution is kept, the run goes on, and the run ends with W224 (one for
+   the run, with the number of factorizations that were left undecided and the first time;
+   for a scan, the frequencies; for the dc and the phasor solution of the steady state, their
+   own, as E208 names them). It gives the number of unknowns of the set, the two bounds and
+   the iterations. A run is not stopped there, because no option of the model could turn the
+   check off, and a circuit near τ is as likely sound as not; what it asks for is a second
+   run with the other `linear_solver` or the components in another order, or a small
+   resistance in the loop. The summary does not count them apart from the warning.
 
 The factors are those of the factorization, to the last bit, wherever the solution is unique.
 Before a row is written, the matrix of the regular stages is factorized and examined after the
@@ -4244,7 +4276,7 @@ second solution, whose matrix has no large number, is, and where it is fixed by 
 stops with E208 instead of keeping the first solution. The trial factorizations that settle the
 states of the diodes at t = 0 share the nodal matrix and are not examined either; the matrix of
 the steps with the states they settle is. A frequency scan leaves the row of such a frequency
-empty (W193).
+empty (W193); one that step 3 cannot decide keeps its row and is named in W224.
 
 The thresholds come from the random circuits of the study of #2, run in 8 orders of their
 components with both solvers (`not_unique.rs` keeps one of each family). The examination
@@ -4252,16 +4284,39 @@ stopped every run of 11 families that used to complete (3,324 of 17,600: one nod
 conductances a `vccs` cancels, the common mode of two such nodes, through a chain, beside a
 capacitor at `t = 0+`, with the dc steady state, after a switch closes, a `ccvs` whose
 transresistance is the resistance of its loop, a `vcvs` of loop gain 1, parallel L-C
-resonances in the phasor solution), and left the circuits whose gains are 1e-6 to 1e-12 off
-the singular ones as they were, to the last bit (6,400 runs). In the tests of the workspace
+resonances in the phasor solution), and left the circuits of the study whose gains are 1e-6 to
+1e-12 off the singular ones as they were, to the last bit (6,400 runs). In the tests of the workspace
 (4.5 million factorizations) and the examples, 0.03 % of the factorizations of the steps went
 beyond step 1, and the largest ρ of a sound circuit was 2.0e13 in a step (a widened `t = 0+`,
 W222), 7.7e12 in a second solution at `t = 0+`, 2.3e10 in a phasor solution, 2.7e8 in a scan and
 4.0e7 in a dc solution, 28 times below τ and more; the circuits of the tests that rounding
-fixes had ρ of 8.0e15 and more (4.9e15 and more in the study). What it does not prove: p is a pivot of partial pivoting, which does
+fixes had ρ of 8.0e15 and more (4.9e15 and more in the study).
+
+Step 3 used to end, when its iterations ran out, with the last ratio ‖y‖∞ / ‖x‖∞ of the
+iteration, which is neither bound of ρ, and the bounds alone did not decide. In 3,266 runs of
+the study that reached step 3 (every one an E208), 322 (9.9 %) of those of the
+families of dependent sources and switches (|A⁻¹| E is reducible there: a dependent source
+reads a network) ended that way, with a ratio that happened to lie above τ; and 37 of the 142
+examinations of step 3 in the tests of the workspace. Where the ratio is wrong, a matrix passes whose ρ is 1.02 to 18 times τ
+(a second radius hidden behind a component of the eigenvector 1e9 smaller, in 3 unknowns
+with 300 iterations and in 2003 with 12), or stops one whose ρ is 0.95τ to 0.999τ (a
+Jordan block, 2002 unknowns with 12 iterations): `unique.rs` has them as tests. With the
+three vectors every one of these settles in four iterations or fewer, the 322 and the 37 in
+two, and none is left inconclusive; the
+24,000 runs of the study (17,600 and the 6,400 near the singular circuits) end in the same
+status, code and components as before, and the 50 models of the examples and benchmarks give
+the same `result.csv` and `events.csv` to the last bit. A set whose interval cannot be closed
+needs ρ within the rounding of τ, or a |A⁻¹| E whose iteration does not converge (a periodic one,
+[[0, p], [q, 0]]), which no circuit of the study or tests has made.
+
+What it does not prove: p is a pivot of partial pivoting, which does
 not reveal the rank, so a matrix singular to rounding whose pivots all stay above 1e-6 of what
 was written into their rows (a matrix of the kind of Kahan's) would pass; no circuit of the
-study came near.
+study came near. Step 2 is an estimate (a lower bound of the norm, taken with a margin of 10):
+only step 3 gives bounds, and those of the computed |A⁻¹| E. A circuit that step 1 passes, and
+the nodal matrix at `t = 0+`, are not examined. Circuits of thousands of unknowns that are
+built to be 1e-12 off the singular ones are not the ones of the study: a chain of 2,500 stages
+with the gains 1e-12 off has ρ above τ and stops with E208, in the version before as well.
 
 ## Parts of a circuit that are solved on their own
 

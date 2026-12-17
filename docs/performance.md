@@ -565,6 +565,31 @@ where its second solution is singular at the default interval), the same measure
 +4.5 %; the time of the factorizations is that of the table above (0.222 ms for
 `three_phase_fault`), and what moved is the time of the solutions again.
 
+### The bounds of step 3 (issue #27)
+
+Step 3 of the examination multiplies three vectors from the second iteration on
+([numerical-method.md](numerical-method.md#solutions-that-rounding-alone-fixes)) and stops as
+soon as its bounds decide, where it used to run its 300 iterations (12 with |A⁻¹| not in memory)
+out whenever a matrix was reducible. `openkeito run` of 0.33.1 and of the build with the bounds,
+5 rounds in turn on Windows 11 (Core Ultra 9 285K, release build, not pinned to a core), the least
+`run` time of the whole command. A circuit that step 3 settles in the first iteration, where the
+second and third vector are not formed, is where it was; a reducible one, whose |A⁻¹| E has a
+dependent source reading the network (a cancelled node fed by a ladder of grounded resistors
+through a `vccs`, E208 in both), is settled in two:
+
+| Circuit | Unknowns | 0.33.1 | With the bounds | Ratio |
+|---|---|---|---|---|
+| chain of 2,500 and of 5,000 stages, sound or E208, settled in one iteration | 2,502 / 5,002 | 0.08 to 0.43 s | the same | 0.988 to 1.014 |
+| reducible, \|A⁻¹\| in memory | 1,001 | 3.5 s | 0.042 s | 0.012 |
+| reducible, \|A⁻¹\| in memory | 1,901 | 9.5 to 9.8 s | 0.098 s | 0.010 |
+| reducible, \|A⁻¹\| solved at every iteration | 2,503 | 0.63 s | 0.17 s | 0.27 |
+| reducible, \|A⁻¹\| solved at every iteration | 5,003 | 2.5 s | 0.55 s | 0.22 |
+
+A dense solver forms |A⁻¹| whatever the size of the set (its matrix is in memory anyway): a
+reducible set of 2,502 unknowns with `"linear_solver": "dense"` took 12.9 s for every one of the
+iterations where the columns were solved again. The examination of a circuit that step 1 passes,
+the usual one, does not change.
+
 ## Phase-domain line (issue #117)
 
 Time per step of a `phase_domain_line` of 6 conductors (an untransposed double circuit of

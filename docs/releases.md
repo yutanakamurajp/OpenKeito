@@ -215,7 +215,10 @@ folders, since the flags name the folder.
 ## Tags and their authenticity
 
 The tags are annotated tags, made by the maintainer after the CI of the release commit has
-passed; they are not signed yet. What ties a release to this repository today:
+passed; they are not signed yet. The workflow `Release` checks that before it builds
+anything: its job `verify` refuses a tag whose commit is not on `main` or has not passed
+the ten checks ([Making a release](#making-a-release-for-the-maintainer)). What ties a
+release to this repository today:
 
 - the attestation of provenance of each file names the tag and the commit it was built from
   (above), signed with a certificate that GitHub's identity token for the workflow run
@@ -232,6 +235,27 @@ one or move it to another commit, the maintainer included
 ([Protection of `main` and the tags](#protection-of-main-and-the-tags)). The attestations,
 which name the commit, still show independently that a tag points where it did when the
 release was built, also for the tags made before that date.
+
+### What each part guarantees
+
+| What | Guaranteed by | What it shows |
+| --- | --- | --- |
+| A file was built by `release.yml` of this repository, on the tag and commit it names, on a GitHub-hosted runner | the attestations (Sigstore, SLSA provenance) | where and from what the file was built; nothing about the history of the commit |
+| The commit is on `main` and the ten checks of `ci.yml` passed on that exact commit | the job `verify` of `release.yml`, which runs before any file is built | that the release was not made from a branch or from a commit that the CI has not tested |
+| `main` cannot be rewritten or deleted, and its head has passed the ten checks | the ruleset `main` | that "on `main`" stays true once it is true |
+| A tag `v*` cannot be moved or deleted | the ruleset `release tags` | that the tag names the commit the files were built from, for good |
+| The maintainer made the tag | not yet (the tags are not signed) | see [Signing the tags](#signing-the-tags-open) |
+
+The job `verify` runs from the `release.yml` of the tagged commit itself, so it guards
+against mistakes, not against someone with write access to the repository, who today is the
+maintainer alone; the attestations alone do not show that a commit is on `main` either. To
+check a release independently, confirm that the commit of its attestation is on `main`
+(in a clone):
+
+```sh
+git fetch origin main
+git merge-base --is-ancestor "$(git rev-parse 'vX.Y.Z^{commit}')" origin/main && echo "on main"
+```
 
 ### Signing the tags (open)
 
@@ -271,11 +295,30 @@ used. None of this changes the release workflow: it runs on the tag either way.
    other branch; a commit whose checks have not passed is refused.
 2. Tag the release commit (`vX.Y.Z`, annotated or signed), now the head of `main`, and
    push the tag. The workflow `Release` starts on it. Do not create the release with
-   `gh release create`: the workflow makes it.
-3. The workflow builds the programs on Linux, Windows and macOS, writes the source
+   `gh release create`: the workflow makes it. Before pushing, the same check that the
+   workflow makes can be run on a computer of one's own (it needs the full history and
+   `origin/main` up to date):
+
+   ```sh
+   git fetch origin main
+   python scripts/verify_release_ref.py --tag vX.Y.Z --sha "$(git rev-parse 'vX.Y.Z^{commit}')" \
+     --repo yutanakamurajp/OpenKeito
+   ```
+3. The job `verify` of the workflow runs first and, if it fails, nothing is built. It checks
+   that the tag is `vX.Y.Z` and the version agrees in `Cargo.toml` (the workspace and its
+   crates), `CITATION.cff` and `CHANGELOG.md`; that the commit is an ancestor of `main`;
+   that the ruleset of `main` still requires the ten checks from GitHub Actions; and that
+   each of the ten has completed with `success` in a run of `ci.yml` (a push or a manual
+   run, not a pull request) on exactly this commit, which the run on `release/vX.Y.Z`
+   provides. It does not wait for runs that are still going, and a check that failed,
+   skipped or was cancelled does not count; a failure beside a success (a re-run) is only
+   listed in the summary of the job. If it fails, the summary says which check is missing:
+   get the CI to pass for the commit on `main`, then start the workflow again on the tag
+   with `gh workflow run Release --ref vX.Y.Z`. There is no way to skip it.
+4. The workflow builds the programs on Linux, Windows and macOS, writes the source
    archive, the SBOMs, the build inputs and `SHA256SUMS`, attests them, and puts them on
    a new **draft** release of the tag (or on the release of the tag, if one exists).
-4. When it has finished, write the title and the notes of the draft and publish it:
+5. When it has finished, write the title and the notes of the draft and publish it:
 
    ```sh
    gh release edit vX.Y.Z --draft=false --title "OpenKeito vX.Y.Z (...)" --notes-file notes.md
@@ -312,6 +355,12 @@ Actions, so that no other app or commit status of the same name can stand in for
 - `python (ubuntu-latest, 3.11)`, `python (windows-latest, 3.11)`,
   `python (macos-latest, 3.11)`, `python (ubuntu-latest, 3.10)`
 
+The ruleset of the tags does not restrict who creates a tag: whoever can write to the
+repository can make a `v*` tag on any commit, and today that is the maintainer alone. The
+job `verify` of the workflow `Release` is what refuses a tag that is not on `main` or
+that the CI has not passed. A rule that restricts the creation of the tags (with the
+Repository admin role as its bypass) is added when more people get write access.
+
 A commit can become the head of `main` only when these have passed on it, on `main` or on
 another branch (as in [Making a release](#making-a-release-for-the-maintainer)). The checks
 need not have run against the latest `main`: the push of a release is a fast-forward
@@ -337,3 +386,6 @@ The bypass is for emergencies only, and a normal release never uses it:
 3. The pull request (or an issue opened right after) says why and which checks did not
    pass. The CI is then run again on `main` (`gh workflow run CI --ref main`), and no tag
    is made until it has passed.
+   The job `verify` of the workflow `Release` does not bypass anything and has no switch:
+   a commit that came in this way gets a tag only after the CI has passed on `main`, and a
+   tag made too early is stopped by it before any file or attestation exists.

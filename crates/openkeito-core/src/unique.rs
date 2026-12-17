@@ -34,8 +34,12 @@
 //!    componentwise near to singularity", SIAM Review 41(1), 1999; the lower
 //!    bound is Bauer's). With rho above `LIMIT` a singular matrix lies within
 //!    about 47 n eps E of A, a perturbation of the order of n times the
-//!    rounding of the sums. At most `LIMIT`: unique; otherwise (or NaN) not
-//!    unique.
+//!    rounding of the sums. The power iteration brackets rho between bounds
+//!    of the computed |A^-1| E until one lies beyond `LIMIT`: an upper bound
+//!    at most `LIMIT` is unique, a lower bound above it (or NaN) is not
+//!    unique, and where the iterations run out between the two the
+//!    examination is inconclusive (`Uniqueness::Inconclusive`): the
+//!    solution is kept and W224 reports it.
 //!
 //! Steps 2 and 3 take only the connected sets of the matrix that hold a pivot
 //! below `TRIGGER`: the matrix of a set is factorized as if it were alone.
@@ -62,12 +66,17 @@ pub(crate) const LIMIT: f64 = 1.0 / (8.0 * f64::EPSILON);
 const CANCELLED: f64 = 1e-3;
 
 /// Connected sets of up to this many unknowns hold |A^-1| in memory for
-/// step 3; in larger ones its columns are solved again at every iteration.
+/// step 3, and so do those of a dense solver, whatever their size (its
+/// matrix is in memory already); in larger sparse ones its columns are
+/// solved again at every iteration.
 const EXPLICIT: usize = 2000;
 
-/// The iterations of step 3 with |A^-1| in memory, and without.
-const ITERATIONS: usize = 300;
-const ITERATIONS_SOLVED: usize = 12;
+/// The iterations of step 3 with |A^-1| in memory, and without: where the
+/// bounds have not reached a side of `LIMIT` by then, the examination is
+/// inconclusive. The matrices of the tests and studies were settled within
+/// four iterations.
+const ITERATIONS: usize = 100;
+const ITERATIONS_SOLVED: usize = 32;
 
 /// Rounding errors alone fix the solution.
 #[derive(Debug, Clone)]
@@ -83,6 +92,95 @@ pub(crate) struct NotUnique {
     pub positions: Vec<(usize, usize)>,
     /// `positions` cancel.
     pub cancelled: bool,
+}
+
+/// Step 3 could not bound the componentwise condition rho away from
+/// `LIMIT` within its iterations: the solution is kept, and reported (W224).
+#[derive(Debug, Clone)]
+pub(crate) struct Inconclusive {
+    /// The unknown of the largest entry of the last vector of step 3.
+    pub unknown: usize,
+    /// Certified bounds of rho: lower <= LIMIT < upper.
+    pub lower: f64,
+    pub upper: f64,
+    /// The unknowns of the connected set, and the iterations made.
+    pub unknowns: usize,
+    pub iterations: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: the iterations of step 3 set by `with_budget` on this thread.
+#[cfg(test)]
+pub(crate) fn test_budget() -> Option<usize> {
+    BUDGET.with(|b| b.get())
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn test_budget() -> Option<usize> {
+    None
+}
+
+/// Test hook: sets the thread to `budget` iterations of step 3 (the threads
+/// of a run take it over from `pool`) while `f` runs, so that a matrix that
+/// step 3 settles in a few iterations stays inconclusive.
+#[cfg(test)]
+pub(crate) fn with_budget<R>(budget: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET.with(|b| b.set(self.0));
+        }
+    }
+    let _restore = Restore(BUDGET.with(|b| b.replace(Some(budget))));
+    f()
+}
+
+/// Test hook: gives a thread of a run the budget of the thread that started it.
+#[cfg(test)]
+pub(crate) fn set_test_budget(budget: Option<usize>) {
+    BUDGET.with(|b| b.set(budget));
+}
+
+/// What the examination found.
+#[derive(Debug, Clone)]
+pub(crate) enum Uniqueness {
+    /// rho is at most `LIMIT` in every set examined (or step 1 or 2 passed).
+    Unique,
+    /// rho is above `LIMIT` in a set: rounding errors alone fix the solution.
+    NotUnique(NotUnique),
+    /// Neither, in a set; no set is not unique.
+    Inconclusive(Inconclusive),
+}
+
+/// W224: `solution` (named as in E208) could not be shown unique to working
+/// precision: its componentwise condition lies between `found.lower` and
+/// `found.upper`, `unknown` is the name of `found.unknown`. The solution is
+/// kept. `path` is the part of the model it is about.
+pub(crate) fn inconclusive_warning(
+    solution: &str,
+    path: &str,
+    unknown: &str,
+    found: &Inconclusive,
+) -> openkeito_model::Diagnostic {
+    openkeito_model::Diagnostic::warning(
+        "W224",
+        path,
+        format!(
+            "{solution} could not be shown unique to working precision: the componentwise \
+             condition of the {} unknowns around {unknown} lies between {:.1e} and {:.1e} after {} \
+             iterations (limit {:.1e}); the solution is kept",
+            found.unknowns, found.lower, found.upper, found.iterations, LIMIT
+        ),
+        "Run again with the other `linear_solver` or with the components in another order: a \
+         solution that rounding errors alone fix changes, a unique one agrees to rounding. A \
+         small resistance (to gnd, or in the loop of a dependent source) moves the condition \
+         away from the limit.",
+    )
 }
 
 /// Finds the elements that write into `NotUnique::positions`, for the names
@@ -184,7 +282,7 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
     f: &Factors<T>,
     entries: &[(usize, usize, T)],
     pivots: &[(usize, f64)],
-) -> Result<(), NotUnique> {
+) -> Uniqueness {
     let n = pivots.len();
     let merged = merge(entries);
     let mut sets = Sets((0..n).collect());
@@ -206,23 +304,36 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
         }
     }
     if skeel(f, &g) * SKEEL_MARGIN <= LIMIT {
-        return Ok(());
+        return Uniqueness::Unique;
     }
-    // Step 3, set by set.
+    // Step 3, set by set: not unique where the lower bound is above LIMIT
+    // (or NaN), unique where the upper one is at most LIMIT.
     let mut worst: Option<(f64, usize)> = None;
+    let mut doubt: Option<Inconclusive> = None;
     for root in (0..n).filter(|&k| set[k] == k && examined[k]) {
         let members: Vec<usize> = (0..n).filter(|&k| set[k] == root).collect();
-        let (rho, unknown) = spectral_radius(f, &members, &merged, &set);
-        let worse = match worst {
-            None => true,
-            Some((w, _)) => !w.is_nan() && (rho.is_nan() || rho > w),
-        };
-        if (rho.is_nan() || rho > LIMIT) && worse {
-            worst = Some((rho, unknown));
+        let r = spectral_radius(f, &members, &merged, &set, test_budget());
+        let rho = r.lower;
+        if rho.is_nan() || rho > LIMIT {
+            let worse = match worst {
+                None => true,
+                Some((w, _)) => !w.is_nan() && (rho.is_nan() || rho > w),
+            };
+            if worse {
+                worst = Some((rho, r.unknown));
+            }
+        } else if r.upper > LIMIT && doubt.as_ref().is_none_or(|d| r.upper > d.upper) {
+            doubt = Some(Inconclusive {
+                unknown: r.unknown,
+                lower: r.lower,
+                upper: r.upper,
+                unknowns: members.len(),
+                iterations: r.iterations,
+            });
         }
     }
     let Some((condition, unknown)) = worst else {
-        return Ok(());
+        return doubt.map_or(Uniqueness::Unique, Uniqueness::Inconclusive);
     };
     let mut around: Vec<(f64, (usize, usize))> = merged
         .iter()
@@ -234,7 +345,7 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
     if cancelled {
         around.retain(|a| a.0 < CANCELLED);
     }
-    Err(NotUnique {
+    Uniqueness::NotUnique(NotUnique {
         unknown,
         condition,
         positions: around.into_iter().map(|a| a.1).collect(),
@@ -330,17 +441,50 @@ fn skeel<T: Scalar + ComplexField>(f: &Factors<T>, g: &[f64]) -> f64 {
     estimate.max(other)
 }
 
-/// The spectral radius of |A^-1| E within the connected set `members` (step
-/// 3), by power iteration from the vector of ones, and the unknown of the
-/// largest entry of its vector. For x > 0 the ratios (|A^-1| E x)_i / x_i
-/// bound it from below and from above (Collatz-Wielandt): the iteration ends
-/// as soon as they lie on one side of `LIMIT`, or within 1e-3 of each other.
+/// Certified bounds of the spectral radius rho of |A^-1| E over a connected
+/// set (step 3): lower <= rho <= upper for the computed |A^-1|.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Radius {
+    /// NaN where |A^-1| E holds a NaN; infinite where it overflows.
+    pub lower: f64,
+    pub upper: f64,
+    /// The unknown of the largest entry of the last vector.
+    pub unknown: usize,
+    pub iterations: usize,
+}
+
+/// Bounds of the spectral radius rho of |A^-1| E within the connected set
+/// `members` (step 3), by power iteration from the vector of ones, and the
+/// unknown of the largest entry of the last vector. They are the bounds of
+/// the computed |A^-1| E (its columns from the solutions of the factors,
+/// rounding included), not interval arithmetic. Let M = |A^-1| E >= 0.
+///
+/// - Upper: for x > 0 every ratio (M x)_i / x_i is at most max_i (M x)_i /
+///   x_i =: beta, so M x <= beta x, hence M^k x <= beta^k x and rho(M) <=
+///   beta (Collatz and Wielandt).
+/// - Lower: for x >= 0, x != 0, with alpha the least ratio (M x)_i / x_i over
+///   the rows where x_i > 0, M x >= alpha x (a row where x_i = 0 holds
+///   trivially). Then M^k x >= alpha^k x by induction, because M >= 0 keeps
+///   the inequality, so ||M^k x|| >= alpha^k ||x|| for every k, and rho(M) =
+///   lim ||M^k||^(1/k) >= alpha.
+///
+/// Every iteration multiplies three vectors: x, whose ratios give both
+/// bounds; x cut to the rows whose ratio was above `LIMIT` in the iteration
+/// before, whose lower bound finds the part of a reducible M that holds rho,
+/// where the rows of the other parts keep the least ratio of x low; and x
+/// squared, whose upper bound is not raised by the small entries of x that
+/// the power iteration is still bringing down. The first iteration has no cut
+/// and x squared is x. The bounds are the least upper and the greatest lower
+/// of the iterations. The iteration ends as soon as the upper bound is at
+/// most `LIMIT` or the lower one above it, or after `budget` iterations
+/// (`ITERATIONS`, `ITERATIONS_SOLVED`; a test can set it with `with_budget`).
 fn spectral_radius<T: Scalar + ComplexField>(
     f: &Factors<T>,
     members: &[usize],
     merged: &[Entry<T>],
     set: &[usize],
-) -> (f64, usize) {
+    budget: Option<usize>,
+) -> Radius {
     let n = set.len();
     let m = members.len();
     let root = set[members[0]];
@@ -360,7 +504,8 @@ fn spectral_radius<T: Scalar + ComplexField>(
         f.solve(&unit, column);
         unit[k] = T::ZERO;
     };
-    let explicit = m <= EXPLICIT;
+    // Dense factors hold an m x m matrix already: |A^-1| costs as much again.
+    let explicit = m <= EXPLICIT || matches!(f, Factors::Dense(_));
     // |A^-1| of the set, row by row.
     let mut inverse = Vec::new();
     if explicit {
@@ -372,71 +517,126 @@ fn spectral_radius<T: Scalar + ComplexField>(
             }
         }
     }
-    let mut x = vec![1.0_f64; m];
-    let mut y = vec![0.0_f64; m];
-    let mut ex = vec![0.0_f64; m];
-    let mut ratio = f64::NAN;
-    let mut top = 0;
-    let iterations = if explicit {
+    let budget = budget.unwrap_or(if explicit {
         ITERATIONS
     } else {
         ITERATIONS_SOLVED
+    });
+    // x, x cut to the rows that were above LIMIT, and x squared.
+    let mut v = [vec![1.0_f64; m], vec![0.0_f64; m], vec![1.0_f64; m]];
+    let mut ev = [vec![0.0_f64; m], vec![0.0_f64; m], vec![0.0_f64; m]];
+    let mut y = [vec![0.0_f64; m], vec![0.0_f64; m], vec![0.0_f64; m]];
+    let mut above = false;
+    let mut radius = Radius {
+        lower: 0.0,
+        upper: f64::INFINITY,
+        unknown: members[0],
+        iterations: 0,
     };
-    for _ in 0..iterations {
-        ex.fill(0.0);
-        for &(r, c, w) in &e {
-            ex[r] += w * x[c];
+    while radius.iterations < budget {
+        radius.iterations += 1;
+        // The cut x only after a row was above LIMIT; x squared is x in the
+        // first iteration.
+        let used = [true, above, radius.iterations > 1];
+        for k in 0..3 {
+            ev[k].fill(0.0);
+            y[k].fill(0.0);
+            if !used[k] {
+                continue;
+            }
+            for &(r, c, w) in &e {
+                ev[k][r] += w * v[k][c];
+            }
         }
-        y.fill(0.0);
         if explicit {
-            for (i, y) in y.iter_mut().enumerate() {
-                *y = inverse[i * m..(i + 1) * m]
-                    .iter()
-                    .zip(&ex)
-                    .map(|(a, b)| a * b)
-                    .sum();
+            for i in 0..m {
+                let row = &inverse[i * m..(i + 1) * m];
+                for k in (0..3).filter(|&k| used[k]) {
+                    y[k][i] = row.iter().zip(&ev[k]).map(|(a, b)| a * b).sum();
+                }
             }
         } else {
             for (j, &k) in members.iter().enumerate() {
-                if ex[j] == 0.0 {
+                if ev[0][j] == 0.0 && (!used[2] || ev[2][j] == 0.0) {
                     continue;
                 }
                 solve(k, &mut column);
                 for (i, &u) in members.iter().enumerate() {
-                    y[i] += column[u].magnitude() * ex[j];
+                    let a = column[u].magnitude();
+                    y[0][i] += a * ev[0][j];
+                    if used[1] {
+                        y[1][i] += a * ev[1][j];
+                    }
+                    if used[2] {
+                        y[2][i] += a * ev[2][j];
+                    }
                 }
             }
         }
+        if !used[2] {
+            let (x, squared) = y.split_at_mut(2);
+            squared[0].copy_from_slice(&x[0]);
+        }
         let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
-        top = 0;
+        let (mut lo_cut, mut hi_squared) = (f64::INFINITY, 0.0_f64);
+        let (mut top, mut top_cut) = (0, None::<usize>);
         for i in 0..m {
-            let r = y[i] / x[i];
+            let r = y[0][i] / v[0][i];
             if r.is_nan() {
-                return (f64::NAN, members[i]);
+                radius.lower = f64::NAN;
+                radius.unknown = members[i];
+                return radius;
             }
             lo = lo.min(r);
             hi = hi.max(r);
-            if y[i] > y[top] {
+            if v[1][i] > 0.0 {
+                lo_cut = lo_cut.min(y[1][i] / v[1][i]);
+                if top_cut.is_none_or(|t| y[0][i] > y[0][t]) {
+                    top_cut = Some(i);
+                }
+            }
+            let q = y[2][i] / v[2][i];
+            hi_squared = if q.is_nan() {
+                f64::INFINITY
+            } else {
+                hi_squared.max(q)
+            };
+            if y[0][i] > y[0][top] {
                 top = i;
             }
         }
+        radius.unknown = members[top];
         if !hi.is_finite() {
-            return (hi, members[top]);
+            // |A^-1| E x overflows: as before, not unique.
+            radius.lower = hi;
+            return radius;
         }
-        let largest_x = x.iter().fold(0.0_f64, |a, v| a.max(*v));
-        ratio = y[top] / largest_x;
-        if hi <= LIMIT || hi - lo <= 1e-3 * hi {
-            return (hi, members[top]);
+        radius.upper = radius.upper.min(hi).min(hi_squared);
+        radius.lower = radius.lower.max(lo);
+        if above && lo_cut.is_finite() && lo_cut > radius.lower {
+            radius.lower = lo_cut;
+            // The unknown of the part that holds rho, not of the vector
+            // that hides it.
+            if lo_cut > LIMIT {
+                radius.unknown = members[top_cut.unwrap_or(top)];
+            }
         }
-        if lo > LIMIT {
-            return (lo, members[top]);
+        if radius.upper <= LIMIT || radius.lower > LIMIT {
+            return radius;
         }
-        let scale = y[top];
-        for (x, y) in x.iter_mut().zip(&y) {
-            *x = (y / scale).max(f64::MIN_POSITIVE);
+        // The next x, its cut and its square.
+        let scale = y[0][top];
+        above = false;
+        for i in 0..m {
+            let r = y[0][i] / v[0][i];
+            let x = (y[0][i] / scale).max(f64::MIN_POSITIVE);
+            v[0][i] = x;
+            v[1][i] = if r > LIMIT { x } else { 0.0 };
+            above |= r > LIMIT;
+            v[2][i] = (x * x).max(f64::MIN_POSITIVE);
         }
     }
-    (ratio, members[top])
+    radius
 }
 
 #[cfg(test)]
@@ -445,7 +645,7 @@ mod tests {
     use crate::linalg::{Complex64, FactorError, Solver, Stamp};
 
     /// Factorizes `entries` with the dense or the sparse solver and
-    /// examines the factors.
+    /// examines the factors; an examination that cannot decide panics.
     fn factor<T: Scalar + ComplexField>(
         entries: &[(usize, usize, T)],
         n: usize,
@@ -456,11 +656,17 @@ mod tests {
                 m.add(r, c, 1.0);
             }
         };
-        Solver::new(sparse, n, pattern).factor_unique(|m: &mut dyn Stamp<T>| {
-            for &(r, c, v) in entries {
-                m.add(r, c, v);
-            }
-        })
+        let mut doubt = None;
+        let factors = Solver::new(sparse, n, pattern).factor_unique(
+            |m: &mut dyn Stamp<T>| {
+                for &(r, c, v) in entries {
+                    m.add(r, c, v);
+                }
+            },
+            &mut doubt,
+        );
+        assert!(doubt.is_none(), "inconclusive: {doubt:?}");
+        factors
     }
 
     fn not_unique<T: Scalar + ComplexField>(
@@ -743,5 +949,266 @@ mod tests {
                 "{estimate} {exact}"
             );
         }
+    }
+
+    // #27: matrices on which the power iteration of step 3 is slow. A cell
+    // (k, k) of 1, -1 and d has rho (2 + d) / d of |A^-1| E by itself.
+
+    fn cell(k: usize, rho: f64, out: &mut Vec<(usize, usize, f64)>) {
+        out.extend([(k, k, 1.0), (k, k, -1.0), (k, k, 2.0 / (rho - 1.0))]);
+    }
+
+    /// A well-conditioned chain of `len` unknowns from `first` that reads
+    /// nothing outside itself.
+    fn chain(first: usize, len: usize, out: &mut Vec<(usize, usize, f64)>) {
+        for i in first..first + len {
+            out.push((i, i, 4.0));
+            if i > first {
+                out.push((i, i - 1, -1.0));
+            }
+            if i + 1 < first + len {
+                out.push((i, i + 1, -1.0));
+            }
+        }
+    }
+
+    /// rho1 at unknown 0; rho2 at unknown 1, whose vector has an entry `g`
+    /// times larger at unknown 2. Unknown 0 reads 2 through 1e-30, which
+    /// only joins the set. With `pad`, 2 also reads a chain of `pad`
+    /// unknowns. The power iteration shows rho2 until (rho1 / rho2)^k
+    /// outgrows g.
+    fn hidden(rho1: f64, rho2: f64, g: f64, pad: usize) -> (Vec<(usize, usize, f64)>, usize) {
+        let mut e = Vec::new();
+        cell(0, rho1, &mut e);
+        cell(1, rho2, &mut e);
+        e.extend([(2, 1, g), (2, 2, 1.0), (0, 2, 1e-30)]);
+        if pad > 0 {
+            chain(3, pad, &mut e);
+            e.push((2, 3, 1e-30));
+        }
+        (e, 3 + pad)
+    }
+
+    /// Two equal cells, the first reading the second through 1: |A^-1| E is
+    /// a Jordan block of rho, and the largest ratio of the power iteration
+    /// comes down like rho (1 + 1 / k).
+    fn defective(rho: f64, pad: usize) -> (Vec<(usize, usize, f64)>, usize) {
+        let mut e = Vec::new();
+        cell(0, rho, &mut e);
+        cell(1, rho, &mut e);
+        e.push((0, 1, 1.0));
+        if pad > 0 {
+            chain(2, pad, &mut e);
+            e.push((1, 2, 1e-30));
+        }
+        (e, 2 + pad)
+    }
+
+    /// Step 3 over the one connected set of `entries`.
+    fn radius(
+        entries: &[(usize, usize, f64)],
+        n: usize,
+        sparse: bool,
+        budget: Option<usize>,
+    ) -> Radius {
+        let pattern = |m: &mut dyn Stamp| {
+            for &(r, c, _) in entries {
+                m.add(r, c, 1.0);
+            }
+        };
+        let f = Solver::new(sparse, n, pattern)
+            .factor(|m: &mut dyn Stamp<f64>| {
+                for &(r, c, v) in entries {
+                    m.add(r, c, v);
+                }
+            })
+            .unwrap();
+        let merged = merge(entries);
+        let set = vec![0; n];
+        let members: Vec<usize> = (0..n).collect();
+        spectral_radius(&f, &members, &merged, &set, budget)
+    }
+
+    #[test]
+    fn a_radius_hidden_from_the_power_iteration_is_not_unique() {
+        // v0.33.1 took the last ratio, rho2, for rho: of these three it
+        // passed the first (1.02 LIMIT, within 300 iterations) and stopped the
+        // others with E208 at a value near rho1. The three of 2003 unknowns
+        // (12 iterations) all passed (`a_hidden_radius_of_a_set_over_...`).
+        for (rho1, rho2, g) in [
+            (1.02 * LIMIT, 1.02 * LIMIT / 1.05, 1e12),
+            (1.5 * LIMIT, 0.5 * LIMIT, 1e9),
+            (18.0 * LIMIT, LIMIT, 1e18),
+        ] {
+            let (entries, n) = hidden(rho1, rho2, g, 0);
+            for sparse in [false, true] {
+                let e = not_unique(&entries, n, sparse);
+                assert!((e.condition / rho1 - 1.0).abs() < 1e-6, "{e:?}");
+                assert_eq!(e.unknown, 0, "{e:?}");
+            }
+            let r = radius(&entries, n, false, None);
+            assert!(r.iterations <= 4, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_radius_of_a_set_over_2000_unknowns_is_not_unique() {
+        // The solved iteration (|A^-1| not in memory): 12 iterations of
+        // v0.33.1 passed all three of these.
+        for (rho1, rho2, g) in [
+            (1.02 * LIMIT, 1.02 * LIMIT / 1.05, 1e12),
+            (1.5 * LIMIT, 0.5 * LIMIT, 1e9),
+            (18.0 * LIMIT, LIMIT, 1e18),
+        ] {
+            let (entries, n) = hidden(rho1, rho2, g, EXPLICIT);
+            let e = not_unique(&entries, n, true);
+            assert!((e.condition / rho1 - 1.0).abs() < 1e-6, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_defective_radius_below_the_limit_is_unique() {
+        // v0.33.1 passed the two of 2 unknowns at 0.95 and 0.99 LIMIT, and
+        // stopped the others with E208: 0.999 LIMIT of 2 unknowns (its ratio
+        // was 1.003 rho after 300 iterations) and the three of 2002 unknowns
+        // (1.08 rho after 12).
+        for fraction in [0.95, 0.99, 0.999] {
+            let (entries, n) = defective(fraction * LIMIT, 0);
+            for sparse in [false, true] {
+                assert!(factor(&entries, n, sparse).is_ok(), "{fraction} {sparse}");
+            }
+        }
+        for fraction in [0.95, 0.99, 0.999] {
+            let (entries, n) = defective(fraction * LIMIT, EXPLICIT);
+            assert!(factor(&entries, n, true).is_ok(), "{fraction}");
+        }
+    }
+
+    /// A matrix as entries and its size.
+    type Set = (Vec<(usize, usize, f64)>, usize);
+
+    /// The sets `parts` side by side, in one matrix.
+    fn side_by_side(parts: &[Set]) -> Set {
+        let (mut entries, mut n) = (Vec::new(), 0);
+        for (e, size) in parts {
+            entries.extend(e.iter().map(|&(r, c, v)| (r + n, c + n, v)));
+            n += size;
+        }
+        (entries, n)
+    }
+
+    /// The examination of `entries` with `budget` iterations: E208, or what
+    /// it could not decide (None where it found the solution unique).
+    fn verdict(
+        entries: &[(usize, usize, f64)],
+        n: usize,
+        sparse: bool,
+        budget: usize,
+    ) -> Result<Option<Box<Inconclusive>>, NotUnique> {
+        let pattern = |m: &mut dyn Stamp| {
+            for &(r, c, _) in entries {
+                m.add(r, c, 1.0);
+            }
+        };
+        let mut doubt = None;
+        let found = with_budget(budget, || {
+            Solver::new(sparse, n, pattern).factor_unique(
+                |m: &mut dyn Stamp<f64>| {
+                    for &(r, c, v) in entries {
+                        m.add(r, c, v);
+                    }
+                },
+                &mut doubt,
+            )
+        });
+        match found {
+            Err(FactorError::NotUnique(e)) => Err(e),
+            Err(FactorError::Singular(k)) => panic!("singular at {k}"),
+            Ok(_) => Ok(doubt),
+        }
+    }
+
+    #[test]
+    fn a_set_that_is_not_unique_decides_over_one_that_is_inconclusive() {
+        // A cell of 2 LIMIT (settled in the first iteration) beside a Jordan
+        // block of 0.99 LIMIT (not): E208, whichever comes first.
+        let mut cell_of = Vec::new();
+        cell(0, 2.0 * LIMIT, &mut cell_of);
+        let block = defective(0.99 * LIMIT, 0);
+        for order in [
+            [(cell_of.clone(), 1), block.clone()],
+            [block.clone(), (cell_of, 1)],
+        ] {
+            let (entries, n) = side_by_side(&order);
+            for sparse in [false, true] {
+                let e = verdict(&entries, n, sparse, 1).expect_err("not unique");
+                assert!((e.condition / (2.0 * LIMIT) - 1.0).abs() < 1e-6, "{e:?}");
+                // With the iterations of the run it is the same.
+                let e = verdict(&entries, n, sparse, ITERATIONS).expect_err("not unique");
+                assert!((e.condition / (2.0 * LIMIT) - 1.0).abs() < 1e-6, "{e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn of_two_inconclusive_sets_the_one_with_the_greater_upper_bound_is_reported() {
+        let (small, n_small) = defective(0.9 * LIMIT, 0);
+        let (large, n_large) = defective(0.99 * LIMIT, 0);
+        let upper = |e: &[(usize, usize, f64)], n| radius(e, n, false, Some(1)).upper;
+        let (u_small, u_large) = (upper(&small, n_small), upper(&large, n_large));
+        assert!(u_large > u_small, "{u_small:e} {u_large:e}");
+        for (order, first_of_large) in [
+            (
+                [(small.clone(), n_small), (large.clone(), n_large)],
+                n_small,
+            ),
+            ([(large.clone(), n_large), (small.clone(), n_small)], 0),
+        ] {
+            let (entries, n) = side_by_side(&order);
+            for sparse in [false, true] {
+                let d = verdict(&entries, n, sparse, 1)
+                    .expect("not E208")
+                    .expect("inconclusive");
+                assert!((d.upper / u_large - 1.0).abs() < 1e-9, "{d:?} {u_large:e}");
+                assert!(
+                    (first_of_large..first_of_large + n_large).contains(&d.unknown),
+                    "{d:?}"
+                );
+                assert_eq!(d.unknowns, n_large);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reducible_set_is_bounded_from_below_within_two_iterations() {
+        // A cancelled unknown that reads a well-conditioned chain (a
+        // dependent source fed by the network): the least ratio of x stays
+        // at the chain's, the cut x gives rho.
+        let mut entries = Vec::new();
+        cell(0, 2.0 * LIMIT, &mut entries);
+        chain(1, 10, &mut entries);
+        entries.push((0, 1, 0.5));
+        let r = radius(&entries, 11, false, None);
+        assert!(r.lower > LIMIT && r.iterations <= 2, "{r:?}");
+        for sparse in [false, true] {
+            let e = not_unique(&entries, 11, sparse);
+            assert_eq!(e.unknown, 0, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn the_bounds_hold_and_a_short_budget_is_inconclusive() {
+        let rho1 = 1.5 * LIMIT;
+        let (entries, n) = hidden(rho1, 0.5 * LIMIT, 1e9, 0);
+        for budget in 1..=6 {
+            let r = radius(&entries, n, false, Some(budget));
+            assert!(r.lower <= rho1 * (1.0 + 1e-12), "{budget} {r:?}");
+            assert!(r.upper >= rho1 * (1.0 - 1e-12), "{budget} {r:?}");
+        }
+        let r = radius(&entries, n, false, Some(1));
+        assert!(r.lower <= LIMIT && r.upper > LIMIT, "{r:?}");
+        let (entries, n) = defective(0.99 * LIMIT, 0);
+        let r = radius(&entries, n, false, Some(1));
+        assert!(r.lower <= LIMIT && r.upper > LIMIT, "{r:?}");
     }
 }

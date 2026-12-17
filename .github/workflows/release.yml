@@ -15,6 +15,13 @@ name: Release
 # create`, which would make a second release). Publishing is what Zenodo
 # archives, so the DOI comes when the draft is published.
 #
+# The job `verify` runs first and gates all the others: it refuses a tag whose
+# commit is not on `main` or has not passed the ten checks of ci.yml
+# (scripts/verify_release_ref.py), so that nothing is built, attested or put on
+# a release for it. It has no input to skip it, and it runs from this file as the
+# tagged commit has it: it guards against mistakes, not against someone who can
+# write to the repository (docs/releases.md, "What each part guarantees").
+#
 # The actions are pinned to commits (the comment names the tag or branch);
 # .github/dependabot.yml proposes their updates. Every job has only the
 # permissions it needs.
@@ -30,7 +37,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The runs and jobs of ci.yml on the commit.
+      actions: read
+    steps:
+      # The whole history, so that "is an ancestor of main" has an answer.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Check that the tag is a commit of main that the CI has passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: python scripts/verify_release_ref.py --tag "$TAG" --sha "$SHA" --repo "$REPO" --main-ref origin/main
+
   build:
+    needs: verify
     if: github.ref_type == 'tag'
     strategy:
       fail-fast: true

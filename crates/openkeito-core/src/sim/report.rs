@@ -209,6 +209,13 @@ pub struct RunStats {
     pub initialization: Option<SteadyStateReport>,
     /// Warnings found during the run.
     pub warnings: Vec<Diagnostic>,
+    /// Factorizations whose examination for a unique solution could not
+    /// decide (W224), and the first of them. Not in the summary: W224 holds
+    /// them.
+    #[serde(skip)]
+    pub(super) inconclusive: u64,
+    #[serde(skip)]
+    pub(super) first_inconclusive: Option<Box<super::parts::Doubt>>,
     /// The control DLLs of the dll blocks.
     pub dlls: Vec<crate::dll::DllReport>,
     /// The loads that measure their frequency, each with the number of grid
@@ -366,6 +373,34 @@ pub(super) fn cancel_reversals_by<'n>(
             keep = keep.saturating_sub(1);
             kept
         });
+    }
+}
+
+impl RunStats {
+    /// Adds `count` examinations that could not decide, the first of them
+    /// `first`: the one of the earlier time, then of the lower part, so
+    /// that the first of a run does not depend on the threads.
+    pub(super) fn add_doubts(&mut self, count: u64, first: Option<&super::parts::Doubt>) {
+        self.inconclusive += count;
+        if let Some(d) = first {
+            if self
+                .first_inconclusive
+                .as_ref()
+                .is_none_or(|f| d.precedes(f))
+            {
+                self.first_inconclusive = Some(Box::new(d.clone()));
+            }
+        }
+    }
+
+    /// What `add_doubts` counted so far, to give back with `restore_doubts`
+    /// where a trial is dropped.
+    pub(super) fn doubts(&self) -> (u64, Option<Box<super::parts::Doubt>>) {
+        (self.inconclusive, self.first_inconclusive.clone())
+    }
+
+    pub(super) fn restore_doubts(&mut self, doubts: (u64, Option<Box<super::parts::Doubt>>)) {
+        (self.inconclusive, self.first_inconclusive) = doubts;
     }
 }
 

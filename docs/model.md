@@ -3024,7 +3024,7 @@ errors, with W warnings.
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular, or at which rounding errors alone fix its solution (E208's condition) |
 | E200–E208 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207); the equations can be solved, but rounding errors alone fix their solution (E208, below) |
 | E210 | run | writing the result failed |
-| W220–W223 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes) |
+| W220–W224 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes); a factorization whose componentwise condition could not be bounded away from the limit of E208 within the iterations of its examination, so that it is neither shown unique nor shown not unique (W224: the run, the dc or phasor solution of the steady state, or the scan completes with the solution it has) |
 | E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` and a group of a `phase_domain_line`; a travel time below two time steps, read by a straight line (W235, all three lines) |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
@@ -3058,18 +3058,32 @@ the order of the components and the solver (#2). Every factorization of the run,
 `t = 0+` second solution, of the dc solution and of the phasor solution of the steady state is
 now examined: where a pivot falls below 1e-6 of the largest value that a component wrote into
 its row, the componentwise condition of the matrix against what the components wrote before
-the sum (Skeel's, estimated, then Bauer's, ρ(|A⁻¹|E)) decides; above 1/(8ε) ≈ 5.6e14 the run
-stops with E208 before it writes a row from that matrix ([numerical-method.md](numerical-method.md#solutions-that-rounding-alone-fixes)).
+the sum (Skeel's, estimated, then Bauer's, ρ(|A⁻¹|E), between bounds) decides; where the lower
+bound is above 1/(8ε) ≈ 5.6e14 the run stops with E208 before it writes a row from that matrix ([numerical-method.md](numerical-method.md#solutions-that-rounding-alone-fixes)).
 The message says which solution (`the solution at t = ...`, `the dc solution of the steady
 state`, `the steady-state (phasor) solution at 50 Hz`) and which unknown, and gives the
-condition; the hint names the components whose contributions to the equations of that unknown
+condition, which is the lower bound that the examination found (a bound of the computed
+|A⁻¹|E, not an estimate: it is at most ρ, and it may be below the value that earlier versions
+gave, which was the last ratio of an iteration that had run out); the hint names the components whose contributions to the equations of that unknown
 cancel (or, where no single entry cancels, the components that write into them). Change a gain
 or a value, or add a small resistance (to gnd, or in the loop). In the same circuit, the order
 of the components decides whether the sum cancels exactly (E200) or to a rounding error (E208).
 Values that are singular as written are singular to the rounding too (0.3 S fed back
 beside 10 Ω and 5 Ω); a value rounded to a few digits off the singular one (0.333333 for 1/3),
 or one that differs from it by 1e-10 of itself or more, is not, and runs as before, to the last
-bit. There is no option to turn the check off. The matrix of the nodal equations at `t = 0+`
+bit. There is no option to turn the check off.
+
+**W224: a solution that the examination could not decide.** Where the iterations of the
+examination end with ρ between a lower bound at most 5.6e14 and an upper bound above it (a
+matrix whose ρ lies within the rounding of the limit, or a periodic |A⁻¹|E, neither of which
+the circuits of the tests and of the study gave), the factorization is kept and the run goes on:
+the circuit is as likely sound as not, and no option could turn the check off for it. The run,
+the dc or the phasor solution of the steady state, or the scan, ends with one W224, which gives the
+unknown, the two bounds, the number of unknowns of the connected set and the iterations made. A
+run gives one warning for all its factorizations: their number and the first time. A scan keeps
+the rows of such frequencies and names them (the first ten, as W193 does). Run again with the
+other `linear_solver` or the components in another order: a solution that rounding errors alone
+fix changes, a unique one agrees to rounding; a small resistance moves ρ away from the limit. The matrix of the nodal equations at `t = 0+`
 is not examined (there C/ε and ε/L stand side by side, and a sound circuit reaches 7e16), nor are
 the trial factorizations that settle the diodes at t = 0: its second solution is, and where that is
 singular at the default ε, ε is widened (W222).

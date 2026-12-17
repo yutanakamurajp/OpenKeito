@@ -702,11 +702,15 @@ impl Simulator {
                     label(sim, k)
                 ),
             };
-            let lu = solver.factor_unique(|m| {
-                for &(row, col, value) in &matrix.entries {
-                    m.add(row, col, value);
-                }
-            });
+            let mut doubt = None;
+            let lu = solver.factor_unique(
+                |m| {
+                    for &(row, col, value) in &matrix.entries {
+                        m.add(row, col, value);
+                    }
+                },
+                &mut doubt,
+            );
             // Where the loops released fail too, their error stays (#144).
             let lu = match lu {
                 Ok(lu) => lu,
@@ -721,6 +725,23 @@ impl Simulator {
                 }
             };
             stats.factorizations += 1;
+            // W224, once for the dc solution.
+            if let Some(found) = doubt {
+                let solution = "the dc solution of the steady state";
+                if !stats
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == "W224" && w.message.starts_with(solution))
+                {
+                    let unknown = label(self, found.unknown);
+                    stats.warnings.push(crate::unique::inconclusive_warning(
+                        solution,
+                        "simulation.initialization",
+                        &unknown,
+                        &found,
+                    ));
+                }
+            }
             let mut b = vec![0.0; size];
             for part in &self.layout.parts {
                 let b = &mut b[part.unknowns.clone()];
