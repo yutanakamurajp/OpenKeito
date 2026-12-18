@@ -1783,3 +1783,263 @@ fn loops_whose_currents_sense_ports_decide_keep_them() {
         }
     }
 }
+
+// A chain of dependent sources whose later stage reads a current. A current that the scale of
+// the stage before drives through the resistances at the sense port is what the rounding of
+// the set can carry, so the rounding is no departure; what departs must still be reported.
+
+fn chain_model(h: f64, method: &str, components: Vec<Value>) -> Value {
+    json!({"format": "openkeito-model", "version": "0.16",
+        "simulation": {"time_step_s": h, "end_time_s": 0.01, "method": method,
+                       "initialization": "steady_state"},
+        "components": components})
+}
+
+/// A bus of 1500 V, 0.05 ohm, 1 mH and 15 ohm.
+fn chain_bus() -> Vec<Value> {
+    vec![
+        dc_source("E", "s", "gnd", 1500.0),
+        resistor("RS", "s", "b", 0.05),
+        inductor("LS", "b", "c", 1e-3),
+        resistor("RL", "c", "gnd", 15.0),
+    ]
+}
+
+/// A dependent source of `kind` reading `read` (a node: its voltage to gnd, or the sense node
+/// of a port to gnd) and driving `out`.
+fn chain_source(kind: &str, name: &str, read: &str, out: &str, gain: f64) -> Value {
+    match kind {
+        "vcvs" => {
+            json!({"type": "vcvs", "name": name, "control": [read, "gnd"], "output": [out, "gnd"], "gain_v_per_v": gain})
+        }
+        "vccs" => {
+            json!({"type": "vccs", "name": name, "control": [read, "gnd"], "output": [out, "gnd"], "transconductance_s": gain})
+        }
+        "ccvs" => {
+            json!({"type": "ccvs", "name": name, "sense": [read, "gnd"], "output": [out, "gnd"], "transresistance_ohm": gain})
+        }
+        _ => {
+            json!({"type": "cccs", "name": name, "sense": [read, "gnd"], "output": [out, "gnd"], "gain_a_per_a": gain})
+        }
+    }
+}
+
+/// Stage 1 reads the bus (a capacitor to a resistor for a voltage, in series for a current);
+/// stage k > 1 reads the output node of the stage before (a current through `link` ohm).
+fn source_chain(kinds: &[&str], link: f64) -> Vec<Value> {
+    let reads_current = |k: &str| k == "ccvs" || k == "cccs";
+    let first = |k: &str| match k {
+        "vcvs" => 1.0,
+        "vccs" => 1e-3,
+        "ccvs" => 0.1,
+        _ => 1e-3,
+    };
+    let later = |k: &str| match k {
+        "vcvs" => 100.0,
+        "vccs" => 1e-2,
+        "ccvs" => 100.0,
+        _ => 1.0,
+    };
+    let mut c = chain_bus();
+    for (i, kind) in kinds.iter().enumerate() {
+        let out = format!("m{}", i + 1);
+        let gain = if i == 0 { first(kind) } else { later(kind) };
+        if i == 0 && reads_current(kind) {
+            c.extend([
+                capacitor("CL", "c", "k1", 1e-3),
+                chain_source(kind, "S1", "k1", &out, gain),
+            ]);
+        } else if i == 0 {
+            c.extend([
+                capacitor("CD", "c", "k1", 1e-6),
+                resistor("RD", "k1", "gnd", 1e4),
+                chain_source(kind, "S1", "k1", &out, gain),
+            ]);
+        } else if reads_current(kind) {
+            let (prev, k) = (format!("m{i}"), format!("k{}", i + 1));
+            c.extend([
+                resistor(&format!("RK{}", i + 1), &prev, &k, link),
+                chain_source(kind, &format!("S{}", i + 1), &k, &out, gain),
+            ]);
+        } else {
+            c.push(chain_source(
+                kind,
+                &format!("S{}", i + 1),
+                &format!("m{i}"),
+                &out,
+                gain,
+            ));
+        }
+        c.push(resistor(&format!("RM{}", i + 1), &out, "gnd", 1000.0));
+    }
+    c
+}
+
+#[test]
+fn a_stage_that_reads_a_current_behind_another_stage_adds_no_departure() {
+    let kinds = ["vcvs", "vccs", "ccvs", "cccs"];
+    for first in kinds {
+        for second in kinds {
+            for link in [1.0, 1000.0] {
+                for h in [1e-6, 1e-5, 5e-5] {
+                    for method in METHODS {
+                        let r = run(&chain_model(
+                            h,
+                            method,
+                            source_chain(&[first, second], link),
+                        ));
+                        assert!(
+                            !r.codes().contains(&"W220"),
+                            "{first} -> {second} ({link} ohm), {h} s, {method}: {:?}",
+                            r.stats.initialization
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Three stages, every combination.
+    for a in kinds {
+        for b in kinds {
+            for c in kinds {
+                let r = run(&chain_model(1e-5, "2s-dirk", source_chain(&[a, b, c], 1.0)));
+                assert!(
+                    !r.codes().contains(&"W220"),
+                    "{a} -> {b} -> {c}: {:?}",
+                    r.stats.initialization
+                );
+            }
+        }
+    }
+}
+
+/// A reactor of 2 kA with a tap of 10 mA read by a `ccvs` of 1 kohm (10 V), a link and a `cccs`
+/// of gain 1 into 1 kohm: the dc voltage of the last output is 10 V (1e4 V behind 1 ohm). A
+/// capacitor that the steady state leaves out, charged `rel` above it, behind 1 ohm. `small`
+/// is a resistor to gnd at a node (1 mohm at `m1`, in the set of the sense port but not at it).
+fn reactor_chain(link: f64, rel: Option<f64>, small: Option<(&str, f64)>) -> Vec<Value> {
+    let mut c = vec![
+        dc_source("E", "s", "gnd", 400.0),
+        inductor("L1", "s", "a", 1e-3),
+        resistor("RL", "a", "gnd", 0.2),
+        resistor("R2", "s", "bb", 4e4),
+        json!({"type": "ccvs", "name": "H", "sense": ["bb", "gnd"], "output": ["m1", "gnd"], "transresistance_ohm": 1000.0}),
+        resistor("RLK", "m1", "k2", link),
+        json!({"type": "cccs", "name": "F", "sense": ["k2", "gnd"], "output": ["gnd", "o"], "gain_a_per_a": 1.0}),
+        resistor("RO", "o", "gnd", 1000.0),
+    ];
+    if let Some((node, ohm)) = small {
+        c.push(resistor("RSMALL", node, "gnd", ohm));
+    }
+    if let Some(rel) = rel {
+        let dc = if link == 1.0 { 1e4 } else { 10.0 };
+        let mut rx = resistor("RX", "o", "z", 1.0);
+        rx["initialization"] = "exclude".into();
+        let mut cx = capacitor("CX", "z", "gnd", 1e-3);
+        cx["initial_voltage_v"] = (dc * (1.0 + rel)).into();
+        cx["initialization"] = "exclude".into();
+        c.extend([rx, cx]);
+    }
+    c
+}
+
+#[test]
+fn a_departure_behind_a_stage_that_reads_a_current_is_still_reported() {
+    for link in [1.0, 1000.0] {
+        for (rel, reported) in [
+            (None, false),
+            (Some(3e-3), true),
+            (Some(3e-2), true),
+            (Some(0.3), true),
+        ] {
+            for method in METHODS {
+                // A small resistance at `m1` (in the set, not at the sense port) must not
+                // raise the scale: the largest conductance of the set would hide every one.
+                for small in [None, Some(("m1", 1e-3))] {
+                    let r = run(&chain_model(1e-5, method, reactor_chain(link, rel, small)));
+                    assert_eq!(
+                        r.codes().contains(&"W220"),
+                        reported,
+                        "link {link}, {rel:?}, {method}, {small:?}: {:?}",
+                        r.stats.initialization
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The reactor of `reactor_chain` with the sense port floating in series: `m1 -1 ohm- x`, the
+/// port from `x` to `y` (or from `y` to `x`), `y -1 mohm- gnd`. The current of the port is that
+/// of both sides, so the 1 mohm side must not set the scale. `rel` as in `reactor_chain`.
+fn series_port_chain(reversed: bool, dc: f64, rel: Option<f64>) -> Vec<Value> {
+    let sense = if reversed { ["y", "x"] } else { ["x", "y"] };
+    let mut c = vec![
+        dc_source("E", "s", "gnd", 400.0),
+        inductor("L1", "s", "a", 1e-3),
+        resistor("RL", "a", "gnd", 0.2),
+        resistor("R2", "s", "bb", 4e4),
+        json!({"type": "ccvs", "name": "H", "sense": ["bb", "gnd"], "output": ["m1", "gnd"], "transresistance_ohm": 1000.0}),
+        resistor("RLK", "m1", "x", 1.0),
+        resistor("RY", "y", "gnd", 1e-3),
+        json!({"type": "cccs", "name": "F", "sense": sense, "output": ["gnd", "o"], "gain_a_per_a": if reversed { -1e-3 } else { 1e-3 }}),
+        resistor("RO", "o", "gnd", 1000.0),
+    ];
+    if let Some(rel) = rel {
+        let mut rx = resistor("RX", "o", "z", 1.0);
+        rx["initialization"] = "exclude".into();
+        let mut cx = capacitor("CX", "z", "gnd", 1e-3);
+        cx["initial_voltage_v"] = (dc * (1.0 + rel)).into();
+        cx["initialization"] = "exclude".into();
+        c.extend([rx, cx]);
+    }
+    c
+}
+
+#[test]
+fn a_departure_behind_a_floating_sense_port_is_still_reported() {
+    for reversed in [false, true] {
+        for method in METHODS {
+            let base = run(&chain_model(
+                1e-5,
+                method,
+                series_port_chain(reversed, 0.0, None),
+            ));
+            assert!(!base.codes().contains(&"W220"), "{reversed}, {method}");
+            let dc = base.first("V(o)");
+            assert!(dc > 9.0 && dc < 11.0, "{reversed}, {method}: {dc}");
+            for (rel, reported) in [(3e-3, true), (3e-2, true), (0.3, true)] {
+                let r = run(&chain_model(
+                    1e-5,
+                    method,
+                    series_port_chain(reversed, dc, Some(rel)),
+                ));
+                assert_eq!(
+                    r.codes().contains(&"W220"),
+                    reported,
+                    "reversed {reversed}, {rel}, {method}: {:?}",
+                    r.stats.initialization
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chain_in_the_reverse_order_of_its_components_adds_no_departure() {
+    let kinds = ["vcvs", "vccs", "ccvs", "cccs"];
+    for a in kinds {
+        for b in kinds {
+            for c in kinds {
+                let mut components = source_chain(&[a, b, c], 1.0);
+                components.reverse();
+                let r = run(&chain_model(1e-5, "2s-dirk", components));
+                assert!(
+                    !r.codes().contains(&"W220"),
+                    "{a} -> {b} -> {c} reversed: {:?}",
+                    r.stats.initialization
+                );
+            }
+        }
+    }
+}

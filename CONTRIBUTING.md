@@ -155,6 +155,19 @@ puts them on a draft release of the tag, which the maintainers then publish with
   measurements.
 - **Results that do not change by accident.** If a change moves the results of existing
   models, say by how much and why.
+- **A proposal before a change of the solver or of a component's equations.** Open an issue
+  or a draft pull request first that says what changes, which examples and benchmark models
+  it can move, and how the results before and after will be compared, and implement it
+  after the maintainer agrees.
+- **Tests and records are not changed to make a change pass.** Do not change the expected
+  value or tolerance of an existing test, or a recorded file (`benchmarks/work_counts.json`,
+  the numbers of the tutorials, the compat fixtures), only so that a change passes. A change
+  that is meant to move a record writes it again and says why; if a test or a record looks
+  wrong, leave it and say why in the pull request.
+- **A record of a design decision.** A decision about the solver or numerical method, the
+  model format, a public entry point (command, Python, MCP, WebAssembly), a release
+  procedure, or a limit chosen on purpose adds an ADR to the same pull request
+  ([docs/adr/README.md](docs/adr/README.md)).
 - Do not commit build artifacts (`target/`, `.venv`, `_native.pyd`, `crates/openkeito-wasm/pkg`,
   `web/dist`, `paper/out`); `.gitignore` lists them. Files are stored with LF line endings.
 

@@ -391,19 +391,79 @@ thresholds move a decision by nanoseconds, far less than a step.
     steps. The half steps after an action leave the same.
   - A jump that the first stage at t = 0+ takes up ([start of the run](#start-of-the-run),
     #156) fits the solution after the second solution, and does not take the half steps:
-    there they would only leave that alternation. Every other start runs as before, to the
-    last bit.
+    there they would only leave that alternation.
   - With W222 the half steps remove the error of the start: 1.9e6 A against at most 10.6 A
-    of 2S-DIRK, in a capacitor across a `vcvs` (#194). Where the control of the `vcvs` reads
-    the node of its own output, the error of the trapezoidal rule can still grow from step to
-    step afterwards (#212). Where the start nearly fitted, the half steps can instead seed such
+    of 2S-DIRK, in a capacitor across a `vcvs`. Where the voltage that the `vcvs`
+    copies onto the capacitor itself contains an algebraic derivative, the error of the
+    trapezoidal rule can still grow from step to step afterwards (the bullet below, W225). Where the start nearly fitted, the half steps can instead seed such
     a growing alternation: in 11 of 132 random circuits of this form whose first step takes
     them, it reached 1 to 143 times the largest value of its column after 0.1 s, where it had
     stayed below 0.03. They are kept there because W222 recommends 2S-DIRK for every such
     circuit, and they lower the error of most of them by one or two orders of magnitude.
-  - A start from rest, or from initial values, in which a source whose value or slope at t = 0
-    does not fit the start sets off such a mode or quantity takes no half steps and can still swing
-    ([capabilities.md](capabilities.md#what-it-cannot-do-yet)).
+  - **Every other start is tried.** A start from rest, from initial values or from the steady
+    state in which a source whose value or slope at t = 0 does not fit the start sets off such a
+    mode or quantity shows it in the first steps, as an alternation larger than the change of the
+    solution. Before the run, a second circuit built from the model (so that nothing of it
+    reaches the run: its states, the memory of its machines and controls, its counts and
+    events) solves the first two steps of the trapezoidal rule from t = 0, `x0`, `x1`, `x2`. For
+    every voltage and current among the unknowns, and every output column named `V(...)` or
+    `I(...)`, it takes the alternation `a = |x2 − 2 x1 + x0| / 4` and the smooth change
+    `s = |x2 − x0| / 2`, at least 5 % of the largest value of its kind. If `a / s` of any of
+    them is above 1, the step after t = 0 takes the half steps. Otherwise the run is the run
+    without the trial, to the last bit (checked on the 47 examples and 3 benchmark models run
+    with the trapezoidal rule, which hold machines, loads and controls: their rows, events,
+    warnings and counts are the same, except the three that take the half steps). A start
+    that fits has a ratio of at most 1/4 (a value that starts as t² has exactly that); the
+    starts below had 2.3 to 20. The trial costs the build of the circuit once more and two
+    steps, and is not made under 2S-DIRK, nor in a model with control DLLs (which it would have
+    to load again). The second circuit calls no external controller either (a callback of the
+    Python or WebAssembly interface), so an alternation that only the first output of such a
+    controller sets off is not found by the trial.
+    At 50 µs, a sine current source through an inductor with 1 MΩ across it, from rest, was off
+    from 2S-DIRK at h/50 by 1.5e5 of the largest value in the last 20 rows, and is off by
+    0.025 (2S-DIRK at 50 µs: 2.9e-3); a current source of phase 0 by 0.46 and 2.5e-5
+    (8.9e-4); the same source with an initial current of the inductor by 1.0e5 and 0.018; the
+    circuit of W222 whose steady state itself does not hold (a `vcvs` that reads a capacitor
+    floating on 1 GΩ) by 1.0 and 0.018. Of 2480 random circuits of 3 to 6 nodes, the 144 that were
+    off by more than 0.05 of the largest value of a column in the last 20 rows, and more than 10
+    times 2S-DIRK, are 47; none became so. A start that fits takes no half steps because they
+    leave the first-order error above (an alternation of h/4 times the derivative of an
+    algebraic current). What the trial does not catch: a start with a ratio below 1 (21 of the
+    144 circuits), and the growth of the alternation in a circuit whose quantities are of
+    index 3 (the next bullet), which the half steps seed just as the other starts do.
+  - **A circuit of index 3 grows an alternation, whatever starts it.** A capacitor whose
+    voltage the circuit fixes algebraically (it lies in a loop of ideal voltage sources and the
+    output of a `vcvs`) and that voltage itself contains another algebraic derivative, such as
+    the voltage of an inductor in a cutset of current sources that the `vcvs` copies onto the
+    capacitor: the current of the capacitor is C d²/dt² of what the circuit fixes. The
+    trapezoidal rule takes a derivative y = dx/dt of a quantity x that is fixed as
+    `y_{n+1} + y_n = (2/h)(x_{n+1} − x_n)`, whose homogeneous solution `b (−1)ⁿ` does not decay
+    (the stability function is −1 at infinity). If the inner quantity x holds an alternation
+    `a (−1)ⁿ`, the right-hand side of the outer derivative has `(2C/h) · 2a (−1)^{n+1}` at
+    every step, exactly the homogeneous solution: a Jordan block of size 2 at the eigenvalue
+    −1, and `b_{n+1} = b_n + 4 C a / h`. The alternation of the current grows by the same
+    amount at every step. After the half steps of an action `a` is h/4 times the derivative of
+    the inner quantity, which is O(h), so the growth per step is of the order of C times that
+    derivative, whatever h is (1.4 A per step in the circuit of the study at 50 µs and at
+    5 µs: 525 A after 20 ms at 50 µs, 5350 A at 5 µs, against 4.7e-4 A and 4.7e-6 A of
+    2S-DIRK; 4 C a / h gave 1.43 and 1.41). The half steps therefore do not remove it: they
+    are one of its seeds, with the start (W222, the trial of the start), the steady state
+    (which the trapezoidal rule does not meet exactly in a quantity of index 3) and any source
+    that starts off it. It is a limit of the method (the trapezoidal rule is A-stable but not
+    L-stable, and does not solve a DAE of index 3 with a bounded error: Brenan, Campbell and
+    Petzold, *Numerical Solution of Initial-Value Problems in Differential-Algebraic
+    Equations*; Hairer and Wanner, *Solving Ordinary Differential Equations II*), not an error
+    of an equation, and damping it (a θ method, or half steps at intervals) would make the rule
+    one of first order or seed the growth again, so the rule is not changed. 2S-DIRK, which is
+    L-stable, does not have it. The run is not stopped: the solver takes the current C dv/dt
+    of each linear capacitance and the voltage L di/dt of each linear inductance (single,
+    controlled and coupled ones and capacitance matrices, also in pi lines, loads and transformer
+    windings; not nonlinear inductors or machines) in every step, or in bursts of six steps in a
+    long run, their alternation (fourth difference over 16), and ends the run with **W225** where it was still
+    growing at the end (steady, 1.3 times that of the window at 55 % of the steps, at least 1 %
+    of the smooth part of the value; a doubling from window to window is W223's). The watch
+    only reads and is not made under 2S-DIRK, and a run of fewer than 80 steps is not judged
+    ([model.md](model.md#diagnostics)).
 
 ## Operating points within a stage
 
@@ -3151,7 +3211,12 @@ what the gain gives from what the source reads, and with at least 1e-5 of the ga
 scale of the rounding of what it reads: for a voltage, the largest voltage of the sets that
 capacitors join to the read nodes; for a current, the largest inductor current of the sets that
 capacitors join to its sense port; a current across the largest conductance of a node of the set;
-through chains of sources. A source that reads 0 V or 0 A dc (the current of a link capacitor, the
+through chains of sources (for a current that a source before drives into the set of the sense
+port: its `driven` scale times the conductance at the nodes of the port, the smaller of its two
+nodes, as the rounding of that scale can drive this current through the port; the largest
+conductance of the set would let one small resistance beside the port hide every departure, and
+a link of only capacitors or inductors is not followed; in a loop of sources the scale can grow
+with each pass). A source that reads 0 V or 0 A dc (the current of a link capacitor, the
 voltage behind a blocking capacitor) drives its output from that rounding, up to 5e-10 of the
 scale in the circuits of #147 (W220 comes from 1e-8 on). A source that reads a small value beside a
 large one has the same floor: a `ccvs` of 1 kΩ that reads 10 mA beside 2 kA gives 10 V and is
@@ -3238,12 +3303,20 @@ voltage sources and closed switches hold it. The limit h → 0 then exists, but 
 instant is an impulse: the charge C Δv moves at once. The solution at t = 0+ under 2S-DIRK is
 one backward-Euler step over eps = 1e-6 h, which shows the impulse as the current C Δv / eps in
 the row at t = 0; the trapezoidal rule takes it up in the first of its two negligible steps.
-The validation looks for it (W188, under 2S-DIRK) on a graph in which only the capacitances,
-ideal voltage sources (also the outputs of a `vcvs` and a `ccvs`) and switches closed at t = 0+
-without a resistance of the components that do not start from zero state join their nodes, the
-shunt capacitances of a `pi_line` joining its ends to gnd: the two ends of a capacitance of the
-component in one connected set (two of the ends of a star whose point only the component
-reaches) are held.
+The validation looks for it (W188, under 2S-DIRK) on the graph of the ideal branches at t = 0+:
+the capacitances of the components of zero state (they step), the capacitances, ideal voltage
+sources (also the outputs of a `vcvs` and a `ccvs`) and the shunt capacitances of a `pi_line`
+(to gnd) that hold a voltage that is not 0, the branches at 0 V (the capacitances of a component
+of `exclude` from rest, also the shunt capacitances of a `pi_line`), and the short circuits (closed switches without a resistance and the
+sense ports of a `ccvs` and a `cccs`), whose ends are made one node. The sum of the voltages
+round a closed path of these branches is 0 before the step; after it, the branches of zero state
+and at 0 V are all at 0 V, so the sum is 0 only when no branch of the path holds a voltage that
+is not 0. Two branches lie on a common simple cycle exactly when they are in
+one biconnected component of the graph (Whitney), found with the iterative lowpoint algorithm of
+Tarjan, so a capacitance of zero state that is in a biconnected component with a branch that holds
+a voltage is reported, however many capacitances of zero state the cycle runs through: two in
+series, a star whose point is grounded by a resistance, or a delta. Two cycles that share only one
+node are two components.
 
 A synchronous machine with `"initialization": "operating_point"` keeps, in `init_from_phasor`,
 the rotor, the field voltage and the torque it was given from `operating_point` when it was

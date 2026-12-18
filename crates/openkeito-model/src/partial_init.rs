@@ -15,11 +15,13 @@
 //! ill-posed.
 //!
 //! The voltage of each of its capacitances steps from its steady value to 0
-//! in the same way. Where other capacitances, voltage sources and closed
-//! switches alone join the two ends of the capacitance, they hold that
-//! voltage: the charge moves between them at once, an impulse of current,
-//! which the first row, solved over 1e-6 h, shows as a current that grows as
-//! 1/h. The rows after it are those of the ideal circuit.
+//! in the same way. Where the capacitance lies on a closed path of ideal
+//! branches (capacitances, voltage sources, closed switches without a
+//! resistance) together with a branch that holds a voltage that is not 0,
+//! the sum of the voltages round the path no longer holds after the step:
+//! the charge moves at once, an impulse of current, which the first row,
+//! solved over 1e-6 h, shows as a current that grows as 1/h. The rows after
+//! it are those of the ideal circuit.
 //!
 //! Both checks take the circuit at t = 0+, where a switch is in the state
 //! that its actions at t = 0 give it (#179).
@@ -96,7 +98,7 @@ pub(crate) fn check(model: &Model, d: &mut Vec<Diagnostic>) {
         let users = users(model);
         check_paths(model, &zero, &users, d);
         if model.simulation.method == Method::TwoStageDirk {
-            check_held(model, &zero, &users, d);
+            check_held(model, d);
         }
     }
 }
@@ -268,39 +270,146 @@ fn capacitances(c: &Component) -> Vec<(String, String)> {
     }
 }
 
-/// The pairs of nodes whose voltage a component holds at t = 0+: its
-/// capacitances (those of a `pi_line` to gnd), ideal voltage sources (also
-/// the outputs of a `vcvs` and a `ccvs` and the sense port of a `ccvs`) and
-/// closed switches without a resistance. Anything with a resistance or an
-/// inductance in series lets the voltage step. Ideal transformers,
-/// converters and machines are not taken to hold a voltage, so that no
-/// warning comes where it may not belong.
-fn held(c: &Component, model: &Model) -> Vec<(String, String)> {
-    let pair = |n: &[String; 2]| vec![(n[0].clone(), n[1].clone())];
+/// What a branch of the ideal network of t = 0+ is for W188.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ideal {
+    /// A capacitance of zero state of the component with this index: its
+    /// voltage steps from the steady value to 0.
+    Step(usize),
+    /// A short circuit: closed switches without a resistance and sense
+    /// ports. Its ends are one node.
+    Short,
+    /// The capacitances of a component that starts from rest (`exclude`,
+    /// from 0 V): at 0 V at t = 0+, but they take charge like any.
+    Rest,
+    /// A branch that holds a voltage that is not 0: capacitances (those of a
+    /// `pi_line` to gnd), ideal voltage sources (also the outputs of a
+    /// `vcvs` and a `ccvs`), capacitors from `initial_voltage_v` that is not 0.
+    Held,
+}
+
+/// The branches of the ideal network of a component at t = 0+: the pairs of
+/// nodes that it joins by a voltage, each with what it does there. Anything
+/// with a resistance or an inductance in series lets the voltage step. Ideal
+/// transformers, converters and machines are not taken to hold a voltage, so
+/// that no warning comes where it may not belong.
+fn ideal_branches(index: usize, c: &Component, model: &Model) -> Vec<(String, String, Ideal)> {
+    let pair = |n: &[String; 2]| (n[0].clone(), n[1].clone());
+    let tag = |pairs: Vec<(String, String)>, kind: Ideal| -> Vec<(String, String, Ideal)> {
+        pairs.into_iter().map(|(p, q)| (p, q, kind)).collect()
+    };
+    match c.initialization() {
+        ComponentInitialization::ZeroState => return tag(capacitances(c), Ideal::Step(index)),
+        // The capacitances of a component that starts from rest are at 0 V.
+        ComponentInitialization::Exclude => match c {
+            Component::Capacitor(k) if k.initial_voltage_v == 0.0 => {
+                return tag(vec![pair(&k.nodes)], Ideal::Rest)
+            }
+            Component::ControlledCapacitor(_)
+            | Component::ThreePhaseLoad(_)
+            | Component::VoltageDependentLoad(_) => return tag(capacitances(c), Ideal::Rest),
+            Component::PiLine(_) => {
+                let to_gnd = (c.node_names().into_iter()).map(|n| (n, GROUND.to_string()));
+                return tag(to_gnd.collect(), Ideal::Rest);
+            }
+            _ => {}
+        },
+        _ => {}
+    }
     match c {
         Component::Capacitor(_)
         | Component::ControlledCapacitor(_)
         | Component::ThreePhaseLoad(_)
-        | Component::VoltageDependentLoad(_) => capacitances(c),
-        Component::PiLine(_) => (c.node_names().into_iter())
-            .map(|n| (n, GROUND.to_string()))
-            .collect(),
-        Component::VoltageSource(s) => pair(&s.nodes),
-        Component::ControlledVoltageSource(s) => pair(&s.nodes),
+        | Component::VoltageDependentLoad(_) => tag(capacitances(c), Ideal::Held),
+        Component::PiLine(_) => tag(
+            (c.node_names().into_iter())
+                .map(|n| (n, GROUND.to_string()))
+                .collect(),
+            Ideal::Held,
+        ),
+        Component::VoltageSource(s) => tag(vec![pair(&s.nodes)], Ideal::Held),
+        Component::ControlledVoltageSource(s) => tag(vec![pair(&s.nodes)], Ideal::Held),
         Component::ThreePhaseSource(s) if s.impedance.is_none() => {
-            phases_to(s.bus.nodes().clone(), &s.neutral)
+            tag(phases_to(s.bus.nodes().clone(), &s.neutral), Ideal::Held)
         }
         Component::ThreePhaseControlledSource(s) if s.impedance.is_none() => {
-            phases_to(s.bus.nodes().clone(), &s.neutral)
+            tag(phases_to(s.bus.nodes().clone(), &s.neutral), Ideal::Held)
         }
-        Component::Vcvs(s) => pair(&s.output),
-        Component::Ccvs(s) => [pair(&s.output), pair(&s.sense)].concat(),
-        Component::Switch(_) | Component::ThreePhaseSwitch(_) => (closed_phases(c, model).iter())
-            .filter(|s| s.on_resistance_ohm.is_none_or(|r| r == 0.0))
-            .flat_map(|s| pair(&s.nodes))
-            .collect(),
+        Component::Vcvs(s) => tag(vec![pair(&s.output)], Ideal::Held),
+        Component::Ccvs(s) => [
+            tag(vec![pair(&s.output)], Ideal::Held),
+            tag(vec![pair(&s.sense)], Ideal::Short),
+        ]
+        .concat(),
+        Component::Cccs(s) => tag(vec![pair(&s.sense)], Ideal::Short),
+        Component::Switch(_) | Component::ThreePhaseSwitch(_) => tag(
+            (closed_phases(c, model).iter())
+                .filter(|s| s.on_resistance_ohm.is_none_or(|r| r == 0.0))
+                .map(|s| pair(&s.nodes))
+                .collect(),
+            Ideal::Short,
+        ),
         _ => Vec::new(),
     }
+}
+
+/// The biconnected components of the graph with `n` nodes and these edges
+/// (pairs of nodes; a loop on one node is in none): the number of the block
+/// of every edge. Two edges lie on a common simple cycle exactly when they
+/// are in one block. Iterative, so that a long ladder does not use the stack.
+fn blocks(n: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    let mut adjacent: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (e, &(a, b)) in edges.iter().enumerate() {
+        if a != b {
+            adjacent[a].push((b, e));
+            adjacent[b].push((a, e));
+        }
+    }
+    let mut block = vec![usize::MAX; edges.len()];
+    let (mut discovered, mut low) = (vec![0usize; n], vec![0usize; n]);
+    let (mut clock, mut count) = (0usize, 0usize);
+    let mut seen: Vec<usize> = Vec::new();
+    for root in 0..n {
+        if discovered[root] != 0 {
+            continue;
+        }
+        clock += 1;
+        (discovered[root], low[root]) = (clock, clock);
+        // (node, the edge it was reached by, the next of its edges)
+        let mut path = vec![(root, usize::MAX, 0usize)];
+        while let Some(&(v, via, next)) = path.last() {
+            if let Some(&(w, e)) = adjacent[v].get(next) {
+                path.last_mut().unwrap().2 += 1;
+                if e == via {
+                    continue;
+                }
+                if discovered[w] == 0 {
+                    seen.push(e);
+                    clock += 1;
+                    (discovered[w], low[w]) = (clock, clock);
+                    path.push((w, e, 0));
+                } else if discovered[w] < discovered[v] {
+                    seen.push(e);
+                    low[v] = low[v].min(discovered[w]);
+                }
+            } else {
+                path.pop();
+                if let Some(&(p, _, _)) = path.last() {
+                    low[p] = low[p].min(low[v]);
+                    if low[v] >= discovered[p] {
+                        while let Some(e) = seen.pop() {
+                            block[e] = count;
+                            if e == via {
+                                break;
+                            }
+                        }
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    block
 }
 
 /// Union-find over node names.
@@ -435,63 +544,67 @@ fn check_paths(
     }
 }
 
-/// W188: a component of zero state whose capacitance has its two ends joined
-/// by capacitances, voltage sources and closed switches of the components
-/// that do not start from zero state: the step of its voltage at t = 0 moves
-/// their charge at once. A star point that only the component reaches
-/// counts through its other ends: two of them joined are held. Only under
-/// 2S-DIRK: under the trapezoidal rule the first of the two negligible steps
-/// at t = 0+ takes up the step and the row at t = 0 is the solution after
-/// it (in the circuit of #181 the current of the load at t = 0 was 1.31e3 A
-/// with and without the capacitances at the bus).
-fn check_held(
-    model: &Model,
-    zero: &[usize],
-    users: &HashMap<String, usize>,
-    d: &mut Vec<Diagnostic>,
-) {
+/// W188: a capacitance of zero state that lies on a closed path of ideal
+/// branches (capacitances, voltage sources, closed switches) together with a
+/// branch that holds a voltage that is not 0: the step of its voltage at
+/// t = 0 breaks the sum of the voltages round the path, and the charge moves
+/// at once. The paths through the capacitances of zero state alone, and
+/// through branches at 0 V, are consistent after the step. A star point
+/// counts like any node: two of the capacitances to it joined are held. Only
+/// under 2S-DIRK: under the trapezoidal rule the first of the two negligible
+/// steps at t = 0+ takes up the step and the row at t = 0 is the solution
+/// after it (in the circuit of #181 the current of the load at t = 0 was
+/// 1.31e3 A with and without the capacitances at the bus).
+fn check_held(model: &Model, d: &mut Vec<Diagnostic>) {
+    let mut branches: Vec<(String, String, Ideal)> = Vec::new();
+    for (i, c) in model.components.iter().enumerate() {
+        branches.extend(ideal_branches(i, c, model));
+    }
+    // A short circuit makes its ends one node: a capacitance of zero state
+    // across it has no voltage to step.
     let mut sets = Sets::new();
-    for c in &model.components {
-        if c.initialization() != ComponentInitialization::ZeroState {
-            for (p, q) in held(c, model) {
-                sets.join(&p, &q);
+    for (p, q, kind) in &branches {
+        if *kind == Ideal::Short {
+            sets.join(p, q);
+        }
+    }
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut kinds: Vec<Ideal> = Vec::new();
+    let mut names: Vec<(String, String)> = Vec::new();
+    for (p, q, kind) in branches {
+        if kind != Ideal::Short {
+            edges.push((sets.of(&p), sets.of(&q)));
+            kinds.push(kind);
+            names.push((p, q));
+        }
+    }
+    let nodes = sets.parent.len();
+    let block = blocks(nodes, &edges);
+    let holds: BTreeSet<usize> = (0..edges.len())
+        .filter(|&e| kinds[e] == Ideal::Held)
+        .map(|e| block[e])
+        .collect();
+    let mut held: std::collections::BTreeMap<usize, BTreeSet<String>> = Default::default();
+    for e in 0..edges.len() {
+        if let Ideal::Step(i) = kinds[e] {
+            if block[e] != usize::MAX && holds.contains(&block[e]) {
+                let nodes = held.entry(i).or_default();
+                nodes.insert(names[e].0.clone());
+                nodes.insert(names[e].1.clone());
             }
         }
     }
-    for &i in zero {
+    for (i, held) in held {
         let c = &model.components[i];
-        let star = |n: &str| n != GROUND && users.get(n) == Some(&1);
-        let mut groups: Vec<Vec<String>> = Vec::new();
-        let mut stars: HashMap<String, Vec<String>> = HashMap::new();
-        for (p, q) in capacitances(c) {
-            match (star(&p), star(&q)) {
-                (false, false) => groups.push(vec![p, q]),
-                (true, false) => stars.entry(p).or_default().push(q),
-                (false, true) => stars.entry(q).or_default().push(p),
-                (true, true) => {}
-            }
-        }
-        groups.extend(stars.into_values());
-        let mut held = BTreeSet::new();
-        for group in &groups {
-            let roots: Vec<usize> = group.iter().map(|n| sets.of(n)).collect();
-            for (n, r) in group.iter().zip(&roots) {
-                if roots.iter().filter(|&s| s == r).count() > 1 {
-                    held.insert(n.clone());
-                }
-            }
-        }
-        if held.is_empty() {
-            continue;
-        }
         let nodes: Vec<String> = held.iter().map(|n| format!("\"{n}\"")).collect();
         d.push(
             Diagnostic::warning(
                 "W188",
                 format!("components[{i}].initialization"),
                 format!(
-                    "\"{}\" ({}) starts from zero state, but other capacitances, voltage \
-                     sources or closed switches hold the voltage between {}: the step of its \
+                    "\"{}\" ({}) starts from zero state, but it lies on a closed path of \
+                     ideal branches (capacitances, voltage sources, closed switches) with a \
+                     branch that holds a voltage, through {}: the step of its \
                      voltage at t = 0 moves their charge at once, and the row at t = 0, solved \
                      over 1e-6 time_step_s, shows it as a current that grows as \
                      1/time_step_s (the rows after it are not affected)",
@@ -506,5 +619,58 @@ fn check_held(
             )
             .about_components([c.name().to_string()]),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blocks;
+
+    #[test]
+    fn two_cycles_sharing_one_node_are_two_blocks() {
+        // 0-1-2-0 and 2-3-4-2 share node 2.
+        let b = blocks(5, &[(0, 1), (1, 2), (2, 0), (2, 3), (3, 4), (4, 2)]);
+        assert_eq!(b[0], b[1]);
+        assert_eq!(b[1], b[2]);
+        assert_eq!(b[3], b[4]);
+        assert_eq!(b[4], b[5]);
+        assert_ne!(b[0], b[3]);
+    }
+
+    #[test]
+    fn parallel_edges_form_a_block_and_a_bridge_is_alone() {
+        let b = blocks(3, &[(0, 1), (0, 1), (1, 2)]);
+        assert_eq!(b[0], b[1]);
+        assert_ne!(b[0], b[2]);
+    }
+
+    #[test]
+    fn a_loop_on_one_node_is_in_no_block() {
+        let b = blocks(2, &[(0, 0), (0, 1), (0, 1)]);
+        assert_eq!(b[0], usize::MAX);
+        assert_eq!(b[1], b[2]);
+    }
+
+    #[test]
+    fn a_long_ladder_does_not_use_the_stack() {
+        // Rails 0..n and n..2n with a rung at every position: one block.
+        let n = 200_000;
+        let mut edges = Vec::new();
+        for i in 0..n - 1 {
+            edges.push((i, i + 1));
+            edges.push((n + i, n + i + 1));
+        }
+        for i in 0..n {
+            edges.push((i, n + i));
+        }
+        let b = blocks(2 * n, &edges);
+        assert!(b.iter().all(|&x| x == b[0]));
+        // A chain of n nodes: every edge a block of its own.
+        let chain: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        let c = blocks(n, &chain);
+        let mut seen = c.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), n - 1);
     }
 }

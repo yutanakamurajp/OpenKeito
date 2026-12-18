@@ -1819,3 +1819,16 @@ The three-phase rings (300 and 1000 buses) and the IEEE 39-bus network change by
 their parts make few allocations. The ratio of the work of 8 threads to that of 1 does not
 fall (the work of one thread falls, the cost of handing a part to another core does not), so
 this is a cheaper step, not a better division.
+
+## The alternation watch of the trapezoidal rule (W225)
+
+A run with `"method": "trapezoidal"` takes the derivatives of its capacitances and inductances
+(`Element::derivatives`, one call per watched element and nothing for the others) and measures
+their alternation; a 2S-DIRK run, the default, is not watched, and the values of the run do not
+change. A long run takes them in bursts of six consecutive steps at every 48th step, a short one
+in every step. On the ring of 100 pi lines (`benchmarks/models/ring_100_pi.json`, forced
+trapezoidal, 0.6 s of 10 µs steps, release build, the process pinned to one P core, runs alternated
+with the build before the watch) the run takes 1.034 to 1.037 times as long (0.650 s without it,
+0.672 s with it; `elapsed_s` 0.616 s and 0.638 s). Taking every step cost about 1.3 times on the
+same model; the remaining overhead is the burst steps
+and the scan of the unknowns at the start of each burst.

@@ -8,6 +8,8 @@
 - [ ] Dependencies changed: `cargo deny check licenses sources bans`
 - [ ] New behaviour has a test against an independent solution, with the source of its tolerance
 - [ ] The documents that describe what changed are updated
+- [ ] No expected value, tolerance or recorded file of an existing test is changed (or, if one is: which, and why)
+- [ ] A design decision (solver, model format, public entry point, release procedure, a limit chosen on purpose) has an ADR in `docs/adr/`
 
 **Results of existing models**
 

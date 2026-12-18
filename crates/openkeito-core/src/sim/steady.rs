@@ -496,22 +496,45 @@ impl Simulator {
                 .filter_map(|k| set_of.get(&self.layout.unknown(idx, k)).copied())
                 .collect::<Vec<usize>>()
         };
+        // The conductance at each node of a set of the dc part, with its set.
+        let conductance_of: HashMap<usize, (usize, f64)> = (sets.iter().enumerate())
+            .flat_map(|(k, set)| {
+                (set.unknowns.iter().zip(&set.conductances)).map(move |(&u, &g)| (u, (k, g)))
+            })
+            .collect();
+        // The sets of the nodes of a sense port that lie in the dc part, with the
+        // conductance at each: the current that the rounding of the voltages
+        // drives through the port is at most that times their size, and the
+        // current of the port equals the sum over either side, so the smaller
+        // of the two is the bound.
+        let sense_conductances = |idx: usize, (a, b): (Node, Node)| {
+            [a, b]
+                .into_iter()
+                .flatten()
+                .filter_map(|k| conductance_of.get(&self.layout.unknown(idx, k)).copied())
+                .collect::<Vec<(usize, f64)>>()
+        };
         // The scale that a source gives to the sets it drives.
         let mut driven = vec![0.0_f64; sets.len()];
         // A chain of n sources needs n passes.
         for _ in 0..drives.len() {
             let mut raised = false;
             for &(idx, d) in &drives {
-                let read = (sets_of(idx, d.read).into_iter())
-                    .map(|k| {
-                        let (voltage, _, current) = groups[&sets[k].group];
-                        if d.reads_current {
-                            current
-                        } else {
-                            voltage.max(driven[k])
-                        }
-                    })
-                    .fold(0.0_f64, f64::max);
+                let read = if d.reads_current {
+                    // The inductor currents of the sets that capacitors join,
+                    // and the current that the scale a source gives to the
+                    // set of the port drives through the conductances at it
+                    // (the smaller of the two nodes of the port).
+                    let ports = sense_conductances(idx, d.read);
+                    let g = ports.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                    (ports.into_iter())
+                        .map(|(k, _)| groups[&sets[k].group].2.max(driven[k] * g))
+                        .fold(0.0_f64, f64::max)
+                } else {
+                    (sets_of(idx, d.read).into_iter())
+                        .map(|k| groups[&sets[k].group].0.max(driven[k]))
+                        .fold(0.0_f64, f64::max)
+                };
                 for k in sets_of(idx, d.output) {
                     let scale = d.gain.abs() * read;
                     let scale = match (d.drives_current, sets[k].conductance > 0.0) {

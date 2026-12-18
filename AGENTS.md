@@ -72,6 +72,16 @@ contributors.
 - `web/` is the browser page on `openkeito-wasm` (plain HTML, CSS and ES modules, no
   dependencies; [web/README.md](web/README.md)). `paper/` holds the scripts that reproduce
   figures and tables (`python paper/make.py`; [paper/README.md](paper/README.md)).
+- A change to the solver or to the equations of a component starts with a proposal: what
+  changes, which examples and benchmark models it can move, and how the results before and
+  after will be compared. Implement it after the maintainer agrees.
+- Do not change the expected value or tolerance of an existing test, or a recorded file
+  (`work_counts.json`, the numbers of the tutorials, the compat fixtures), only to make a
+  change pass. A change meant to move them (see `work_counts.json` above) does it on
+  purpose and says why in the commit. If one looks wrong, leave it and report why.
+- A decision about the solver or numerical method, the model format, a public entry point
+  (command, Python, MCP, WebAssembly), a release procedure, or a limit chosen on purpose
+  adds an ADR in the same change ([docs/adr/README.md](docs/adr/README.md)).
 - Before committing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`. When the control DLLs change (feature `dll`), also on Windows x64
   `cargo clippy --workspace --all-targets --features openkeito-cli/dll -- -D warnings` and
@@ -159,27 +169,15 @@ contributors.
   and `summary.json` report it.
 - The `version` field of the model format (now `"0.21"`) is separate from the software
   version. Change it only when the format changes, and say so in the CHANGELOG.
-- To release: take the commits since the last tag and choose the next version (while
-  0.y.z, a breaking change or `feat` raises y, `fix` or `perf` raises z). Update `version`
-  in `Cargo.toml` and, with it, the `version` of the three workspace crates in
-  `[workspace.dependencies]`; refresh `Cargo.lock` with `cargo check`, and `fuzz/Cargo.lock`
-  with `cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1`; add a section at the
-  top of `CHANGELOG.md`; set `version` and `date-released` in `CITATION.cff`; commit
-  `chore(release): X.Y.Z` and add the annotated tag `vX.Y.Z`. On the public repository, the
-  workflow `Release` then puts the files of the release on a draft release of the tag.
-  Do not run `gh release create` (it would make a second release, without the files):
-  when the workflow has finished, publish the draft with
-  `gh release edit vX.Y.Z --draft=false --title ... --notes-file ...`. Zenodo archives the
-  release when it is published, so the DOI comes after that step (docs/releases.md,
-  "Making a release"). Tags are not signed yet (the options are in the same page). On
-  the public repository two rulesets protect `main` (no deletion, no force-push, the ten
-  jobs of `ci.yml` required) and the tags `v*` (no deletion, no move): a release commit is
-  pushed to `release/vX.Y.Z` first and moved to `main` as a fast-forward once the CI has
-  passed on it, and a change of the matrix of `ci.yml` also changes the required checks
-  (docs/releases.md, "Protection of `main` and the tags"). The workflow `Release` refuses a
-  tag that is not on `main` or whose commit has not passed those ten checks (job `verify`;
-  the list is `REQUIRED_CHECKS` in `scripts/verify_release_ref.py`, which a test compares
-  with `ci.yml` and docs/releases.md), so a change of the matrix of `ci.yml` changes that
-  too.
+- To release, follow [docs/releases.md](docs/releases.md#making-a-release-for-the-maintainer):
+  choose the version from the commits since the last tag, commit `chore(release): X.Y.Z`,
+  push it to `release/vX.Y.Z` and move it to `main` once the CI has passed, then add the
+  annotated tag `vX.Y.Z`. Do not run `gh release create`: the workflow `Release` makes a
+  draft with the files, which the maintainer publishes with `gh release edit`.
+- On the public repository two rulesets protect `main` and the tags `v*`, and the job
+  `verify` of `Release` refuses a tag that is not on `main` or has not passed the ten checks
+  of `ci.yml` ([docs/releases.md](docs/releases.md#protection-of-main-and-the-tags)). A
+  change of the matrix of `ci.yml` changes those checks and `REQUIRED_CHECKS` in
+  `scripts/verify_release_ref.py`, which a test compares with `ci.yml` and docs/releases.md.
 - Pushing tags, creating GitHub releases and publishing packages need the maintainer's
   approval.

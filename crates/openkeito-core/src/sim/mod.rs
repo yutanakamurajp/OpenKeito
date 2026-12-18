@@ -1,5 +1,6 @@
 //! The time loop: builds the circuit of a model and runs it.
 
+mod alternation;
 mod dc;
 mod each;
 mod error;
@@ -97,6 +98,87 @@ pub(in crate::sim) struct DampWatch {
     pub extensions: u32,
 }
 
+/// What the circuit that is the probe of a start (`Simulator::start_trial`)
+/// keeps of its first two steps.
+#[derive(Default)]
+pub(in crate::sim) struct StartProbe {
+    /// The largest ratio of the alternation of a value of the first two
+    /// steps to its smooth change (`alternation_ratio`), when they were
+    /// solved.
+    ratio: Option<f64>,
+}
+
+/// The start of a trapezoidal run takes half steps when a value of the
+/// probe alternates more than it changes: the ratio of one (`StartProbe`). A
+/// start that is consistent has a ratio of at most 1/4 (a value that starts
+/// as t^2 has exactly that).
+const START_TRIAL_RATIO: f64 = 1.0;
+
+/// The part of the largest value of its kind (voltages, currents) that a
+/// change must have to count in the ratio of the probe: a value that stays
+/// near zero has an alternation of rounding in place of a change.
+const START_TRIAL_FLOOR: f64 = 0.05;
+
+/// The largest ratio of the alternation |x2 - 2 x1 + x0| / 4 of a value of
+/// the first two steps (`x0` at t = 0, then `x1`, `x2`) to its smooth change
+/// |x2 - x0| / 2, the change at least `START_TRIAL_FLOOR` of the largest
+/// value of the kind of the value. The kinds are the voltages and currents
+/// among the unknowns (`voltage`, `current`) and, among the output
+/// columns, those named V(..) and I(..) (`rows`, by `kinds`): the currents
+/// of capacitors and inductors, which are not unknowns, show a start that
+/// the unknowns do not, and the columns are those of the whole circuit
+/// also where it is divided.
+fn alternation_ratio(
+    x: [&[f64]; 3],
+    voltage: &[usize],
+    current: &[usize],
+    rows: [&[f64]; 3],
+    kinds: &[char],
+) -> f64 {
+    let [x0, x1, x2] = x;
+    let [r0, r1, r2] = rows;
+    let big_all = (0..x0.len())
+        .map(|i| x0[i].abs().max(x1[i].abs()).max(x2[i].abs()))
+        .fold(0.0, f64::max);
+    let ratio = |a: f64, s: f64, floor: f64| {
+        let d = s.max(floor);
+        if d > 0.0 {
+            a / d
+        } else {
+            0.0
+        }
+    };
+    let mut worst = 0.0f64;
+    for idx in [voltage, current] {
+        let big = idx
+            .iter()
+            .map(|&i| x0[i].abs().max(x1[i].abs()).max(x2[i].abs()))
+            .fold(0.0, f64::max);
+        let floor = (START_TRIAL_FLOOR * big).max(1e-12 * big_all);
+        for &i in idx {
+            let a = (x2[i] - 2.0 * x1[i] + x0[i]).abs() / 4.0;
+            let s = (x2[i] - x0[i]).abs() / 2.0;
+            worst = worst.max(ratio(a, s, floor));
+        }
+    }
+    for kind in ['V', 'I'] {
+        let idx: Vec<usize> = (0..r0.len().min(kinds.len()))
+            .filter(|&k| kinds[k] == kind)
+            .collect();
+        let big = idx
+            .iter()
+            .map(|&i| r0[i].abs().max(r1[i].abs()).max(r2[i].abs()))
+            .fold(0.0, f64::max);
+        let floor = (START_TRIAL_FLOOR * big).max(1e-12 * big_all);
+        for &i in &idx {
+            let a = (r2[i] - 2.0 * r1[i] + r0[i]).abs() / 4.0;
+            let s = (r2[i] - r0[i]).abs() / 2.0;
+            worst = worst.max(ratio(a, s, floor));
+        }
+    }
+    worst
+}
+
 /// Working vectors of a run.
 pub(in crate::sim) struct Work {
     b: Vec<f64>,
@@ -108,6 +190,9 @@ pub(in crate::sim) struct Work {
     out_values: Vec<f64>,
     /// The largest values of the output columns, for W223.
     growth: growth::Growth,
+    /// The derivatives of the capacitances and inductances of a trapezoidal
+    /// run, for W225.
+    alternation: Option<alternation::Alternation>,
     /// The switching actions of the grid point being handled.
     actions: Vec<(String, SwitchAction)>,
     /// The control signals previewed at a time within a step.
@@ -295,6 +380,22 @@ pub struct Simulator {
     /// a gap sparked over (`damping`), or after t = 0 under the trapezoidal
     /// rule (`damp_start`).
     damp_until: f64,
+    /// While the two stages of a widened t = 0+ run under the trapezoidal
+    /// rule, the row and the measured quantities (`w.row`, `w.measured`) that
+    /// the stage solved before them wrote are kept: the stages record none
+    /// (`attempt_initial`).
+    keeps_row: bool,
+    /// The model, for the probe of the start of a trapezoidal run
+    /// (`start_trial`), kept until the probe has been made. `None` under
+    /// 2S-DIRK, in a model with dll blocks, in the probe itself and once the
+    /// probe has run.
+    trial_model: Option<Box<ValidatedModel>>,
+    /// False when the caller asked for the start of the trapezoidal rule
+    /// without the probe (`with_start_trial`).
+    start_trial_wanted: bool,
+    /// Set in the circuit that is the probe: it solves the first two steps
+    /// and keeps here what they show (`probe_steps`).
+    probe: Option<StartProbe>,
     /// The gaps that sparked over and are still followed by `damping`.
     damp_watch: Vec<DampWatch>,
     /// The gaps whose damping after a sparkover reached
@@ -511,6 +612,7 @@ impl Simulator {
             unknown.dedup_by(|a, b| a.path == b.path);
             return Err(unknown);
         }
+        let has_dlls = dlls.iter().any(Option::is_some);
         let controls = Controls::with_dlls(validated, |i| measurement_slot[i], dlls);
         let signal_names = written;
         let grid_forming_limits: Vec<(String, usize)> = m
@@ -694,6 +796,11 @@ impl Simulator {
             action_times,
             next_action: 0,
             damp_until: f64::NEG_INFINITY,
+            keeps_row: false,
+            trial_model: (m.simulation.method == Method::Trapezoidal && !has_dlls)
+                .then(|| Box::new(validated.clone())),
+            start_trial_wanted: true,
+            probe: None,
             damp_watch: Vec::new(),
             damp_capped: Vec::new(),
             elements: net.elements,
@@ -774,6 +881,14 @@ impl Simulator {
     /// Measures the time spent evaluating control blocks (`Timing::control_s`).
     pub fn with_detail_timing(mut self, enabled: bool) -> Self {
         self.detail_timing = enabled;
+        self
+    }
+
+    /// Asks for the start of a trapezoidal run with (the default) or without
+    /// the trial of its first two steps (`damp_start`): for comparisons and
+    /// tests, which see what a run takes from the trial.
+    pub fn with_start_trial(mut self, wanted: bool) -> Self {
+        self.start_trial_wanted = wanted;
         self
     }
 
@@ -1715,7 +1830,9 @@ impl Simulator {
                     }
                     self.crossings.accept();
                 }
-                self.record(t, stage, w);
+                if !self.keeps_row {
+                    self.record(t, stage, w);
+                }
                 // The solution at t = 0+ uses a negligible interval eps = 1e-6 h,
                 // where inconsistent initial conditions produce impulse spikes
                 // (L*I/eps, C*dV/eps). Do not let those spikes set the diode /
@@ -1918,6 +2035,9 @@ impl Simulator {
             out_times: Vec::with_capacity(OUTPUT_BATCH),
             out_values: Vec::with_capacity(OUTPUT_BATCH * self.probes.len()),
             growth: growth::Growth::new(1 + self.steps / self.interval.max(1), self.probes.len()),
+            // The probe of a start is not watched: it takes two steps.
+            alternation: (self.method == model::Method::Trapezoidal && self.probe.is_none())
+                .then(|| alternation::Alternation::new(self.steps, &self.elements)),
             actions: Vec::new(),
             preview: vec![0.0; self.controls.values.len()],
             vertices: Vec::new(),
@@ -1989,6 +2109,7 @@ impl Simulator {
         run_result?;
         flush_result?;
         self.growth_warning(&w.growth, stats);
+        self.alternation_warning(w.alternation.as_ref(), stats);
         self.inconclusive_warning(stats);
         self.finish(steady.as_ref(), stats);
         Ok(())
@@ -2017,6 +2138,68 @@ impl Simulator {
         let warning =
             crate::unique::inconclusive_warning(&solution, "simulation", &unknown, &first.found);
         stats.warnings.push(warning);
+    }
+
+    /// W225 for the derivatives of capacitances and inductances of a
+    /// trapezoidal run whose alternation was still growing at the end
+    /// (`alternation`): one warning, of the value with the largest
+    /// alternation. Not given where W223 is: the growth of a divergence is
+    /// not that of an index 3 circuit.
+    fn alternation_warning(
+        &self,
+        alternation: Option<&alternation::Alternation>,
+        stats: &mut RunStats,
+    ) {
+        let Some(alternation) = alternation else {
+            return;
+        };
+        if stats.warnings.iter().any(|d| d.code == "W223") {
+            return;
+        }
+        let found = alternation.rising();
+        // The first of the largest: the order of the watch, which does not
+        // depend on the threads.
+        let Some(worst) = alternation::largest(&found) else {
+            return;
+        };
+        let name = self.elements[worst.element].name().to_string();
+        let (what, unit) = if worst.current {
+            ("current C dv/dt", "A")
+        } else {
+            ("voltage L di/dt", "V")
+        };
+        let others = if found.len() > 1 {
+            format!(
+                " ({} more values of capacitances and inductances do the same)",
+                found.len() - 1
+            )
+        } else {
+            String::new()
+        };
+        let ratio = if worst.ratio.is_finite() {
+            format!("{:.1} times that at 55 % of the steps", worst.ratio)
+        } else {
+            "from 0 at 55 % of the steps".to_string()
+        };
+        stats.warnings.push(Diagnostic::warning(
+            "W225",
+            name.clone(),
+            format!(
+                "the alternation from step to step of the {what} of {name} grows under the \
+                 trapezoidal rule: {:.3e} {unit} in the last twentieth of the steps ({ratio}, \
+                 {:.0} % of the largest smooth part of the value){others}",
+                worst.last,
+                100.0 * worst.relative,
+            ),
+            "A quantity that the circuit fixes algebraically (the current of a capacitor across \
+             an ideal voltage, the voltage of an inductor beside an ideal current) keeps an \
+             alternation under the trapezoidal rule, whose stability function is -1 at \
+             infinity. Where the derivative of that quantity is taken by another one (a \
+             capacitor whose voltage contains the voltage of an inductor in a cutset of current \
+             sources: an index 3 circuit), the alternation grows by about 4 C a / h at every \
+             step, and halving time_step_s does not stop it. Use \"method\": \"2s-dirk\", the \
+             default, which damps it.",
+        ));
     }
 
     /// W223 for the output columns whose values were still growing fast at
@@ -2087,6 +2270,9 @@ impl Simulator {
         // The matrix of the steps must be regular, and its solution unique to
         // working precision (E200, E208), before a row is written.
         self.refresh(&mut matrix.lu, stages.alpha(), 0.0, stats)?;
+        if self.probe.is_some() {
+            return self.probe_steps(stages, &mut matrix, w, stats);
+        }
         self.emit(0.0, w, sink, stats)?;
         let divided = !self.layout.is_whole();
         for step in 0..self.steps {
@@ -2227,7 +2413,7 @@ impl Simulator {
         if let Some(s) = steady.as_mut() {
             s.check(widened_initial_eps.unwrap_or(0.0), &w.x, &w.row);
         }
-        self.damp_start(widened_initial_eps.is_some());
+        self.damp_start(widened_initial_eps.is_some(), stats);
         Ok(())
     }
 
@@ -2244,18 +2430,98 @@ impl Simulator {
     /// 3812 A on 4649 A at 5e-5 s, 1 A with the half steps). A jump that
     /// the first stage takes up (#156) is consistent after its second
     /// solution and is left alone: the half steps would leave their error
-    /// of first order there, as an alternation that does not decay. Any
-    /// other start stays as it was, to the last bit.
-    fn damp_start(&mut self, widened: bool) {
-        if self.method != model::Method::Trapezoidal
-            || !(widened || self.zero_state.iter().any(|&z| z))
-        {
+    /// of first order there, as an alternation that does not decay.
+    ///
+    /// The other starts are tried (`start_trial`): a start from rest or from
+    /// initial values can leave such a mode or quantity as well, and where
+    /// the first two steps show it, the step after t = 0 takes the half
+    /// steps too. A start that the trial does not catch stays as it was, to
+    /// the last bit.
+    fn damp_start(&mut self, widened: bool, stats: &mut RunStats) {
+        if self.method != model::Method::Trapezoidal {
+            return;
+        }
+        if !(widened || self.zero_state.iter().any(|&z| z)) && !self.start_trial(stats) {
             return;
         }
         self.damp_until = self.damp_until.max(self.h);
         for p in 0..self.layout.parts.len() {
             self.damp_part(p, self.h);
         }
+    }
+
+    /// The trial of the start of a trapezoidal run (`damp_start`): whether
+    /// the first two steps of the trapezoidal rule from t = 0 alternate more
+    /// than they change (`alternation_ratio` above `START_TRIAL_RATIO`).
+    /// The steps are solved by a second circuit built from the model, the
+    /// probe, so that nothing of them reaches this run: its states, the
+    /// memory of its machines and controls, its counts and events stay as
+    /// they were, and a trial that finds nothing leaves the run as the same
+    /// run without it, to the last bit. A model with control DLLs (which
+    /// the probe would have to load again) and the circuit that is the probe
+    /// itself are not tried; nor is a run whose probe fails to build or to
+    /// solve (the run then fails or not as it would have).
+    fn start_trial(&mut self, stats: &mut RunStats) -> bool {
+        let Some(model) = self.trial_model.take() else {
+            return false;
+        };
+        if !self.start_trial_wanted {
+            return false;
+        }
+        let taken = Self::probe_ratio(&model).is_some_and(|ratio| ratio > START_TRIAL_RATIO);
+        stats.start_trial = Some(taken);
+        taken
+    }
+
+    /// The ratio of the probe (`alternation_ratio`) of the circuit of
+    /// `model`, which it solves over the whole circuit with one thread
+    /// (the results do not depend on either); `None` when it cannot.
+    fn probe_ratio(model: &ValidatedModel) -> Option<f64> {
+        let prepared = PreparedModel::new(model, std::path::Path::new("")).ok()?;
+        let mut probe = Simulator::prepared(prepared).ok()?;
+        probe.trial_model = None;
+        probe.probe = Some(StartProbe::default());
+        probe.whole_switching = true;
+        probe.threads = 1;
+        let mut stats = RunStats::default();
+        probe
+            .run_loop_with_controller(&mut |_, _| Ok(()), 1, &mut NoController, &mut stats)
+            .ok()?;
+        probe.probe?.ratio
+    }
+
+    /// The probe: the first two steps of the trapezoidal rule from t = 0
+    /// (`start_trial`), from the solution at t = 0+ of `start`, with the
+    /// switches as they are there. Called by `run_steps` in place of the
+    /// steps of the run.
+    fn probe_steps(
+        &mut self,
+        stages: &Stages,
+        matrix: &mut Matrix,
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        let h = self.h;
+        let (x0, r0) = (w.x.clone(), w.row.clone());
+        self.attempt(&mut matrix.lu, &stages.regular, 0.0, h, w, stats)?;
+        let (x1, r1) = (w.x.clone(), w.row.clone());
+        self.attempt(&mut matrix.lu, &stages.regular, h, 2.0 * h, w, stats)?;
+        let kinds: Vec<char> = self
+            .columns
+            .iter()
+            .map(|c| c.name.chars().next().unwrap_or(' '))
+            .collect();
+        let ratio = alternation_ratio(
+            [&x0, &x1, &w.x],
+            &self.voltage_unknowns,
+            &self.current_unknowns,
+            [&r0, &r1, &w.row],
+            &kinds,
+        );
+        if let Some(p) = self.probe.as_mut() {
+            p.ratio = Some(ratio);
+        }
+        Ok(())
     }
 
     /// `attempt` of the stages at t = 0+ over the interval `eps`. Under the
@@ -2265,6 +2531,46 @@ impl Simulator {
     /// no rounding of the large numbers of the jump, which the derivatives of
     /// the second stage would multiply by C / eps or L / eps (#156).
     fn attempt_initial(
+        &mut self,
+        lu: &mut Lu,
+        stages: &[Stage],
+        eps: f64,
+        widened: bool,
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        if !(widened && self.method == model::Method::Trapezoidal) {
+            return self.attempt_initial_stages(lu, stages, eps, w, stats);
+        }
+        // Over a widened interval the second stage of the trapezoidal rule
+        // aligns the derivatives with the shifted states of the first, and
+        // its row carries C / eps of that shift. The step after t = 0 takes
+        // half steps (`damp_start`) and reads none of those derivatives, so
+        // the row of t = 0 is the solution of the one stage of 2S-DIRK, from
+        // the states before t = 0 (the second stage, solved first); the
+        // stages then run as before, without recording. The controls of
+        // t = 0 and the check of the steady state therefore read that row
+        // (the measured quantities in `w.measured` come from it too), not
+        // the second stage's. The states and the rows after t = 0 stay the
+        // same where no control, machine or steady-state check reads the row
+        // of t = 0. `restore` returns `f_prev` and the states of the elements;
+        // the memory of the iterations of a machine's operating point
+        // (`advance` writes it) is not returned, so those iterations may start
+        // from other values than before.
+        for p in lu.parts.iter_mut() {
+            (p.first, p.jumped, p.take_second) = (None, false, false);
+        }
+        self.attempt(lu, &stages[stages.len() - 1..], 0.0, eps, w, stats)?;
+        for e in self.elements.iter_mut() {
+            e.restore();
+        }
+        self.keeps_row = true;
+        let result = self.attempt_initial_stages(lu, stages, eps, w, stats);
+        self.keeps_row = false;
+        result
+    }
+
+    fn attempt_initial_stages(
         &mut self,
         lu: &mut Lu,
         stages: &[Stage],
@@ -2316,7 +2622,14 @@ impl Simulator {
             Ok(()) => {
                 // A trial that is dropped does not count for W224.
                 let doubts = stats.doubts();
-                match self.attempt_initial(lu, &stages.initial, stages.initial_interval, w, stats) {
+                match self.attempt_initial(
+                    lu,
+                    &stages.initial,
+                    stages.initial_interval,
+                    false,
+                    w,
+                    stats,
+                ) {
                     Ok(()) => return Ok(None),
                     Err(SimError::Singular { .. }) => {
                         stats.restore_doubts(doubts);
@@ -2388,7 +2701,14 @@ impl Simulator {
                 p.second_needed = !is_last;
             }
             let mut attempt_stats = RunStats::default();
-            match self.attempt_initial(&mut trial_lu, &initial_stages, eps, w, &mut attempt_stats) {
+            match self.attempt_initial(
+                &mut trial_lu,
+                &initial_stages,
+                eps,
+                true,
+                w,
+                &mut attempt_stats,
+            ) {
                 Ok(()) => {
                     stats.solves += attempt_stats.solves;
                     stats.factorizations += attempt_stats.factorizations;
@@ -2674,6 +2994,14 @@ impl Simulator {
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
         stats.steps += 1;
+        if let Some(a) = w.alternation.as_mut() {
+            a.sample(
+                &self.elements,
+                &w.x,
+                &self.voltage_unknowns,
+                &self.current_unknowns,
+            );
+        }
         if split {
             stats.split_steps += 1;
         }

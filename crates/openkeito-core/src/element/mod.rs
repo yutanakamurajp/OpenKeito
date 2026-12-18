@@ -264,6 +264,20 @@ pub trait Element: Send {
     fn set_start_currents(&mut self, _i: Option<&[f64]>) {}
     /// Updates the element's state from the stage solution `x`.
     fn advance(&mut self, _stage: &Stage, _x: &[f64]) {}
+    /// How many derivatives the element carries from step to step that the run
+    /// watches for an alternation that grows under the trapezoidal rule (W225):
+    /// one per capacitance (C dv/dt, a current) or inductance (L di/dt, a
+    /// voltage). The same number every time, 0 where it is not watched.
+    fn derivative_count(&self) -> usize {
+        0
+    }
+    /// True where the watched values are currents (capacitances), false where
+    /// they are voltages (inductances).
+    fn derivative_is_current(&self) -> bool {
+        true
+    }
+    /// Writes the watched values into `out` (`derivative_count` long).
+    fn derivatives(&self, _out: &mut [f64]) {}
     /// Called at the start of a step at time `t`; pushes the switching
     /// actions taken now, each with the name of the switching element.
     /// `tol` absorbs rounding when comparing times.

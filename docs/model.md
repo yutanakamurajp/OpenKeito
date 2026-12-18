@@ -1570,13 +1570,17 @@ Dependent sources on the dc part:
   The step after t = 0 now takes two half steps of backward Euler
   ([numerical-method.md](numerical-method.md#the-step-after-an-action)), which removes that error
   of the start: in one circuit it fell from 1.9e6 A to 2.8 A over 100 steps of 10 µs, against at
-  most 10.6 A of 2S-DIRK. Where the control of the `vcvs` reads the node of its own output, the
-  error of the trapezoidal rule can still grow from step to step afterwards. In one circuit, run
-  at 1 µs, the alternation reaches 390 A after 5 ms, where 2S-DIRK carries at most 0.44 A
-  (#212). Where the start nearly fitted, the half steps can instead seed such a growing
-  alternation (11 of 132 random circuits, 1 to 143 times the largest value of the column after
-  0.1 s). With the interval widened further, W220 no longer comes in 46 of 232 such random
-  circuits, so that only W222 tells of it (#194). With the half steps, W220 comes in 18 more of
+  most 10.6 A of 2S-DIRK. The row of t = 0 itself is the solution of the one stage of 2S-DIRK
+  (−3e-6 A in that circuit, where the second stage of the widened t = 0+ had left 1.9e6 A in it).
+  The controls of t = 0 and the check of the steady state (the values of W220) read this row too.
+  Where the voltage that the `vcvs` copies onto the capacitor itself contains an algebraic
+  derivative (a circuit of index 3: the voltage of an inductor in a cutset of current sources,
+  for example), the error of the trapezoidal rule can still grow from step to step afterwards.
+  In one circuit, run at 1 µs, the alternation reaches 390 A after 5 ms, where 2S-DIRK carries
+  at most 0.44 A; the run then ends with W225 (below). Where the start nearly fitted, the half
+  steps can instead seed such a growing alternation (11 of 132 random circuits, 1 to 143 times
+  the largest value of the column after 0.1 s). With the interval widened further, W220 no
+  longer comes in 46 of 232 such random circuits, so that only W222 tells of it. With the half steps, W220 comes in 18 more of
   596 random circuits of this kind, all with an error above 0.01. Use `"2s-dirk"` in such
   circuits.
 - A diode that conducts is E206 as soon as a sine reaches it through a dependent source, also
@@ -1606,6 +1610,16 @@ exact rule is in [numerical-method.md](numerical-method.md#the-dc-part)). Two li
   reads a small value beside a large one can leave its steady state by up to 1e-8 of the gain times
   that value without W220: a `ccvs` of 1 kΩ that reads 10 mA beside 2 kA gives 10 V and can be off
   by up to 0.02 V (0.2 %).
+- A source that reads a current behind another source (a `ccvs` or `cccs` whose sense port is
+  joined by resistors to the output of a `vcvs`, `vccs`, `ccvs` or `cccs`) is also compared
+  with at least 1e-5 of its gain times what the source before drives through the conductances at
+  the nodes of its sense port (the smaller of its two nodes; the matrix diagonal, so a switch or a
+  diode at the node counts too), so a chain of two or three sources of the four kinds gives no
+  W220 for its rounding. A link of capacitors or inductors only between the stages is not
+  followed, and a small resistance from a node of the sense port to gnd, which carries no
+  current there, still counts as a large conductance and can hide a departure. Where sources
+  feed back into a loop (a voltage loop too, as before), the scale can grow with each pass of
+  the loop and hide a departure.
 
 Without the steady state (`"initialization": "none"`) the row of t = 0 is solved in the same way.
 
@@ -1732,17 +1746,28 @@ gives is known only in the run, and the switch is then taken in `initially_close
 
 The dual: the voltage of a capacitance of zero state (a `capacitor`, a `controlled_capacitor`,
 a `three_phase_load` or a `voltage_dependent_load` with a negative reactive power) steps from
-its steady value to 0 at t = 0. Where other capacitances, ideal voltage sources and closed
-switches without a resistance alone join its two ends (a capacitor at the same bus, the shunt
-capacitances of a `pi_line`, a source without impedance), they hold that voltage: the charge
-moves between them at once, an impulse of current. Under 2S-DIRK the row at t = 0, solved over
+its steady value to 0 at t = 0. Where the capacitance lies on a closed path of ideal branches
+(capacitances, ideal voltage sources, closed switches without a resistance) together with a
+branch that holds a voltage that is not 0 (a capacitor of another component, the shunt
+capacitances of a `pi_line`, a source without impedance, the output of a `vcvs` or a `ccvs`),
+the sum of the voltages round the path no longer holds after the step: the charge moves at
+once, an impulse of current. The path may run through several capacitances of zero state (two
+in series, a star whose point is grounded by a resistance, a delta) and through the
+capacitances of several components. Under 2S-DIRK the row at t = 0, solved over
 1e-6 time_step_s, shows it as a current that grows as 1/time_step_s, and W188 names the nodes:
 a load of −30 Mvar of zero state beside 0.1 µF at a 20 kV bus took 3.9e7 A at 50 µs and 1.9e8 A
 at 10 µs in that row (7.8e2 A without the 0.1 µF), and at most 5.4e3 A in the rows after it
 (5.6e3 A without the 0.1 µF). Under the trapezoidal rule the first of the two negligible steps at t = 0+
 takes up the step and the row at t = 0 is the solution after it (7.8e2 A), so W188 is not
-given. Capacitances that also start from zero state, ideal transformers, converters and
-machines are not taken to hold a voltage.
+given. A path of capacitances of zero state alone is not a warning: all of them are at 0 V
+after the step. A component of `exclude` starts from 0 V, so its capacitor from
+`initial_voltage_v` 0, `controlled_capacitor`, capacitive load and `pi_line` shunt capacitances are branches at 0 V that
+hold nothing (a capacitor from another voltage and a source of `exclude` do hold). A closed
+switch without a resistance and the sense port of a `ccvs` or a `cccs` are short circuits: a
+capacitance across them has no voltage to step, and one in series with them is on the path.
+What stays outside: a source of `exclude` whose waveform is 0 at t = 0 (a sine of phase 0) is
+taken to hold a voltage, and ideal transformers, converters and machines are not taken to
+hold one.
 
 Under the trapezoidal rule, the step after t = 0 of a run with a component of zero state is
 taken as two half steps of backward Euler
@@ -2652,9 +2677,16 @@ Integration methods (`simulation.method`): `2s-dirk` (default; two-stage diagona
 implicit Runge-Kutta, second order, L-stable) and `trapezoidal`. See
 [numerical-method.md](numerical-method.md#integration-as-one-stage-formula). Under
 `trapezoidal`, the step after t = 0 is taken as two half steps of backward Euler when a
-component starts from zero state or t = 0+ needed a widened interval (W222)
-([numerical-method.md](numerical-method.md#the-step-after-an-action)). Every other start runs
-as before, to the last bit.
+component starts from zero state or t = 0+ needed a widened interval (W222), and also when the
+first two steps of the trapezoidal rule from t = 0, tried before the run in a second circuit
+built from the model, alternate more than they change (a start from rest or from initial values
+that sets off a mode far faster than the step, or an algebraic quantity; a model with control
+DLLs is not tried, and no external controller is called by it)
+([numerical-method.md](numerical-method.md#the-step-after-an-action)). A start that the trial
+finds consistent runs as before, to the last bit.
+Under `trapezoidal` a circuit of index 3 (a capacitor whose voltage contains another algebraic
+derivative) grows an alternation from step to step that no step size stops: the run completes
+with W225 ([below](#diagnostics)); use `2s-dirk` there.
 
 ## Electrolyzer stack
 
@@ -3020,11 +3052,11 @@ errors, with W warnings.
 | E150–E155 | validation | outputs: nodes, components and buses that do not exist, quantities that are not defined, an output listed twice |
 | E160 | validation | a model without components |
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
-| E180–E185, W183–W188 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`); the voltage of a capacitance of zero state is held at t = 0 by other capacitances, voltage sources and closed switches, under 2S-DIRK (W188, `"0.19"`) |
+| E180–E185, W183–W188 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`); the voltage of a capacitance of zero state steps at t = 0 on a closed path of ideal branches (capacitances, voltage sources, closed switches) with a branch that holds a voltage, under 2S-DIRK (W188, `"0.19"`) |
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular, or at which rounding errors alone fix its solution (E208's condition) |
 | E200–E208 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207); the equations can be solved, but rounding errors alone fix their solution (E208, below) |
 | E210 | run | writing the result failed |
-| W220–W224 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes); a factorization whose componentwise condition could not be bounded away from the limit of E208 within the iterations of its examination, so that it is neither shown unique nor shown not unique (W224: the run, the dc or phasor solution of the steady state, or the scan completes with the solution it has) |
+| W220–W225 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes); a factorization whose componentwise condition could not be bounded away from the limit of E208 within the iterations of its examination, so that it is neither shown unique nor shown not unique (W224: the run, the dc or phasor solution of the steady state, or the scan completes with the solution it has); under the trapezoidal rule, the alternation from step to step of the derivative of a capacitance or an inductance was growing at the end of the run (W225: a circuit of index 3; the run still completes) |
 | E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` and a group of a `phase_domain_line`; a travel time below two time steps, read by a straight line (W235, all three lines) |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
@@ -3087,3 +3119,29 @@ fix changes, a unique one agrees to rounding; a small resistance moves ρ away f
 is not examined (there C/ε and ε/L stand side by side, and a sound circuit reaches 7e16), nor are
 the trial factorizations that settle the diodes at t = 0: its second solution is, and where that is
 singular at the default ε, ε is widened (W222).
+
+**W225: an alternation that grows under the trapezoidal rule.** The stability function of the
+trapezoidal rule is −1 at infinity, so a quantity that the circuit fixes algebraically (the
+current of a capacitor across an ideal voltage, the voltage of an inductor in series with an
+ideal current) keeps an error as an alternation `b (−1)ⁿ` that does not decay. Where the voltage
+of such a capacitor is itself fixed by another algebraic derivative, such as the voltage of an
+inductor in a cutset of current sources that a `vcvs` copies onto the capacitor (a circuit of
+index 3), the alternation `a` of the inner quantity is a resonance of the outer one, and the
+alternation of the capacitor current grows by 4 C a / h at every step, however small the step.
+After every step of a trapezoidal run the solver takes the current C dv/dt of each linear
+capacitance and the voltage L di/dt of each linear inductance (single, controlled and coupled ones and
+capacitance matrices, also those that make up pi lines, loads and transformer windings; nonlinear
+inductors and rotating machines are not watched), the derivatives that the elements carry
+from step to step (not only those of the output columns), and measures their alternation by the
+fourth difference over 16. The run completes, and ends with one W225 (whatever the number of
+threads), for the capacitor or inductor with the largest alternation, when the alternation of the
+last twentieth of the steps is at least 1 % of the largest smooth part of its value (at least
+1e-3 of the largest of its kind and of the voltages or currents of the unknowns), is 1.3 times
+that of the window at 55 % of the steps and at least a tenth of it in every window from there
+on, and has not shrunk from window to window in all but one of them. A value whose alternation grows by more than about 1.33 times from twentieth to twentieth
+over the last nine is not this growth (a doubling is W223's; between the two nothing is said),
+and a run with W223 has no W225. A long run is watched in bursts of six consecutive steps, so
+that the watch costs about 5 % of a run (see [performance.md](performance.md)). Runs of fewer than 80 steps are not judged. The
+values of the run are not changed by the watch, and a run with `"method": "2s-dirk"`, the
+default, is not watched. Use 2S-DIRK for the circuit; a shorter step does not stop the growth
+([numerical-method.md](numerical-method.md#the-step-after-an-action)).

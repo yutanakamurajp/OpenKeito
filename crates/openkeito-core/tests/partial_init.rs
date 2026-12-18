@@ -981,3 +981,262 @@ fn controlled_inductances_and_capacitances_of_zero_state_are_the_fixed_ones_unde
     );
     assert!(!diagnostics(&m).iter().any(|d| d.code == "W187"));
 }
+
+/// W188 on closed paths of ideal branches: each circuit is judged by the impulse of the
+/// row at t = 0 (2S-DIRK), which grows as 1/h, against the warning.
+mod w188_loops {
+    use super::{diagnostics, json, run_model, Value};
+
+    fn sine(name: &str, a: &str, phase_deg: f64) -> Value {
+        json!({"type": "voltage_source", "name": name, "nodes": [a, "gnd"],
+            "waveform": {"type": "sine", "amplitude": 1000.0, "frequency_hz": 50.0, "phase_deg": phase_deg}})
+    }
+    fn r(name: &str, a: &str, b: &str, ohm: f64) -> Value {
+        json!({"type": "resistor", "name": name, "nodes": [a, b], "resistance_ohm": ohm})
+    }
+    fn cap(name: &str, a: &str, b: &str, f: f64, init: &str) -> Value {
+        let mut c = json!({"type": "capacitor", "name": name, "nodes": [a, b], "capacitance_f": f});
+        if init != "include" {
+            c["initialization"] = init.into();
+        }
+        c
+    }
+
+    /// Three nodes a, b, c fed from three sources 120 degrees apart through 1 ohm + 5 mH, each
+    /// with a 50 ohm load, and `extra`.
+    fn circuit(h: f64, extra: &[Value], outputs: &[&str]) -> Value {
+        let mut comps = vec![];
+        for (k, p) in ["a", "b", "c"].iter().enumerate() {
+            comps.push(sine(
+                &format!("V{p}"),
+                &format!("s{p}"),
+                30.0 - 120.0 * k as f64,
+            ));
+            comps.push(r(&format!("R{p}"), &format!("s{p}"), &format!("m{p}"), 1.0));
+            comps.push(json!({"type": "inductor", "name": format!("L{p}"), "nodes": [format!("m{p}"), p], "inductance_h": 5e-3}));
+            comps.push(r(&format!("RL{p}"), p, "gnd", 50.0));
+        }
+        comps.extend(extra.iter().cloned());
+        let outs: Vec<Value> = outputs
+            .iter()
+            .map(|n| json!({"type": "branch_current", "component": n}))
+            .collect();
+        json!({"format": "openkeito-model", "version": "0.19",
+            "simulation": {"time_step_s": h, "end_time_s": 2e-3, "method": "2s-dirk",
+                           "initialization": "steady_state"},
+            "components": comps, "outputs": outs})
+    }
+
+    /// The largest current of the row at t = 0.
+    fn t0(h: f64, extra: &[Value], outputs: &[&str]) -> f64 {
+        let run = run_model(&circuit(h, extra, outputs));
+        run.rows[0].iter().fold(0.0_f64, |a, v| a.max(v.abs()))
+    }
+
+    #[test]
+    fn w188_follows_the_impulse_of_the_row_at_t_0() {
+        let z = |n: &str, a: &str, b: &str| cap(n, a, b, 2e-4, "zero_state");
+        let h = |n: &str, a: &str, b: &str| cap(n, a, b, 1e-7, "include");
+        let x = |n: &str, a: &str, b: &str| cap(n, a, b, 1e-7, "exclude");
+        let mut xv = x("X", "a", "gnd");
+        xv["initial_voltage_v"] = 100.0.into();
+        let mut sw =
+            json!({"type": "switch", "name": "S", "nodes": ["a", "gnd"], "initially_closed": true});
+        sw["on_resistance_ohm"] = 0.0.into();
+        let xs = json!({"type": "voltage_source", "name": "XS", "nodes": ["a", "gnd"],
+            "waveform": {"type": "dc", "value": 50.0}, "initialization": "exclude"});
+        let cccs = json!({"type": "cccs", "name": "G", "sense": ["m", "gnd"],
+            "output": ["gnd", "k"], "gain_a_per_a": 1e-3});
+        let ccvs = json!({"type": "ccvs", "name": "G2", "sense": ["m", "gnd"],
+            "output": ["k", "gnd"], "transresistance_ohm": 0.1});
+        // A capacitive load of `exclude` on a bus of its own, p, grounded by a resistance.
+        let xload = json!({"type": "three_phase_load", "name": "XL", "bus": "p",
+            "rated_voltage_kv": 20.0, "rated_frequency_hz": 50.0, "active_power_mw": 1.0,
+            "reactive_power_mvar": -30.0, "initialization": "exclude"});
+        let pg = |ph: &str| r(&format!("RP{ph}"), &format!("p.{ph}"), "gnd", 50.0);
+        // A pi_line of `exclude`: its shunt capacitances start from 0 V.
+        let xline = json!({"type": "pi_line", "name": "XP", "nodes": [["a"], ["pm"]],
+            "length_km": 1.0, "sections": 1, "initialization": "exclude",
+            "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.1]],
+                "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-7]]}});
+        // (what, components, outputs, impulse)
+        let cases: Vec<(&str, Vec<Value>, Vec<&str>, bool)> = vec![
+            (
+                "a zero C beside a capacitor (the old rule)",
+                vec![z("Z", "a", "gnd"), h("H", "a", "gnd")],
+                vec!["Z"],
+                true,
+            ),
+            (
+                "two zero C in series, a capacitor across",
+                vec![z("Z1", "a", "m"), z("Z2", "m", "gnd"), h("H", "a", "gnd")],
+                vec!["Z1"],
+                true,
+            ),
+            (
+                "three zero C in series, a capacitor across",
+                vec![
+                    z("Z1", "a", "m"),
+                    z("Z2", "m", "n"),
+                    z("Z3", "n", "gnd"),
+                    h("H", "a", "gnd"),
+                ],
+                vec!["Z1"],
+                true,
+            ),
+            (
+                "a star of zero C with a node n grounded by 100 ohm, capacitors on a and b",
+                vec![
+                    z("Z1", "a", "n"),
+                    z("Z2", "b", "n"),
+                    z("Z3", "c", "n"),
+                    r("RN", "n", "gnd", 100.0),
+                    h("H1", "a", "gnd"),
+                    h("H2", "b", "gnd"),
+                ],
+                vec!["Z1"],
+                true,
+            ),
+            (
+                "the same star, a capacitor on a only",
+                vec![
+                    z("Z1", "a", "n"),
+                    z("Z2", "b", "n"),
+                    z("Z3", "c", "n"),
+                    r("RN", "n", "gnd", 100.0),
+                    h("H1", "a", "gnd"),
+                ],
+                vec!["Z1"],
+                false,
+            ),
+            (
+                "a delta of zero C with capacitors on a and b",
+                vec![
+                    z("Z1", "a", "b"),
+                    z("Z2", "b", "c"),
+                    z("Z3", "c", "a"),
+                    h("H1", "a", "gnd"),
+                    h("H2", "b", "gnd"),
+                ],
+                vec!["Z1"],
+                true,
+            ),
+            (
+                "a delta of zero C with a capacitor on a only",
+                vec![
+                    z("Z1", "a", "b"),
+                    z("Z2", "b", "c"),
+                    z("Z3", "c", "a"),
+                    h("H1", "a", "gnd"),
+                ],
+                vec!["Z1"],
+                false,
+            ),
+            (
+                "a zero C beside a capacitor `exclude` from 0 V only",
+                vec![z("Z", "a", "gnd"), x("X", "a", "gnd")],
+                vec!["Z"],
+                false,
+            ),
+            (
+                "a zero C beside a capacitor `exclude` from 100 V",
+                vec![z("Z", "a", "gnd"), xv.clone()],
+                vec!["Z"],
+                true,
+            ),
+            (
+                "a zero C, a capacitor `exclude` in series, a capacitor across",
+                vec![z("Z", "a", "m"), x("X", "m", "gnd"), h("H", "a", "gnd")],
+                vec!["Z"],
+                true,
+            ),
+            (
+                "a zero C across a closed switch without a resistance",
+                vec![z("Z", "a", "gnd"), sw.clone()],
+                vec!["Z"],
+                false,
+            ),
+            (
+                "a star and a delta of zero C, capacitors on a and b",
+                vec![
+                    z("Z1", "a", "n"),
+                    z("Z2", "b", "n"),
+                    z("Z3", "c", "n"),
+                    r("RN", "n", "gnd", 100.0),
+                    z("D1", "a", "b"),
+                    z("D2", "b", "c"),
+                    z("D3", "c", "a"),
+                    h("H1", "a", "gnd"),
+                    h("H2", "b", "gnd"),
+                ],
+                vec!["Z1"],
+                true,
+            ),
+            (
+                "a zero C beside a source `exclude` of 50 V",
+                vec![z("Z", "a", "gnd"), xs.clone()],
+                vec!["Z"],
+                true,
+            ),
+            (
+                "a zero C, the sense port of a cccs in series, a capacitor across",
+                vec![
+                    z("Z", "a", "m"),
+                    cccs.clone(),
+                    r("RK", "k", "gnd", 1.0),
+                    h("H", "a", "gnd"),
+                ],
+                vec!["Z"],
+                true,
+            ),
+            (
+                "a zero C, the sense port of a ccvs in series, a capacitor across",
+                vec![
+                    z("Z", "a", "m"),
+                    ccvs.clone(),
+                    r("RK", "k", "gnd", 1.0),
+                    h("H", "a", "gnd"),
+                ],
+                vec!["Z"],
+                true,
+            ),
+            (
+                "a zero C beside the capacitive load of a component `exclude`",
+                vec![
+                    z("Z", "p.a", "gnd"),
+                    xload.clone(),
+                    pg("a"),
+                    pg("b"),
+                    pg("c"),
+                ],
+                vec!["Z"],
+                false,
+            ),
+            (
+                "a zero C beside the shunt capacitances of a pi_line `exclude`",
+                vec![
+                    z("Z", "a", "gnd"),
+                    xline.clone(),
+                    r("RM", "pm", "gnd", 50.0),
+                ],
+                vec!["Z"],
+                false,
+            ),
+        ];
+        for (what, extra, outputs, impulse) in cases {
+            let w188 = |h: f64| {
+                diagnostics(&circuit(h, &extra, &outputs))
+                    .iter()
+                    .any(|d| d.code == "W188")
+            };
+            let (coarse, fine) = (t0(5e-5, &extra, &outputs), t0(1e-5, &extra, &outputs));
+            // An impulse grows as 1/h: 5 times from 50 to 10 us.
+            assert_eq!(
+                fine > 3.0 * coarse && fine > 1e3,
+                impulse,
+                "{what}: {coarse:.3e} {fine:.3e}"
+            );
+            assert_eq!(w188(5e-5), impulse, "{what}");
+        }
+    }
+}

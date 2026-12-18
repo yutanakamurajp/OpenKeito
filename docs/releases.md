@@ -274,6 +274,19 @@ used. None of this changes the release workflow: it runs on the tag either way.
 
 ## Making a release (for the maintainer)
 
+Before step 1, prepare the release commit:
+
+- Take the commits since the last tag and choose the next version. While the version is
+  0.y.z, a breaking change or a `feat` raises y, and a `fix` or a `perf` raises z.
+- Update `version` in `[workspace.package]` of `Cargo.toml` (the single source of the
+  version; every crate inherits it) and, with it, the `version` of the three workspace
+  crates in `[workspace.dependencies]`. Refresh `Cargo.lock` with `cargo check`, and
+  `fuzz/Cargo.lock` with `cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1`.
+- Add a section at the top of `CHANGELOG.md`, and set `version` and `date-released` in
+  `CITATION.cff`.
+- Commit it as `chore(release): X.Y.Z`. The annotated tag `vX.Y.Z` is made in step 2, on
+  this commit once it is the head of `main`.
+
 1. Push the release commit to a branch of its own, not to `main`:
 
    ```sh
@@ -370,7 +383,9 @@ before, and it is merged once the checks have passed.
 The names of the checks come from the jobs and their matrix: changing a job's name, an
 operating system or a Python version in `ci.yml` changes them, and `main` then waits for a
 check that never comes. A change of the matrix therefore changes the list of the ruleset
-`main`, and this page, in the same step.
+`main`, and this page, in the same step. The list is also `REQUIRED_CHECKS` in
+`scripts/verify_release_ref.py`, which the job `verify` uses; a test compares it with
+`ci.yml` and with this page, so a change of the matrix changes all of them.
 
 The bypass is for emergencies only, and a normal release never uses it:
 

@@ -620,6 +620,131 @@ fn a_capacitor_across_a_vcvs_keeps_no_current_of_a_widened_start() {
     }
 }
 
+/// The row of t = 0 of the circuit above, under the trapezoidal rule: it came
+/// from the second stage of the widened t = 0+, whose derivative C / eps * dv
+/// is the one the half steps of the next step never read. I(C8) was 1.9e6 A
+/// there, where 2S-DIRK has a few microamperes. The row is now the solution of
+/// the one stage of 2S-DIRK, with both solvers and in every order of the
+/// components.
+#[test]
+fn the_row_of_t_0_of_a_widened_start_keeps_no_current_under_the_trapezoidal_rule() {
+    let sine = |name: &str, a: &str, b: &str, kind: &str, amplitude: f64| {
+        json!({"type": kind, "name": name, "nodes": [a, b],
+            "waveform": {"type": "sine", "amplitude": amplitude, "frequency_hz": 50, "phase_deg": 0.0}})
+    };
+    let circuit = [
+        current("J6", "n1", "n5", 0.22),
+        inductor("L10", "gnd", "n2", 0.17),
+        resistor("R4", "n2", "n5", 0.21),
+        resistor("D2", "gnd", "n3", 1.9e7),
+        capacitor("C8", "n1", "n6", 0.0035),
+        json!({"name": "A5", "type": "vcvs", "output": ["n1", "n6"], "control": ["n3", "n6"],
+            "gain_v_per_v": -0.15}),
+        json!({"name": "W7", "nodes": ["gnd", "n2"], "type": "switch", "initially_closed": true}),
+        source("V9", "n3", "n5", -150.0),
+        sine("V3", "n4", "n1", "voltage_source", 620.0),
+        sine("J0", "gnd", "n1", "current_source", 43.0),
+        inductor("L1", "n1", "n2", 0.0031),
+    ];
+    let run = |method: &str, solver: &str, components: &[serde_json::Value]| {
+        run_model(&json!({
+            "format": "openkeito-model", "version": "0.20",
+            "simulation": {"time_step_s": 1e-5, "end_time_s": 5e-5, "method": method,
+                "initialization": "steady_state", "linear_solver": solver},
+            "components": components}))
+    };
+    for solver in ["dense", "sparse"] {
+        for first in 0..circuit.len() {
+            let mut components = circuit.to_vec();
+            components.rotate_left(first);
+            let reference = run("2s-dirk", solver, &components);
+            let r = run("trapezoidal", solver, &components);
+            assert!(
+                r.stats.warnings.iter().any(|w| w.code == "W222"),
+                "{solver}, from component {first}"
+            );
+            let k = r.col("I(C8)");
+            assert!(
+                r.rows[0][k].abs() < 1e-3,
+                "{solver}, from component {first}: I(C8) = {} at t = 0",
+                r.rows[0][k]
+            );
+            // The row is the solution of the one stage of 2S-DIRK, to the last
+            // bit, in the same order of the components.
+            assert_eq!(r.columns, reference.columns, "{solver}, from {first}");
+            for (name, (a, b)) in r
+                .columns
+                .iter()
+                .zip(r.rows[0].iter().zip(&reference.rows[0]))
+            {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{solver}, from component {first}: {name} at t = 0: {a} against {b}"
+                );
+            }
+        }
+    }
+}
+
+/// A control reads the same row of t = 0 that is written: the current of the
+/// capacitor of the circuit above, measured, is that of 2S-DIRK at t = 0 under
+/// the trapezoidal rule, where the second stage of the widened t = 0+ would
+/// have given it 1.9e6 A. The columns of the signals are those of the row.
+#[test]
+fn a_control_reads_the_row_of_t_0_of_a_widened_start() {
+    let sine = |name: &str, a: &str, b: &str, kind: &str, amplitude: f64| {
+        json!({"type": kind, "name": name, "nodes": [a, b],
+            "waveform": {"type": "sine", "amplitude": amplitude, "frequency_hz": 50, "phase_deg": 0.0}})
+    };
+    let circuit = [
+        current("J6", "n1", "n5", 0.22),
+        inductor("L10", "gnd", "n2", 0.17),
+        resistor("R4", "n2", "n5", 0.21),
+        resistor("D2", "gnd", "n3", 1.9e7),
+        capacitor("C8", "n1", "n6", 0.0035),
+        json!({"name": "A5", "type": "vcvs", "output": ["n1", "n6"], "control": ["n3", "n6"],
+            "gain_v_per_v": -0.15}),
+        json!({"name": "W7", "nodes": ["gnd", "n2"], "type": "switch", "initially_closed": true}),
+        source("V9", "n3", "n5", -150.0),
+        sine("V3", "n4", "n1", "voltage_source", 620.0),
+        sine("J0", "gnd", "n1", "current_source", 43.0),
+        inductor("L1", "n1", "n2", 0.0031),
+    ];
+    let run = |method: &str, solver: &str| {
+        run_model(&json!({
+        "format": "openkeito-model", "version": "0.20",
+        "simulation": {"time_step_s": 1e-5, "end_time_s": 5e-5, "method": method,
+            "initialization": "steady_state", "linear_solver": solver},
+        "components": circuit,
+        "controls": [
+            {"type": "measurement", "name": "ic",
+                "quantity": {"type": "branch_current", "component": "C8"}},
+            {"type": "gain", "name": "ic_out", "input": "ic", "gain": 1.0},
+        ]}))
+    };
+    for solver in ["dense", "sparse"] {
+        let reference = run("2s-dirk", solver);
+        let r = run("trapezoidal", solver);
+        assert!(
+            r.stats.warnings.iter().any(|w| w.code == "W222"),
+            "{solver}"
+        );
+        for name in ["I(C8)", "S(ic)", "S(ic_out)"] {
+            let (a, b) = (
+                r.rows[0][r.col(name)],
+                reference.rows[0][reference.col(name)],
+            );
+            assert!(a.abs() < 1e-3, "{solver}: {name} = {a} at t = 0");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{solver}: {name}: {a} against {b}"
+            );
+        }
+    }
+}
+
 /// A capacitor across the output of a vcvs, where only inductors lead from it
 /// to gnd: t = 0+ is solved over a widened interval (W222), and there the
 /// matrix of the second solution was singular to working precision, so the

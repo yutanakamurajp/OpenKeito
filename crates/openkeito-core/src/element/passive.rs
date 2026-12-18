@@ -175,6 +175,15 @@ impl Element for Inductor {
     fn current(&self, _k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
         (volt(x, self.a) - volt(x, self.b)) / (stage.alpha * self.l) + self.history(stage)
     }
+    fn derivative_count(&self) -> usize {
+        1
+    }
+    fn derivative_is_current(&self) -> bool {
+        false
+    }
+    fn derivatives(&self, out: &mut [f64]) {
+        out[0] = self.l * self.f_prev;
+    }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.current(0, 0.0, stage, x);
         self.f_prev = (volt(x, self.a) - volt(x, self.b)) / self.l;
@@ -263,6 +272,12 @@ impl Element for Capacitor {
     }
     fn set_start_currents(&mut self, i: Option<&[f64]>) {
         self.i_start = i.map(|i| i[0]);
+    }
+    fn derivative_count(&self) -> usize {
+        1
+    }
+    fn derivatives(&self, out: &mut [f64]) {
+        out[0] = self.c * self.f_prev;
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.current(0, 0.0, stage, x);
@@ -500,6 +515,20 @@ impl Element for ControlledInductor {
         self.value
             .update(t, stage, v, i, |l| 1.0 / (stage.alpha * l))
     }
+    fn derivative_count(&self) -> usize {
+        1
+    }
+    fn derivative_is_current(&self) -> bool {
+        false
+    }
+    fn derivatives(&self, out: &mut [f64]) {
+        // The flux mode carries the voltage itself; the current mode, di/dt.
+        out[0] = if self.keep_flux {
+            self.f_prev
+        } else {
+            self.f_prev * self.value.value.at(self.value.t)
+        };
+    }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let v = self.voltage(x);
         if self.keep_flux {
@@ -704,6 +733,17 @@ impl Element for ControlledCapacitor {
         let i =
             stage.alpha * self.value.stamped * v - self.equivalent(self.value.value.at(t), stage);
         self.value.update(t, stage, v, i, |k| stage.alpha * k)
+    }
+    fn derivative_count(&self) -> usize {
+        1
+    }
+    fn derivatives(&self, out: &mut [f64]) {
+        // The charge mode carries the current itself; the voltage mode, dv/dt.
+        out[0] = if self.keep_charge {
+            self.f_prev
+        } else {
+            self.f_prev * self.value.value.at(self.value.t)
+        };
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.current(0, self.value.t, stage, x);
@@ -1100,6 +1140,17 @@ impl<const M: usize> Element for CoupledRl<M> {
     fn current(&self, k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
         self.currents(stage, x)[k]
     }
+    fn derivative_count(&self) -> usize {
+        self.n
+    }
+    fn derivative_is_current(&self) -> bool {
+        false
+    }
+    fn derivatives(&self, out: &mut [f64]) {
+        for (k, o) in out.iter_mut().enumerate().take(self.n) {
+            *o = (0..self.n).map(|j| self.l[k][j] * self.f_prev[j]).sum();
+        }
+    }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.currents(stage, x);
         for k in 0..self.n {
@@ -1243,6 +1294,14 @@ impl<const M: usize> Element for CapacitanceMatrix<M> {
                 }
                 b[row] += share * self.v_start[j];
             }
+        }
+    }
+    fn derivative_count(&self) -> usize {
+        self.n
+    }
+    fn derivatives(&self, out: &mut [f64]) {
+        for (k, o) in out.iter_mut().enumerate().take(self.n) {
+            *o = (0..self.n).map(|j| self.c[k][j] * self.f_prev[j]).sum();
         }
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {

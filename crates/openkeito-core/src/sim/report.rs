@@ -196,6 +196,12 @@ pub struct RunStats {
     /// action (`steps_solved_by_parts`), whose time is
     /// `Timing::action_steps_s`.
     pub steps_with_actions: u64,
+    /// Under the trapezoidal rule from a start that no rule takes half steps
+    /// for (`Simulator::damp_start`): whether the trial of its first two
+    /// steps found an alternation and took them (`None`: no trial was made).
+    /// Not in the summary.
+    #[serde(skip)]
+    pub start_trial: Option<bool>,
     /// Time steps in which the limit of instants within one step was
     /// reached; the later instants moved to the next grid point (W270).
     pub instant_limit_steps: u64,

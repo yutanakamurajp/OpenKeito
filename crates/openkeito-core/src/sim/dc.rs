@@ -133,6 +133,8 @@ pub(super) struct DcSet {
     pub current: f64,
     /// The largest conductance of a node of the set.
     pub conductance: f64,
+    /// The conductance of each node of `unknowns` (the resistances at it).
+    pub conductances: Vec<f64>,
 }
 
 /// An inductor of the dc part, with its nodes among the unknowns of the run.
@@ -955,6 +957,8 @@ impl Simulator {
             conductance: f64,
             current: f64,
             flux: f64,
+            /// The conductance of each node, in the order of `unknowns`.
+            conductances: Vec<f64>,
         }
         let mut index: Vec<Option<usize>> = vec![None; set_of.len()];
         let mut sets: Vec<Set> = Vec::new();
@@ -965,6 +969,7 @@ impl Simulator {
                 sets.len() - 1
             });
             sets[k].unknowns.push(u);
+            sets[k].conductances.push(conductance[u].abs());
             sets[k].conductance = sets[k].conductance.max(conductance[u].abs());
             largest = largest.max(x[u].abs());
         }
@@ -988,6 +993,7 @@ impl Simulator {
                     rounding: ROUNDING * drop.max(set.flux / self.h).max(largest),
                     current: set.current,
                     conductance: set.conductance,
+                    conductances: set.conductances,
                 }
             })
             .collect()
