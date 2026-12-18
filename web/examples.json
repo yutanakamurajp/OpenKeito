@@ -88,6 +88,13 @@
       "columns": ["V(b1.a)", "V(b1.b)", "V(b1.c)", "I(F1.a)", "I(F1.b)", "I(F1.c)"]
     },
     {
+      "file": "three_winding_transformer.json",
+      "group": "network",
+      "title": "Three-winding transformer with a negative star branch",
+      "description": "A single-phase transformer of three windings written with the short-circuit impedance of each pair: its star equivalent has a negative branch, which a star of two-winding units cannot represent. A fault on the 6.6 kV winding pulls the 22 kV winding down with it.",
+      "columns": ["V(m)", "V(l)", "I(T1.0)", "I(F1)"]
+    },
+    {
       "file": "synchronous_machine.json",
       "group": "machines",
       "title": "Synchronous machine: terminal fault and swing",
@@ -177,6 +184,13 @@
       "title": "Electrolyzer behind a rectifier",
       "description": "An electrolyzer stack of 600 cells on the dc side of a 2 MVA grid-following rectifier. Nothing is excluded from the steady state: the dc operating point (1098.2 V, 1361 A) is solved with the phasor solution, so the run starts at rest. A step of +10 V in the dc voltage set point at 0.5 s raises the current and the hydrogen by 3.9 %.",
       "columns": ["V(dc)", "S(EL1.i)", "S(EL1.h2_mol_per_s)", "S(REC.p)"]
+    },
+    {
+      "file": "electrolyzer_thermal.json",
+      "group": "machines",
+      "title": "PEM electrolyzer stack with its heat balance",
+      "description": "A PEM stack of 25 cells in the physical Tafel form on a constant 14624 A. Its temperature is a control signal made by a heat balance of control blocks (the heat made, a loss, a PI cooling at 75 °C, an integrator on a thermal capacity of 20 kJ/K), passed to the stack by a sampler every 20 ms so that the stack sees 400 changes of the temperature (611 factorizations in 160000 steps) and not one at every step. The temperature rises from 60 °C to 76.5 °C and settles at 75.4 °C, and the cell voltage falls from 1.913 V to 1.878 V.",
+      "columns": ["V(dc)", "S(t_stack_c)", "S(q_gen_w)", "S(q_cool_w)", "S(EL1.p)"]
     },
     {
       "file": "load_step.json",

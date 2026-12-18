@@ -2395,6 +2395,69 @@ current i into p1 and out of q1, −n i into p2 and out of q2
 A coupled-inductor matrix of the windings is not used: with a small magnetizing current it
 is nearly singular, and without one it does not exist.
 
+A single-phase `transformer` of N = 3 to 8 windings (format `"0.22"`) is written with the
+short-circuit impedance z_ij of every pair of windings, per unit of the rated power (each pair
+scaled from its `base_power_mva`). The leakage is the (N − 1)×(N − 1) matrix of the windings
+1 to N − 1 referred to winding 0 [Dommel, EMTP Theory Book, chapter on transformers]:
+
+```
+Z[k][k] = z_0k,   Z[j][k] = (z_0j + z_0k − z_jk) / 2        (j, k = 1 … N − 1)
+```
+
+built for the resistances and the reactances separately by one function of the model
+(`Transformer::leakage_matrices`), which the validation and the solver both use. In per
+unit, v_k − v_0 = Σ_j Z[k][j]·i_j and i_0 = −Σ_k i_k (no magnetizing current), so the terminal
+admittance is Aᵀ Z⁻¹ A with A = [−1 | I], and a short-circuit test of the pair (i, j) (winding
+i driven, j short-circuited, the others open) gives Z[i][i] + Z[j][j] − 2 Z[i][j] = z_ij
+back (Z[0][·] = 0). The circuit is built from the elements of the solver:
+
+```
+winding 0:  hp ──┬── magnetizing branch (R_m ∥ L_m, or the nonlinear inductor) ── hn
+                 └── ideal transformer k: (hp, hn) : (x_k, ln_k), ratio V_0/V_k     (k = 1 … N − 1)
+winding k:  lp_k ── coupled R-L of N − 1 conductors ── x_k
+            R_jk = R[j][k]·V_j·V_k/S,   L_jk = X[j][k]·V_j·V_k/(S·ω)
+```
+
+The inner nodes x_k are not results. The inductance matrix is diag(V)·X·diag(V)/(Sω), a
+congruence of X, so it is positive definite exactly when X is (E342 otherwise, checked by
+the eigenvalues as for a `coupled_rl`); X is not singular, unlike the inductance matrix of
+the windings without magnetizing current. For three windings, det X = (2ab + 2bc + 2ca − a² −
+b² − c²)/4 with a, b, c the pair reactances, positive exactly when √a, √b and √c satisfy the
+strict triangle inequality (the sum of the products of the branches of the star equivalent is
+positive); a negative branch of the star (x 2, 8 and 3 percent: 3.5, −1.5 and 4.5 percent) is
+passive. Positive definiteness does not depend on the winding taken as winding 0.
+
+The resistance matrix need not be positive semidefinite: resistances of the windings
+(r_ij = r_i + r_j) give R = r_0·11ᵀ + diag(r_k), which is, but pair losses whose star
+equivalent has a negative resistance do not. The element `CoupledRl` takes R as it is; such a
+transformer is not passive when every winding carries current, and W340 gives the time
+constant 1/λ of the largest eigenvalue λ > 0 of −L⁻¹R (with all windings short-circuited;
+λ = −ω·μ_min, μ_min the least eigenvalue of S⁻¹RS⁻ᵀ, X = SSᵀ).
+
+`magnetizing_leakage` (c_R + j·c_X per unit) moves the magnetizing branch behind part of the
+leakage of winding 0: a 1-conductor branch c from hp to an inner node m (a resistor when
+c_X = 0), the ideal transformers and the magnetizing branch from m, and the coupled block
+Z − c·11ᵀ. The terminals see Z unchanged (c·11ᵀ moves between the two), and the block stays
+positive definite for c_X < 1/(1ᵀX⁻¹1), the reactance of winding 0 with every other winding
+short-circuited. Without it the magnetizing branch is across the terminals of winding 0;
+with half of the leakage of the pair (0, 1) and the other windings open, the circuit is the
+two-winding T circuit of that pair (the inrush currents of the two agree within 1e-9 of their
+peak in `crates/openkeito-core/tests/n_winding_transformer.rs`).
+
+The current into winding 0 is that of c, or else the sum of the currents into the primaries
+of the ideal transformers and of the magnetizing branch; that into winding k ≥ 1 is the
+current of conductor k − 1 of the coupled branch. A tap change sets the ratios of the ideal
+transformers, the coupled branch at the new voltages and c, all with the same times, and the
+magnetizing branch as for two windings; the first ideal transformer reports the event. The
+time-step methods, the dc and phasor solutions, t = 0+ and the check of uniqueness treat the
+transformer as the elements it is made of. Checked against closed forms (the tests above):
+the short-circuit tests of every pair give z_ij back within 2.1e-15 (three windings with a
+negative star), 8.0e-16 (four) and 2.9e-15 (eight); the steady states of loaded windings, an
+open winding and c within 1e-12; the waveforms of the negative star under both methods
+approach the steady state as (ωh)² (1.2e-6 with 2S-DIRK, 2.3e-7 with the trapezoidal rule at
+20 µs); and two windings built this way are the T circuit within 1e-12. A transformer of two
+windings is built as before (the T circuit), to the last bit.
+
 A three-phase transformer is a bank of three units (rating S/3, winding voltage V_LL/√3 for
 star and V_LL for delta); the zero-sequence coupling of a three-limb core is not modelled, and
 saturation is optional (see [Saturation of transformers](#saturation-of-transformers)). The unit of phase p has its windings between the ends below (next(a) = b,

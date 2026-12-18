@@ -48,15 +48,22 @@ pub(super) fn electrolyzer_stack(b: &mut Builder, s: &model::ElectrolyzerStack) 
     let (a, bb) = b.two_nodes(&s.nodes);
     let ohmic = b.inner(format!("V({}:ohmic)", s.name));
     let reversible = b.inner(format!("V({}:reversible)", s.name));
-    b.push(Box::new(element::Resistor {
+    // With a temperature signal the three elements read it (and follow it
+    // from `temperature_c`); without, they are the elements of a constant
+    // temperature and nothing of this reaches them.
+    let temperature = s
+        .temperature_limits()
+        .zip(s.temperature_signal.as_deref())
+        .map(|(limits, name)| element::StackTemperature::new(s, b.signal(name), limits));
+    let resistor = element::Resistor {
         name: format!("{}:r", s.name),
         a,
         b: ohmic,
         g: 1.0 / s.resistance_ohm(),
         changes: Vec::new(),
         next_change: 0,
-    }));
-    let e = b.push(Box::new(element::VoltageSource {
+    };
+    let source = element::VoltageSource {
         name: format!("{}:e", s.name),
         a: ohmic,
         b: reversible,
@@ -65,13 +72,40 @@ pub(super) fn electrolyzer_stack(b: &mut Builder, s: &model::ElectrolyzerStack) 
         },
         stepped: false,
         k: 0,
-    }));
-    b.push(Box::new(element::Activation::new(
+    };
+    let activation = element::Activation::new(
         format!("{}:activation", s.name),
         reversible,
         bb,
         s.activation(),
-    )));
+    );
+    let e = match temperature {
+        None => {
+            b.push(Box::new(resistor));
+            let e = b.push(Box::new(source));
+            b.push(Box::new(activation));
+            e
+        }
+        Some(temperature) => {
+            b.push(Box::new(element::StackResistor {
+                name: resistor.name,
+                a,
+                b: ohmic,
+                g: resistor.g,
+                temperature: temperature.clone(),
+                limited: element::LimitedSignal::default(),
+            }));
+            let e = b.push(Box::new(element::StackSource::new(
+                source,
+                temperature.clone(),
+            )));
+            b.push(Box::new(element::StackActivation {
+                activation,
+                temperature,
+            }));
+            e
+        }
+    };
     if let Some(c) = s.capacitance_f() {
         b.push(Box::new(element::Capacitor {
             name: format!("{}:c", s.name),

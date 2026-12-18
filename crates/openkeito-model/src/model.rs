@@ -43,7 +43,11 @@ pub const GROUND: &str = "gnd";
 pub struct Model {
     /// Must be "openkeito-model".
     pub format: String,
-    /// Format version: "0.21"; "0.20" for a model without the additions of
+    /// Format version: "0.22"; "0.21" for a model without the additions of
+    /// 0.22 (transformer of three to eight windings, short_circuit and
+    /// magnetizing_leakage on transformer; temperature_signal,
+    /// minimum_temperature_c, maximum_temperature_c and
+    /// reversible_voltage_slope_v_per_c on electrolyzer_stack); "0.20" for a model without the additions of
     /// 0.21 ("auto" as simulation.threads); "0.19" for a model without the additions of
     /// 0.20 (shaft and saturation on synchronous_machine); "0.18" for a model without the
     /// additions of

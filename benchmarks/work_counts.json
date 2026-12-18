@@ -491,6 +491,33 @@
       }
     },
     {
+      "name": "electrolyzer_thermal",
+      "model": "examples/electrolyzer_thermal.json",
+      "counts": {
+        "control_loop_iterations": 285318,
+        "cycle_fallbacks": 0,
+        "event_count": 0,
+        "factorizations": 611,
+        "instant_limit_steps": 0,
+        "instants_within_steps": 0,
+        "largest_part_unknowns": 5,
+        "linear_solver": "dense",
+        "links": 0,
+        "max_operating_point_iterations_per_stage": 2,
+        "max_resolves_per_step": 0,
+        "operating_point_iterations": 3691,
+        "parts": 1,
+        "resolves": 0,
+        "solves": 323698,
+        "split_steps": 0,
+        "steps": 160000,
+        "steps_with_actions": 0,
+        "switching_by_parts": false,
+        "switching_whole_reason": "one part",
+        "unknowns": 5
+      }
+    },
+    {
       "name": "expression_control",
       "model": "examples/expression_control.json",
       "counts": {
@@ -1204,6 +1231,33 @@
         "switching_by_parts": false,
         "switching_whole_reason": "one part",
         "unknowns": 29
+      }
+    },
+    {
+      "name": "three_winding_transformer",
+      "model": "examples/three_winding_transformer.json",
+      "counts": {
+        "control_loop_iterations": 0,
+        "cycle_fallbacks": 0,
+        "event_count": 2,
+        "factorizations": 8,
+        "instant_limit_steps": 0,
+        "instants_within_steps": 1,
+        "largest_part_unknowns": 12,
+        "linear_solver": "dense",
+        "links": 0,
+        "max_operating_point_iterations_per_stage": 0,
+        "max_resolves_per_step": 0,
+        "operating_point_iterations": 0,
+        "parts": 1,
+        "resolves": 0,
+        "solves": 4810,
+        "split_steps": 1,
+        "steps": 2400,
+        "steps_with_actions": 0,
+        "switching_by_parts": false,
+        "switching_whole_reason": "one part",
+        "unknowns": 12
       }
     },
     {

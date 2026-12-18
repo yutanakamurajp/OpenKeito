@@ -26,7 +26,7 @@ fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// The current version of the model format ("0.21"): what a new model
+/// The current version of the model format ("0.22"): what a new model
 /// declares.
 #[pyfunction]
 fn format_version() -> &'static str {

@@ -427,6 +427,22 @@ fn additions(model: &Model) -> Vec<(FormatVersion, String)> {
                 ));
             }
         }
+        if let Component::ElectrolyzerStack(e) = c {
+            for (field, written) in [
+                ("temperature_signal", e.temperature_signal.is_some()),
+                ("minimum_temperature_c", e.minimum_temperature_c.is_some()),
+                ("maximum_temperature_c", e.maximum_temperature_c.is_some()),
+                (
+                    "reversible_voltage_slope_v_per_c",
+                    e.reversible_voltage_slope_v_per_c.is_some(),
+                ),
+                ("tafel", e.tafel.is_some()),
+            ] {
+                if written {
+                    v.push((FormatVersion::V0_22, format!("components[{i}].{field}")));
+                }
+            }
+        }
         if let Component::Switch(s) = c {
             if s.command.is_some() {
                 v.push((FormatVersion::V0_16, format!("components[{i}].command")));
@@ -707,6 +723,16 @@ const VERSION_ADDITIONS: [(FormatVersion, &[&str]); SUPPORTED.len() - 1] = [
         ],
     ),
     (FormatVersion::V0_21, &["\"auto\" as simulation.threads"]),
+    (
+        FormatVersion::V0_22,
+        &[
+            "temperature_signal, minimum_temperature_c, maximum_temperature_c and \
+             reversible_voltage_slope_v_per_c on electrolyzer_stack",
+            "tafel on electrolyzer_stack, in place of the coefficients of Ulleberg",
+            "transformer of three to eight windings",
+            "short_circuit and magnetizing_leakage on transformer",
+        ],
+    ),
 ];
 
 /// "a", "a and b" or "a, b and c".
@@ -2343,13 +2369,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.22"));
+        let d = validate(&model("0.23"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.21\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.22\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20, 0.21"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20, 0.21, 0.22"
             ),
             "{}",
             d[0].hint

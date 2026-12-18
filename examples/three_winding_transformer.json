@@ -1,0 +1,35 @@
+{
+  "format": "openkeito-model",
+  "version": "0.22",
+  "name": "Three-winding transformer with a negative branch of its star equivalent",
+  "description": "A 30 MVA, 66 kV / 22 kV / 6.6 kV single-phase transformer of three windings, written with the short-circuit impedance of each pair: 8, 20 and 9 percent of reactance for the pairs 66-22, 66-6.6 and 22-6.6 kV. Their star equivalent has a branch of -1.5 percent on the 22 kV winding, which a star of two-winding transformers cannot represent; the windings referred to the 66 kV winding as one reduced matrix are passive, and the run uses that. The 22 kV winding feeds 15 MW, the 6.6 kV winding (its dotted end at gnd) 8 MW. A fault of 0.05 ohm on the 6.6 kV side from 40 ms is cleared by the opening command at 80 ms at the next current zero. The run starts from the steady state.",
+  "simulation": {
+    "time_step_s": 5e-5,
+    "end_time_s": 0.12,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "voltage_source", "name": "E1", "nodes": ["src", "gnd"],
+     "waveform": {"type": "sine", "amplitude": 93338.09511662427, "frequency_hz": 50.0, "phase_deg": 90.0}},
+    {"type": "resistor", "name": "RS", "nodes": ["src", "s1"], "resistance_ohm": 0.5},
+    {"type": "inductor", "name": "LS", "nodes": ["s1", "h"], "inductance_h": 0.01},
+    {"type": "transformer", "name": "T1", "windings": [["h", "gnd"], ["m", "gnd"], ["gnd", "l"]],
+     "rated_voltage_kv": [66.0, 22.0, 6.6], "rated_power_mva": 30.0, "rated_frequency_hz": 50.0,
+     "short_circuit": [
+       {"windings": [0, 1], "impedance_percent": 8.0056, "resistance_percent": 0.3},
+       {"windings": [0, 2], "impedance_percent": 20.0062, "resistance_percent": 0.5},
+       {"windings": [1, 2], "impedance_percent": 9.0089, "resistance_percent": 0.4}],
+     "no_load_current_percent": 0.5, "no_load_loss_kw": 15.0},
+    {"type": "resistor", "name": "RM", "nodes": ["m", "gnd"], "resistance_ohm": 32.27},
+    {"type": "resistor", "name": "RL", "nodes": ["l", "gnd"], "resistance_ohm": 5.445},
+    {"type": "switch", "name": "F1", "nodes": ["l", "f"], "close_time_s": 0.04, "open_time_s": 0.08},
+    {"type": "resistor", "name": "RF", "nodes": ["f", "gnd"], "resistance_ohm": 0.05}
+  ],
+  "outputs": [
+    {"type": "node_voltage", "node": "h"},
+    {"type": "node_voltage", "node": "m"},
+    {"type": "node_voltage", "node": "l"},
+    {"type": "branch_current", "component": "T1"},
+    {"type": "branch_current", "component": "F1"}
+  ]
+}

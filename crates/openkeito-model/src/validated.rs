@@ -26,7 +26,7 @@ use crate::version::FormatVersion;
 /// ```
 /// use openkeito_model::{Model, ValidatedModel};
 ///
-/// let text = r#"{"format": "openkeito-model", "version": "0.21", "name": "rc",
+/// let text = r#"{"format": "openkeito-model", "version": "0.22", "name": "rc",
 ///   "simulation": {"time_step_s": 1e-6, "end_time_s": 1e-3},
 ///   "components": [
 ///     {"type": "voltage_source", "name": "V1", "nodes": ["n1", "gnd"],

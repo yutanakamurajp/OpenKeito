@@ -10,6 +10,7 @@ far inside the 0.1 % of plan.md 6.2.
 
 from __future__ import annotations
 
+import cmath
 import math
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,7 @@ pn = pytest.importorskip("pandapower.networks")
 
 import openkeito  # noqa: E402
 from openkeito.pandapower import (  # noqa: E402
+    UNSUPPORTED_TABLES,
     ConversionError,
     apply_schedule,
     branch_powers,
@@ -128,13 +130,12 @@ def test_mapping_and_warnings():
 
 def test_what_cannot_be_converted_is_listed():
     net = pn.case9()
-    pp.create_transformer3w_from_parameters(
-        net, 0, 1, 2, vn_hv_kv=345, vn_mv_kv=345, vn_lv_kv=345, sn_hv_mva=100, sn_mv_mva=100, sn_lv_mva=100,
-        vk_hv_percent=10, vk_mv_percent=10, vk_lv_percent=10, vkr_hv_percent=0.3, vkr_mv_percent=0.3,
-        vkr_lv_percent=0.3, pfe_kw=0, i0_percent=0)
+    pp.create_impedance(net, 0, 1, rft_pu=0.01, xft_pu=0.1, sn_mva=100)
     with pytest.raises(ConversionError) as e:
         from_pandapower(net)
-    assert any(p.startswith("trafo3w") for p in e.value.problems)
+    assert any(p.startswith("impedance") for p in e.value.problems)
+    # A transformer of three windings is converted (below).
+    assert "trafo3w" not in UNSUPPORTED_TABLES
 
     net = small_network()
     net.trafo.at[0, "shift_degree"] = 15.0
@@ -393,7 +394,7 @@ def test_every_table_the_converter_does_not_read_is_refused():
 
     from openkeito.pandapower import UNSUPPORTED_TABLES
 
-    read = {"bus", "load", "sgen", "storage", "gen", "switch", "shunt", "ext_grid", "line", "trafo"}
+    read = {"bus", "load", "sgen", "storage", "gen", "switch", "shunt", "ext_grid", "line", "trafo", "trafo3w"}
     # Not part of the power flow.
     other = {"measurement", "pwl_cost", "poly_cost", "controller", "group"}
     empty = pp.create_empty_network()
@@ -539,3 +540,436 @@ def test_negative_active_power_load_splits_reactive_impedance():
     assert len(ps) == 1 and ps[0]["type"] == "three_phase_current_source"
     c = conv.compare(openkeito.run(conv.model))
     assert c["max_abs_dv_pu"] < TOL and c["max_abs_dva_degree"] < TOL
+
+
+# Transformers of three windings -------------------------------------------------
+
+SIDES = ("hv", "mv", "lv")
+
+
+def three_winding(**changes):
+    """A 110/20/10 kV transformer of 40/30/20 MVA (clocks 1 and 5, no
+    vector group) between an external grid and a load on each of the two
+    lower voltages."""
+    net = pp.create_empty_network(f_hz=50.0)
+    b = [pp.create_bus(net, 110.0), pp.create_bus(net, 20.0), pp.create_bus(net, 10.0)]
+    pp.create_ext_grid(net, b[0], vm_pu=1.0, s_sc_max_mva=3000.0, rx_max=0.1)
+    values = dict(
+        sn_hv_mva=40, sn_mv_mva=30, sn_lv_mva=20, vn_hv_kv=110, vn_mv_kv=20, vn_lv_kv=10,
+        vk_hv_percent=10.1, vk_mv_percent=6, vk_lv_percent=8, vkr_hv_percent=0.3, vkr_mv_percent=0.2,
+        vkr_lv_percent=0.25, pfe_kw=30, i0_percent=0.5, shift_mv_degree=30, shift_lv_degree=150)
+    pp.create_transformer3w_from_parameters(net, b[0], b[1], b[2], **{**values, **changes})
+    pp.create_load(net, b[1], p_mw=10, q_mvar=3)
+    pp.create_load(net, b[2], p_mw=5, q_mvar=1)
+    return net
+
+
+def steady3(net, trafo=0, **options):
+    """(conversion, result, largest voltage difference in pu or degrees,
+    largest difference of the powers into the three sides in MVA)."""
+    conv = from_pandapower(net, end_time_s=0.02, outputs="all", **options)
+    result = openkeito.run(conv.model)
+    c = conv.compare(result)
+    powers = branch_powers(conv, result)[f"trafo3w{trafo}"]
+    ref = net.res_trafo3w.loc[trafo]
+    power = max(abs(p - complex(ref[f"p_{s}_mw"], ref[f"q_{s}_mvar"])) for p, s in zip(powers, SIDES))
+    return conv, result, max(c["max_abs_dv_pu"], c["max_abs_dva_degree"]), power
+
+
+def units(conv, trafo=0):
+    return [c for c in conv.model["components"] if c["name"].startswith(f"trafo3w{trafo}_")]
+
+
+def test_a_three_winding_transformer_is_three_single_phase_transformers():
+    net = three_winding()
+    conv, result, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    assert conv.model["version"] == "0.22" and openkeito.validate(conv.model)["valid"]
+    element = next(e for e in conv.mapping["elements"] if e["element"] == "trafo3w/0")
+    assert element["type"] == "transformer" and element["components"] == ["trafo3w0_a", "trafo3w0_b", "trafo3w0_c"]
+    assert element["buses"] == ["b0", "b1", "b2"] and element["winding_sides"] == list(SIDES)
+    a = units(conv)[0]
+    # No vector group: both clocks are odd, so a delta on the high-voltage side and grounded stars.
+    assert connections(a) == ["d", "yn", "yn"]
+    assert a["rated_voltage_kv"] == pytest.approx([110.0, 20.0 / math.sqrt(3), 10.0 / math.sqrt(3)])
+    assert a["rated_power_mva"] == pytest.approx(40 / 3)
+    # The pairs are the columns of the table, each on the rating of the smaller winding of its pair.
+    pairs = {tuple(p["windings"]): p for p in a["short_circuit"]}
+    assert pairs[(0, 1)]["impedance_percent"] == 10.1 and pairs[(0, 1)]["base_power_mva"] == pytest.approx(30 / 3)
+    assert pairs[(1, 2)]["impedance_percent"] == 6 and pairs[(1, 2)]["base_power_mva"] == pytest.approx(20 / 3)
+    assert pairs[(0, 2)]["impedance_percent"] == 8 and pairs[(0, 2)]["base_power_mva"] == pytest.approx(20 / 3)
+    assert pairs[(0, 2)]["resistance_percent"] == 0.25
+    assert a["no_load_loss_kw"] == pytest.approx(10.0)
+    assert "magnetizing_leakage" in a
+    assert any(w.startswith("no usable vector group") and "trafo3w/0" in w for w in conv.warnings)
+
+
+def connections(unit, idx=0):
+    """What each winding of a unit is: "d" (between two lines), "yn" (a line
+    and gnd) or "y" (a line and the star point node of its side)."""
+    out = []
+    for side, (dot, other) in zip(SIDES, unit["windings"]):
+        if other.startswith("b") and dot.startswith("b"):
+            out.append("d")
+        else:
+            assert "gnd" in (dot, other) or f"trafo3w{idx}_{side}_n" in (dot, other)
+            out.append("yn" if "gnd" in (dot, other) else "y")
+    return out
+
+
+@pytest.mark.parametrize("group, shift_mv, shift_lv, kinds", [
+    ("YNyn0yn0", 0, 0, ["yn", "yn", "yn"]),
+    ("YNyn0d5", 0, 150, ["yn", "yn", "d"]),
+    ("YN0yn0yn0", 0, 0, ["yn", "yn", "yn"]),
+    ("Dyn11yn1", 330, 30, ["d", "yn", "yn"]),
+    ("Yyd11", 0, 330, ["y", "y", "d"]),
+    ("Yd1d1", 30, 30, ["y", "d", "d"]),
+    ("Dd0d6", 0, 180, ["d", "d", "d"]),
+    ("YNyn0yn6", 0, 180, ["yn", "yn", "yn"]),
+    ("Dyn5d0", 150, 0, ["d", "yn", "d"]),
+    ("Yn0yn0y6", 0, 180, ["yn", "yn", "y"]),
+], ids=lambda v: v if isinstance(v, str) else "")
+def test_the_connections_of_a_vector_group(group, shift_mv, shift_lv, kinds):
+    net = three_winding(vector_group=group, shift_mv_degree=shift_mv, shift_lv_degree=shift_lv)
+    conv, result, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    # The letters are used: no vector group is assumed.
+    assert not any("vector group" in w for w in conv.warnings)
+    for unit in units(conv):
+        assert connections(unit) == kinds
+    assert openkeito.validate(conv.model)["valid"]
+
+
+@pytest.mark.parametrize("shift_mv, shift_lv", [
+    (0, 0), (30, 30), (30, 150), (150, 210), (210, 330), (330, 30), (0, 30), (60, 90), (120, 240), (180, 0),
+    (330, 0), (0, 330), (-30, 90), (390, 30),
+])
+def test_clocks_without_a_vector_group(shift_mv, shift_lv):
+    net = three_winding(shift_mv_degree=shift_mv, shift_lv_degree=shift_lv)
+    conv, result, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    even = [(s // 30) % 2 == 0 for s in (shift_mv, shift_lv)]
+    kinds = connections(units(conv)[0])
+    # Grounded stars where the clock is even, a delta where it is odd; the high-voltage side is a delta
+    # only when both are odd.
+    if all(even):
+        assert kinds == ["yn", "yn", "yn"]
+    elif not any(even):
+        assert kinds == ["d", "yn", "yn"]
+    else:
+        assert kinds == ["yn"] + ["yn" if e else "d" for e in even]
+
+
+def test_the_vector_group_says_the_neutral_of_an_ungrounded_star():
+    net = three_winding(vector_group="Yyd11", shift_mv_degree=0, shift_lv_degree=330)
+    conv, result, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT
+    outputs = {o["node"] for o in conv.model["outputs"] if o["type"] == "node_voltage"}
+    assert outputs == {"trafo3w0_hv_n", "trafo3w0_mv_n"}
+    # The star points of a balanced load are at 0 V.
+    ph = openkeito.convert.phasors(result)
+    assert abs(ph["V(trafo3w0_hv_n)"]) < 1e-6 * 110e3 and abs(ph["V(trafo3w0_mv_n)"]) < 1e-6 * 20e3
+    # Letters that cannot be built with the phase shifts are replaced, and the warning says so.
+    net = three_winding(vector_group="YNyn0yn1", shift_mv_degree=0, shift_lv_degree=30)
+    conv, _, worst, _ = steady3(net)
+    assert worst < TIGHT and any(w.startswith("no usable vector group") for w in conv.warnings)
+    net = three_winding(vector_group="Ydyn", shift_mv_degree=30, shift_lv_degree=330)
+    conv, _, worst, _ = steady3(net)
+    assert worst < TIGHT and any(w.startswith("no usable vector group") for w in conv.warnings)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("kind", ["Ratio", "Symmetrical"])
+@pytest.mark.parametrize("star", [False, True], ids=["terminal", "star point"])
+@pytest.mark.parametrize("pos", [3, -4])
+def test_taps_at_the_terminal_and_at_the_star_point(side, kind, star, pos):
+    net = three_winding(tap_side=side, tap_changer_type=kind, tap_at_star_point=star, tap_pos=pos, tap_neutral=0,
+                        tap_min=-9, tap_max=9, tap_step_percent=1.5, tap_step_degree=0.0)
+    conv, result, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    # The winding of the changed side has the changed rated voltage; at the star point the leakage in per cent of it changes too.
+    a = units(conv)[0]
+    k = SIDES.index(side)
+    base = [110.0, 20.0, 10.0][k] * (1 + 0.015 * pos)
+    assert a["rated_voltage_kv"][k] == pytest.approx(base if connections(a)[k] == "d" else base / math.sqrt(3))
+    moved = [p["impedance_percent"] for p in a["short_circuit"]]
+    original = [10.1, 8.0, 6.0]  # the pairs 0-1, 0-2 and 1-2: hv-mv, hv-lv and mv-lv
+    assert (moved != original) == star
+
+
+@pytest.mark.parametrize("loss", ["mv", "lv"])
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("pos", [3, -2])
+def test_a_terminal_tap_with_the_loss_side_not_the_high_voltage_one(loss, side, pos):
+    net = three_winding(tap_side=side, tap_changer_type="Ratio", tap_at_star_point=False, tap_pos=pos,
+                        tap_neutral=0, tap_min=-9, tap_max=9, tap_step_percent=1.5, tap_step_degree=0.0)
+    conv, result, worst, power = steady3(net, power_flow_options={"trafo3w_losses": loss})
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    # The loss side is the first winding, on its own rating, and the magnetizing branch is there.
+    a = units(conv)[0]
+    assert a["rated_power_mva"] == pytest.approx(net.trafo3w[f"sn_{loss}_mva"][0] / 3)
+    assert a["magnetizing_leakage"]["reactance_percent"] > 0
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("loss", SIDES + ("star",))
+def test_a_tap_at_the_star_point_with_every_loss_side(side, loss):
+    net = three_winding(tap_side=side, tap_at_star_point=True, tap_pos=2, tap_neutral=0, tap_min=-9, tap_max=9,
+                        tap_step_percent=2.0, tap_step_degree=0.0, tap_changer_type="Ratio")
+    conv, _, worst, power = steady3(net, power_flow_options={"trafo3w_losses": loss})
+    assert worst < TIGHT and power < TIGHT
+    # The magnetizing branch is on the rating and the voltage of the first winding, the loss side.
+    a = units(conv)[0]
+    assert a["rated_power_mva"] == pytest.approx((40 if loss == "star" else net.trafo3w[f"sn_{loss}_mva"][0]) / 3)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("degree", [30.0, -30.0, 60.0])
+def test_an_ideal_phase_shifter_of_thirty_degrees(side, degree):
+    net = three_winding(tap_side=side, tap_changer_type="Ideal", tap_pos=1, tap_neutral=0, tap_min=-3, tap_max=3,
+                        tap_step_degree=degree, tap_step_percent=float("nan"))
+    _, result, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    # Not at its neutral position the star point cannot take it.
+    net.trafo3w.at[0, "tap_at_star_point"] = True
+    with pytest.raises(ConversionError) as e:
+        from_pandapower(net, run_power_flow=False)
+    assert "tap_at_star_point" in e.value.problems[0] and "Ideal" in e.value.problems[0]
+
+
+@pytest.mark.parametrize("loss", SIDES + ("star",))
+@pytest.mark.parametrize("i0, pfe", [(0.5, 30.0), (0.01, 100.0), (-0.4, 20.0), (1.2, 0.0), (0.0, 25.0)])
+def test_the_magnetizing_branch_of_the_loss_side(loss, i0, pfe):
+    net = three_winding(i0_percent=i0, pfe_kw=pfe)
+    conv, result, worst, power = steady3(net, power_flow_options={"trafo3w_losses": loss})
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    a = units(conv)[0]
+    sn_loss = 40.0 if loss == "star" else net.trafo3w[f"sn_{loss}_mva"][0]
+    # |i0| and the loss: the current is not less than the loss.
+    assert a["no_load_current_percent"] == pytest.approx(max(abs(i0), 100 * pfe / (1000 * sn_loss)))
+    assert a["no_load_loss_kw"] == pytest.approx(pfe / 3)
+    assert a["rated_power_mva"] == pytest.approx(sn_loss / 3)
+    leak = a["magnetizing_leakage"]
+    # The leakage in front of it is half the star branch of the loss side, all of it at the star point.
+    z = {"hv": complex(0.3, math.sqrt(10.1 ** 2 - 0.3 ** 2)) * 1.0, "mv": complex(0.2, math.sqrt(36 - 0.04)),
+         "lv": complex(0.25, math.sqrt(64 - 0.0625))}
+    z_hm = z["hv"] * (40 / 30)
+    z_ml = z["mv"] * (40 / 20)
+    z_hl = z["lv"] * (40 / 20)
+    star = {"hv": (z_hm + z_hl - z_ml) / 2, "mv": (z_hm + z_ml - z_hl) / 2, "lv": (z_hl + z_ml - z_hm) / 2}
+    expected = star["hv"] if loss == "star" else star[loss] / 2
+    expected *= sn_loss / 40
+    assert complex(leak["resistance_percent"], leak["reactance_percent"]) == pytest.approx(expected)
+
+
+def test_the_loss_side_of_a_row_and_the_option_of_the_power_flow():
+    net = three_winding()
+    net["trafo3w"]["loss_side"] = "mv"
+    conv, _, worst, power = steady3(net, power_flow_options={"trafo3w_losses": "hv"})
+    assert worst < TIGHT and power < TIGHT
+    assert units(conv)[0]["rated_power_mva"] == pytest.approx(30 / 3)
+    # A loss_side that is none of the sides means no magnetizing branch to pandapower.
+    net["trafo3w"].at[0, "loss_side"] = "star"
+    conv, _, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT
+    assert "no_load_loss_kw" not in units(conv)[0]
+    assert any("no magnetizing branch" in w for w in conv.warnings)
+    # The row and the option of the star point both put one in: two cannot be written.
+    net["trafo3w"].at[0, "loss_side"] = "mv"
+    with pytest.raises(ConversionError) as e:
+        from_pandapower(net, power_flow_options={"trafo3w_losses": "star"})
+    assert "trafo3w/0" in e.value.problems[0] and "keep one" in e.value.problems[0]
+
+
+def test_the_pi_model_is_refused_with_a_magnetizing_branch_only():
+    with pytest.raises(ConversionError) as e:
+        from_pandapower(three_winding(), power_flow_options={"trafo_model": "pi"})
+    assert "trafo3w/0" in e.value.problems[0] and "trafo_model" in e.value.problems[0]
+    _, _, worst, power = steady3(three_winding(pfe_kw=0, i0_percent=0), power_flow_options={"trafo_model": "pi"})
+    assert worst < TIGHT and power < TIGHT
+
+
+def test_a_negative_branch_of_the_star_equivalent():
+    # The reactances of the pairs 2, 3 and 8 per cent give the star equivalent 3.5, -1.5 and 4.5 per cent.
+    values = dict(sn_hv_mva=40, sn_mv_mva=40, sn_lv_mva=40, vk_hv_percent=2.0, vk_mv_percent=3.0, vk_lv_percent=8.0,
+                  vkr_hv_percent=0.2, vkr_mv_percent=0.25, vkr_lv_percent=0.3)
+    conv, result, worst, power = steady3(three_winding(pfe_kw=0, i0_percent=0, **values))
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    assert openkeito.validate(conv.model)["valid"]
+    # The magnetizing branch cannot sit behind half a branch that is negative, or one that is too large for
+    # the others: the conversion says which and why.
+    for loss in SIDES + ("star",):
+        with pytest.raises(ConversionError) as e:
+            from_pandapower(three_winding(**values), power_flow_options={"trafo3w_losses": loss})
+        message = e.value.problems[0]
+        assert message.startswith("trafo3w/0") and "magnetizing branch" in message and repr(loss) in message
+    # With a branch that can take it, the magnetizing branch is placed and the power flow is met.
+    values = dict(sn_hv_mva=40, sn_mv_mva=40, sn_lv_mva=40, vk_hv_percent=5.0, vk_mv_percent=2.0, vk_lv_percent=9.0,
+                  vkr_hv_percent=0.2, vkr_mv_percent=0.1, vkr_lv_percent=0.3)
+    conv, _, worst, power = steady3(three_winding(**values))
+    assert worst < TIGHT and power < TIGHT
+
+
+def test_a_resistance_that_is_not_passive_is_a_warning():
+    # The star equivalent of the resistances has a negative branch and a reduced matrix that is not positive semidefinite.
+    net = three_winding(vkr_hv_percent=0.1, vkr_lv_percent=0.1, vkr_mv_percent=0.5, sn_mv_mva=40, sn_lv_mva=40,
+                        pfe_kw=0, i0_percent=0)
+    conv, result, worst, power = steady3(net)
+    assert worst < TIGHT and power < TIGHT
+    codes = {w["code"] for w in openkeito.validate(conv.model)["warnings"]}
+    assert codes == {"W340"} and {w["code"] for w in result.warnings} == {"W340"}
+
+
+@pytest.mark.parametrize("kwargs, text", [
+    (dict(shift_mv_degree=15.0), "not a multiple of 30"),
+    (dict(shift_lv_degree=45.0), "not a multiple of 30"),
+    (dict(tap_changer_type="Ideal", tap_pos=1, tap_neutral=0, tap_min=-3, tap_max=3, tap_side="mv",
+          tap_step_degree=1.5, tap_step_percent=float("nan")), "not a multiple of 30"),
+    (dict(tap_pos=2, tap_side="hv", tap_step_degree=30.0, tap_step_percent=1.5, tap_neutral=0, tap_min=-3,
+          tap_max=3, tap_changer_type="Ratio"), "not a multiple of 30"),
+    (dict(vk_hv_percent=1.0, vk_mv_percent=1.0, vk_lv_percent=5.0, vkr_hv_percent=0.1, vkr_mv_percent=0.1,
+          vkr_lv_percent=0.1), "not those of a passive transformer"),
+])
+def test_what_a_three_winding_transformer_cannot_be(kwargs, text):
+    net = three_winding(**kwargs)
+    with pytest.raises(ConversionError) as e:
+        from_pandapower(net)
+    assert all(p.startswith("trafo3w/0") for p in e.value.problems)
+    assert text in e.value.problems[0]
+
+
+def test_tap_characteristics_of_a_three_winding_transformer_are_refused():
+    net = three_winding()
+    pp.runpp(net)
+    net.trafo3w["tap_dependency_table"] = net.trafo3w["tap_dependency_table"].astype(object)
+    net.trafo3w.at[0, "tap_dependency_table"] = True
+    with pytest.raises(ConversionError) as e:
+        from_pandapower(net, run_power_flow=False)
+    assert e.value.problems[0].startswith("trafo3w/0") and "tap_dependency_table" in e.value.problems[0]
+
+
+def test_power_flow_without_phase_angles_is_refused_for_a_shifting_transformer():
+    net = three_winding()
+    pp.runpp(net, calculate_voltage_angles=False)
+    with pytest.raises(ConversionError) as e:
+        from_pandapower(net, run_power_flow=False)
+    assert "calculate_voltage_angles" in e.value.problems[0] and e.value.problems[0].startswith("trafo3w/0")
+
+
+@pytest.mark.parametrize("group, shift_mv, shift_lv", [
+    ("YNyn0yn0", 0, 0), ("YNyn0d11", 0, 330), ("Dyn11yn1", 330, 30), ("Yyd1", 0, 30), ("Dd0d0", 0, 0),
+    (None, 30, 150), (None, 0, 0),
+], ids=lambda v: str(v))
+@pytest.mark.parametrize("open_sides", [[1], [2], [1, 2], [0, 1], [0]], ids=lambda v: "open" + "".join(SIDES[k][0] for k in v))
+def test_a_three_winding_transformer_with_open_switches(group, shift_mv, shift_lv, open_sides):
+    net = three_winding(vector_group=group, shift_mv_degree=shift_mv, shift_lv_degree=shift_lv)
+    for side in open_sides:
+        pp.create_switch(net, side, 0, et="t3", closed=False)
+    pp.runpp(net)
+    if 0 in open_sides:
+        # Nothing feeds the other two: pandapower has no voltage there either.
+        conv = from_pandapower(net, run_power_flow=False)
+        assert "trafo3w/0" not in converted(conv) and not net.res_bus.vm_pu[1:].notna().any()
+        return
+    conv, result, worst, power = steady3(net, run_power_flow=False)
+    assert worst < TIGHT and power < TIGHT and not result.warnings
+    # What is open carries no current in the model either, and its windings are not at the bus.
+    live = set(conv.mapping["buses"].values())
+    for k in open_sides:
+        assert abs(openkeito.convert.phasors(result)[f"I(trafo3w0_a.{k})"]) < 1e-9
+        assert not live & {n.split(".")[0] for n in units(conv)[0]["windings"][k]}
+
+
+@pytest.mark.parametrize("loss", SIDES + ("star",))
+@pytest.mark.parametrize("side", [1, 2])
+def test_the_magnetizing_branch_of_an_open_loss_side(loss, side):
+    # With an open switch the branch stays in the power flow with its magnetizing branch; with an
+    # out-of-service bus, or with neglect_open_switch_branches, both are out.
+    def make():
+        net = three_winding(vector_group="YNyn0d11", shift_mv_degree=0, shift_lv_degree=330)
+        spur = pp.create_bus(net, 20.0)
+        pp.create_line_from_parameters(net, 1, spur, length_km=2, r_ohm_per_km=0.1, x_ohm_per_km=0.3,
+                                       c_nf_per_km=100, max_i_ka=1)
+        pp.create_load(net, spur, p_mw=1, q_mvar=0.2)
+        return net
+
+    options = {"trafo3w_losses": loss}
+    net = make()
+    pp.create_switch(net, side, 0, et="t3", closed=False)
+    _, _, worst, power = steady3(net, power_flow_options=options)
+    assert worst < TIGHT and power < TIGHT
+    net = make()
+    pp.create_switch(net, side, 0, et="t3", closed=False)
+    conv, _, worst, power = steady3(net, power_flow_options={**options, "neglect_open_switch_branches": True})
+    assert worst < TIGHT and power < TIGHT
+    if loss == SIDES[side]:
+        assert any("loss side that is out" in w for w in conv.warnings)
+    net = make()
+    net.bus.at[side, "in_service"] = False
+    conv, _, worst, power = steady3(net, power_flow_options=options)
+    assert worst < TIGHT and power < TIGHT
+    assert any("loss side that is out" in w for w in conv.warnings) == (loss == SIDES[side])
+
+
+def test_an_out_of_service_transformer_and_bus_nominals_that_differ():
+    net = three_winding()
+    net.trafo3w.at[0, "in_service"] = False
+    pp.create_transformer3w_from_parameters(
+        net, 0, 1, 2, sn_hv_mva=40, sn_mv_mva=30, sn_lv_mva=20, vn_hv_kv=115, vn_mv_kv=21, vn_lv_kv=10.5,
+        vk_hv_percent=10.1, vk_mv_percent=6, vk_lv_percent=8, vkr_hv_percent=0.3, vkr_mv_percent=0.2,
+        vkr_lv_percent=0.25, pfe_kw=30, i0_percent=0.5, shift_mv_degree=30, shift_lv_degree=150, tap_side="mv",
+        tap_at_star_point=True, tap_pos=2, tap_neutral=0, tap_min=-3, tap_max=3, tap_step_percent=2.0,
+        tap_step_degree=0.0, tap_changer_type="Ratio")
+    for loss in SIDES + ("star",):
+        conv, _, worst, power = steady3(net, trafo=1, power_flow_options={"trafo3w_losses": loss})
+        assert worst < TIGHT and power < TIGHT and "trafo3w/0" not in converted(conv)
+
+
+def test_an_example_of_pandapower_with_a_transformer_of_three_windings():
+    net = pn.example_multivoltage()
+    # Two kinds of elements that are not converted yet are in it.
+    with pytest.raises(ConversionError) as e:
+        from_pandapower(net)
+    assert {p.split(":")[0] for p in e.value.problems} == {"impedance", "xward"}
+    net.impedance["in_service"] = False
+    net.xward["in_service"] = False
+    conv = from_pandapower(net, end_time_s=0.02, outputs="all")
+    assert conv.model["version"] == "0.22"
+    result = openkeito.run(conv.model)
+    c = conv.compare(result)
+    difference = max(abs(cmath.rect(r["vm_pu_emt"], math.radians(r["va_degree_emt"]))
+                         - cmath.rect(r["vm_pu_power_flow"], math.radians(r["va_degree_power_flow"])))
+                     for r in c["buses"])
+    assert difference < TIGHT and len(c["buses"]) > 50
+    # Its resistances are not those of a passive transformer: the star equivalent has -0.28 per cent
+    # in the low voltage winding; the warning is there, and the run completes.
+    codes = [w["code"] for w in openkeito.validate(conv.model)["warnings"]]
+    assert codes.count("W340") == 3 and {w["code"] for w in result.warnings} == {"W340"}
+    assert result.summary["status"] == "completed"
+    powers = branch_powers(conv, result)["trafo3w0"]
+    ref = net.res_trafo3w.loc[0]
+    for p, side in zip(powers, SIDES):
+        assert abs(p - complex(ref[f"p_{side}_mw"], ref[f"q_{side}_mvar"])) < TIGHT
+    assert net.trafo3w.vector_group[0] is None
+    # The lines, the two-winding transformers and the buses keep to the power flow as they did.
+    assert worst_branch_difference(net, conv, result) < TOL
+
+
+def test_the_tap_position_of_a_three_winding_transformer_is_scheduled():
+    net = three_winding(tap_side="hv", tap_changer_type="Ratio", tap_pos=0, tap_neutral=0, tap_min=-9, tap_max=9,
+                        tap_step_percent=1.5, tap_step_degree=0.0)
+    plan = Schedule.from_values(["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z"], {
+        ("trafo3w/0", "tap_position"): [0.0, 4.0], ("trafo3w/0", "in_service"): [1.0, 1.0]})
+    check_schedule(net, plan)
+    taps = []
+    for time in plan.times:
+        n = apply_schedule(net, plan, time)
+        taps.append(int(n.trafo3w.tap_pos[0]))
+        conv, _, worst, power = steady3(n)
+        assert worst < TIGHT and power < TIGHT
+        assert units(conv)[0]["rated_voltage_kv"][0] == pytest.approx(110.0 * (1 + 0.015 * taps[-1]))
+    assert taps == [0, 4] and net.trafo3w.tap_pos[0] == 0
+    run = run_time_slices(net, plan, end_time_s=0.02)
+    assert all(r["status"] == "completed" and r["max_abs_dv_pu"] < TIGHT for r in run.rows)
+    with pytest.raises(ConversionError):
+        check_schedule(net, Schedule.from_values(["2026-01-01T00:00:00Z"], {("trafo3w/0", "voltage_pu"): [1.0]}))

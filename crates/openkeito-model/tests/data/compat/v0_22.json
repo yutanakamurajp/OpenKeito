@@ -1,0 +1,199 @@
+{
+  "format": "openkeito-model",
+  "version": "0.22",
+  "name": "compat 0.22",
+  "description": "0.22 adds temperature_signal, minimum_temperature_c, maximum_temperature_c and reversible_voltage_slope_v_per_c on electrolyzer_stack, tafel (the physical Tafel form of a PEM cell, in place of the coefficients of Ulleberg), and the transformer of three to eight windings with short_circuit and magnetizing_leakage.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": [
+        "dc",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "dc",
+        "value": 1500.0
+      }
+    },
+    {
+      "type": "electrolyzer_stack",
+      "name": "EL1",
+      "nodes": [
+        "dc",
+        "gnd"
+      ],
+      "cells_in_series": 200,
+      "electrode_area_m2": 2.5,
+      "reversible_voltage_v": 1.18,
+      "ohmic_coefficients": [
+        0.000218,
+        -4.25e-07
+      ],
+      "overvoltage_coefficients": [
+        0.11793,
+        0.0,
+        0.0
+      ],
+      "current_density_coefficients": [
+        -0.14529,
+        11.794,
+        395.68
+      ],
+      "temperature_c": 70.0,
+      "temperature_signal": "T",
+      "minimum_temperature_c": 20.0,
+      "maximum_temperature_c": 95.0,
+      "reversible_voltage_slope_v_per_c": -0.00085
+    },
+    {
+      "type": "electrolyzer_stack",
+      "name": "EL2",
+      "nodes": [
+        "dc",
+        "gnd"
+      ],
+      "cells_in_series": 25,
+      "electrode_area_m2": 0.6,
+      "temperature_c": 60.0,
+      "temperature_signal": "T",
+      "minimum_temperature_c": -10.0,
+      "maximum_temperature_c": 95.0,
+      "reversible_voltage_v": 1.19912,
+      "reversible_voltage_slope_v_per_c": -0.00085,
+      "tafel": {
+        "electrons": 2,
+        "anode": {
+          "exchange_current_density_a_per_m2": 0.10000001,
+          "charge_transfer_coefficient": 0.5,
+          "activation_energy_j_per_mol": 30000.0
+        },
+        "cathode": {
+          "exchange_current_density_a_per_m2": 2780.0,
+          "charge_transfer_coefficient": 0.5
+        },
+        "membrane_area_resistance_ohm_m2": 1.1101e-05,
+        "membrane_arrhenius_k": 1268.0,
+        "other_area_resistance_ohm_m2": 1.0381e-06
+      }
+    },
+    {
+      "type": "voltage_source",
+      "name": "E2",
+      "nodes": [
+        "n1",
+        "gnd"
+      ],
+      "waveform": {
+        "type": "sine",
+        "amplitude": 10182.337649086285,
+        "frequency_hz": 60.0
+      }
+    },
+    {
+      "type": "transformer",
+      "name": "T1",
+      "windings": [
+        [
+          "n1",
+          "gnd"
+        ],
+        [
+          "s1",
+          "gnd"
+        ],
+        [
+          "gnd",
+          "s2"
+        ]
+      ],
+      "rated_voltage_kv": [
+        7.2,
+        0.12,
+        0.12
+      ],
+      "rated_power_mva": 0.05,
+      "rated_frequency_hz": 60.0,
+      "short_circuit": [
+        {
+          "windings": [
+            0,
+            1
+          ],
+          "impedance_percent": 2.1264,
+          "resistance_percent": 0.6
+        },
+        {
+          "windings": [
+            0,
+            2
+          ],
+          "impedance_percent": 2.1004,
+          "resistance_percent": 0.5
+        },
+        {
+          "windings": [
+            1,
+            2
+          ],
+          "impedance_percent": 1.449,
+          "resistance_percent": 0.5,
+          "base_power_mva": 0.05
+        }
+      ],
+      "no_load_current_percent": 0.5,
+      "no_load_loss_kw": 0.1,
+      "magnetizing_leakage": {
+        "resistance_percent": 0.1,
+        "reactance_percent": 0.5
+      }
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": [
+        "s1",
+        "gnd"
+      ],
+      "resistance_ohm": 1.0
+    },
+    {
+      "type": "resistor",
+      "name": "R2",
+      "nodes": [
+        "s2",
+        "gnd"
+      ],
+      "resistance_ohm": 1.0
+    }
+  ],
+  "controls": [
+    {
+      "type": "constant",
+      "name": "T",
+      "value": 70.0
+    }
+  ],
+  "outputs": [
+    {
+      "type": "branch_current",
+      "component": "EL1"
+    },
+    {
+      "type": "branch_current",
+      "component": "EL2"
+    },
+    {
+      "type": "node_voltage",
+      "node": "s1"
+    },
+    {
+      "type": "branch_current",
+      "component": "T1"
+    }
+  ]
+}

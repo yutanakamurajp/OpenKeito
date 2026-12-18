@@ -12,11 +12,13 @@ the phasor solution of the EMT model is the power flow.
 - Line: ``pi_line`` of N conductors with one section (no capacitance:
   ``coupled_rl``; no inductance, as a switch: one ``resistor`` per
   conductor). A conductor open at one end has that end on a node of its own.
-- Transformer with two windings (one to three phases), voltage regulators:
-  one single-phase ``transformer`` per phase; with three windings (also the
-  center-tap transformers of single-phase three-wire service), per phase a
-  star of three single-phase two-winding transformers around an internal
-  node, from the star equivalent of XHL, XHT and XLT. The taps of the power flow
+- Transformer of two to eight windings (one to three phases), voltage
+  regulators: one single-phase ``transformer`` per phase with as many
+  windings (three or more, also the center-tap transformers of single-phase
+  three-wire service: the short-circuit impedance of every pair, from
+  XscArray and the %R of the windings; a negative branch of the star
+  equivalent is accepted, a set that is not passive raises
+  ``ConversionError``). The taps of the power flow
   are in the rated voltages (regulators stay at them). The magnetizing
   branch and the anti-float shunts are measured from the engine (Yprim with
   and without them) and written as branches outside the transformers; the
@@ -49,6 +51,7 @@ Example::
 from __future__ import annotations
 
 import cmath
+import itertools
 import math
 import os
 import re
@@ -76,6 +79,7 @@ INJECTIONS = {"pvsystem", "storage", "generator", "isource", "windgen"}
 _UNIT_KM = {1: 1.609344, 2: 0.3048, 3: 1.0, 4: 1e-3, 5: 0.3048e-3, 6: 0.0254e-3, 7: 1e-5, 8: 1e-6}
 _NAME = re.compile(r"[^A-Za-z0-9_.-]")
 _MODEL_VERSION = "0.14"  # N-conductor pi_line and coupled_rl (``nodes``)
+_MODEL_VERSION_N_WINDINGS = "0.22"  # transformer of three or more windings (``short_circuit``)
 
 
 def node_name(bus: str, node: int) -> str:
@@ -490,8 +494,8 @@ def _convert(dss: Any, *, time_step_s: float, end_time_s: float, method: str, ou
             tr = ckt.Transformers
             tr.Name = nm
             nw = int(tr.NumWindings)
-            if nw not in (2, 3):
-                problems.append(f"{full}: transformers of {nw} windings are not supported yet")
+            if not 2 <= nw <= 8:
+                problems.append(f"{full}: transformers of {nw} windings are not supported (two to eight)")
                 continue
             comps, extra = _transformer(ckt, e, tr, full, cname, term, f, names, problems, aliases)
             add(full, comps + extra, term)
@@ -601,6 +605,8 @@ def _convert(dss: Any, *, time_step_s: float, end_time_s: float, method: str, ou
                            time_step_s=time_step_s, end_time_s=end_time_s, method=method,
                            output_interval_steps=output_interval_steps)
     _version.raise_to(model, _MODEL_VERSION)
+    if any(c["type"] == "transformer" and len(c["windings"]) > 2 for c in components):
+        _version.raise_to(model, _MODEL_VERSION_N_WINDINGS)
 
     power_flow: dict[str, tuple[float, float, float]] = {}
     for bus, m in bus_of.items():
@@ -692,9 +698,9 @@ def _delta_step(wd: list[dict[str, Any]], euro: bool) -> int:
     rated voltage of the two (winding 1 when they are equal) is the delta,
     and k and k+1 if it is the wye, the other way round with Euro (or
     Lead); when both are wyes or both deltas, k and k+1, with Euro too.
-    (Found against the engine's Yprim for two and three windings, every
-    connection with a delta, every order of the voltages, ANSI and Euro:
-    96 circuits in python/tests/test_opendss.py.)"""
+    (Found against the engine's Yprim for two, three and four windings,
+    every connection with a delta, every order of the voltages, ANSI and
+    Euro: 96 + 720 circuits in python/tests/test_opendss.py.)"""
     if wd[0]["delta"] == wd[1]["delta"]:
         return 1
     hv = 0 if wd[0]["kv"] >= wd[1]["kv"] else 1
@@ -702,13 +708,30 @@ def _delta_step(wd: list[dict[str, Any]], euro: bool) -> int:
     return -step if euro else step
 
 
+def _passive(n: int, x: dict[tuple[int, int], float]) -> bool:
+    """Whether the pair reactances x[(i, j)] (i < j) of n windings are those
+    of a passive transformer: referred to winding 0, X[j][k] = (x_0j + x_0k
+    - x_jk) / 2 (X[k][k] = x_0k) is positive definite, by the test of the
+    model's validation (E342): every eigenvalue above 1e-9 of the largest
+    entry."""
+    import numpy as np
+
+    def z(i: int, j: int) -> float:
+        return 0.0 if i == j else x[(min(i, j), max(i, j))]
+
+    m = np.array([[0.5 * (z(0, j) + z(0, k) - z(j, k)) for k in range(1, n)] for j in range(1, n)])
+    scale = float(np.max(np.abs(m)))
+    return scale > 0 and bool(np.all(np.linalg.eigvalsh(m) > 1e-9 * scale))
+
+
 def _transformer(ckt: Any, e: Any, tr: Any, full: str, cname: str, term: list[list[str]], f: float,
                  names: _Names, problems: list[str], aliases: dict[str, str]
                  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Two windings: one single-phase transformer per phase. Three windings:
-    per phase a star of three single-phase two-winding transformers around
-    an internal node (the star equivalent of XHL, XHT and XLT). And the
-    neutral impedances."""
+    """One single-phase transformer per phase, of as many windings as the
+    element (two to eight), and the neutral impedances. Two windings:
+    ``impedance_percent`` and ``resistance_percent``. Three or more: the
+    ``short_circuit`` of every pair (i, j), %X from XscArray (12, 13, ...,
+    1N, 23, ...) and %R = %R_i + %R_j, all on the kVA of winding 1."""
     nph = e.NumPhases
     w = 2 * math.pi * f
     nw = int(tr.NumWindings)
@@ -721,19 +744,25 @@ def _transformer(ckt: Any, e: Any, tr: Any, full: str, cname: str, term: list[li
     euro = str(props("LeadLag").Val).strip().lower() in ("lead", "euro")
     rated_mva = wd[0]["kva"] / nph / 1e3  # %R and %X are on the kVA of winding 1
     if nw == 2:
-        legs = [(wd[0]["r"] + wd[1]["r"], float(tr.Xhl))]
-        if math.hypot(*legs[0]) <= 0:
+        r12, x12 = wd[0]["r"] + wd[1]["r"], float(tr.Xhl)
+        if math.hypot(r12, x12) <= 0:
             problems.append(f"{full}: no leakage impedance")
             return [], []
     else:
-        xhl, xht, xlt = float(tr.Xhl), float(tr.Xht), float(tr.Xlt)
-        xs = [(xhl + xht - xlt) / 2, (xhl + xlt - xht) / 2, (xht + xlt - xhl) / 2]
-        legs = [(d["r"], x) for d, x in zip(wd, xs)]
-        bad = [f"{'HLT'[i]} {x:.4g} %" for i, x in enumerate(xs) if x <= 0]
-        if bad:
-            problems.append(f"{full}: the star equivalent of XHL {xhl:g}, XHT {xht:g} and XLT {xlt:g} % has a "
-                            f"branch without positive reactance ({', '.join(bad)}); a star of single-phase "
-                            "transformers cannot represent it")
+        pairs = list(itertools.combinations(range(nw), 2))
+        xsc = [float(x) for x in str(props("XscArray").Val).strip("[] ").replace(",", " ").split()]
+        if len(xsc) != len(pairs):
+            problems.append(f"{full}: {len(xsc)} short-circuit reactances (XscArray) for {nw} windings, "
+                            f"{len(pairs)} expected")
+            return [], []
+        short_circuit = [{"windings": [i, j], "impedance_percent": math.hypot(wd[i]["r"] + wd[j]["r"], x),
+                          "resistance_percent": wd[i]["r"] + wd[j]["r"]} for (i, j), x in zip(pairs, xsc)]
+        if not _passive(nw, dict(zip(pairs, xsc))):
+            listed = ", ".join(f"X{i + 1}{j + 1} {x:g}" for (i, j), x in zip(pairs, xsc))
+            problems.append(f"{full}: the short-circuit reactances of its {nw} windings ({listed} %) are not "
+                            "those of a passive transformer: referred to winding 1 they make a matrix that is "
+                            "not positive definite (for three windings, the square roots of XHL, XHT and XLT "
+                            "must satisfy the strict triangle inequality); check XscArray")
             return [], []
     comps: list[dict[str, Any]] = []
     for p in range(nph):
@@ -748,22 +777,14 @@ def _transformer(ckt: Any, e: Any, tr: Any, full: str, cname: str, term: list[li
                 kv = d["kv"] / math.sqrt(3) if nph > 1 else d["kv"]
             windings.append(pair)
             kvs.append(kv * d["tap"])
+        unit: dict[str, Any] = {"type": "transformer", "name": names.unique(f"{cname}_{p + 1}"),
+                                "windings": windings, "rated_voltage_kv": kvs, "rated_power_mva": rated_mva,
+                                "rated_frequency_hz": f}
         if nw == 2:
-            r, x = legs[0]
-            comps.append({"type": "transformer", "name": names.unique(f"{cname}_{p + 1}"), "windings": windings,
-                          "rated_voltage_kv": kvs, "rated_power_mva": rated_mva, "rated_frequency_hz": f,
-                          "impedance_percent": math.hypot(r, x), "resistance_percent": r})
-            continue
-        # The internal node at 1 kV: each leg carries the star branch of
-        # its winding on the kVA of winding 1. Without a dot its name cannot
-        # be that of a node of a bus (node_name), and names.unique keeps it
-        # apart from every other name the conversion gives.
-        star = names.unique(f"{cname.replace('.', '_')}_star{p + 1}")
-        for t, (r, x) in enumerate(legs):
-            comps.append({"type": "transformer", "name": names.unique(f"{cname}_{p + 1}_{t + 1}"),
-                          "windings": [[star, "gnd"], windings[t]], "rated_voltage_kv": [1.0, kvs[t]],
-                          "rated_power_mva": rated_mva, "rated_frequency_hz": f,
-                          "impedance_percent": math.hypot(r, x), "resistance_percent": r})
+            unit.update({"impedance_percent": math.hypot(r12, x12), "resistance_percent": r12})
+        else:
+            unit["short_circuit"] = [{**sc, "windings": list(sc["windings"])} for sc in short_circuit]
+        comps.append(unit)
     extra: list[dict[str, Any]] = []
     for t, d in enumerate(wd):
         neutral = term[t][nph] if len(term[t]) > nph else "gnd"

@@ -47,6 +47,11 @@ def t2():
     return script("02_electrolyzer_plant").numbers()
 
 
+@pytest.fixture(scope="module")
+def t3():
+    return script("03_electrolyzer_thermal").numbers()
+
+
 def test_t0_numbers(t0):
     v, _ = t0
     text = page("00-first-run")
@@ -254,18 +259,86 @@ def test_t2_double_layer(t2):
     quoted(text, "falls by 74.14 V in all", "77.6 % of the change at once", "after 291 ms", "after 0.1 ms")
 
 
-def test_the_scripts_draw_their_figures(t0, t1, t2, tmp_path):
+def test_t3_example(t3):
+    v = t3[0]["example"]
+    text = page("03-electrolyzer-thermal")
+    assert v["status"] == "completed" and v["warnings"] == ["W183"]
+    assert v["steps"] == 160000 and v["t_start_c"] == 60.0
+    # The heat made at the start is the 158.0 kW of Pfennig et al. (2025) on a capacity of 20 kJ/K.
+    assert f"{v['q_gen_start_kw']:.2f}" == "158.03" and f"{v['p_start_kw']:.2f}" == "699.56"
+    assert f"{v['heating_rate_k_per_s']:.2f}" == "7.90" and v["capacity_j_per_k"] == pytest.approx(20000.0)
+    assert f"{1.0 / v['capacity_fraction']:.1f}" == "40.8"
+    assert [f"{v['t_cross_s']:.4f}", f"{v['t_max_c']:.2f}", f"{v['t_max_time_s']:.4f}", f"{v['t_end_c']:.2f}"] == [
+        "2.0208", "76.54", "2.7776", "75.41"]
+    assert f"{v['h2_kg_h']:.2f}" == "13.75"
+    assert [f"{v[k]:.4f}" for k in ("cell_v_start", "cell_v_end", "cell_v_min")] == ["1.9135", "1.8778", "1.8756"]
+    assert v["cell_v_constant_60"] == v["cell_v_start"]
+    assert [f"{v[k]:.2f}" for k in ("p_end_kw", "q_gen_end_kw", "q_cool_end_kw")] == ["686.52", "144.99", "143.81"]
+    assert f"{v['mv_per_k']:.2f}" == f"{v['mv_per_k_python']:.2f}" == "-2.31"
+    drop = 1e3 * (v["cell_v_start"] - v["cell_v_end"])
+    assert f"{drop:.1f}" == "35.7" and f"{100 * drop / 1e3 / v['cell_v_start']:.1f}" == "1.9"
+    assert f"{v['p_start_kw'] - v['p_end_kw']:.0f}" == "13"
+    # Between two samples the stack is the equation of the Python package at the sampled temperature.
+    assert v["check_settled_vs_python_v"] < 3e-10
+    assert f"{1e3 * v['check_vs_python_v']:.2f}" == "0.98"
+    assert v["restamps"] == 400
+    assert [f"{v[k]:.1f}" for k in ("q_gen_at_peak_kw", "q_cool_at_peak_kw")] == ["144.2", "140.7"]
+    assert f"{v['q_gen_start_kw'] * 1e3 / 815445.0:.2f}" == "0.19"
+    quoted(text, "158.03 kW of heat from 699.56 kW of power", "(158.0 kW)", "7.90 K/s", "2.0208 s", "76.54 °C at 2.7776 s",
+           "75.41 °C at 8 s", "13.75 kg/h", "| Temperature | 60.00 °C | 75.41 °C |",
+           "| Cell voltage | 1.9135 V | 1.8778 V (lowest 1.8756 V) |", "| Stack power | 699.56 kW | 686.52 kW |",
+           "| Heat made | 158.03 kW | 144.99 kW |", "| Cooling | 0 | 143.81 kW |", "falls by 2.31 mV/K",
+           "takes 35.7 mV (1.9 %) off each cell", "a power less by 13 kW", "2.8e-10 V", "up to 0.98 mV of the 47.8 V",
+           "1/40.8 of it", "0.19 K/s", "140.7 kW against 144.2 kW of heat", "20 kJ/K", "37.03025 V", "815 445 J/K")
+    assert f"{25 * 1.48121:.5f}" == "37.03025" and f"{v['p_start_kw'] / 1e3 / 14624.0 * 1e6:.1f}" == "47.8"
+
+
+def test_t3_sampler(t3):
+    v = t3[0]["sampler"]
+    text = page("03-electrolyzer-thermal")
+    for x in v.values():
+        assert x["status"] == "completed" and x["warnings"] == ["W183"]
+    assert [x["factorizations"] for x in v.values()] == [611, 8017, 160007]
+    assert v["20 ms"]["max_t_difference_k"] == 0.0 and v["20 ms"]["max_v_difference_v"] == 0.0
+    assert f"{v['every step']['max_t_difference_k']:.4f}" == "0.0061"
+    assert f"{1e3 * v['every step']['max_v_difference_v']:.1f}" == "10.4"
+    assert f"{100 * v['every step']['max_v_difference_v'] / 47.8:.3f}" == "0.022"
+    quoted(text, "factorizes 611 times in 160 000 steps", "takes 160 007", "takes 8 017", "0.0061 K at the most",
+           "10.4 mV at most", "(0.022 % of 47.8 V)", "400 times in 8 s", "400 steps of 50 µs")
+    # A sample steps the temperature by 0.15 K and the cell voltage by 0.34 mV at 1 s.
+    r = t3[2]["20 ms"]
+    k = int((r.time <= 1.0201).sum()) - 1
+    t = r["S(t_sampled_c)"]
+    assert f"{t[k] - t[k - 8]:.2f}" == "0.15"
+    assert f"{1e3 * (r['V(dc)'][k + 4] - r['V(dc)'][k - 4]) / 25:.2f}" == "-0.34"
+    assert f"{(t[k] - t[k - 8]) / 0.02:.1f}" == "7.4"
+    quoted(text, "steps of 0.15 K", "steps of 0.34 mV a cell", "20 ms × 7.4 K/s = 0.15 K at 1 s")
+
+
+def test_t3_limit(t3):
+    v = t3[0]["limit_70"]
+    text = page("03-electrolyzer-thermal")
+    assert v["status"] == "completed" and v["warnings"] == ["W183", "W272"]
+    assert v["above_grid_points"] == 133200 and v["steps"] + 1 == 160001
+    assert f"{v['t_end_c']:.2f}" == "75.42" and f"{v['cell_v_end']:.4f}" == "1.8891"
+    quoted(text, "above the maximum at 133 200 of its 160 001 grid points", "to 75.42 °C", "1.8891 V a cell")
+
+
+def test_the_scripts_draw_their_figures(t0, t1, t2, t3, tmp_path):
     pytest.importorskip("matplotlib")
     script("00_first_run").figures(t0[1], tmp_path)
     script("01_electrolyzer").figures(t1[1], t1[2], tmp_path)
     script("02_electrolyzer_plant").figures(t2[1], t2[2], tmp_path)
+    script("03_electrolyzer_thermal").figures(t3[1], t3[2], tmp_path)
     names = sorted(p.name for p in tmp_path.glob("*.png"))
     assert names == ["t0_rlc.png", "t1_example.png", "t1_polarization.png", "t1_power_step.png",
-                     "t2_double_layer.png", "t2_polarization.png", "t2_power_step.png"]
+                     "t2_double_layer.png", "t2_polarization.png", "t2_power_step.png", "t3_sampler.png",
+                     "t3_thermal.png"]
     for name in names:
         assert (tmp_path / name).stat().st_size > 10_000
         # Every figure the scripts draw is in the repository and on a page.
         assert (TUTORIAL / "figures" / name).is_file()
-    pages = page("00-first-run") + page("01-electrolyzer") + page("02-electrolyzer-plant")
+    pages = (page("00-first-run") + page("01-electrolyzer") + page("02-electrolyzer-plant")
+             + page("03-electrolyzer-thermal"))
     assert all(f"figures/{n}" in pages for n in names)
     sys.modules.pop("tutorial_style", None)

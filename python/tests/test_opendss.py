@@ -312,29 +312,175 @@ def test_delta_windings_and_the_lead_of_the_high_voltage_side():
                        ("ydd_euro", ["c.a", "c.c"]), ("3w_wwd_0.48_12.47_4.16_euro", ["c.a", "c.b"]),
                        ("3w_ddw_12.47_4.16_0.48_ansi", ["c.a", "c.b"])):
         conv = solve(CASES_3W[case] if case in CASES_3W else SWEEP[case])
-        leg = next(c for c in conv.model["components"] if c["name"] == "transformer_t1_1_3")
+        unit = next(c for c in conv.model["components"] if c["name"] == "transformer_t1_1")
+        winding = 2
         if case.startswith("3w_ddw"):
-            leg = next(c for c in conv.model["components"] if c["name"] == "transformer_t1_1_1")
-            pair = ["a.a", "a.b"]
-        assert leg["windings"][1] == pair, case
+            winding, pair = 0, ["a.a", "a.b"]
+        assert unit["windings"][winding] == pair, case
 
 
-def test_three_windings_are_a_star_of_two_winding_transformers():
+def _node_names(c) -> set[str]:
+    out: set[str] = set()
+    for key in ("nodes", "bus", "windings"):
+        v = c.get(key)
+        for x in ([v] if isinstance(v, str) else v or []):
+            out.update(x if isinstance(x, list) else [x])
+    return out
+
+
+def yprim_check(conv, element: str) -> float:
+    """Largest difference between the admittance matrix of the components of
+    one element and the engine's Yprim, column by column: each node of the
+    element driven alone by 1 kV (the others held at 0) and the currents of
+    every node compared with that column, relative to the largest entry of
+    Yprim. Nodes that the model grounds (solid neutrals) are left out."""
+    comps = {c["name"]: c for c in conv.model["components"]}
+    el = next(e for e in conv.mapping["elements"] if e["element"] == element)
+    parts = [comps[n] for n in el.get("components", [el["component"]]) if n in comps]
+    term, y = conv.element_admittances[element]
+    in_model = set().union(*(_node_names(c) for c in parts)) - {"gnd"}
+    idx = [k for k, n in enumerate(term) if n in in_model]
+    nodes = [term[k] for k in idx]
+    assert len(set(nodes)) == len(nodes)
+    f = conv.mapping["frequency_hz"]
+    scale = max(abs(v) for row in y for v in row)
+    worst = 0.0
+    for col, driven in zip(idx, nodes):
+        model = dict(conv.model)
+        model["components"] = parts + [
+            {"type": "voltage_source", "name": f"vs_{n}", "nodes": [n, "gnd"],
+             "waveform": {"type": "sine", "amplitude": math.sqrt(2) * 1e3 if n == driven else 0.0,
+                          "frequency_hz": f, "offset": 0.0, "phase_deg": 90.0}}
+            for n in nodes]
+        model["outputs"] = [{"type": "branch_current", "component": f"vs_{n}"} for n in nodes]
+        model["simulation"] = dict(model["simulation"], end_time_s=2 * model["simulation"]["time_step_s"])
+        ph = phasors(openkeito.run(model, check=False))
+        for row, n in zip(idx, nodes):
+            worst = max(worst, abs(ph[f"I(vs_{n})"] + y[row][col] * 1e3) / (scale * 1e3))
+    return worst
+
+
+def test_three_windings_are_one_transformer_per_phase():
     conv = solve(CASES_3W["center_tap"])
-    legs = sorted((c for c in conv.model["components"] if c["type"] == "transformer"), key=lambda c: c["name"])
-    assert [c["name"] for c in legs] == ["transformer_ct_1_1", "transformer_ct_1_2", "transformer_ct_1_3"]
-    assert all(c["windings"][0] == ["transformer_ct_star1", "gnd"] for c in legs)
-    assert [c["windings"][1] for c in legs] == [["a.a", "gnd"], ["s.a", "gnd"], ["gnd", "s.b"]]
-    assert [c["rated_voltage_kv"] for c in legs] == [[1.0, 7.2], [1.0, 0.12], [1.0, 0.12]]
-    # star of XHL 2.04, XHT 2.04, XLT 1.36 %: 1.36, 0.68, 0.68 %; %R of each
-    # winding (%loadloss 0.6 sets windings 1 and 2 to 0.3, winding 3 keeps 0.2)
-    x = [math.sqrt(c["impedance_percent"] ** 2 - c["resistance_percent"] ** 2) for c in legs]
-    assert x == pytest.approx([1.36, 0.68, 0.68], rel=1e-12)
-    assert [c["resistance_percent"] for c in legs] == pytest.approx([0.3, 0.3, 0.2], rel=1e-12)
-    assert all(c["rated_power_mva"] == pytest.approx(0.05) for c in legs)
-    # a star branch without positive reactance cannot be a transformer
-    with pytest.raises(ConversionError, match=r"Transformer\.t1: the star equivalent.*L -1\.5 %"):
-        solve(HEAD + [X3 + " conns=[wye wye delta] kvs=[12.47 4.16 0.48] xhl=2 xht=8 xlt=3", LB])
+    units = [c for c in conv.model["components"] if c["type"] == "transformer"]
+    assert [c["name"] for c in units] == ["transformer_ct_1"]
+    ct = units[0]
+    assert ct["windings"] == [["a.a", "gnd"], ["s.a", "gnd"], ["gnd", "s.b"]]
+    assert ct["rated_voltage_kv"] == [7.2, 0.12, 0.12]
+    assert ct["rated_power_mva"] == pytest.approx(0.05)
+    assert "impedance_percent" not in ct and conv.model["version"] == "0.22"
+    # no star node: every node of the model is a node of a bus or gnd
+    assert all(n == "gnd" or "." in n for c in conv.model["components"] for n in _node_names(c))
+    # every pair on the kVA of winding 1: XHL 2.04, XHT 2.04, XLT 1.36 %, and
+    # the sum of the %R of the two windings (%loadloss 0.6 sets windings 1
+    # and 2 to 0.3, winding 3 keeps 0.2)
+    sc = ct["short_circuit"]
+    assert [p["windings"] for p in sc] == [[0, 1], [0, 2], [1, 2]]
+    assert all("base_power_mva" not in p for p in sc)
+    assert [p["resistance_percent"] for p in sc] == pytest.approx([0.6, 0.5, 0.5], rel=1e-12)
+    x = [math.sqrt(p["impedance_percent"] ** 2 - p["resistance_percent"] ** 2) for p in sc]
+    assert x == pytest.approx([2.04, 2.04, 1.36], rel=1e-12)
+    assert yprim_check(conv, "Transformer.ct") < 1e-12
+    # a negative branch of the star equivalent (XHL 2, XHT 8, XLT 3 %: the
+    # branch of L is -1.5 %) is a passive transformer: no longer refused
+    conv = solve(HEAD + [X3 + " conns=[wye wye delta] kvs=[12.47 4.16 0.48] xhl=2 xht=8 xlt=3", LB, LC, UC, UB]
+                 + GROUND)
+    units = [c for c in conv.model["components"] if c["type"] == "transformer"]
+    assert [c["name"] for c in units] == ["transformer_t1_1", "transformer_t1_2", "transformer_t1_3"]
+    assert yprim_check(conv, "Transformer.t1") < 1e-12
+    result = openkeito.run(conv.model)
+    assert result.status == "completed" and not result.warnings
+    assert conv.compare(result)["max_abs_dv_complex_pu"] < DEFAULT_TOL
+    assert element_check(conv) < 1e-9
+    # the reactances are those the engine holds: XscArray, also where the
+    # transformer gives them so and not as XHL, XHT and XLT
+    conv = solve(HEAD + [X3.replace("xhl=6 xht=8 xlt=3", "xscarray=[5 7 2.5]") + " conns=[wye wye delta] "
+                         "kvs=[12.47 4.16 0.48]", LB, LC, UC] + GROUND)
+    sc = next(c for c in conv.model["components"] if c["name"] == "transformer_t1_1")["short_circuit"]
+    x = [math.sqrt(p["impedance_percent"] ** 2 - p["resistance_percent"] ** 2) for p in sc]
+    assert x == pytest.approx([5, 7, 2.5], rel=1e-12)
+    assert yprim_check(conv, "Transformer.t1") < 1e-12
+    # a set that no passive transformer has (sqrt 1 + sqrt 1 < sqrt 5) is refused
+    with pytest.raises(ConversionError, match=r"Transformer\.t1: the short-circuit reactances of its 3 windings "
+                       r"\(X12 1, X13 1, X23 5 %\) are not those of a passive transformer"):
+        solve(HEAD + [X3 + " conns=[wye wye delta] kvs=[12.47 4.16 0.48] xhl=1 xht=1 xlt=5", LB, LC] + GROUND)
+
+
+def test_two_windings_keep_the_format_of_before():
+    # only transformers of three or more windings need format 0.22
+    conv = solve(CASES["dy_ansi"])
+    assert all(len(c["windings"]) == 2 for c in conv.model["components"] if c["type"] == "transformer")
+    assert conv.model["version"] == "0.14"
+
+
+def test_a_singular_reactance_matrix_is_refused():
+    # sqrt 1 + sqrt 1 = sqrt 4: referred to winding 1 the matrix [[1, 2], [2, 4]]
+    # is positive semidefinite but singular (the star branches 2, -1 and 2 %
+    # have a sum of products of 0), not that of a passive transformer
+    with pytest.raises(ConversionError, match=r"Transformer\.t1: the short-circuit reactances of its 3 windings "
+                       r"\(X12 1, X13 4, X23 1 %\) are not those of a passive transformer"):
+        solve(HEAD + [X3 + " conns=[wye wye delta] kvs=[12.47 4.16 0.48] xhl=1 xht=4 xlt=1", LB, LC] + GROUND)
+
+
+X4 = ("New Transformer.t1 phases=3 windings=4 buses=[a b c d] kvs=[12.47 4.16 0.48 0.208] "
+      "kvas=[3000 2000 1000 500] xscarray=[6 8 9 3 5 4] %rs=[0.3 0.4 0.5 0.6]")
+
+
+def _four_windings(conns, order, lead) -> list[str]:
+    """A transformer of four windings with unbalanced, grounded loads at
+    windings 2 to 4 (as in SWEEP)."""
+    buses = "abcd"
+    cmds = [f"New Circuit.t basekv={order[0]} pu=1.0 phases=3 bus1=a MVAsc3=200 MVAsc1=180",
+            X4.replace("kvs=[12.47 4.16 0.48 0.208]", f"kvs=[{' '.join(map(str, order))}]")
+            + f" conns=[{' '.join(conns)}] leadlag={lead}"]
+    for bus, kv in zip(buses[1:], order[1:]):
+        cmds += [f"New Load.g{bus} bus1={bus} phases=3 conn=wye kV={kv} kW=200 kvar=50 model=2",
+                 f"New Load.u{bus} bus1={bus}.1.2 phases=1 conn=delta kV={kv} kW=80 kvar=10 model=2",
+                 f"New Load.p{bus} bus1={bus}.3 phases=1 kV={kv / math.sqrt(3):.6g} kW=40 kvar=15 model=2"]
+    return cmds
+
+
+CONNECTIONS_4W = [c for c in itertools.product(("wye", "delta"), repeat=4) if "delta" in c]
+
+
+@pytest.mark.parametrize("conns", CONNECTIONS_4W, ids=lambda c: "".join(x[0] for x in c))
+def test_the_direction_of_delta_windings_of_four_windings(conns):
+    # every order of the rated voltages, ANSI and Euro: 15 x 48 = 720
+    # circuits; the deltas follow windings 1 and 2 as with three windings
+    for order in itertools.permutations((12.47, 4.16, 0.48, 0.208)):
+        for lead in ("ansi", "euro"):
+            conv = solve(_four_windings(conns, order, lead))
+            assert not conv.islands
+            cmp_ = conv.compare(openkeito.run(conv.model))
+            assert cmp_["max_abs_dv_complex_pu"] < 1e-8, (conns, order, lead, cmp_["max_abs_dv_complex_pu"])
+            assert element_check(conv) < 1e-9, (conns, order, lead)
+
+
+def test_four_windings_of_different_kva():
+    cmds = _four_windings(("wye", "wye", "delta", "wye"), (12.47, 4.16, 0.48, 0.208), "ansi")
+    cmds[1] += " %imag=1 %noloadloss=0.3 wdg=2 tap=1.025 wdg=4 tap=0.975"
+    conv = solve(cmds)
+    units = [c for c in conv.model["components"] if c["type"] == "transformer"]
+    assert len(units) == 3 and conv.model["version"] == "0.22"
+    sc = units[0]["short_circuit"]
+    assert [p["windings"] for p in sc] == [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]
+    # %R and %X of every pair on the kVA of winding 1 (3000 / 3 kVA per phase)
+    assert units[0]["rated_power_mva"] == pytest.approx(1.0)
+    assert [p["resistance_percent"] for p in sc] == pytest.approx([0.7, 0.8, 0.9, 0.9, 1.0, 1.1], rel=1e-12)
+    x = [math.sqrt(p["impedance_percent"] ** 2 - p["resistance_percent"] ** 2) for p in sc]
+    assert x == pytest.approx([6, 8, 9, 3, 5, 4], rel=1e-12)
+    assert units[0]["rated_voltage_kv"] == pytest.approx(
+        [12.47 / math.sqrt(3), 4.16 / math.sqrt(3) * 1.025, 0.48, 0.208 / math.sqrt(3) * 0.975], rel=1e-12)
+    assert yprim_check(conv, "Transformer.t1") < 1e-12
+    result = openkeito.run(conv.model)
+    assert result.status == "completed" and not result.warnings
+    assert conv.compare(result)["max_abs_dv_complex_pu"] < DEFAULT_TOL
+    assert element_check(conv) < 1e-9
+    # a set that is not that of a passive transformer: windings 1 to 3 alone
+    # break the triangle inequality (sqrt 1 + sqrt 1 < sqrt 6)
+    with pytest.raises(ConversionError, match=r"Transformer\.t1: the short-circuit reactances of its 4 windings "
+                       r"\(X12 1, X13 1, X14 9, X23 6, X24 5, X34 4 %\) are not those of a passive transformer"):
+        solve([cmds[0], cmds[1].replace("xscarray=[6 8 9 3 5 4]", "xscarray=[1 1 9 6 5 4]")] + cmds[2:])
 
 
 def test_measured_shunts_and_neutral_impedance():
@@ -389,13 +535,14 @@ def test_nothing_is_dropped_silently():
                    "New Vsource.v2 bus1=a.2 phases=1 basekv=7.2",
                    "New Transformer.tx phases=3 windings=2 buses=[a f.1.2.3.4] conns=[delta wye] kvs=[12.47 4.16] "
                    "kvas=[1000 1000] xhl=5 wdg=2 rneut=1 xneut=-2",
-                   "New Transformer.t4 phases=3 windings=4 buses=[a c d e] conns=[wye wye wye delta] "
-                   "kvs=[12.47 4.16 4.16 0.48] kvas=[3000 3000 3000 1000]"]
+                   "New Transformer.t9 phases=1 windings=9 buses=[a.1 c.1 d.1 e.1 f.1 g.1 h.1 i.1 j.1] "
+                   f"kvs=[7.2 {' '.join(['2.4'] * 8)}] kva=500"]
     with pytest.raises(ConversionError) as err:
         solve(cmds)
     text = "\n".join(err.value.problems)
-    for element in ("Fault.f1", "AutoTrans.at", "Vsource.v2", "Transformer.t4", "Transformer.tx"):
+    for element in ("Fault.f1", "AutoTrans.at", "Vsource.v2", "Transformer.t9", "Transformer.tx"):
         assert element in text
+    assert "Transformer.t9: transformers of 9 windings are not supported (two to eight)" in text
     # controls and protection are named in the warnings
     conv = solve(HEAD + ["New Load.l bus1=a phases=3 kV=12.47 kW=1000 kvar=300",
                          "New Capacitor.c bus1=a phases=3 kV=12.47 kvar=300",
@@ -476,8 +623,9 @@ def test_ieee8500_with_center_tap_transformers():
         pytest.skip("set OPENKEITO_IEEE8500 to the Master.dss of the IEEE 8500-node feeder")
     conv = from_opendss(master, commands=["Set MaxIterations=100", "Set MaxControlIter=100"], end_time_s=0.02)
     transformers = [c for c in conv.model["components"] if c["type"] == "transformer"]
-    assert len(transformers) > 3000
-    assert any(c["windings"][0][0].endswith("_star1") for c in transformers)  # the center taps
+    # the center taps: one transformer of three windings each, no star node
+    assert sum(len(c["windings"]) == 3 for c in transformers) > 1000
+    assert not any("_star" in n for c in conv.model["components"] for n in _node_names(c))
     result = openkeito.run(conv.model)
     assert result.status == "completed"
     cmp_ = conv.compare(result)

@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { MAX_COMPONENTS, circuitFace, compareWithTopology, controlsFace, place, wiresThroughSymbols } from "../src/layout.js";
 import { toSvg } from "../src/render.js";
-import { CIRCUIT, CONTROL, symbolsWithoutType, typesWithoutSymbol } from "../src/symbols.js";
+import { CIRCUIT, CONTROL, circuitPorts, circuitSymbol, circuitTracks, symbolsWithoutType, typesWithoutSymbol } from "../src/symbols.js";
 
 const root = new URL("../../", import.meta.url);
 const pkg = new URL("crates/openkeito-wasm/pkg/", root);
@@ -155,6 +155,77 @@ test("a phase of a bus is a tag at the bus, and both ends at one bus step around
   assert.equal(r1.dots.filter((d) => d.rail === 0).length, 2);
   assert.deepEqual(wiresThroughSymbols(placed.circuit), []);
   assert.deepEqual(compareWithTopology(topology, faces.circuit, faces.controls), []);
+});
+
+/// The terminal names of a transformer of `n` windings, in the order of its terminals.
+const windingNames = (n) => Array.from({ length: n }, (_, w) => [`windings[${w}][0]`, `windings[${w}][1]`]).flat();
+
+test("a transformer of N windings has winding 0 on the left and the others below each other on the right", () => {
+  // Two windings: the ports and the drawing of the two-winding symbol.
+  const two = windingNames(2);
+  assert.equal(circuitTracks("transformer", new Set(two)), 2);
+  assert.deepEqual(circuitPorts("transformer", two), [
+    { side: "L", track: 0 },
+    { side: "L", track: 1 },
+    { side: "R", track: 0 },
+    { side: "R", track: 1 },
+  ]);
+  const svg2 = circuitSymbol("transformer", { names: new Set(two), ports: { L: true, R: true } });
+  assert.equal((svg2.match(/<circle /g) ?? []).length, 2);
+  for (const [n, circles, tracks] of [
+    [3, 3, 4],
+    [4, 4, 6],
+    [8, 8, 14],
+  ]) {
+    const names = windingNames(n);
+    assert.equal(circuitTracks("transformer", new Set(names)), tracks, `${n} windings`);
+    const ports = circuitPorts("transformer", names);
+    assert.deepEqual(ports.slice(0, 2), [
+      { side: "L", track: 0 },
+      { side: "L", track: 1 },
+    ]);
+    // Winding k >= 1 on the right, tracks 2 (k - 1) and 2 (k - 1) + 1.
+    for (let k = 1; k < n; k++) {
+      assert.deepEqual(ports.slice(2 * k, 2 * k + 2), [
+        { side: "R", track: 2 * (k - 1) },
+        { side: "R", track: 2 * (k - 1) + 1 },
+      ]);
+    }
+    // One circle per winding, and a lead at every port of the right side.
+    const svg = circuitSymbol("transformer", { names: new Set(names), ports: { L: true, R: true } });
+    assert.equal((svg.match(/<circle /g) ?? []).length, circles, `${n} windings`);
+    for (let track = 0; track < tracks; track++) {
+      assert.ok(svg.includes(`<line x1="33" y1="${16 * track}" x2="44" y2="${16 * track}"/>`), `${n} windings, track ${track}`);
+    }
+    assert.ok(!/NaN|undefined|Infinity/.test(svg));
+  }
+});
+
+test("a transformer of three windings is drawn at its nodes", () => {
+  const winding = (w, nodes) => [terminal(`windings[${w}][0]`, [nodes[0]]), terminal(`windings[${w}][1]`, [nodes[1]])];
+  const topology = document([
+    { name: "E1", type: "voltage_source", terminals: [terminal("nodes[0]", ["h"]), terminal("nodes[1]", ["gnd"])] },
+    { name: "T1", type: "transformer", terminals: [...winding(0, ["h", "gnd"]), ...winding(1, ["m", "gnd"]), ...winding(2, ["gnd", "l"])] },
+    { name: "RM", type: "resistor", terminals: [terminal("nodes[0]", ["m"]), terminal("nodes[1]", ["gnd"])] },
+    { name: "RL", type: "resistor", terminals: [terminal("nodes[0]", ["l"]), terminal("nodes[1]", ["gnd"])] },
+  ]);
+  const { faces, placed, svg } = drawn(topology);
+  const t1 = faces.circuit.items.find((i) => i.name === "T1");
+  assert.equal(t1.tracks, 4);
+  assert.deepEqual(
+    t1.ports.map((p) => [p.side, p.track]),
+    [
+      ["L", 0],
+      ["L", 1],
+      ["R", 0],
+      ["R", 1],
+      ["R", 2],
+      ["R", 3],
+    ].map(([side, track]) => [t1.flip ? { L: "R", R: "L" }[side] : side, track]),
+  );
+  assert.deepEqual(compareWithTopology(topology, faces.circuit, faces.controls), []);
+  assert.deepEqual(wiresThroughSymbols(placed.circuit), []);
+  assert.ok(!/NaN|undefined|Infinity/.test(svg));
 });
 
 test("a type without a symbol is a box with its name, a diagnostic a mark", () => {

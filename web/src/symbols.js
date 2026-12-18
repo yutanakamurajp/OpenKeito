@@ -122,11 +122,20 @@ function draw(prims, flip) {
 // ports; the leads from the ports to it are drawn when the port is used.
 // off, on: further primitives for a component with a state (a contact):
 // `off` is drawn until a run says that it conducts, `on` while it does.
-// tracks: the number of ports of a side (default 1).
-// ports: the side and track of every terminal, by its name; default: the
-// first terminal on the left, the second on the right.
+// tracks: the number of ports of a side (default 1), or a function of the
+// names of the terminals.
+// ports: the side and track of every terminal, by its name, or a function of
+// the names of the terminals that gives them; default: the first terminal on
+// the left, the second on the right.
 
 const twoCircles = (r) => [["c", 17, 0, r], ["c", 27, 0, r]];
+/// The winding and the end of a terminal "windings[w][e]" of a transformer.
+const windingEnd = (name) => {
+  const m = /^windings\[(\d+)\]\[(\d+)\]$/.exec(name);
+  return m ? [Number(m[1]), Number(m[2])] : [0, 0];
+};
+/// The number of windings of a transformer with the terminals `names`.
+const windingCount = (names) => 1 + Math.max(0, ...[...names].map((name) => windingEnd(name)[0]));
 /// A make contact: open, and closed (the blade on its contact, with the two
 /// ends of the contact marked so that it is not taken for a wire).
 const contactOpen = ["l", 12, 0, 30, -9];
@@ -193,19 +202,28 @@ export const CIRCUIT = {
       ]),
     ],
   },
-  // Two windings: the ends of winding 0 on one side, those of winding 1 on
-  // the other.
+  // The ends of winding 0 on one side, those of windings 1 to N - 1 on the
+  // other, two tracks each, in order. Two windings are two circles; every
+  // further winding is one more circle below the second, joined to it by the
+  // line of the core.
   transformer: {
-    tracks: 2,
-    ports: { "windings[0][0]": ["L", 0], "windings[0][1]": ["L", 1], "windings[1][0]": ["R", 0], "windings[1][1]": ["R", 1] },
-    body: [
-      ["c", 17, 8, 10],
-      ["c", 27, 8, 10],
-      lead(0, 11),
-      lead(0, 11, TRACK),
-      lead(33, W),
-      lead(33, W, TRACK),
-    ],
+    tracks: (names) => 2 * Math.max(1, windingCount(names) - 1),
+    ports: (names) =>
+      Object.fromEntries(
+        [...names].map((name) => {
+          const [w, end] = windingEnd(name);
+          return [name, w === 0 ? ["L", end] : ["R", 2 * (w - 1) + end]];
+        }),
+      ),
+    body: (names) => {
+      const n = Math.max(2, windingCount(names));
+      const below = [];
+      for (let w = 2; w < n; w++) {
+        const y = (2 * (w - 1) + 0.5) * TRACK;
+        below.push(["l", 27, y - 2 * TRACK + 10, 27, y - 10], ["c", 27, y, 10], lead(33, W, y - 8), lead(33, W, y + 8));
+      }
+      return [["c", 17, 8, 10], ["c", 27, 8, 10], lead(0, 11), lead(0, 11, TRACK), lead(33, W), lead(33, W, TRACK), ...below];
+    },
   },
   // The star points that are brought out leave below their winding.
   three_phase_transformer: {
@@ -415,7 +433,8 @@ export function circuitTracks(type, names) {
 /// the frame of the symbol. A terminal that has no port (a type without a
 /// symbol and with more than two terminals) gets a track of its own.
 export function circuitPorts(type, terminalNames) {
-  const fixed = CIRCUIT[type]?.ports;
+  const given = CIRCUIT[type]?.ports;
+  const fixed = typeof given === "function" ? given(new Set(terminalNames)) : given;
   const used = { L: 0, R: 0 };
   return terminalNames.map((name, k) => {
     let [side, track] = fixed?.[name] ?? (k === 0 ? ["L", 0] : k === 1 ? ["R", 0] : ["R", used.R]);

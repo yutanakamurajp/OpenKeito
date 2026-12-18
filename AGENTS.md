@@ -167,7 +167,7 @@ contributors.
 - The software follows SemVer 2.0.0. The single source of the version is `version` in
   `[workspace.package]` of `Cargo.toml`; every crate inherits it, and `openkeito --version`
   and `summary.json` report it.
-- The `version` field of the model format (now `"0.21"`) is separate from the software
+- The `version` field of the model format (now `"0.22"`) is separate from the software
   version. Change it only when the format changes, and say so in the CHANGELOG.
 - To release, follow [docs/releases.md](docs/releases.md#making-a-release-for-the-maintainer):
   choose the version from the commits since the last tag, commit `chore(release): X.Y.Z`,

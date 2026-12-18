@@ -223,6 +223,19 @@ mod tests {
                                 | "pll_release_voltage_pu"
                         ))
                     || (info.type_name == "dq_limiter" && k == "priority_signal")
+                    // The temperature of a stack as a signal needs format
+                    // 0.22 and a control block, and the Tafel form replaces
+                    // the coefficients the example has, as the example does
+                    // not.
+                    || (info.type_name == "electrolyzer_stack"
+                        && matches!(
+                            k,
+                            "temperature_signal"
+                                | "minimum_temperature_c"
+                                | "maximum_temperature_c"
+                                | "reversible_voltage_slope_v_per_c"
+                                | "tafel"
+                        ))
                     // The example machine keeps a rigid shaft and no
                     // saturation; their parameters describe them.
                     || (info.type_name == "synchronous_machine"
@@ -232,6 +245,11 @@ mod tests {
                     || (info.type_name == "induction_machine"
                         && k == "load_torque_signal")
                     || (matches!(info.type_name, "pi_dq" | "pll") && k == "hold")
+                    // The example transformer has two windings; the pairs
+                    // and the leakage in front of the magnetizing branch
+                    // are for three or more (format 0.22).
+                    || (info.type_name == "transformer"
+                        && matches!(k, "short_circuit" | "magnetizing_leakage"))
             };
             if info.category == "circuit" {
                 assert!(

@@ -37,7 +37,8 @@ pub enum Quantity {
     /// nodes[0] to nodes[1] through a component with two nodes.
     BranchCurrent {
         component: String,
-        /// Terminal (or winding) of a component with several: 0 or 1.
+        /// Terminal (or winding) of a component with several: 0 or 1 (0 to
+        /// N - 1 for the windings of a transformer of N windings).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal: Option<u32>,
         /// Phase of a three-phase component: "a", "b" or "c" ("g" for the
@@ -261,7 +262,7 @@ impl ControlSpec for Measurement {
                 "quantity",
                 "V or A",
                 true,
-                "{\"type\":\"node_voltage\",\"node\":..} | {\"type\":\"branch_current\",\"component\":..,\"terminal\":..,\"phase\":..} | {\"type\":\"branch_voltage\",\"component\":..,\"phase\":..} | {\"type\":\"component_signal\",\"component\":..,\"signal\":..}, with the sign conventions of the outputs. terminal (0 or 1) and phase (\"a\", \"b\", \"c\") choose a quantity of a component with several, as in its column name: I(LINE1.0.a) is component LINE1, terminal 0, phase a.",
+                "{\"type\":\"node_voltage\",\"node\":..} | {\"type\":\"branch_current\",\"component\":..,\"terminal\":..,\"phase\":..} | {\"type\":\"branch_voltage\",\"component\":..,\"phase\":..} | {\"type\":\"component_signal\",\"component\":..,\"signal\":..}, with the sign conventions of the outputs. terminal (0 or 1; 0 to N - 1 for the windings of a transformer) and phase (\"a\", \"b\", \"c\") choose a quantity of a component with several, as in its column name: I(LINE1.0.a) is component LINE1, terminal 0, phase a.",
             )]),
             example: json!({"type": "measurement", "name": "v_out", "quantity": {"type": "node_voltage", "node": "out"}}),
         }

@@ -12,7 +12,8 @@ use crate::catalog::{
     self, p, ComponentInfo, IMPEDANCE_PERCENT, NO_LOAD_CURRENT, RESISTANCE_PERCENT,
 };
 use crate::check::{
-    bus_ref as bus, node_name as node, order_error, positive, range_error, same_node as same,
+    bus_ref as bus, definiteness_ok, node_name as node, order_error, positive, range_error,
+    same_node as same,
 };
 use crate::diagnostic::Diagnostic;
 use crate::version::FormatVersion;
@@ -24,46 +25,104 @@ use crate::version::FormatVersion;
 pub struct TransformerTapChange {
     /// Time at which the tap takes these values, in seconds (>= 0).
     pub time_s: f64,
-    /// Rated voltages [side 0, side 1] in kV, > 0.
-    pub rated_voltage_kv: [f64; 2],
+    /// Rated voltages in kV, > 0: one per winding of a `transformer`
+    /// (format 0.22 for more than two), [side 0, side 1] of a
+    /// `three_phase_transformer`.
+    #[schemars(length(min = 2, max = 8))]
+    pub rated_voltage_kv: Vec<f64>,
     /// Short-circuit impedance |Z| (u_k) in percent, > 0. Defaults to the
-    /// component's value.
+    /// component's value. Only for two windings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impedance_percent: Option<f64>,
     /// Resistive part (u_r) in percent, >= 0 and < impedance_percent.
-    /// Defaults to the component's value.
+    /// Defaults to the component's value. Only for two windings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resistance_percent: Option<f64>,
 }
 
-/// Single-phase two-winding transformer: an ideal transformer with the
-/// leakage impedance split equally between the two windings and the
-/// magnetizing branch (resistance in parallel with inductance) across the
-/// ideal transformer on the side of winding 0 (T equivalent circuit).
-/// Percentages are on the rated power and the rated winding voltages.
+/// The largest number of windings of a `transformer`.
+pub const MAX_WINDINGS: usize = 8;
+
+/// The short-circuit impedance of one pair of windings of a `transformer`
+/// of three or more windings (format 0.22): winding i driven, winding j
+/// short-circuited, the others open.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShortCircuit {
+    /// The two windings [i, j], with i < j.
+    pub windings: [usize; 2],
+    /// Short-circuit impedance |Z| (u_k) in percent of `base_power_mva` and
+    /// the rated voltages of the windings, > 0.
+    pub impedance_percent: f64,
+    /// Resistive part (u_r, load loss) in percent on the same base, >= 0 and
+    /// less than impedance_percent. Default 0.
+    #[serde(default)]
+    pub resistance_percent: f64,
+    /// The power the two percentages are on, in MVA, > 0. Default:
+    /// `rated_power_mva` of the transformer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_power_mva: Option<f64>,
+}
+
+/// The part of the leakage of winding 0 between its terminals and the
+/// magnetizing branch of a `transformer` of three or more windings (format
+/// 0.22), in percent of `rated_power_mva` and the rated voltage of winding 0.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MagnetizingLeakage {
+    /// Resistance in percent, >= 0. Default 0.
+    #[serde(default)]
+    pub resistance_percent: f64,
+    /// Reactance in percent, >= 0, and less than the reactance that
+    /// winding 0 sees with every other winding short-circuited (E342).
+    pub reactance_percent: f64,
+}
+
+/// Single-phase transformer of two to eight windings. Two windings: an
+/// ideal transformer with the leakage impedance split equally between the
+/// two windings and the magnetizing branch (resistance in parallel with
+/// inductance) across the ideal transformer on the side of winding 0 (T
+/// equivalent circuit). Three or more (format 0.22): the short-circuit
+/// impedances of every pair of windings, referred to winding 0 as one
+/// reduced matrix (`Transformer::leakage_matrices`), one ideal transformer
+/// per winding k >= 1 and the magnetizing branch across the terminals of
+/// winding 0 (or behind `magnetizing_leakage`). Percentages are on the
+/// rated power and the rated winding voltages.
 ///
 /// The first node of each winding carries the polarity dot: without load,
-/// V(w0[0]) - V(w0[1]) = (v0/v1) * (V(w1[0]) - V(w1[1])). The winding
-/// currents I(<name>.0) and I(<name>.1) flow into the first node of each
+/// V(w0[0]) - V(w0[1]) = (v0/vk) * (V(wk[0]) - V(wk[1])). The winding
+/// currents I(<name>.0), I(<name>.1), ... flow into the first node of each
 /// winding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Transformer {
     pub name: String,
-    /// Nodes of winding 0 and of winding 1, each [dot, other].
-    pub windings: [[String; 2]; 2],
-    /// Rated voltages of winding 0 and winding 1, rms, in kV. Must be > 0.
-    pub rated_voltage_kv: [f64; 2],
+    /// Nodes of winding 0, winding 1, ..., each [dot, other]: two to eight
+    /// windings (format 0.22 for more than two).
+    #[schemars(length(min = 2, max = 8))]
+    pub windings: Vec<[String; 2]>,
+    /// Rated voltages of the windings, rms, in kV, one per winding. Each
+    /// must be > 0.
+    #[schemars(length(min = 2, max = 8))]
+    pub rated_voltage_kv: Vec<f64>,
     /// Must be > 0.
     pub rated_power_mva: f64,
-    /// Frequency at which impedance_percent holds. Must be > 0.
+    /// Frequency at which the impedances hold. Must be > 0.
     pub rated_frequency_hz: f64,
-    /// Short-circuit impedance |Z| (u_k) in percent. Must be > 0.
-    pub impedance_percent: f64,
+    /// Short-circuit impedance |Z| (u_k) in percent. Must be > 0. Required
+    /// for two windings, not given for more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impedance_percent: Option<f64>,
     /// Resistive part of the short-circuit impedance (u_r, load loss) in
-    /// percent, >= 0 and less than impedance_percent. Default 0.
-    #[serde(default)]
-    pub resistance_percent: f64,
+    /// percent, >= 0 and less than impedance_percent. Default 0. Only for
+    /// two windings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resistance_percent: Option<f64>,
+    /// The short-circuit impedance of every pair of windings, each pair
+    /// once (format 0.22). Required for three or more windings, not given
+    /// for two.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub short_circuit: Vec<ShortCircuit>,
     /// Magnitude of the magnetizing admittance (no-load current i_0) in
     /// percent, >= 0. Default 0: no magnetizing branch.
     #[serde(default)]
@@ -72,6 +131,11 @@ pub struct Transformer {
     /// no_load_current_percent of the rated power. Default 0.
     #[serde(default)]
     pub no_load_loss_kw: f64,
+    /// Part of the leakage of winding 0 in front of the magnetizing branch
+    /// (format 0.22, three or more windings). Without it the magnetizing
+    /// branch is across the terminals of winding 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetizing_leakage: Option<MagnetizingLeakage>,
     /// Saturation of the magnetizing branch (format 0.5). Without it the
     /// branch is linear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +147,150 @@ pub struct Transformer {
     /// Whether this component participates in `simulation.initialization = "steady_state"`.
     #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
     pub initialization: ComponentInitialization,
+}
+
+/// The leakage of a `transformer` referred to winding 0, per unit of the
+/// rated power and of the rated voltage of each winding: the
+/// (N - 1) x (N - 1) matrices of windings 1 to N - 1 with
+/// Z[k][k] = z_0k and Z[j][k] = (z_0j + z_0k - z_jk) / 2, where z_ij is the
+/// short-circuit impedance of the pair (i, j) [Dommel, EMTP Theory Book,
+/// the chapter on transformers]. Resistance and reactance are reduced
+/// separately. In per unit, v_k - v_0 = sum_j Z[k][j] i_j for k >= 1 and
+/// i_0 = -sum_k i_k: the short-circuit test of a pair (i, j) gives back
+/// z_ij. The reactance matrix is positive definite exactly when the set of
+/// pairs is that of a passive transformer, whichever winding is winding 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeakageMatrices {
+    pub resistance: Vec<Vec<f64>>,
+    pub reactance: Vec<Vec<f64>>,
+}
+
+impl Transformer {
+    /// The short-circuit resistance and reactance of every pair of
+    /// windings, per unit of `rated_power_mva`, as N x N symmetric matrices
+    /// with a zero diagonal: from `impedance_percent` and
+    /// `resistance_percent` for two windings, from `short_circuit` for
+    /// more. `None` when the fields do not describe every pair once with
+    /// usable values (E130, E132, E340, E341).
+    pub fn pair_impedances(&self) -> Option<LeakageMatrices> {
+        let n = self.windings.len();
+        if !(2..=MAX_WINDINGS).contains(&n) || self.rated_voltage_kv.len() != n {
+            return None;
+        }
+        let usable = |z: f64, r: f64| positive(z) && r.is_finite() && r >= 0.0 && r < z;
+        let mut resistance = vec![vec![0.0; n]; n];
+        let mut reactance = vec![vec![0.0; n]; n];
+        if n == 2 {
+            if !self.short_circuit.is_empty() {
+                return None;
+            }
+            let z = self.impedance_percent? / 100.0;
+            let r = self.resistance_percent.unwrap_or(0.0) / 100.0;
+            if !usable(z, r) {
+                return None;
+            }
+            let x = (z * z - r * r).sqrt();
+            (resistance[0][1], resistance[1][0]) = (r, r);
+            (reactance[0][1], reactance[1][0]) = (x, x);
+            return Some(LeakageMatrices {
+                resistance,
+                reactance,
+            });
+        }
+        if self.impedance_percent.is_some() || self.resistance_percent.is_some() {
+            return None;
+        }
+        if self.short_circuit.len() != n * (n - 1) / 2 || !positive(self.rated_power_mva) {
+            return None;
+        }
+        let mut given = vec![vec![false; n]; n];
+        for sc in &self.short_circuit {
+            let [i, j] = sc.windings;
+            let base = sc.base_power_mva.unwrap_or(self.rated_power_mva);
+            if i >= j || j >= n || given[i][j] || !positive(base) {
+                return None;
+            }
+            given[i][j] = true;
+            let (z, r) = (sc.impedance_percent / 100.0, sc.resistance_percent / 100.0);
+            if !usable(z, r) {
+                return None;
+            }
+            // On the rated power of the transformer.
+            let to_rating = self.rated_power_mva / base;
+            let x = (z * z - r * r).sqrt();
+            (resistance[i][j], resistance[j][i]) = (r * to_rating, r * to_rating);
+            (reactance[i][j], reactance[j][i]) = (x * to_rating, x * to_rating);
+        }
+        Some(LeakageMatrices {
+            resistance,
+            reactance,
+        })
+    }
+
+    /// The reduced leakage matrices of the windings referred to winding 0
+    /// ([`LeakageMatrices`]); `None` as for [`Transformer::pair_impedances`].
+    /// The validation and the solver both build the circuit from these.
+    pub fn leakage_matrices(&self) -> Option<LeakageMatrices> {
+        let pairs = self.pair_impedances()?;
+        Some(LeakageMatrices {
+            resistance: reduced(&pairs.resistance),
+            reactance: reduced(&pairs.reactance),
+        })
+    }
+
+    /// `magnetizing_leakage` as [resistance, reactance] per unit, [0, 0]
+    /// without it.
+    pub fn magnetizing_leakage_pu(&self) -> [f64; 2] {
+        self.magnetizing_leakage.as_ref().map_or([0.0, 0.0], |c| {
+            [c.resistance_percent / 100.0, c.reactance_percent / 100.0]
+        })
+    }
+}
+
+/// The (N - 1) x (N - 1) matrix of the pair values `z` (N x N) referred to
+/// winding 0 ([`LeakageMatrices`]).
+fn reduced(z: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = z.len();
+    let mut m = vec![vec![0.0; n - 1]; n - 1];
+    for j in 1..n {
+        for k in 1..n {
+            m[j - 1][k - 1] = if j == k {
+                z[0][j]
+            } else {
+                0.5 * (z[0][j] + z[0][k] - z[j][k])
+            };
+        }
+    }
+    m
+}
+
+/// `m - c 11^T`.
+fn less_constant(m: &[Vec<f64>], c: f64) -> Vec<Vec<f64>> {
+    m.iter()
+        .map(|row| row.iter().map(|v| v - c).collect())
+        .collect()
+}
+
+/// The largest |entry| of a matrix.
+fn largest(m: &[Vec<f64>]) -> f64 {
+    m.iter().flatten().fold(0.0_f64, |a, v| a.max(v.abs()))
+}
+
+/// The time constant in seconds with which the currents of windings that
+/// are all short-circuited grow when the resistance matrix `r` is not
+/// positive semidefinite: 1 / the largest eigenvalue of -L^-1 R, with
+/// L = `x` / omega per unit (`x` positive definite). `None` when they do not
+/// grow.
+fn growth_time_constant(r: &[Vec<f64>], x: &[Vec<f64>], omega: f64) -> Option<f64> {
+    let s = crate::matrix::cholesky(x)?;
+    let si = crate::matrix::lower_inverse(&s);
+    let a = crate::matrix::mat_mul(
+        &crate::matrix::mat_mul(&si, r),
+        &crate::matrix::transposed(&si),
+    );
+    let (lambda, _) = crate::matrix::jacobi(&a);
+    let least = lambda.iter().copied().fold(f64::INFINITY, f64::min);
+    (least < 0.0).then(|| 1.0 / (-least * omega))
 }
 
 /// The branches of one single-phase unit as the solver builds it: the
@@ -117,6 +325,43 @@ fn unit_branches(
         (ln, ratio),
     ]));
     v.push(Branch::Conductance(lp, x));
+}
+
+/// The branches of a transformer of three or more windings as the solver
+/// builds it: the leakage of winding 0 in front of the magnetizing branch
+/// (when there is some) from its dotted node to the inner node m (otherwise
+/// m is the dotted node), the magnetizing branch from m to the other node of
+/// winding 0, and for every winding k >= 1 the ideal transformer
+/// (m, other node of winding 0) : (x_k, other node of winding k) and a
+/// branch of the coupled leakage from its dotted node to the inner node x_k.
+fn windings_branches(t: &Transformer, v: &mut Vec<Branch>) {
+    let label = format!("{}:", t.name);
+    let [hp, hn] = t.windings[0].clone();
+    let m = if t.magnetizing_leakage_pu().iter().any(|&c| c != 0.0) {
+        let m = format!("{label}m");
+        v.push(Branch::Conductance(hp, m.clone()));
+        m
+    } else {
+        hp
+    };
+    let (y, g) = (
+        t.no_load_current_percent / 100.0,
+        t.no_load_loss_kw / t.rated_power_mva * 1e-3,
+    );
+    if t.saturation.is_some() || g > 0.0 || y * y - g * g > 0.0 {
+        v.push(Branch::Conductance(m.clone(), hn.clone()));
+    }
+    for (k, [lp, ln]) in t.windings.iter().enumerate().skip(1) {
+        let x = format!("{label}x{k}");
+        let ratio = t.rated_voltage_kv[0] / t.rated_voltage_kv[k];
+        v.push(Branch::Constraint(vec![
+            (m.clone(), 1.0),
+            (hn.clone(), -1.0),
+            (x.clone(), -ratio),
+            (ln.clone(), ratio),
+        ]));
+        v.push(Branch::Conductance(lp.clone(), x));
+    }
 }
 
 /// An end of a winding of the unit of phase p of a three-phase transformer:
@@ -154,7 +399,11 @@ fn winding_ends(g: &VectorGroup) -> Option<[(End, End); 2]> {
 
 impl ComponentSpec for Transformer {
     fn current_suffixes(&self) -> Option<Vec<String>> {
-        Some(vec![".0".into(), ".1".into()])
+        Some(
+            (0..self.windings.len().max(2))
+                .map(|k| format!(".{k}"))
+                .collect(),
+        )
     }
     fn name(&self) -> &str {
         &self.name
@@ -170,7 +419,12 @@ impl ComponentSpec for Transformer {
         }
     }
     fn since(&self) -> FormatVersion {
-        if !self.tap_changes.is_empty() {
+        if self.windings.len() > 2
+            || !self.short_circuit.is_empty()
+            || self.magnetizing_leakage.is_some()
+        {
+            FormatVersion::V0_22
+        } else if !self.tap_changes.is_empty() {
             FormatVersion::V0_6
         } else if self.saturation.is_some() {
             FormatVersion::V0_5
@@ -183,7 +437,7 @@ impl ComponentSpec for Transformer {
     }
     fn terminals(&self) -> Vec<super::Terminal> {
         let ends = |w: usize| (0..2).map(move |k| (w, k));
-        (0..2)
+        (0..self.windings.len())
             .flat_map(ends)
             .map(|(w, k)| {
                 super::Terminal::node(format!("windings[{w}][{k}]"), &self.windings[w][k])
@@ -210,6 +464,8 @@ impl ComponentSpec for Transformer {
     }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         let (t, name) = (self, self.name.as_str());
+        let n = t.windings.len();
+        check_winding_count(t, p, d);
         for (k, v) in t.rated_voltage_kv.iter().enumerate() {
             if !positive(*v) {
                 range_error(
@@ -222,19 +478,32 @@ impl ComponentSpec for Transformer {
                 );
             }
         }
-        check_transformer_ratings(
-            p,
-            name,
-            [
-                t.rated_power_mva,
-                t.rated_frequency_hz,
-                t.impedance_percent,
-                t.resistance_percent,
-                t.no_load_current_percent,
-                t.no_load_loss_kw,
-            ],
-            d,
-        );
+        match t.impedance_percent {
+            Some(z) if n <= 2 => check_transformer_ratings(
+                p,
+                name,
+                [
+                    t.rated_power_mva,
+                    t.rated_frequency_hz,
+                    z,
+                    t.resistance_percent.unwrap_or(0.0),
+                    t.no_load_current_percent,
+                    t.no_load_loss_kw,
+                ],
+                d,
+            ),
+            _ => check_no_load_ratings(
+                p,
+                name,
+                [
+                    t.rated_power_mva,
+                    t.rated_frequency_hz,
+                    t.no_load_current_percent,
+                    t.no_load_loss_kw,
+                ],
+                d,
+            ),
+        }
         if let Some(s) = &t.saturation {
             s.check(
                 &format!("{p}.saturation"),
@@ -247,14 +516,21 @@ impl ComponentSpec for Transformer {
                 d,
             );
         }
-        check_tap_changes(
-            p,
-            name,
-            &t.tap_changes,
-            t.impedance_percent,
-            t.resistance_percent,
-            d,
-        );
+        if n <= 2 {
+            check_two_windings(t, p, d);
+            check_tap_changes(
+                p,
+                name,
+                &t.tap_changes,
+                t.impedance_percent.unwrap_or(f64::NAN),
+                t.resistance_percent.unwrap_or(0.0),
+                d,
+            );
+        } else {
+            check_short_circuits(t, p, d);
+            check_tap_changes(p, name, &t.tap_changes, f64::NAN, 0.0, d);
+            check_leakage_matrices(t, p, d);
+        }
     }
     fn connections(&self) -> Vec<(String, String)> {
         self.windings
@@ -269,8 +545,18 @@ impl ComponentSpec for Transformer {
         true
     }
     fn branches(&self, _t: f64) -> Vec<Branch> {
-        let [[hp, hn], [lp, ln]] = &self.windings;
+        let n = self.windings.len();
         let mut v = Vec::new();
+        if !(2..=MAX_WINDINGS).contains(&n) || self.rated_voltage_kv.len() != n {
+            // The windings are an error of their own (E340).
+            let held = |(a, b)| Branch::Conductance(a, b);
+            return self.connections().into_iter().map(held).collect();
+        }
+        if n > 2 {
+            windings_branches(self, &mut v);
+            return v;
+        }
+        let [[hp, hn], [lp, ln]] = [&self.windings[0], &self.windings[1]];
         unit_branches(
             &format!("{}:", self.name),
             [hp, hn, lp, ln],
@@ -288,26 +574,346 @@ impl ComponentSpec for Transformer {
         ComponentInfo {
             type_name: "transformer",
             category: "circuit",
-            summary: "Single-phase two-winding transformer: ideal transformer, leakage impedance split equally between the windings, magnetizing branch (R parallel L) across the ideal transformer on the side of winding 0 (T equivalent). Percentages are on the rated power and the rated winding voltages.",
-            sign_convention: "The first node of each winding carries the polarity dot: V(w0[0]) - V(w0[1]) = (v0/v1)(V(w1[0]) - V(w1[1])) without load. Winding currents I(<name>.0) and I(<name>.1) flow into the first node of each winding.",
+            summary: "Single-phase transformer of two to eight windings. Two windings: ideal transformer, leakage impedance split equally between the windings, magnetizing branch (R parallel L) across the ideal transformer on the side of winding 0 (T equivalent). Three to eight (format 0.22): the short-circuit impedance of every pair of windings (short_circuit), referred to winding 0 as one reduced matrix, an ideal transformer per winding k >= 1 and the magnetizing branch across the terminals of winding 0. Percentages are on the rated power and the rated winding voltages.",
+            sign_convention: "The first node of each winding carries the polarity dot: V(w0[0]) - V(w0[1]) = (v0/vk)(V(wk[0]) - V(wk[1])) without load. Winding currents I(<name>.0), I(<name>.1), ... flow into the first node of each winding.",
             parameters: vec![
                 catalog::name(),
-                p("windings", "", true, "[[dot, other] of winding 0, [dot, other] of winding 1]."),
-                p("rated_voltage_kv", "kV", true, "[winding 0, winding 1], rms, > 0."),
-                p("rated_power_mva", "MVA", true, "Rating, > 0."),
-                p("rated_frequency_hz", "Hz", true, "Frequency at which impedance_percent holds, > 0."),
-                p("impedance_percent", "%", true, IMPEDANCE_PERCENT),
-                p("resistance_percent", "%", false, RESISTANCE_PERCENT),
+                p("windings", "", true, "[[dot, other] of winding 0, [dot, other] of winding 1, ...]: two to eight windings (format 0.22 for more than two)."),
+                p("rated_voltage_kv", "kV", true, "One per winding, rms, > 0."),
+                p("rated_power_mva", "MVA", true, "Rating, > 0: the base of the percentages."),
+                p("rated_frequency_hz", "Hz", true, "Frequency at which the impedances hold, > 0."),
+                p("impedance_percent", "%", false, "Two windings only (required there): short-circuit impedance |Z| (u_k) in percent, > 0."),
+                p("resistance_percent", "%", false, "Two windings only: resistive part u_r in percent, >= 0 and < impedance_percent. Default 0."),
+                p("short_circuit", "%, MVA", false, "Three or more windings only (required there, format 0.22): every pair of windings once, [{\"windings\": [i, j], \"impedance_percent\": .., \"resistance_percent\": .., \"base_power_mva\": ..}] with i < j: the short-circuit impedance u_k (> 0) and its resistive part u_r (>= 0, < u_k, default 0) of winding i with winding j short-circuited and the others open, in percent of base_power_mva (default rated_power_mva). The reactances must be those of a passive transformer (for three windings: the square roots of the three pair reactances satisfy the triangle inequality); a branch of the star equivalent may be negative."),
                 p("no_load_current_percent", "%", false, NO_LOAD_CURRENT),
                 p("no_load_loss_kw", "kW", false, "Core loss at rated voltage, >= 0, at most no_load_current_percent of the rating. Default 0."),
+                p("magnetizing_leakage", "%", false, "Three or more windings only (format 0.22): {\"resistance_percent\": .., \"reactance_percent\": ..}, the part of the leakage of winding 0 between its terminals and the magnetizing branch, >= 0, on the rating and the voltage of winding 0. Default: none (the magnetizing branch is across the terminals of winding 0)."),
                 p("saturation", "pu", false, "Saturation of the magnetizing branch (format 0.5): {\"current_pu\":[..],\"flux_pu\":[..]}, points of flux linkage against magnetizing current, > 0 and strictly increasing, at least 2, per unit of the peak values at the ratings of winding 0 (flux sqrt(2) V / (2 pi f), current sqrt(2) S / V). The origin is implied, the characteristic is symmetric and has no hysteresis. flux_pu[0] / current_pu[0] must be the unsaturated magnetizing reactance in per unit (within 1 percent); the last segment continues as the air-core inductance. The flux linkage is the signal <name>.mag.flux_wb. Default: linear."),
-                p("tap_changes", "s, kV, %", false, "Scheduled tap changes (format 0.6): [{\"time_s\": .., \"rated_voltage_kv\": [v0, v1], ...}] in strictly ascending order of time_s."),
+                p("tap_changes", "s, kV, %", false, "Scheduled tap changes (format 0.6): [{\"time_s\": .., \"rated_voltage_kv\": [v0, v1, ...], ...}] in strictly ascending order of time_s, one voltage per winding; impedance_percent and resistance_percent of a change only for two windings."),
             ],
             example: json!({"type": "transformer", "name": "T1", "windings": [["p1", "gnd"], ["s1", "gnd"]], "rated_voltage_kv": [6.6, 0.2], "rated_power_mva": 0.1,
                 "rated_frequency_hz": 50.0, "impedance_percent": 4.0, "resistance_percent": 1.0, "no_load_current_percent": 1.0, "no_load_loss_kw": 0.2,
                 "saturation": {"current_pu": [0.010778, 0.2], "flux_pu": [1.1, 1.3]},
                 "tap_changes": [{"time_s": 0.1, "rated_voltage_kv": [6.765, 0.2]}]}),
         }
+    }
+}
+
+/// E340: the number of windings and the lengths of the lists of rated
+/// voltages.
+fn check_winding_count(t: &Transformer, p: &str, d: &mut Vec<Diagnostic>) {
+    let (n, name) = (t.windings.len(), t.name.as_str());
+    if !(2..=MAX_WINDINGS).contains(&n) {
+        d.push(Diagnostic::error(
+            "E340",
+            format!("{p}.windings"),
+            format!("\"{name}\" has {n} windings"),
+            format!(
+                "A transformer has 2 to {MAX_WINDINGS} windings, each [dot, other]: \
+                 [[\"p1\", \"gnd\"], [\"s1\", \"gnd\"]]."
+            ),
+        ));
+        return;
+    }
+    let length = |d: &mut Vec<Diagnostic>, path: String, what: String, len: usize| {
+        if len != n {
+            d.push(Diagnostic::error(
+                "E340",
+                path,
+                format!("{what} of \"{name}\" has {len} voltages for {n} windings"),
+                "Give one rated voltage in kV for every winding, in the order of windings.",
+            ));
+        }
+    };
+    length(
+        d,
+        format!("{p}.rated_voltage_kv"),
+        "rated_voltage_kv".into(),
+        t.rated_voltage_kv.len(),
+    );
+    for (k, ch) in t.tap_changes.iter().enumerate() {
+        length(
+            d,
+            format!("{p}.tap_changes[{k}].rated_voltage_kv"),
+            format!("tap_changes[{k}].rated_voltage_kv"),
+            ch.rated_voltage_kv.len(),
+        );
+    }
+}
+
+/// E341: what a transformer of two windings has and does not have.
+fn check_two_windings(t: &Transformer, p: &str, d: &mut Vec<Diagnostic>) {
+    let name = t.name.as_str();
+    if t.impedance_percent.is_none() {
+        d.push(Diagnostic::error(
+            "E341",
+            format!("{p}.impedance_percent"),
+            format!("\"{name}\" has two windings and no impedance_percent"),
+            "Give the short-circuit impedance of the two windings as impedance_percent (u_k) \
+             and resistance_percent (u_r); short_circuit is for three or more windings.",
+        ));
+    }
+    for (field, given) in [
+        ("short_circuit", !t.short_circuit.is_empty()),
+        ("magnetizing_leakage", t.magnetizing_leakage.is_some()),
+    ] {
+        if given {
+            d.push(Diagnostic::error(
+                "E341",
+                format!("{p}.{field}"),
+                format!("\"{name}\" has two windings, and {field} is for three or more"),
+                "Write the short-circuit impedance of two windings as impedance_percent and \
+                 resistance_percent; the T circuit of two windings has half of the leakage on \
+                 each side of the magnetizing branch. Remove the field.",
+            ));
+        }
+    }
+}
+
+/// E341 for the fields of a transformer of three or more windings, and
+/// E130 and E132 for the values of its pairs.
+fn check_short_circuits(t: &Transformer, p: &str, d: &mut Vec<Diagnostic>) {
+    let (n, name) = (t.windings.len(), t.name.as_str());
+    for (field, given) in [
+        ("impedance_percent", t.impedance_percent.is_some()),
+        ("resistance_percent", t.resistance_percent.is_some()),
+    ] {
+        if given {
+            d.push(Diagnostic::error(
+                "E341",
+                format!("{p}.{field}"),
+                format!("\"{name}\" has {n} windings, and {field} is for two"),
+                "Give the short-circuit impedance of every pair of windings in short_circuit: \
+                 [{\"windings\": [0, 1], \"impedance_percent\": .., \"resistance_percent\": ..}, ...].",
+            ));
+        }
+    }
+    for (k, ch) in t.tap_changes.iter().enumerate() {
+        for (field, given) in [
+            ("impedance_percent", ch.impedance_percent.is_some()),
+            ("resistance_percent", ch.resistance_percent.is_some()),
+        ] {
+            if given {
+                d.push(Diagnostic::error(
+                    "E341",
+                    format!("{p}.tap_changes[{k}].{field}"),
+                    format!(
+                        "tap_changes[{k}] of \"{name}\" changes {field}, which a transformer of \
+                         {n} windings does not have"
+                    ),
+                    "A tap change of three or more windings gives rated_voltage_kv only: the \
+                     short-circuit impedances in percent stay as short_circuit gives them.",
+                ));
+            }
+        }
+    }
+    if !(2..=MAX_WINDINGS).contains(&n) {
+        return;
+    }
+    let mut given = vec![vec![false; n]; n];
+    for (k, sc) in t.short_circuit.iter().enumerate() {
+        let sp = format!("{p}.short_circuit[{k}]");
+        let [i, j] = sc.windings;
+        if i >= j || j >= n {
+            d.push(Diagnostic::error(
+                "E341",
+                format!("{sp}.windings"),
+                format!(
+                    "short_circuit[{k}] of \"{name}\" is the pair [{i}, {j}], not two windings \
+                     i < j of the {n}"
+                ),
+                format!(
+                    "Name the two windings by their place in windings, from 0 to {}, the smaller \
+                     first: [0, 1].",
+                    n - 1
+                ),
+            ));
+        } else if given[i][j] {
+            d.push(Diagnostic::error(
+                "E341",
+                format!("{sp}.windings"),
+                format!("the pair [{i}, {j}] of \"{name}\" is given twice in short_circuit"),
+                "Give every pair of windings once.",
+            ));
+        } else {
+            given[i][j] = true;
+        }
+        let (z, r) = (sc.impedance_percent, sc.resistance_percent);
+        if !positive(z) {
+            range_error(
+                d,
+                &sp,
+                name,
+                "impedance_percent",
+                z,
+                "The short-circuit impedance u_k of a pair must be > 0 percent.",
+            );
+        }
+        if !r.is_finite() || r < 0.0 {
+            range_error(
+                d,
+                &sp,
+                name,
+                "resistance_percent",
+                r,
+                "Use a finite value >= 0.",
+            );
+        }
+        if let Some(base) = sc.base_power_mva {
+            if !positive(base) {
+                range_error(
+                    d,
+                    &sp,
+                    name,
+                    "base_power_mva",
+                    base,
+                    "The base of the percentages of a pair must be > 0 MVA; leave it out for \
+                     rated_power_mva.",
+                );
+            }
+        }
+        if positive(z) && r.is_finite() && r >= z {
+            order_error(
+                d,
+                format!("{sp}.resistance_percent"),
+                format!(
+                    "resistance_percent ({r}) of short_circuit[{k}] of \"{name}\" is not less \
+                     than its impedance_percent ({z})"
+                ),
+                "The resistive part u_r is part of the short-circuit impedance u_k and must be \
+                 smaller; the leakage reactance is sqrt(u_k^2 - u_r^2).",
+            );
+        }
+    }
+    let missing: Vec<String> = (0..n)
+        .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+        .filter(|&(i, j)| !given[i][j])
+        .map(|(i, j)| format!("[{i}, {j}]"))
+        .collect();
+    if !missing.is_empty() {
+        d.push(Diagnostic::error(
+            "E341",
+            format!("{p}.short_circuit"),
+            format!(
+                "short_circuit of \"{name}\" does not give the pairs {}",
+                missing.join(", ")
+            ),
+            format!(
+                "A transformer of {n} windings has {} pairs: give the short-circuit impedance of \
+                 each, {{\"windings\": [i, j], \"impedance_percent\": .., \"resistance_percent\": ..}}.",
+                n * (n - 1) / 2
+            ),
+        ));
+    }
+    if let Some(c) = &t.magnetizing_leakage {
+        let mp = format!("{p}.magnetizing_leakage");
+        for (field, value) in [
+            ("resistance_percent", c.resistance_percent),
+            ("reactance_percent", c.reactance_percent),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                range_error(d, &mp, name, field, value, "Use a finite value >= 0.");
+            }
+        }
+    }
+}
+
+/// E342: the reduced reactance matrix of a transformer of three or more
+/// windings (and the part of it behind `magnetizing_leakage`) must be
+/// positive definite. W340: its reduced resistance matrix is not positive
+/// semidefinite.
+fn check_leakage_matrices(t: &Transformer, p: &str, d: &mut Vec<Diagnostic>) {
+    let name = t.name.as_str();
+    // Values and fields that are themselves wrong are reported on their own.
+    let own = format!("{p}.");
+    if d.iter()
+        .any(|e| e.path.starts_with(&own) && matches!(e.code, "E130" | "E132" | "E340" | "E341"))
+    {
+        return;
+    }
+    let Some(m) = t.leakage_matrices() else {
+        return;
+    };
+    let omega = 2.0 * std::f64::consts::PI * t.rated_frequency_hz;
+    let x_ok = definiteness_ok(&m.reactance, largest(&m.reactance), true);
+    if !x_ok {
+        d.push(Diagnostic::error(
+            "E342",
+            format!("{p}.short_circuit"),
+            format!(
+                "the short-circuit reactances of the pairs of windings of \"{name}\" are not \
+                 those of a passive transformer: referred to winding 0 they make a matrix that is \
+                 not positive definite"
+            ),
+            "For three windings, the square roots of the three pair reactances \
+             (sqrt(u_k^2 - u_r^2)) must satisfy the strict triangle inequality; a branch of the \
+             star equivalent may be negative. Check the values and base_power_mva of each pair \
+             (a percentage on another base than its own).",
+        ));
+        return;
+    }
+    let [c_r, c_x] = t.magnetizing_leakage_pu();
+    let block_x = less_constant(&m.reactance, c_x);
+    if c_x > 0.0 && !definiteness_ok(&block_x, largest(&m.reactance), true) {
+        // 1 / (1^T X^-1 1): the reactance that winding 0 sees with every
+        // other winding short-circuited.
+        let limit = crate::matrix::cholesky(&m.reactance)
+            .map(|s| {
+                // 1^T X^-1 1 = |S^-1 1|^2 with X = S S^T.
+                let si = crate::matrix::lower_inverse(&s);
+                let v: Vec<f64> = si.iter().map(|row| row.iter().sum()).collect();
+                100.0 / v.iter().map(|x| x * x).sum::<f64>()
+            })
+            .unwrap_or(f64::NAN);
+        d.push(Diagnostic::error(
+            "E342",
+            format!("{p}.magnetizing_leakage.reactance_percent"),
+            format!(
+                "reactance_percent ({}) of the magnetizing_leakage of \"{name}\" is not less \
+                 than {limit:.6} percent, the reactance of winding 0 with every other winding \
+                 short-circuited",
+                c_x * 100.0
+            ),
+            "The leakage in front of the magnetizing branch is part of that of winding 0: give \
+             less, such as half of it, or leave the field out.",
+        ));
+        return;
+    }
+    let mut not_passive = |r: &[Vec<f64>], x: &[Vec<f64>], what: &str, path: String| {
+        if definiteness_ok(r, largest(r), false) {
+            return false;
+        }
+        let tau = growth_time_constant(r, x, omega);
+        d.push(Diagnostic::warning(
+            "W340",
+            path,
+            format!(
+                "the short-circuit resistances of the pairs of windings of \"{name}\" {what} \
+                 make a matrix that is not positive semidefinite: the transformer is not \
+                 passive, and with every winding short-circuited its currents grow{}",
+                tau.map_or(String::new(), |tau| format!(
+                    " with the time constant {tau:.4} s"
+                ))
+            ),
+            "Pair losses whose star equivalent has a negative resistance give this. The steady \
+             state is defined, and a run shorter than the time constant is barely affected; \
+             check the resistance_percent of the pairs and their base_power_mva.",
+        ));
+        true
+    };
+    if !not_passive(
+        &m.resistance,
+        &m.reactance,
+        "referred to winding 0",
+        format!("{p}.short_circuit"),
+    ) && c_r > 0.0
+    {
+        not_passive(
+            &less_constant(&m.resistance, c_r),
+            &block_x,
+            "behind the magnetizing_leakage of winding 0",
+            format!("{p}.magnetizing_leakage.resistance_percent"),
+        );
     }
 }
 
@@ -550,6 +1156,19 @@ impl ComponentSpec for ThreePhaseTransformer {
                 }
             }
         }
+        for (k, ch) in t.tap_changes.iter().enumerate() {
+            if ch.rated_voltage_kv.len() != 2 {
+                d.push(Diagnostic::error(
+                    "E340",
+                    format!("{p}.tap_changes[{k}].rated_voltage_kv"),
+                    format!(
+                        "tap_changes[{k}].rated_voltage_kv of \"{name}\" has {} voltages for two sides",
+                        ch.rated_voltage_kv.len()
+                    ),
+                    "Give the rated line-to-line voltages [high, low] in kV.",
+                ));
+            }
+        }
         check_tap_changes(
             p,
             name,
@@ -764,6 +1383,47 @@ impl VectorGroup {
         VECTOR_GROUPS
             .contains(&key.as_str())
             .then_some(VectorGroup { hv, lv, clock })
+    }
+}
+
+/// The ratings of a transformer without its short-circuit impedance (three
+/// or more windings, or two without impedance_percent, E341):
+/// [rated_power_mva, rated_frequency_hz, no_load_current_percent,
+/// no_load_loss_kw], with the diagnostics of `check_transformer_ratings`.
+fn check_no_load_ratings(p: &str, name: &str, v: [f64; 4], d: &mut Vec<Diagnostic>) {
+    let [power, frequency, i0, loss] = v;
+    for (field, value, hint) in [
+        ("rated_power_mva", power, "Rated power must be > 0 MVA."),
+        (
+            "rated_frequency_hz",
+            frequency,
+            "The frequency at which the short-circuit impedances hold, such as 50 or 60.",
+        ),
+    ] {
+        if !positive(value) {
+            range_error(d, p, name, field, value, hint);
+        }
+    }
+    for (field, value) in [("no_load_current_percent", i0), ("no_load_loss_kw", loss)] {
+        if !value.is_finite() || value < 0.0 {
+            range_error(d, p, name, field, value, "Use a finite value >= 0.");
+        }
+    }
+    if positive(power) && i0.is_finite() && loss.is_finite() && loss > 0.0 {
+        let loss_percent = 100.0 * loss / (1000.0 * power);
+        if loss_percent > i0 {
+            order_error(
+                d,
+                format!("{p}.no_load_loss_kw"),
+                format!(
+                    "no_load_loss_kw ({loss}) of \"{name}\" is {loss_percent:.4} percent of the rating, \
+                     more than no_load_current_percent ({i0})"
+                ),
+                "The core loss is the resistive part of the no-load current: give \
+                 no_load_current_percent >= 100 * no_load_loss_kw / (1000 * rated_power_mva), or set the \
+                 loss to 0.",
+            );
+        }
     }
 }
 

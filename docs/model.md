@@ -38,8 +38,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.21"` is the current version;
-`"0.1"` to `"0.20"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.22"` is the current version;
+`"0.1"` to `"0.21"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -48,7 +48,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.21"` is the cur
 A model may use what its `version` has: a type or a field that a later version adds gets E102,
 whose hint names the version needed and what the versions up to it add. A version is two whole
 numbers joined by `.` and compared as numbers (`"0.10"` is later than `"0.9"`); `"0.010"` or
-`"0.22"` is not a supported version (E101). A model of an older version is also a model of
+`"0.23"` is not a supported version (E101). A model of an older version is also a model of
 every newer one, except for a few rules that changed what a model means where it leaves a
 matter out, and that no field names:
 
@@ -88,7 +88,7 @@ values in [0, 1000)). That can move the results in their last digits.
 | `controlled_resistor` | a resistor whose value is a control signal, held over each time step ([below](#controlled-resistor), `"0.14"`) |
 | `controlled_inductor`, `controlled_capacitor` | an inductance or a capacitance whose value is a control signal, in a straight line within each step, one step late, keeping the current or the flux, the voltage or the charge ([below](#controlled-inductor-and-capacitor), `"0.19"`) |
 | `nonlinear_resistor`, `nonlinear_inductor` | piecewise-linear characteristics: surge arresters (with a series gap: [`sparkover_voltage_v`](#nonlinear-elements), `"0.15"`), saturation |
-| `transformer` | single-phase two-winding transformer, with optional saturation |
+| `transformer` | single-phase transformer of two windings, or of three to eight ([below](#transformers-of-three-or-more-windings), `"0.22"`), with optional saturation |
 | `controlled_voltage_source`, `controlled_current_source` | sources whose value is a control signal (one time step late) |
 | `vcvs`, `vccs`, `cccs`, `ccvs` | [dependent sources](#dependent-sources): a constant gain from a voltage or a current of the circuit, within the time step |
 | `three_phase_source` | balanced voltage source behind a coupled impedance |
@@ -108,10 +108,10 @@ values in [0, 1000)). That can move the results in their last digits.
 | `induction_machine` | squirrel-cage induction machine in the dq axes of its rotor, with its load torque ([below](#induction-machines), `"0.20"`) |
 | `grid_following_converter` | averaged inverter with its phase-locked loop, current control and limits |
 | `two_level_bridge` | two-level three-phase bridge: a `controlled_switch` with an antiparallel `diode` in each of the six arms, with an optional dead time ([below](#two-level-bridge), `"0.16"`) |
-| `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance ([below](#electrolyzer-stack), `"0.16"`) |
+| `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance and, from `"0.22"`, the temperature as a control signal and the PEM cell in its physical Tafel form ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (42 components and 41 control blocks in format version `"0.21"`).
+complete list (42 components and 41 control blocks in format version `"0.22"`).
 
 ## Results of a run
 
@@ -698,8 +698,13 @@ Every structured document that the tool writes names itself at its top level:
   `"operating_point"` of the `initialization` of a component
   ([partial initialization](#partial-initialization)); `"0.20"` adds the
   [`shaft`](#shaft-of-several-masses) and the [`saturation`](#magnetic-saturation) of a
-`synchronous_machine` and the [`induction_machine`](#induction-machines); `"0.21"` (the
-  current version) adds `"auto"` as `simulation.threads`. Models of an older
+`synchronous_machine` and the [`induction_machine`](#induction-machines); `"0.21"` adds `"auto"` as
+  `simulation.threads`; `"0.22"` (the current version) adds `temperature_signal`,
+  `minimum_temperature_c`, `maximum_temperature_c`, `reversible_voltage_slope_v_per_c` and the
+  physical `tafel` block (in place of the coefficients of Ulleberg) to the
+  [`electrolyzer_stack`](#electrolyzer-stack), and the
+  [`transformer` of three to eight windings](#transformers-of-three-or-more-windings) with
+  `short_circuit` and `magnetizing_leakage`. Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
@@ -910,9 +915,11 @@ single-phase (three of them make a three-phase one).
   (`{"type": "sequence", ...}`: self (Z0 + 2 Z1)/3, mutual (Z0 − Z1)/3) or as 3×3 matrices
   (`{"type": "matrix", ...}`, symmetric; L and C positive definite).
 - `pi_line` has `sections` cascaded pi sections, each with half its shunt capacitance at
-  each end. `transformer` (single-phase) and `three_phase_transformer` (a bank of three
-  single-phase units) are ideal transformers with the leakage impedance split equally
-  between the windings and the magnetizing branch on the side of winding 0 (T equivalent).
+  each end. `transformer` (single-phase, two windings) and `three_phase_transformer` (a bank
+  of three single-phase units) are ideal transformers with the leakage impedance split equally
+  between the windings and the magnetizing branch on the side of winding 0 (T equivalent); a
+  `transformer` of three or more windings is described
+  [below](#transformers-of-three-or-more-windings).
   `impedance_percent`, `resistance_percent`, `no_load_current_percent` and
   `no_load_loss_kw` are u_k, u_r, i_0 and P_fe on the rating. The clock number of
   `vector_group` means that the low-voltage side lags by n·30° (Yy0/6, Yd1/5/7/11,
@@ -966,6 +973,78 @@ single-phase (three of them make a three-phase one).
   YNyn0 bank). `I(PST1.0.a)` … `I(PST1.1.c)` flow from each bus into it.
 - The windings of a transformer are not connected to each other: a delta side without any
   grounded component floats and is rejected (E141). Ground it through a large resistor.
+
+## Transformers of three or more windings
+
+Format version `"0.22"`. A `transformer` has two to eight windings: `windings` lists the
+[dot, other] nodes of each and `rated_voltage_kv` one voltage per winding. Two windings are
+written as before (`impedance_percent`, `resistance_percent`) and keep their T circuit, to the
+last bit. Three or more give the short-circuit impedance of every pair of windings once in
+`short_circuit` instead, as a nameplate or a short-circuit test gives them: winding i driven,
+winding j short-circuited, the others open.
+
+```json
+{"type": "transformer", "name": "CT1",
+ "windings": [["h", "gnd"], ["s1", "gnd"], ["gnd", "s2"]],
+ "rated_voltage_kv": [7.2, 0.12, 0.12], "rated_power_mva": 0.05, "rated_frequency_hz": 60.0,
+ "short_circuit": [
+   {"windings": [0, 1], "impedance_percent": 2.1264, "resistance_percent": 0.6},
+   {"windings": [0, 2], "impedance_percent": 2.1004, "resistance_percent": 0.5},
+   {"windings": [1, 2], "impedance_percent": 1.4490, "resistance_percent": 0.5}],
+ "no_load_current_percent": 0.5, "no_load_loss_kw": 0.1}
+```
+
+- A pair is `{"windings": [i, j], "impedance_percent": u_k, "resistance_percent": u_r,
+  "base_power_mva": S}` with i < j: u_k > 0, 0 ≤ u_r < u_k (default 0), in percent of S
+  (default `rated_power_mva`) and of the rated voltages of the two windings. A nameplate
+  or a power-flow tool that gives a pair on the smaller rating of its two windings writes that
+  rating as `base_power_mva`.
+- The pairs make one matrix of the windings 1 to N − 1 referred to winding 0 (Dommel):
+  Z[k][k] = z_0k and Z[j][k] = (z_0j + z_0k − z_jk)/2, in per unit of `rated_power_mva`,
+  the resistances and the reactances each. In per unit, v_k − v_0 = Σ_j Z[k][j]·i_j for
+  k ≥ 1 and i_0 = −Σ_k i_k without the magnetizing current, with i_k the current into the
+  dotted end of winding k: the short-circuit test of any pair gives its z_ij back.
+- The circuit is an ideal transformer of ratio v_0/v_k from winding 0 for every winding
+  k ≥ 1, a coupled R-L branch of N − 1 conductors with that matrix at the rated voltages
+  (R_jk = R[j][k]·v_j·v_k/S, L_jk = X[j][k]·v_j·v_k/(S·ω)) between the ideal transformers
+  and the windings 1 to N − 1, and the magnetizing branch across the terminals of winding 0
+  ([numerical-method.md](numerical-method.md#transformers)). Its inner nodes are not in the
+  results.
+- The star equivalent of three windings may have a branch of zero or negative reactance
+  (x 2, 8 and 3 percent give 3.5, −1.5 and 4.5 percent): the windings are passive as long as
+  the reactance matrix is positive definite, which for three windings means that the square
+  roots of the three pair reactances satisfy the strict triangle inequality, and does not
+  depend on the winding chosen as winding 0. A set that is not is E342.
+- The resistances of the windings (u_r of a pair the sum of those of its two windings) always
+  give a positive semidefinite resistance matrix. Pair losses can give one that is not (their
+  star equivalent has a negative resistance): the transformer is accepted with W340, which
+  gives the time constant with which the currents of all windings short-circuited at once
+  would grow. The steady state is defined, and a run much shorter than that time constant is
+  hardly affected.
+- `no_load_current_percent`, `no_load_loss_kw` and `saturation` are on the rated power and the
+  voltage of winding 0, as for two windings: the magnetizing branch is across the terminals
+  of winding 0. Where the saturation matters, make the winding closest to the core winding 0.
+  `magnetizing_leakage` (`{"resistance_percent": .., "reactance_percent": ..}`, ≥ 0, on the
+  rating and the voltage of winding 0) puts that part of the leakage of winding 0 in front of
+  the magnetizing branch, which then sits behind it; the short-circuit impedances of the pairs
+  do not change. Its reactance must be less than that of winding 0 with every other winding
+  short-circuited, 1/(1ᵀX⁻¹1) (E342 tells the value). With half the leakage of the pair
+  (0, 1) there and the other windings open, the transformer is the two-winding T circuit of
+  that pair.
+- `tap_changes` give `rated_voltage_kv` with one voltage per winding; the ratios, the leakage
+  at the new voltages and the magnetizing branch (keeping the flux per turn of winding 0)
+  change together, as one event of the transformer. A change of the percentages
+  (`impedance_percent` in a tap change) is for two windings only.
+- The columns `I(T1.0)` … `I(T1.<N−1>)` are the currents into the dotted end of each winding;
+  a measurement chooses one with `"terminal"`. A winding may be left open.
+- Diagnostics: E340 for fewer than two or more than eight windings and for lists of rated
+  voltages (also of a tap change) of another length; E341 for fields that do not fit the
+  number of windings (`short_circuit` or `magnetizing_leakage` with two windings,
+  `impedance_percent` or `resistance_percent` with more) and for pairs that are missing,
+  given twice or not two windings i < j; E130 and E132 for the values of a pair as for two
+  windings; E342 and W340 as above.
+- `examples/three_winding_transformer.json` has a three-winding transformer whose star
+  equivalent has a negative branch, with a fault on one of its windings.
 
 ## Lines and coupled branches of N conductors
 
@@ -2698,10 +2777,16 @@ with W225 ([below](#diagnostics)); use `2s-dirk` there.
  "double_layer_capacitance_f_per_m2": 2.0}
 ```
 
-A stack of electrolysis cells in series (format `"0.16"`). The voltage of a cell at the
+A stack of electrolysis cells in series (format `"0.16"`). The cell is given in one of two
+forms, which exclude each other: the empirical form of Ulleberg (2003) with the three
+coefficient fields below, or, from format `"0.22"`, the physical Tafel form of a PEM cell in
+the block `tafel` ([below](#pem-cells-in-the-tafel-form)). Without `tafel`, `ohmic_coefficients`,
+`overvoltage_coefficients` and `current_density_coefficients` are all needed; with it, none of
+them is allowed (E291 for both, and for a model that has neither or only some of the three).
+The voltage of a cell at the
 current density j = I/A (I the current of the stack in A, A `electrode_area_m2`, the area of
 a cell times the number of cells in parallel) and the temperature T (`temperature_c`, °C)
-has the empirical form of Ulleberg (2003):
+has in the form of Ulleberg:
 
 u(j) = u_rev + (r1 + r2 T) j + (s1 + s2 T + s3 T²) log10((t1 + t2/T + t3/T²) j + 1),
 
@@ -2731,26 +2816,121 @@ dc source gives the same voltage within 5.4e-8 and 6.2e-8 through a step of 30 %
 - The signals `<name>.i` (A), `<name>.v` (V), `<name>.p` (W) and `<name>.h2_mol_per_s`
   (the hydrogen made, `faraday_efficiency`·N·I/(2F), F = 96485.33212 C/mol) are control
   blocks of the component, named like those of a converter (a block of the model named
-  `<name>.<...>` is E290).
+  `<name>.<...>` is E290). With a `temperature_signal` there is also
+  `<name>.initial_temperature_c`, the constant `temperature_c` in °C.
+- **The temperature as a control signal (format `"0.22"`).** `temperature_signal` names a
+  control signal in °C that gives the temperature T of the stack in place of the constant
+  `temperature_c`; `minimum_temperature_c` and `maximum_temperature_c` are then required (and
+  allowed only then), and the signal is limited to them. The resistance, the reversible
+  voltage and the overvoltage of activation follow it: N (r1 + r2 T)/A, N u_rev(T) and
+  (N s(T), t(T)/A), with
+  u_rev(T) = `reversible_voltage_v` + k (T − `temperature_c`) and k =
+  `reversible_voltage_slope_v_per_c` (default 0, in V/°C; Pfennig et al. (2025) use −8.5e-4 for
+  water). The signal is read at a grid point and holds over the next time step, as the
+  value of a `controlled_resistor` does, so a loop through the stack (`<name>.p`, `<name>.i`
+  → a heat balance → the temperature) has a delay of one step; the heat balance itself is
+  made of control blocks (`integrator`, `lag`, `expression`, `pi`), not by the component:
+  the heat made is `<name>.p` minus N U_tn `<name>.i` (U_tn = ΔH/(2F), 1.48 V), and cooling
+  is the user's.
+  - Before the controls are first evaluated at t = 0, in the dc solution and in the phasor
+    solutions of the steady-state initialization and of the frequency scan, the temperature
+    is `temperature_c`. Give the integrator that makes the temperature
+    `"initial_value": "<name>.initial_temperature_c"` so that the coefficients do not jump
+    at the first grid point (a jump in a run that starts in its steady state is W220).
+  - A signal outside the limits is held at the limit, and warning W272 counts the grid points
+    at which it was below and above (the component does not limit the temperature to the
+    boiling point, which depends on the pressure: choose `maximum_temperature_c` for the stack). NaN and infinity in the signal stop
+    the run with E251, as for every signal.
+  - A change of the resistance is a switching action without an event, as for the
+    `controlled_resistor`: the matrix is factorized again, and under the trapezoidal rule two
+    backward-Euler half steps follow. A temperature that changes at every step does that at every
+    step; pass it through a `sampler` (a period of the order of 0.1 to 1 s, long against the
+    time step) so that it changes rarely, at the price of a temperature that is held between the
+    samples. A
+    signal that equals `temperature_c` gives the same coefficients, the three elements answer
+    "unchanged", and the run is the same as without a signal to the last bit
+    (`crates/openkeito-core/tests/electrolyzer_temperature.rs`, `crates/openkeito-cli/tests/electrolyzer_temperature.rs`).
+    A model without `temperature_signal` does not meet any of this code.
+  - The range is checked as a whole (E130, E132): minimum < maximum, minimum above −273.15,
+    `temperature_c` within them, and — when t2 or t3 is not 0 — the range without 0 °C (t2/T
+    and t3/T² divide by it). r1 + r2 T must stay above 0, s above or equal to 0 (checked at the ends and
+    at the vertex of the parabola in T) and t above or equal to 0 (the parabola in 1/T, at its
+    ends and vertex) over the whole range, so that the equations are those of a cell at every
+    temperature the signal may take. The coefficients of the example turn t negative above
+    106.7 °C: a maximum of 110 °C is E130.
 - The coefficients come from a fit to measured cells; Ulleberg (2003) gives the method. The
   example uses the values tabulated by Cantisani et al. (arXiv:2311.09882, Table I, from
   Rizwan et al. 2021), which do not state the base of their logarithm: check the base of a
   set of coefficients before use (for a natural logarithm, multiply s1, s2 and s3 by ln 10).
 - **PEM cells in the Tafel form.** Papers on PEM cells give the activation overvoltage as
-  (RT/(nF))·[ln(j/i0,a)/α_a + ln(j/i0,c)/α_c] with a resistance per area r. At one
-  temperature this is the form above, exactly for any α_a and α_c: s =
-  ln 10·(RT/(nF))·(1/α_a + 1/α_c), t = 1/i0,eff with ln i0,eff = (ln i0,a/α_a +
+  (R_g T/(nF))·[ln(j/i0,a)/α_a + ln(j/i0,c)/α_c] with a resistance per area r. At one
+  temperature this is the form of Ulleberg, exactly for any α_a and α_c: s =
+  ln 10·(R_g T/(nF))·(1/α_a + 1/α_c), t = 1/i0,eff with ln i0,eff = (ln i0,a/α_a +
   ln i0,c/α_c)/(1/α_a + 1/α_c), r1 = r. The only difference is the "+1" inside the
   logarithm: the component's cell voltage is higher by s·log10(1 + i0,eff/j), which grows
-  with i0,eff and falls with j. `openkeito.electrolyzer.tafel_coefficients` returns the
-  fields ([python.md](python.md#electrolyzer-stacks)). Every coefficient it returns is a
-  constant, so the set holds at its temperature only: changing `temperature_c` then changes
-  nothing, and another temperature needs u_rev, r and the exchange current densities
-  evaluated there and the function called again. The test set of a PEM stack is the cell of
-  Pfennig et al. (2025, Tables 2 and 6: 25 cells of 6000 cm² at 60 °C, i0,a = 1.0000001e-5
-  and i0,c = 0.278 A/cm², α = 0.5 for both): u_rev = 1.19912 V, r1 = 1.2313e-5 Ω·m²,
-  s1 = 0.13221 V, t1 = 0.05998 m²/A, 1.91770 V a cell at 2.4374 A/cm² where the paper's
-  stack has 1.91830 V ([tutorial 2](tutorial/02-electrolyzer-plant.md) derives it).
+  with i0,eff and falls with j (at most 1.04 mV from 0.1 A/cm², 9 mV at 0.01 A/cm² for the
+  cell below). `openkeito.electrolyzer.tafel_coefficients` returns the fields of that
+  mapping at one temperature ([python.md](python.md#electrolyzer-stacks)); every coefficient it
+  returns is a constant, so the set holds at its temperature only. Where the temperature moves
+  (a `temperature_signal`), use the block `tafel`.
+- **The block `tafel` (format `"0.22"`).**
+
+  ```json
+  {"type": "electrolyzer_stack", "name": "PEM1", "nodes": ["dc", "gnd"],
+   "cells_in_series": 25, "electrode_area_m2": 0.6, "temperature_c": 60.0,
+   "reversible_voltage_v": 1.1991225, "reversible_voltage_slope_v_per_c": -8.5e-4,
+   "tafel": {
+     "electrons": 2,
+     "anode":   {"exchange_current_density_a_per_m2": 0.10000001, "charge_transfer_coefficient": 0.5},
+     "cathode": {"exchange_current_density_a_per_m2": 2780.0,     "charge_transfer_coefficient": 0.5},
+     "membrane_area_resistance_ohm_m2": 1.1101e-5, "membrane_arrhenius_k": 1268.0,
+     "other_area_resistance_ohm_m2": 1.0381e-6}}
+  ```
+
+  The values of the block are those at `temperature_c` (T0), and the temperature is taken in
+  kelvin, T_K = T + 273.15, so a range of temperatures may contain 0 °C (and the stack may
+  have `temperature_c` 0): only T_K > 0 is needed. `electrons` n (a whole number ≥ 1);
+  `anode` and `cathode` each have `exchange_current_density_a_per_m2` (> 0),
+  `charge_transfer_coefficient` (> 0) and an optional `activation_energy_j_per_mol` E_a (≥ 0,
+  default 0, a current density that does not depend on the temperature):
+  i0(T) = i0(T0)·exp(−E_a/R_g·(1/T_K − 1/T0_K)); `membrane_area_resistance_ohm_m2` r_m (≥ 0),
+  with `membrane_arrhenius_k` B (default 0; a finite number in kelvin):
+  r_m(T) = r_m(T0)·exp(B·(1/T_K − 1/T0_K)); `other_area_resistance_ohm_m2` r_o (≥ 0, default 0, of
+  the plates and collectors, independent of the temperature). r_m + r_o must be > 0. The
+  stack of N cells has the coefficients of the circuit
+
+  - E = N·u_rev(T), with u_rev(T) = `reversible_voltage_v` + k·(T − T0) and k =
+    `reversible_voltage_slope_v_per_c` (a field of both forms);
+  - R = N·(r_m(T) + r_o)/A;
+  - a = N·ln 10·(R_g T_K/(nF))·(1/α_a + 1/α_c) and b = 1/(i0,eff(T)·A), with ln i0,eff =
+    (ln i0,a(T)/α_a + ln i0,c(T)/α_c)/(1/α_a + 1/α_c),
+
+  and the overvoltage `a·log10(b|I| + 1)`: the "+1" is kept (it is defined at I = 0, odd below it,
+  and the solver's branch is the same as for the form of Ulleberg), and the sum of
+  the two Butler–Volmer terms (an inverse hyperbolic sine) is not used: below about
+  0.01 A/cm² the cell voltage is higher than the Tafel form by s·log10(1 + i0,eff/j). R_g =
+  8.314462618 J/(mol K) and F = 96485.33212 C/mol (CODATA 2018), the values of
+  `tafel_coefficients`. The same function gives the coefficients at the temperature of a
+  `temperature_signal`, so a signal that equals `temperature_c` gives the very same files as no
+  signal (`crates/openkeito-cli/tests/electrolyzer_temperature.rs`). At `temperature_c` the
+  numbers are those of `tafel_coefficients` (`python/tests/test_electrolyzer.py`).
+
+  The cell of Pfennig et al. (2025, Tables 2 and 6, a plate and a current collector per cell:
+  25 cells of 6000 cm², i0,a = 1.0000001e-5 and i0,c = 0.278 A/cm², α = 0.5, a membrane of
+  178 µm with the conductivity of Springer et al. at λ = 22, plates and collectors of 12 mm at
+  133.3 S/cm and 2 mm at 145 S/cm, u_rev = 1.229 − 8.5e-4 (T_K − 298) V) is the example: at
+  60 °C and 2.4374 A/cm² its equations give 1.91342 V a cell where the paper's table has
+  1.91830 V, and the component 1.91346 V (the "+1" adds 0.04 mV; [tutorial 2](tutorial/02-electrolyzer-plant.md)
+  counts 26/25 plates and 2 collectors per cell and gets 1.91770 V). From 20 to 90 °C the
+  component equals the equations plus s·log10(1 + i0,eff/j) within 1e-12, and at 3 A/cm² it
+  is 2.5 mV above and 7.3, 6.3 and 7.9 mV below the values read off the paper's figure 8 at 0,
+  30, 60 and 90 °C (a reading good to about 10 mV; `python/tests/test_electrolyzer.py`). The
+  solver agrees with the current of the equation at a voltage within 9.2e-12 (−10 to 90 °C, two sets, one with activation
+  energies) and a step of the signal from 20 to 80 °C within 7.2e-13, with both methods
+  (`crates/openkeito-core/tests/electrolyzer_tafel.rs`). A fit of the form of Ulleberg over a
+  range of temperatures cannot do this: the resistance of the Arrhenius membrane is not linear
+  in T, and the cell voltage is off by up to 9.7 mV over 40 to 80 °C and 37 mV over 20 to 90 °C
+  ([ADR 0005](adr/0005-pem-electrolyzer-in-physical-tafel-form.md)).
 - **The double-layer capacitance** sets only how fast the overvoltage follows the current;
   the steady state does not depend on it. The time constant is c·s/(ln 10·(j + 1/t)), the
   same for any N and A and inversely proportional to j + 1/t. The examples use 2 F/m², with
@@ -2766,8 +2946,10 @@ dc source gives the same voltage within 5.4e-8 and 6.2e-8 through a step of 30 %
   `piecewise_linear` block that turns a power reference into a dc voltage reference
   ([python.md](python.md#electrolyzer-stacks)).
 
-Example: `examples/electrolyzer.json` (a stack behind a rectifier, started in its steady
-state without excluded components).
+Examples: `examples/electrolyzer.json` (a stack behind a rectifier, started in its steady
+state without excluded components) and `examples/electrolyzer_thermal.json` (a PEM stack in the
+form `tafel` whose temperature is the signal of a heat balance made of control blocks, passed
+through a `sampler`; [tutorial 3](tutorial/03-electrolyzer-thermal.md)).
 
 Guilbert, D., Vitale, G. (2019). Dynamic emulation of a PEM electrolyzer by time constant
 based exponential model. *Energies* 12(4), 750.
@@ -3065,15 +3247,16 @@ errors, with W warnings.
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
-| W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor` outside its limits (W272) |
+| W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor`, or the `temperature_signal` of an `electrolyzer_stack`, outside its limits (W272) |
 | E280–E284, W280–W282 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings, the masses, sections and torque shares of a `shaft` (E283), the open-circuit curve and `q_axis` of `saturation` (E284); an unbalanced start; a time step long for the torsional natural frequencies of a shaft (W281); an air-gap flux beyond the open-circuit curve (W282) |
-| E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
+| E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`; of an `electrolyzer_stack`: `tafel` together with the coefficients of Ulleberg, and neither or only some of the three coefficient fields without `tafel`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E302 | command | the threads of a batch could not be started (`--jobs`, `jobs=` in Python): no case ran and the output directory was left as it was |
 | E310, E311, W310–W312 | validation; run (W310, W311) | `voltage_dependent_load`: shares that do not add up to 1 or give a negative active power (E310); a power that is a number with another value in `operating_point` (E311: more than 1e-6 of it and 1e-9 MW apart); a signal of the active power below 0 (W310), a steady state below `minimum_voltage_pu` (W311), a power given by a signal without a value in `operating_point`, in a steady state or a frequency scan (W312) |
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |
 | E330, E331, W330, W331 | validation; run (E331, W330, W331) | induction machines: both `load_torque` and `load_torque_signal` (E330); a steady state without a slip on the stable part of the torque-slip curve, a load torque beyond the largest torque at the solved voltage (E331); a steady state with no voltage at the terminals (a network that cannot drive a tenth of the no-load current of the machine), the machine starting at `initial_slip` without flux (W330); a speed below −0.01 pu (W331) |
+| E340–E342, W340 | validation | transformers of three or more windings ([above](#transformers-of-three-or-more-windings)): the number of windings and the lengths of the lists of rated voltages (E340); fields that do not fit the number of windings, pairs missing, given twice or not two windings i < j (E341); short-circuit reactances that are not those of a passive transformer, or `magnetizing_leakage` not less than the reactance of winding 0 with the others short-circuited (E342); short-circuit resistances whose matrix referred to winding 0 is not positive semidefinite, with the time constant of their growth (W340) |
 | E400–E403 | validation | batch files |
 | E500–E507 | validation | schedule files (see [python.md](python.md#schedules-and-time-slices)) |
 | E510–E517 | Python | requirement files of grid-connection tests, checked by `openkeito.requirements` (see [python.md](python.md#requirement-files)) |

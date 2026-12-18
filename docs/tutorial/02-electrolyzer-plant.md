@@ -64,7 +64,9 @@ densities of operation: with i0,c = 0.278 A/cm² its cathode term is negative be
 
 **The set holds at 60 °C only.** Every coefficient it returns is a constant, so changing
 `temperature_c` of this stack changes nothing. For another temperature, evaluate u_rev, r
-and the exchange current densities there and call `tafel_coefficients` again.
+and the exchange current densities there and call `tafel_coefficients` again; where the
+temperature moves during a run, give the stack the block `tafel`, which follows it
+([tutorial 3](03-electrolyzer-thermal.md)).
 
 ![Cell voltage over current density of the two cells](figures/t2_polarization.png)
 
@@ -214,8 +216,8 @@ study, run both values; if only its steady states matter, the value does not.
 | the rectifier and the transformer are rated for the power | by hand |
 | a result does not hang on the double-layer capacitance, or both values are shown | two runs |
 
-What the model leaves out: the temperature is constant (the paper's thermal model is not
-in the component); pressure, gas crossover, the diffusion overvoltage and ageing are not
+What the model leaves out: the temperature is constant here (a temperature that follows a
+heat balance is [tutorial 3](03-electrolyzer-thermal.md); the component has no thermal model); pressure, gas crossover, the diffusion overvoltage and ageing are not
 modelled; the rectifier is averaged; the PEM coefficients come from the equations of one
 paper with its own fitted exchange current densities, not from a measured stack.
 
@@ -225,6 +227,8 @@ paper with its own fitted exchange current densities, not from a measured stack.
   from the Tafel form, and the values of the double-layer capacitance.
 - [python.md, Electrolyzer stacks](../python.md#electrolyzer-stacks): `tafel_coefficients`,
   `size_stack`, `stack_at_power`.
+- [Tutorial 3](03-electrolyzer-thermal.md): a PEM stack whose temperature follows a heat
+  balance of control blocks.
 - Planned: grid faults and weak grids with this plant.
 
 Guilbert, D., Vitale, G. (2019). Dynamic emulation of a PEM electrolyzer by time constant

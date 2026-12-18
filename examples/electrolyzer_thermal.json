@@ -1,0 +1,45 @@
+{
+  "format": "openkeito-model",
+  "version": "0.22",
+  "name": "PEM electrolyzer stack with its heat balance",
+  "description": "A PEM stack of 25 cells of 0.6 m2 (the cell of Pfennig et al. 2025 in the physical Tafel form, the block tafel) carries a constant 14624 A (2.4374 A/cm2) from a current source, and its temperature is a control signal. Control blocks make the heat balance: the heat made, EL1.p minus 25 * 1.48121 V * EL1.i (158.0 kW at the start), less a loss of 67 W/K to 25 degC and the cooling, charges a thermal capacity of 20 kJ/K (about a fortieth of the 815 kJ/K of the paper's stack, so that a few seconds show what takes minutes) in an integrator that starts at EL1.initial_temperature_c (60 degC). A PI cooling, limited to 0 to 250 kW, takes over above the set point of 75 degC. A sampler passes the temperature to the stack every 20 ms, so that the stack sees 400 changes of the temperature in the 8 s (611 factorizations in 160000 steps) and not one at every step. The temperature rises from 60 degC through 76.5 degC at 2.8 s to 75.4 degC, and the cell voltage falls from 1.913 V to 1.878 V (2.3 mV/K). No limit of the temperature is reached (no W272); W183 only says that the controls start from their own initial values.",
+  "simulation": {
+    "time_step_s": 5e-5,
+    "end_time_s": 8.0,
+    "initialization": "steady_state"
+  },
+  "components": [
+    {"type": "current_source", "name": "J1", "nodes": ["gnd", "dc"], "waveform": {"type": "dc", "value": 14624.0}},
+    {"type": "electrolyzer_stack", "name": "EL1", "nodes": ["dc", "gnd"], "cells_in_series": 25, "electrode_area_m2": 0.6,
+      "temperature_c": 60.0, "temperature_signal": "t_sampled_c", "minimum_temperature_c": 10.0, "maximum_temperature_c": 95.0,
+      "reversible_voltage_v": 1.1991225, "reversible_voltage_slope_v_per_c": -8.5e-4,
+      "tafel": {
+        "electrons": 2,
+        "anode": {"exchange_current_density_a_per_m2": 0.10000001, "charge_transfer_coefficient": 0.5},
+        "cathode": {"exchange_current_density_a_per_m2": 2780.0, "charge_transfer_coefficient": 0.5},
+        "membrane_area_resistance_ohm_m2": 1.1101e-5, "membrane_arrhenius_k": 1268.0,
+        "other_area_resistance_ohm_m2": 1.0381e-6},
+      "double_layer_capacitance_f_per_m2": 2.0}
+  ],
+  "controls": [
+    {"type": "gain", "name": "q_tn_w", "input": "EL1.i", "gain": 37.03025},
+    {"type": "sum", "name": "q_gen_w", "inputs": ["EL1.p", "q_tn_w"], "signs": [1.0, -1.0]},
+    {"type": "expression", "name": "q_loss_w", "inputs": ["t_stack_c"], "expression": "67*(t_stack_c - 25)"},
+    {"type": "constant", "name": "t_set_c", "value": 75.0},
+    {"type": "sum", "name": "t_err_c", "inputs": ["t_stack_c", "t_set_c"], "signs": [1.0, -1.0]},
+    {"type": "pi", "name": "q_cool_w", "input": "t_err_c", "proportional_gain": 80000.0, "integral_gain_per_s": 20000.0,
+      "output_min": 0.0, "output_max": 250000.0},
+    {"type": "sum", "name": "q_net_w", "inputs": ["q_gen_w", "q_loss_w", "q_cool_w"], "signs": [1.0, -1.0, -1.0]},
+    {"type": "integrator", "name": "t_stack_c", "input": "q_net_w", "gain_per_s": 5e-5, "initial_value": "EL1.initial_temperature_c"},
+    {"type": "sampler", "name": "t_sampled_c", "input": "t_stack_c", "period_s": 0.02, "initial_output": 60.0}
+  ],
+  "outputs": [
+    {"type": "node_voltage", "node": "dc"},
+    {"type": "signal", "signal": "EL1.p"},
+    {"type": "signal", "signal": "q_gen_w"},
+    {"type": "signal", "signal": "q_cool_w"},
+    {"type": "signal", "signal": "t_stack_c"},
+    {"type": "signal", "signal": "t_sampled_c"},
+    {"type": "signal", "signal": "EL1.h2_mol_per_s"}
+  ]
+}

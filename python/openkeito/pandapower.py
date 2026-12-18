@@ -17,6 +17,16 @@ model is the power-flow solution, and the model asks for
   rated voltage of its side where pandapower's power flow applies it
   (tap_changer_type "Ratio" or "Symmetrical" with tap_side "hv" or "lv");
   the phase shift sets the clock number.
+- Three-winding transformers (``trafo3w``): per phase one single-phase
+  ``transformer`` of three windings (the format version 0.22), whose pairs
+  of windings carry the short-circuit voltages of the table; the winding
+  of the loss side comes first, and its magnetizing branch sits behind half
+  the leakage of that winding (at the star point: all of it), where
+  pandapower's power flow puts it. The tap changer changes the rated voltage
+  of its winding (``tap_at_star_point``: and the leakage of the winding as
+  pandapower's equivalent two-winding transformer does); the clocks are
+  built from the connections of the vector group (30 degrees steps), and the
+  star point of an ungrounded wye is the node ``trafo3w<k>_<side>_n``.
 - Bus-bus switches: closed ones join the buses (or, with z_ohm > 0, become an
   impedance as in pandapower); open line and transformer switches leave the
   end of the branch on a node of its own, as does an out-of-service bus at
@@ -40,6 +50,7 @@ from __future__ import annotations
 
 import cmath
 import math
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -74,7 +85,7 @@ __all__ = [
 
 #: Tables whose in-service elements the converter cannot represent yet.
 UNSUPPORTED_TABLES = [
-    "trafo3w", "impedance", "ward", "xward", "dcline", "svc", "tcsc", "ssc", "vsc", "vsc_stacked", "vsc_bipolar",
+    "impedance", "ward", "xward", "dcline", "svc", "tcsc", "ssc", "vsc", "vsc_stacked", "vsc_bipolar",
     "bus_dc", "line_dc", "source_dc", "load_dc",
     "asymmetric_load", "asymmetric_sgen", "motor",
 ]
@@ -115,15 +126,17 @@ def _vector_group(letters: Any, shift_degree: float) -> tuple[str | None, str | 
     return (f"YNyn{clock}" if clock % 2 == 0 else f"Dyn{clock}"), None
 
 
-def _taps(row: Any) -> tuple[dict[str, float], float, str | None, bool]:
+def _taps(row: Any, sides: tuple[str, ...] = ("hv", "lv")) -> tuple[dict[str, float], float, str | None, bool]:
     """What the tap changers of a transformer (tap_* and tap2_*) do in the
-    power flow of pandapower 3: (factors on the rated voltages of "hv" and
-    "lv", added phase shift in degrees, problem, ignored).
+    power flow of pandapower 3: (factors on the rated voltages of the
+    ``sides`` ("hv" and "lv"; a three-winding transformer also has "mv"),
+    added phase shift in degrees (the side that is not "hv" lags more
+    behind with it), problem, ignored).
 
     pandapower applies a tap only with tap_changer_type "Ratio",
-    "Symmetrical" or "Ideal" and tap_side "hv" or "lv"; `ignored` says that a
-    tap away from its neutral position was left out for that reason."""
-    factor = {"hv": 1.0, "lv": 1.0}
+    "Symmetrical" or "Ideal" and a tap_side of the ``sides``; `ignored` says
+    that a tap away from its neutral position was left out for that reason."""
+    factor = {side: 1.0 for side in sides}
     shift = 0.0
     ignored = False
     if "tap_dependency_table" in row.index and _flag(row["tap_dependency_table"]):
@@ -137,7 +150,7 @@ def _taps(row: Any) -> tuple[dict[str, float], float, str | None, bool]:
             continue
         kind = row[f"tap{t}_changer_type"] if f"tap{t}_changer_type" in row.index else None
         side = row[f"tap{t}_side"] if f"tap{t}_side" in row.index else None
-        if kind not in ("Ratio", "Symmetrical", "Ideal") or side not in ("hv", "lv"):
+        if kind not in ("Ratio", "Symmetrical", "Ideal") or side not in sides:
             ignored = True
             continue
         direction = 1.0 if side == "hv" else -1.0
@@ -153,6 +166,296 @@ def _taps(row: Any) -> tuple[dict[str, float], float, str | None, bool]:
             factor[side] *= math.hypot(re, im)
             shift += math.degrees(math.atan(direction * im / re))
     return factor, shift, None, ignored
+
+#: The sides of a three-winding transformer; the pairs of windings and the
+#: short-circuit voltage of each in the table.
+_SIDES = ("hv", "mv", "lv")
+_ABC = "abc"
+_PAIR_COLUMN = {("hv", "mv"): "hv", ("mv", "lv"): "mv", ("hv", "lv"): "lv"}
+
+
+def _letters3(letters: Any) -> list[tuple[bool, bool]] | None:
+    """(delta, grounded star point) of the three sides from the vector group
+    of a trafo3w ("YNyn0d5", "YN0yn0yn0", "Dyyn": the letters of each side,
+    optionally followed by its clock number, which the phase shifts decide),
+    or None when it does not say them."""
+    if not isinstance(letters, str):
+        return None
+    text = letters.strip()
+    tokens = re.findall(r"([YyDd][Nn]?)(\d*)", text)
+    if len(tokens) != 3 or "".join(a + b for a, b in tokens) != text:
+        return None
+    out = []
+    for letter, _ in tokens:
+        delta = letter[0] in "Dd"
+        if delta and len(letter) > 1:
+            return None
+        out.append((delta, len(letter) > 1))
+    return out
+
+
+def _winding_of_phase(delta: bool, lag_degree: float, hv_offset: float) -> tuple[int, int, int] | None:
+    """How the winding of the unit of phase p of a side that lags the high
+    voltage side by ``lag_degree`` joins the lines: (m, reversed, d), the
+    winding between line p + m and, for a delta, line p + m + d (a wye:
+    that and the star point), with the ends swapped when ``reversed``. The
+    voltage across it has the angle of the winding of the high voltage side
+    (``hv_offset`` from its line voltage), as the single-phase windings
+    of one unit need; None when no connection does. Positive and negative
+    sequence then both shift as the standard connections do."""
+    for d in ((1, -1) if delta else (0,)):
+        for m in range(3):
+            for reversed_ in (0, 1):
+                angle = -lag_degree - 120.0 * m + 180.0 * reversed_ + (30.0 * d if delta else 0.0)
+                if abs((angle - hv_offset + 180.0) % 360.0 - 180.0) < 1e-6:
+                    return m, reversed_, d
+    return None
+
+
+def _connections(types: list[tuple[bool, bool]], lag: dict[str, float]) -> list[tuple[int, int, int]] | None:
+    """The connection of every side (``_winding_of_phase``) for its type
+    (delta, grounded), or None when one side cannot be built."""
+    hv_offset = 30.0 if types[0][0] else 0.0
+    out: list[tuple[int, int, int]] = [(0, 0, 1 if types[0][0] else 0)]
+    for k, side in enumerate(_SIDES[1:], start=1):
+        found = _winding_of_phase(types[k][0], lag[side], hv_offset)
+        if found is None:
+            return None
+        out.append(found)
+    return out
+
+
+def _trafo3w(idx: Any, row: Any, names: list[str], closed: list[bool], out: list[bool], f_hz: float,
+             losses: str, trafo_model: str, angles: bool) -> tuple[list[dict[str, Any]], dict[str, Any], list[str], list[str]]:
+    """The three single-phase transformers of a trafo3w: (components, what
+    the mapping says of them, assumptions, problems). ``closed`` says which
+    sides are joined to their bus, ``out`` which branches pandapower's power
+    flow takes out (at an out-of-service bus, or with an open switch when it
+    neglects them); at an open switch the branch stays and keeps its
+    magnetizing branch.
+
+    The star equivalent that pandapower builds (a two-winding transformer
+    per side to an auxiliary bus at the high rated voltage, with the
+    short-circuit voltages of the pairs turned into the branches of a star)
+    is what the pairs of windings give back: the leakage between the
+    windings of a pair of the table is the one of the table. A tap changer
+    changes the rated voltage of its winding, and at the star point also
+    the leakage of that branch, in proportion to the square of the change
+    (the rated voltage of the star side stays, that of the terminal does
+    not). The magnetizing branch of the loss side is behind half the leakage
+    of its winding."""
+    label = f"trafo3w/{idx}"
+    problems: list[str] = []
+    assumed: list[str] = []
+    sn = {s: get(row, f"sn_{s}_mva", math.nan) for s in _SIDES}
+    vn = {s: get(row, f"vn_{s}_kv", math.nan) for s in _SIDES}
+    vk = {s: get(row, f"vk_{s}_percent", math.nan) for s in _SIDES}
+    vkr = {s: get(row, f"vkr_{s}_percent", math.nan) for s in _SIDES}
+    for what, values in (("sn_*_mva", sn), ("vn_*_kv", vn), ("vk_*_percent", vk)):
+        if not all(finite(v) and v > 0 for v in values.values()):
+            problems.append(f"{label}: {what} must be > 0 on every side")
+    if not all(finite(v) and v >= 0 for v in vkr.values()):
+        problems.append(f"{label}: vkr_*_percent must be >= 0 on every side")
+    for s in _SIDES:
+        if finite(vk[s]) and finite(vkr[s]) and vkr[s] >= vk[s]:
+            problems.append(f"{label}: vkr_{s}_percent must be less than vk_{s}_percent")
+    if problems:
+        return [], {}, assumed, problems
+
+    factor, tap_shift, problem, ignored = _taps(row, _SIDES)
+    if problem:
+        return [], {}, assumed, [f"{label}: {problem}"]
+    if ignored:
+        assumed.append("tap position left out as in pandapower's power flow, which applies a tap only with "
+                       "tap_changer_type Ratio, Symmetrical or Ideal and tap_side hv, mv or lv")
+    tap_side = row["tap_side"] if "tap_side" in row.index else None
+    star_tap = "tap_at_star_point" in row.index and _flag(row["tap_at_star_point"])
+    if star_tap and tap_shift != 0 and "tap_changer_type" in row.index and row["tap_changer_type"] == "Ideal":
+        return [], {}, assumed, [f"{label}: tap_at_star_point with a tap_changer_type 'Ideal' away from its "
+                                 "neutral position is not supported yet"]
+    # The lag of each side behind the high-voltage side: the shift of the
+    # table, and that of the tap changer for the sides behind its winding.
+    lag = {"hv": 0.0, "mv": get(row, "shift_mv_degree", 0.0), "lv": get(row, "shift_lv_degree", 0.0)}
+    if tap_side == "hv":
+        lag["mv"] += tap_shift
+        lag["lv"] += tap_shift
+    elif tap_side in ("mv", "lv"):
+        lag[tap_side] += tap_shift
+    for s in ("mv", "lv"):
+        clock = lag[s] / 30.0
+        if abs(clock - round(clock)) > 1e-9:
+            problems.append(f"{label}: phase shift {lag[s]:g} degrees of the {s} side is not a multiple of 30 "
+                            "(phase-shifting transformers are not supported yet)")
+    if problems:
+        return [], {}, assumed, problems
+    if any(lag[s] != 0 for s in _SIDES) and not angles:
+        return [], {}, assumed, [f"{label}: the power flow ran with calculate_voltage_angles=False, without the "
+                                 f"phase shift of {max(lag.values(), key=abs):g} degrees; run it with "
+                                 "calculate_voltage_angles=True"]
+
+    # Where the magnetizing branch is: pandapower puts it behind half the
+    # leakage of the loss side (the column loss_side of the row, else the
+    # option of the power flow) and, with the option "star", at the star point.
+    column = row["loss_side"] if "loss_side" in row.index else losses
+    branch_side = column if isinstance(column, str) and column in _SIDES else None
+    if branch_side and losses == "star":
+        return [], {}, assumed, [f"{label}: the loss_side {branch_side!r} of the row and the option "
+                                 "trafo3w_losses='star' both put the magnetizing branch in the power flow; "
+                                 "keep one of them"]
+    place = branch_side or ("star" if losses == "star" else None)
+    i0 = get(row, "i0_percent", 0.0)
+    pfe = get(row, "pfe_kw", 0.0)
+    sn_loss = sn[place] if place in _SIDES else sn["hv"]
+    if i0 < 0:
+        assumed.append("negative i0_percent taken by its magnitude, as pandapower does")
+    excited = abs(i0) > 0 or pfe > 0
+    if excited and place is None:
+        assumed.append("the loss side of the row is none of hv, mv, lv and the options are not 'star': no "
+                       "magnetizing branch, as in pandapower's power flow")
+        excited = False
+    if excited and trafo_model != "t":
+        return [], {}, assumed, [f"{label}: the power flow ran with trafo_model={trafo_model!r}; the model has "
+                                 "the magnetizing branch of trafo_model='t' (the default)"]
+    if excited and place in _SIDES and out[_SIDES.index(place)]:
+        # The branch of the loss side is out in pandapower's power flow, and
+        # its magnetizing branch with it.
+        assumed.append("magnetizing branch of a loss side that is out (out-of-service bus, or an open switch "
+                       "with neglect_open_switch_branches) left out with its branch, as pandapower does")
+        excited = False
+
+    # The star equivalent in per cent of the rating of the loss side (the
+    # first winding), and the pairs the model is given.
+    to_sc = {pair: sn_loss / min(sn[pair[0]], sn[pair[1]]) for pair in _PAIR_COLUMN}
+    z_pair: dict[tuple[str, str], complex] = {}
+    for pair, col in _PAIR_COLUMN.items():
+        z_pair[pair] = complex(vkr[col], math.sqrt(vk[col] ** 2 - vkr[col] ** 2)) * to_sc[pair]
+    star = {
+        "hv": (z_pair["hv", "mv"] + z_pair["hv", "lv"] - z_pair["mv", "lv"]) / 2,
+        "mv": (z_pair["hv", "mv"] + z_pair["mv", "lv"] - z_pair["hv", "lv"]) / 2,
+        "lv": (z_pair["hv", "lv"] + z_pair["mv", "lv"] - z_pair["hv", "mv"]) / 2,
+    }
+    moved = star_tap and any(abs(f - 1.0) > 0 for f in factor.values())
+    if moved:
+        # tap_at_star_point: the rated voltage of the star side of the
+        # branch stays and that of the winding is the changed one, so the
+        # leakage in per cent of the changed winding is the table's over f^2.
+        star = {s: star[s] / factor[s] ** 2 for s in _SIDES}
+        z_pair = {pair: star[pair[0]] + star[pair[1]] for pair in _PAIR_COLUMN}
+    first = place if place in _SIDES else "hv"
+    order = [first] + [s for s in _SIDES if s != first]
+    pairs = [(i, j) for i in range(3) for j in range(i + 1, 3)]
+    key = {(i, j): tuple(sorted((order[i], order[j]), key=_SIDES.index)) for i, j in pairs}
+    x = {(i, j): z_pair[key[i, j]].imag for i, j in pairs}
+    a, d, b = x[0, 1], x[0, 2], (x[0, 1] + x[0, 2] - x[1, 2]) / 2
+    det = a * d - b * b
+    if not (a > 0 and d > 0 and x[1, 2] > 0 and det > 1e-9 * a * d):
+        return [], {}, assumed, [
+            f"{label}: the short-circuit voltages of the three pairs of windings are not those of a passive "
+            f"transformer: their reactances (per cent of {sn_loss:g} MVA) {x[0, 1]:.4g}, {x[0, 2]:.4g} and "
+            f"{x[1, 2]:.4g} do not make a positive definite matrix (the square roots of the three must satisfy "
+            "the strict triangle inequality)"]
+    c_max = det / x[1, 2]
+
+    short_circuit = []
+    for (i, j) in pairs:
+        pair = key[i, j]
+        base = min(sn[pair[0]], sn[pair[1]])
+        if moved:
+            z = z_pair[pair] / to_sc[pair]
+            k_percent, r_percent = abs(z), z.real
+        else:
+            k_percent, r_percent = vk[_PAIR_COLUMN[pair]], vkr[_PAIR_COLUMN[pair]]
+        if r_percent < 0:
+            problems.append(f"{label}: the resistance of the pair {pair[0]}-{pair[1]} is negative after the "
+                            "tap at the star point")
+        short_circuit.append({"windings": [i, j], "impedance_percent": k_percent, "resistance_percent": r_percent,
+                              "base_power_mva": base / 3.0})
+    if problems:
+        return [], {}, assumed, problems
+
+    # The no-load current is not less than the loss in the model, in the
+    # figures of the unit of one phase (the rounding must not decide).
+    scale = factor[place] ** 2 if moved and place in _SIDES else 1.0
+    unit_loss_kw, unit_rated_mva = pfe * scale / 3.0, sn_loss / 3.0
+    no_load_current = max(abs(i0) * scale, 100 * unit_loss_kw / (1000 * unit_rated_mva))
+    leak = star[place] / 2 if place in _SIDES else (star["hv"] if place == "star" else 0j)
+    magnetizing: dict[str, Any] = {}
+    if excited:
+        r_leak, x_leak = leak.real, leak.imag
+        if abs(r_leak) < 1e-12 * max(abs(leak), 1.0):
+            r_leak = 0.0
+        if abs(x_leak) < 1e-12 * max(abs(leak), 1.0):
+            x_leak = 0.0
+        if r_leak < 0 or x_leak < 0 or x_leak >= c_max * (1 - 1e-9):
+            where = "the star point" if place == "star" else f"half the leakage of the {place} winding"
+            reason = ("is not positive" if r_leak < 0 or x_leak < 0 else
+                      f"is not less than {c_max:.4g} per cent, the reactance of the first winding with the others "
+                      "short-circuited")
+            return [], {}, assumed, [
+                f"{label}: the magnetizing branch (trafo3w_losses {place!r}) would sit behind {where}, "
+                f"{r_leak:.4g} + j{x_leak:.4g} per cent of {sn_loss:g} MVA, which {reason}; the star equivalent "
+                "of the table has a branch the magnetizing branch cannot be placed behind"]
+        if r_leak > 0 or x_leak > 0:
+            magnetizing = {"resistance_percent": r_leak, "reactance_percent": x_leak}
+
+    # The connections: the letters of the vector group when they can be
+    # built with the phase shifts, else grounded stars where the clock is
+    # even and a delta where it is odd.
+    types = _letters3(row["vector_group"] if "vector_group" in row.index else None)
+    conn = _connections(types, lag) if types else None
+    if conn is None:
+        clocks = [round(lag[s] / 30.0) % 12 for s in _SIDES]
+        odd = [c % 2 == 1 for c in clocks]
+        if odd[1] and odd[2]:
+            types = [(True, False), (False, True), (False, True)]
+        else:
+            types = [(False, True)] + [(o, not o) for o in odd[1:]]
+        conn = _connections(types, lag)
+        assumed.append("no usable vector group; assumed YNynyn (even clocks), Dynyn (both odd) or YNynd/YNdyn "
+                       "(one odd, a delta where the clock is odd)")
+    assert conn is not None and types is not None
+
+    # An open side carries no current whatever its connection: a delta or a
+    # star without a grounded star point there would float (E141), so it is
+    # made a grounded star of the same rated voltage, whose winding does not
+    # have the current of a circulating zero-sequence flux either.
+    refloat = [not closed[k] and not (not types[k][0] and types[k][1]) for k in range(3)]
+    if any(refloat):
+        assumed.append("open side that is a delta or a star without a grounded star point: made a grounded star "
+                       "without current, as pandapower takes the branch out (its zero-sequence path is not kept)")
+    neutrals = {s: f"trafo3w{idx}_{s}_n" for k, s in enumerate(_SIDES)
+                if not types[k][0] and not types[k][1] and closed[k]}
+    components = []
+    for p in range(3):
+        windings = []
+        for w, side in enumerate(order):
+            k = _SIDES.index(side)
+            m, reversed_, d_step = (0, 0, 0) if refloat[k] else conn[k]
+            line = f"{names[k]}.{_ABC[(p + m) % 3]}"
+            if types[k][0] and not refloat[k]:
+                ends_ = [line, f"{names[k]}.{_ABC[(p + m + d_step) % 3]}"]
+            else:
+                ends_ = [line, neutrals.get(side, "gnd")]
+            windings.append(ends_[::-1] if reversed_ else ends_)
+        unit = {
+            "type": "transformer", "name": f"trafo3w{idx}_{_ABC[p]}", "windings": windings,
+            "rated_voltage_kv": [vn[s] * factor[s] / (1.0 if types[_SIDES.index(s)][0] else math.sqrt(3))
+                                 for s in order],
+            "rated_power_mva": unit_rated_mva, "rated_frequency_hz": f_hz,
+            "short_circuit": short_circuit,
+        }
+        if excited:
+            unit["no_load_current_percent"] = no_load_current
+            unit["no_load_loss_kw"] = unit_loss_kw
+            if magnetizing:
+                unit["magnetizing_leakage"] = magnetizing
+        components.append(unit)
+    info = {
+        "winding_sides": order,
+        "open_sides": [s for k, s in enumerate(_SIDES) if not closed[k]],
+        "neutral_nodes": list(neutrals.values()),
+    }
+    return components, info, assumed, []
 
 
 def from_pandapower(
@@ -275,7 +578,7 @@ def from_pandapower(
             else:
                 a, b = root(int(sw["bus"])), root(int(sw["element"]))
                 parent[max(a, b)] = min(a, b)
-        elif not closed and sw["et"] in ("l", "t"):
+        elif not closed and sw["et"] in ("l", "t", "t3"):
             open_ends[(str(sw["et"]), int(sw["element"]), int(sw["bus"]))] = f"sw{idx}"
 
     res_bus = net.res_bus
@@ -577,6 +880,31 @@ def from_pandapower(
             "no_load_loss_kw": pfe * n,
         }, [hb, lb])
 
+    # Three-winding transformers.
+    trafo3w_losses = str(options.get("trafo3w_losses", "hv")).lower()
+    neutral_nodes: list[str] = []
+    for idx, row in net.trafo3w.iterrows():
+        side_buses = [int(row[f"{side}_bus"]) for side in _SIDES]
+        if not _in_service(row):
+            continue
+        names3, closed3, out3 = [], [], []
+        for side, b in zip(_SIDES, side_buses):
+            switch = open_ends.get(("t3", int(idx), b))
+            closed3.append(switch is None and b in live_set)
+            out3.append(not bool(net.bus.at[b, "in_service"]) or (neglect_open and switch is not None))
+            names3.append(bus_name[b] if closed3[-1] else switch or f"trafo3w{idx}_{side}_open")
+        if not any(closed3):
+            continue
+        units, info, notes, found = _trafo3w(idx, row, names3, closed3, out3, f_hz, trafo3w_losses, trafo_model, angles)
+        for note in notes:
+            assumed[note].append(f"trafo3w/{idx}")
+        problems.extend(found)
+        if not units:
+            continue
+        add("trafo3w", idx, row, units, side_buses)
+        elements[-1].update(info)
+        neutral_nodes.extend(info["neutral_nodes"])
+
     if problems:
         raise ConversionError(problems)
 
@@ -585,7 +913,8 @@ def from_pandapower(
         outs: list[dict[str, Any]] = [{"type": "bus_voltage", "bus": b} for b in model_buses]
         if outputs == "all":
             outs += [{"type": "branch_current", "component": c["name"]} for c in components
-                     if c["type"] in ("pi_line", "coupled_rl", "three_phase_transformer")]
+                     if c["type"] in ("pi_line", "coupled_rl", "three_phase_transformer", "transformer")]
+            outs += [{"type": "node_voltage", "node": n} for n in neutral_nodes]
     else:
         outs = list(outputs)
 
@@ -615,7 +944,9 @@ def branch_powers(conversion: Conversion, result: Any) -> dict[str, list[complex
     """Three-phase complex powers (MVA) flowing from each bus into the
     converted lines and transformers, from the steady-state phasors of a run
     with ``outputs="all"``: component -> [S at buses[0], S at buses[1]].
-    Comparable with pandapower's res_line / res_trafo p and q."""
+    Comparable with pandapower's res_line / res_trafo p and q. A trafo3w
+    is under the name ``trafo3w<k>`` with [S at hv, S at mv, S at lv] (0 at
+    an open side), comparable with res_trafo3w."""
     ph = phasors(result)
     out: dict[str, list[complex]] = {}
     for c in conversion.model["components"]:
@@ -634,6 +965,28 @@ def branch_powers(conversion: Conversion, result: Any) -> dict[str, list[complex
             powers.append(3 * v * i.conjugate() / 1e6)
         if len(powers) == 2:
             out[c["name"]] = powers
+    units = {c["name"]: c for c in conversion.model["components"] if c["type"] == "transformer"}
+    for e in conversion.mapping.get("elements", []):
+        if "winding_sides" not in e:
+            continue
+        # The power into each side: the voltage across each of its windings
+        # times the current into its dotted end, summed over the phases.
+        total = {side: 0j for side in _SIDES}
+        complete = True
+        for unit in e["components"]:
+            for w, (dot, other) in enumerate(units[unit]["windings"]):
+                side = e["winding_sides"][w]
+                if side in e["open_sides"]:
+                    continue
+                i = ph.get(f"I({unit}.{w})")
+                v_dot = 0j if dot == "gnd" else ph.get(f"V({dot})")
+                v_other = 0j if other == "gnd" else ph.get(f"V({other})")
+                if i is None or v_dot is None or v_other is None:
+                    complete = False
+                    break
+                total[side] += (v_dot - v_other) * i.conjugate()
+        if complete:
+            out[e["element"].replace("/", "")] = [total[side] / 1e6 for side in _SIDES]
     return out
 
 
@@ -650,6 +1003,7 @@ TABLE_QUANTITIES: dict[str, dict[str, str]] = {
     "storage": {"active_power_mw": "p_mw", "reactive_power_mvar": "q_mvar", "in_service": "in_service"},
     "shunt": {"active_power_mw": "p_mw", "reactive_power_mvar": "q_mvar", "in_service": "in_service"},
     "trafo": {"tap_position": "tap_pos", "in_service": "in_service"},
+    "trafo3w": {"tap_position": "tap_pos", "in_service": "in_service"},
     "line": {"in_service": "in_service"},
 }
 

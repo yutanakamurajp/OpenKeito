@@ -207,13 +207,67 @@ power flow, and the model starts from it (`"initialization": "steady_state"`):
 | `sgen`, `storage` | `three_phase_current_source` with I = conj(S/3V); with `inverter_model="converter"` a `grid_following_converter` (the averaged inverter with its phase-locked loop, current control and current limit) whose references are the power-flow P and Q and whose operating point is the power-flow voltage, rated at `sn_mva` (missing: the apparent power / 0.9, a warning). `converter_parameters={"current_limit_pu": 1.2}` sets more of its fields |
 | `line` | `pi_line` with one section (`parallel` circuits combined; no capacitance: `coupled_rl`). Without zero-sequence data R0 = 3 R1, X0 = 3 X1, C0 = 0.6 C1 (a warning). `g_us_per_km` is a resistance to ground at each end (`line<k>_g0`, `line<k>_g1`) |
 | `trafo` | `three_phase_transformer`; the tap changes the rated voltage of its side where pandapower's power flow applies it (`tap_changer_type` Ratio or Symmetrical with `tap_side` hv or lv; otherwise it is left out, with a warning), `shift_degree` the clock number, `vector_group` the connections (YNyn for an even clock and Dyn for an odd one when missing). Ideal taps and `tap_step_degree` add to the phase shift, which must come to a multiple of 30°; `tap_dependency_table` is refused |
+| `trafo3w` | per phase one single-phase `transformer` of three windings (format version 0.22; `trafo3w<k>_a`, `_b`, `_c`) whose `short_circuit` pairs are the table's `vk_*_percent` and `vkr_*_percent` (`vk_hv` hv–mv, `vk_mv` mv–lv, `vk_lv` hv–lv, each with `base_power_mva` the smaller of the two `sn_*_mva` / 3), at the rated voltages of the sides (a wye: `vn/√3`, a delta: `vn`) and `rated_power_mva` = `sn` of the loss side / 3. Details below |
 | `switch` | closed bus-bus switches join the buses (with `z_ohm` > 0: a coupled RL as in pandapower); an open line or transformer switch leaves that end on a node of its own, as does an out-of-service bus at one end of a line (`line<k>_open`): the branch stays energized from its other end, as in the power flow. A branch without a closed end is left out. A transformer open at a delta or ungrounded-star winding is represented by its no-load power at the closed side (a warning) |
 
 The bus with pandapower index k becomes `bk` (buses joined by a switch take the smallest
 index) and row k of table t the component `tk`; `conv.mapping` lists both and `conv.bus(k)`
-gives the name. `trafo3w`, `impedance`, `ward`, `xward`, `dcline`, `svc`, the DC and VSC
+gives the name. `impedance`, `ward`, `xward`, `dcline`, `svc`, the DC and VSC
 tables and similar ones, and asymmetric elements raise `ConversionError` with the list of
 what to change. `conv.warnings` lists every assumption.
+
+A `trafo3w` is converted as pandapower's power flow solves it (the star equivalent that
+`_trafo_df_from_trafo3w` builds); the tests require the bus voltages and the powers of the three
+sides to meet the power flow within 1e-8 pu and MVA (`example_multivoltage`, with its `impedance`
+and `xward` out of service, and synthetic transformers with every clock, tap and loss side,
+negative star branches and open ends):
+
+- **Clocks and connections.** `shift_mv_degree` and `shift_lv_degree` (and the shift of a tap
+  changer) say how much each side lags the high-voltage side, in steps of 30°; anything else
+  is refused, as for two windings. The letters of `vector_group` (`"YNyn0d5"`, or
+  `"YN0yn0yn0"` as the standard types write it) say wye or delta and a grounded or ungrounded
+  star point of each side, if the shifts allow them; otherwise (and without a vector group)
+  the converter assumes grounded stars where the clock is even and a delta where it is odd, the
+  high-voltage side a delta when both clocks are odd, and warns. The star point of an
+  ungrounded wye is the node `trafo3w<k>_<side>_n` (`side` hv, mv or lv; a `node_voltage` output
+  with `outputs="all"`); a grounded one is `gnd`.
+  With one odd clock and no usable letters that side is a delta; if only a static generator
+  (a current source) is on its bus, OpenKeito may stop with **E143** (a node whose voltage
+  nothing holds), and a `vector_group` with a wye there avoids it.
+- **Taps.** `tap_side` hv, mv or lv with `tap_changer_type` Ratio, Symmetrical or Ideal changes
+  the rated voltage of its winding as for two windings. With `tap_at_star_point` the changed
+  winding is the star side of its branch in pandapower; the rated voltage of the winding is the
+  same, but the leakage of that branch in per cent of it is the table's divided by the square of
+  the change (the model's pairs of windings with that winding are written with it). An Ideal
+  phase shifter at the star point is refused away from its neutral position. `tap_dependency_table`
+  is refused.
+- **Magnetizing branch.** `pfe_kw` and `i0_percent` are on the loss side, `net._options["trafo3w_losses"]`
+  (`"hv"` by default) or the column `loss_side` of the row, which becomes winding 0 of the
+  transformer with `magnetizing_leakage` set to half the leakage of its star branch (all of it for
+  `"star"`), where pandapower's T model puts it. Where the table's star equivalent has a branch
+  that cannot hold it (a negative one, or half a branch beyond the reactance of the winding with the others
+  short-circuited), the conversion is refused with the values. `trafo_model="pi"` with a
+  magnetizing branch is refused as for two windings. An open switch (`et="t3"`) leaves the side
+  on a node of its own and its branch with its magnetizing branch in the power flow; an
+  out-of-service bus (or an open switch with `neglect_open_switch_branches`) takes the branch out,
+  and the loss side's magnetizing branch with it. An open side that would float (a delta, or a wye
+  without a grounded star point) becomes a grounded star without current, and a warning says that
+  its zero-sequence path is not kept.
+  The names in a diagnostic are those of the single-phase units, `trafo3w<k>_a`, `_b` and `_c`, of the
+  element `trafo3w/<k>` in the mapping.
+- **Passivity.** The reactances of the three pairs must be those of a passive transformer (a branch
+  of the star equivalent may be negative); otherwise the conversion is refused with the element's name.
+  The resistances of the pairs may not be (`example_multivoltage` has a star equivalent of
+  −0.28 per cent in its low-voltage winding): the model is written as it is, with the warning **W340**
+  of the transformer, and the steady state is the power flow's.
+- **Not supported.** `vk0_*_percent` and `vkr0_*_percent` (zero sequence, used only for short
+  circuits: the zero-sequence path is that of the connections), `tap_dependency_table` (refused),
+  `max_loading_percent` and `std_type` (not read), and `id_characteristic_table` (ignored, as pandapower does without a `tap_dependency_table`); `impedance` and `xward`, which
+  `example_multivoltage` also has, are still refused (set them out of service to convert it, as
+  `python/tests/test_pandapower.py` does). `branch_powers(conv, result)` gives a `trafo3w<k>` the
+  powers `[S_hv, S_mv, S_lv]` into its three sides (0 at an open one), comparable with
+  `res_trafo3w`; `outputs="all"` records the currents of its single-phase transformers. A
+  transition keeps the tap of the first time of a `trafo3w` (the warning names it).
 
 `from_pandapower(net, generators="machine")` (and `from_powsybl`) converts the generators
 to synchronous machines with their rotor windings and inertia instead of sources; they start
@@ -253,7 +307,7 @@ circuits:
 | load, shunt compensator, static var compensator, battery | constant impedance at the load-flow voltage (negative P: a current injection). With `inverter_model="converter"` a battery is a `grid_following_converter` at its load-flow powers and voltage, rated at the larger magnitude of `min_p` and `max_p`; `converter_generators=[ids]` makes the same of the generators named (inverters; they do not hold the voltage) |
 | line | `coupled_rl` (R + jX; zero sequence 3×, or the short-circuit data) with the shunts g1 + jb1 and g2 + jb2 as `three_phase_load` at the ends |
 | two-winding transformer | `three_phase_ideal_transformer` with ρ·e^{jα} at side 1, the magnetizing g + jb at its other terminal, R + jX to side 2 (all at the current tap; phase shifters included) |
-| three-winding transformer | three such legs (ratio rated_u0/rated_ui and the leg's taps) to a star node `tr3_<k>_star` |
+| three-winding transformer | three such legs (ratio rated_u0/rated_ui and the leg's taps) to a star node `tr3_<k>_star`. The star stays on purpose, unlike the single-phase `transformer` of three windings of the OpenDSS converter: IIDM gives each leg its own g and b and its own taps of complex ratio (any phase angle), which one transformer with a single magnetizing branch and clocks in steps of 30° cannot hold |
 | dangling (boundary) line | shunt g + jb at the bus, R + jX to a boundary node `dl<k>_x` that takes p0 + jq0 at the load-flow boundary voltage |
 
 - By default the load flow keeps the generators' set points (no distributed slack) and
@@ -409,7 +463,8 @@ its own tolerance), then the controls are switched off and it is solved again wi
 1e-10 and up to 100 iterations, so the taps and capacitor states stay where the controls left
 them and only the residual of the iterations goes.
 
-The model (format `"0.14"`, `"initialization": "steady_state"`) is chosen so that its phasor
+The model (format `"0.14"`, `"0.22"` with a transformer of three or more windings;
+`"initialization": "steady_state"`) is chosen so that its phasor
 solution is the power flow, as for pandapower:
 
 | OpenDSS | OpenKeito |
@@ -417,7 +472,7 @@ solution is the power flow, as for pandapower:
 | `Vsource` (three phases, bus2 at ground) | `three_phase_source` behind the 3×3 impedance of its Yprim |
 | `Line` | `pi_line` of as many conductors as the line has, one section; without capacitance a `coupled_rl`; a switch (`switch=yes`) a `resistor` per conductor. A line open at one end has that end on a node of its own |
 | `Transformer` of two windings (one to three phases), regulators | one single-phase `transformer` per phase, between the nodes of each winding: a wye winding from phase to its neutral, a delta winding between two phases, every delta winding of the transformer the same way, decided by windings 1 and 2 (as the engine does): when exactly one of them is a delta, from phase k to k−1 if the one of the higher voltage of the two is the delta and from k to k+1 if it is the wye, the other way round with `LeadLag=Euro`; when both are wyes or both deltas, from k to k+1, with %R, %X (on the kVA of winding 1) and the taps of the power flow in the rated voltages |
-| `Transformer` of three windings (three-phase, or single-phase as the center-tap transformers of 120/240 V service) | per phase a star of three single-phase two-winding transformers around an internal node `<name>_star<k>` at 1 kV: the leg of winding i has the %R of winding i and the reactance of the star equivalent (X_H = (XHL + XHT − XLT)/2, and so on), on the kVA of winding 1; windings connected as for two windings. A star branch without positive reactance raises `ConversionError` |
+| `Transformer` of three to eight windings (three-phase, or single-phase as the center-tap transformers of 120/240 V service) | per phase one single-phase `transformer` of as many windings (format `"0.22"`), connected as for two windings, with no internal node: `short_circuit` gives every pair (i, j) the %X of `XscArray` (12, 13, …, 1N, 23, …; XHL, XHT, XLT for three windings) and the %R of winding i plus that of winding j, all on the kVA of winding 1. A negative branch of the star equivalent is accepted (XHL 2, XHT 8, XLT 3 %: −1.5 % at L); a set that no passive transformer has (the matrix of the reactances referred to winding 1 is not positive definite; for three windings, the square roots of the three pair reactances break the triangle inequality) raises `ConversionError` |
 | magnetizing (`%imag`, `%noloadloss`) and anti-float shunts | measured from the engine (Yprim with and without them) and written as branches of resistors and inductors beside the transformers |
 | `Rneut`, `Xneut` of a wye winding | a resistor or a `coupled_rl` from the neutral to ground; 0 and 0 join the neutral to ground; a negative `Xneut` raises `ConversionError` |
 | `Load` | per branch (phase to neutral, or phase to phase for a delta) the constant admittance that draws its power-flow current at the power-flow voltage, whatever its model; a branch of negative conductance (negative power) becomes current sources; a branch without voltage in the power flow (a phase opened upstream) gets the constant impedance of the load's rating, named in the warnings |
@@ -439,7 +494,7 @@ solution is the power flow, as for pandapower:
   by 1.5e-7 pu and 8.5e-6° (100 times more with 1 MΩ); raise `island_resistance_ohm` for
   islands of a higher voltage.
 - Elements that cannot be represented are not left out silently: a fault, an
-  auto-transformer, a single-phase `Vsource`, a transformer of more than three windings, a
+  auto-transformer, a single-phase `Vsource`, a transformer of more than eight windings, a
   two-phase delta load, a line conductor without impedance and any
   other class raise `ConversionError` with the list of what to change.
 - `conv.node_power_flow` holds the power-flow voltage of every model node,
@@ -449,17 +504,21 @@ solution is the power flow, as for pandapower:
 The tests convert 45 small circuits (connections and phase shifts of two- and three-winding
 transformers, a center tap, magnetizing, taps, neutral impedances, loads of every connection,
 negative loads, a phase opened upstream, capacitors, reactors, switches, open ends,
-injections, islands), 96 more for the direction of the delta windings (every connection of
-two and three windings with a delta, every order of the rated voltages, ANSI and Euro) and
-the IEEE 13-, 34- and 123-node feeders: the steady state of the model is the power flow
+injections, islands), 816 more for the direction of the delta windings (every connection of
+two, three and four windings with a delta, every order of the rated voltages, ANSI and Euro)
+and the IEEE 13-, 34- and 123-node feeders. The transformers of three and four windings
+(a center tap, a negative branch of the star equivalent, windings of different kVA,
+magnetizing and taps) give the engine's Yprim column by column within 1.3e-15 of its
+largest entry. The steady state of the model is the power flow
 within 3.6e-10 pu (the four circuits with an island within 1.5e-7) and 1.6e-9, 3.9e-10 and
 1.6e-9 pu on
 the feeders, and the current of every converted element at the power-flow voltages is that
 of the engine within 2e-7 of its scale ([test_opendss.py](../python/tests/test_opendss.py)).
 The IEEE feeders are skipped where their files are not in the checkout. The IEEE 8500-node
-feeder (its 1 177 center-tap transformers as stars; 16 680 components, 8 531 nodes) is a test
-that runs when `OPENKEITO_IEEE8500` names its `Master.dss` (with `Set MaxIterations=100` and
-`Set MaxControlIter=100`): 3.6e-10 pu and 1.9e-8°, converted in about 1 s, 20 ms run in 3 to 6 s.
+feeder (its 1 177 center-tap transformers as single-phase transformers of three windings;
+14 326 components, 8 531 nodes) is a test that runs when `OPENKEITO_IEEE8500` names its
+`Master.dss` (with `Set MaxIterations=100` and `Set MaxControlIter=100`): 3.6e-10 pu and
+1.9e-8°, converted in about 1 s, 20 ms run in about 2 s.
 
 ## Schedules and time slices
 
@@ -478,7 +537,8 @@ A schedule file holds values of network elements at a list of times
   `in_service` always step).
 - Quantities: `active_power_mw`, `reactive_power_mvar` (with the sign of the element's
   table), `voltage_pu` (set points of generators and external grids), `tap_position`
-  (integers) and `in_service` (0 or 1). For pandapower the target is `table/index`; for
+  (integers) and `in_service` (0 or 1). For pandapower the target is `table/index` (tables
+  `gen`, `ext_grid`, `load`, `sgen`, `storage`, `shunt`, `trafo`, `trafo3w`, `line`); for
   PowSyBl the element id (the CGMES mRID) of a generator, load, battery, shunt, line or
   two-winding transformer (`openkeito.powsybl.KIND_QUANTITIES`), with IIDM's signs. A
   tap position needs a transformer with a ratio tap changer and a position it has.
@@ -1639,13 +1699,27 @@ model["controls"].append({"type": "piecewise_linear", "name": "vdc_ref",
                           "input": "p_ref_mw", "x": x, "y": y})
 ```
 
-- `stack_voltage(stack, current_a)`: N u(I/A) of the cell voltage of Ulleberg's form, the
+- `stack_voltage(stack, current_a, temperature_c=None)`: N u(I/A) of the cell voltage, of
+  Ulleberg's form or of the physical Tafel form (the block `tafel` of format `"0.22"`), the
   value the solver computes in the steady state (`test_electrolyzer.py`: the cell voltage
   times the cells within 1e-14, and the current of the simulator at 330 V within 1e-10 of
   `stack_current`).
-- `stack_current(stack, voltage_v)`: its inverse, by bisection.
+- `stack_current(stack, voltage_v, temperature_c=None)`: its inverse, by bisection.
+- **`temperature_c=`** (every function of this list but the hydrogen ones): evaluates the stack
+  at that temperature in °C instead of the `temperature_c` of the stack, which is where its
+  `temperature_signal` stands at some time (the signal of a run is a number at each grid
+  point). The stack is not changed. In the form of Ulleberg the equation is evaluated at the
+  temperature (not 0), and with `reversible_voltage_slope_v_per_c` the reversible voltage is
+  u_rev + k·(T − `temperature_c`) as in the component. In the form of `tafel` the values of the
+  block stay those at the `temperature_c` of the stack and the temperature goes in kelvin, so
+  any temperature above −273.15 °C (0 and below included) is valid
+  ([model.md](model.md#electrolyzer-stack); `test_electrolyzer.py`: the
+  voltage of the component equals the equations of Pfennig et al. (2025) plus the "+1" within 1e-12
+  from 20 to 90 °C, 1.91342 V a cell at 60 °C and 2.4374 A/cm², the current of the simulator at
+  a constant temperature signal within 1e-9 of `stack_current`). A stack with both forms or
+  with neither raises `ValueError`, as does a value out of range in the block.
 - `stack_power` and `hydrogen_mol_per_s` (`faraday_efficiency`·N·I/(2F)).
-- `power_to_voltage_table(stack, powers_mw)`: the voltages at which the stack takes the
+- `power_to_voltage_table(stack, powers_mw, temperature_c=None)`: the voltages at which the stack takes the
   powers (each ≥ 0), in ascending order, as `x` (MW) and `y` (V) of a `piecewise_linear`
   block that turns a power reference into the reference of a dc-voltage controller; the
   powers are found again from the voltages within 1e-9. The powers are those **of the
@@ -1653,14 +1727,16 @@ model["controls"].append({"type": "piecewise_linear", "name": "vdc_ref",
   reactor), so give the rectifier the operating point of the stack's power
   (`power_flow.converter_operating_point(..., dc_power_mw=...)`,
   [below](#operating-points-of-converters)).
-- `stack_at_power(stack, power_mw)`: the steady state at a power: `current_a`,
+- `stack_at_power(stack, power_mw, temperature_c=None)`: the steady state at a power: `current_a`,
   `voltage_v`, `current_density_a_per_cm2`, `cell_voltage_v`, `hydrogen_kg_per_h` and
   `energy_kwh_per_kg` (at the terminals of the stack). `hydrogen_kg_per_h(stack, current_a)`
   and `HYDROGEN_KG_PER_MOL` (2.01588e-3) convert the signal `<name>.h2_mol_per_s` the same
   way.
-- `size_stack(like, power_mw, current_density_a_per_cm2, cells_in_series=... | dc_voltage_v=...)`:
+- `size_stack(like, power_mw, current_density_a_per_cm2, cells_in_series=... | dc_voltage_v=...,
+  temperature_c=None)`:
   a copy of the stack `like` (its coefficients and temperature) that takes `power_mw` at
-  the current density: the area P/(N·u(j)·j) for N cells, or for a dc voltage the number of
+  the current density (at `temperature_c` when given; the copy keeps the `temperature_c` of
+  `like`, which in the form of `tafel` is where its values stand): the area P/(N·u(j)·j) for N cells, or for a dc voltage the number of
   cells nearest to it at that density and then the area (`test_electrolyzer.py`: the density
   at the power within 1e-12). The example's stack (600 cells, 0.68 m²) is 1.5 MW at
   0.2007 A/cm². The ratings of the converter and the transformer are not checked: nothing
@@ -1675,12 +1751,15 @@ model["controls"].append({"type": "piecewise_linear", "name": "vdc_ref",
   component's cell voltage is higher than the Tafel form by s·log10(1 + i0,eff/j)
   (`test_electrolyzer.py`: that difference within 1e-9 for three sets, 0.01 to 3 A/cm²,
   also with α_a ≠ α_c). Every coefficient is a constant, so the set holds at its
-  temperature only: call the function again for another one
+  temperature only: call the function again for another one, or, where the temperature moves,
+  give the stack the block `tafel` instead, which holds at every temperature
   ([model.md](model.md#electrolyzer-stack)).
 
 [Tutorial 1](tutorial/01-electrolyzer.md) uses these functions on the example step by step;
 [tutorial 2](tutorial/02-electrolyzer-plant.md) maps a published PEM cell and sizes a plant
-of 10 MW with it and with the alkaline stack.
+of 10 MW with it and with the alkaline stack;
+[tutorial 3](tutorial/03-electrolyzer-thermal.md) checks a stack whose temperature moves under a
+heat balance of control blocks against `stack_voltage(..., temperature_c=T)` at every step.
 
 ## Operating points of converters
 

@@ -19,6 +19,7 @@ mod nonlinear;
 mod passive;
 mod pd_line;
 mod sources;
+mod stack;
 mod switches;
 mod transformers;
 
@@ -32,6 +33,7 @@ pub(crate) use nonlinear::*;
 pub(crate) use passive::*;
 pub(crate) use pd_line::*;
 pub(crate) use sources::*;
+pub(crate) use stack::*;
 pub(crate) use switches::*;
 pub(crate) use transformers::*;
 
@@ -163,7 +165,7 @@ pub enum SignalResponse {
 }
 
 /// How often the signal of an element that limits it (a controlled
-/// resistor, inductor or capacitor) was outside its limits, in grid points (for warning W272).
+/// resistor, inductor or capacitor, the temperature of an electrolyzer stack) was outside its limits, in grid points (for warning W272).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LimitedSignal {
     pub below: u64,

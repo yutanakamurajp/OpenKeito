@@ -116,12 +116,12 @@ circuit switched onto 1 V:
 ```
 
 `openkeito schema` and `openkeito components` are the reference for field names, and
-[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.21"`,
-and models of older versions are read as before. `examples/` holds 47 examples, from this
+[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.22"`,
+and models of older versions are read as before. `examples/` holds 49 examples, from this
 circuit to faults, travelling-wave lines (also of N conductors and frequency-dependent), surge
 arresters (also with a series gap), the skin effect as an RL ladder, synchronous and induction machines, grid-following and grid-forming
 converters (also riding through faults), rectifiers, a PWM inverter with a two-level bridge, breakers with a relay
-and with synchronous closing, an electrolyzer stack behind a rectifier, loads of constant power (also a data center that leaves the
+and with synchronous closing, an electrolyzer stack behind a rectifier (and a PEM stack with its heat balance), loads of constant power (also a data center that leaves the
 grid at a voltage dip), lightning waveforms, and two sets of
 grid-connection tests; [docs/capabilities.md](docs/capabilities.md#examples) lists them.
 
@@ -149,7 +149,7 @@ hosted yet: [web/README.md](web/README.md) says how to build and open it locally
 
 | Document | Content |
 |---|---|
-| [docs/tutorial/](docs/tutorial/README.md) | tutorials: the first run, an electrolyzer behind a rectifier, then a 10 MW plant with alkaline and PEM stacks, each with a script and figures |
+| [docs/tutorial/](docs/tutorial/README.md) | tutorials: the first run, an electrolyzer behind a rectifier, then a 10 MW plant with alkaline and PEM stacks, then a PEM stack that heats itself under a heat balance of control blocks, each with a script and figures |
 | [docs/capabilities.md](docs/capabilities.md) | what OpenKeito can do, with the test or example for each, and what it cannot do yet |
 | [docs/model.md](docs/model.md) | the model format: conventions, settings, components, results, batch files, diagnostics |
 | [docs/python.md](docs/python.md) | the Python package: runs, conversion from pandapower and PowSyBl, schedules, transitions, grid-connection tests, impedance by perturbation |

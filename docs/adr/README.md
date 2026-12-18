@@ -45,3 +45,6 @@ none.
 | --- | --- | --- |
 | [0001](0001-record-design-decisions.md) | Record design decisions as ADRs | Accepted |
 | [0002](0002-index-3-alternation-under-the-trapezoidal-rule.md) | Leave the growing alternation of index 3 circuits under the trapezoidal rule, and warn | Accepted |
+| [0003](0003-electrolyzer-temperature-as-a-control-signal.md) | The temperature of an electrolyzer stack is a control signal; the thermal model stays outside the component | Accepted |
+| [0004](0004-n-winding-transformer-reduced-leakage-matrix.md) | Write the leakage of a single-phase transformer of N windings as one reduced matrix referred to winding 0 | Accepted |
+| [0005](0005-pem-electrolyzer-in-physical-tafel-form.md) | PEM cells are given to an electrolyzer stack in the physical Tafel form | Accepted |

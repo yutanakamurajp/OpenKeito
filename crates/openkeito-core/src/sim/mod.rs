@@ -3206,14 +3206,16 @@ impl Simulator {
                 "W272",
                 names.join(", "),
                 format!(
-                    "the signal of a controlled resistor, inductor or capacitor was outside its \
-                     limits, and the value was held at the limit: {}",
+                    "the signal of a controlled resistor, inductor or capacitor, or the temperature \
+                     signal of an electrolyzer stack, was outside its limits, and the value was \
+                     held at the limit: {}",
                     list.join("; ")
                 ),
-                "Check the unit of the signal (ohm, henry or farad) and the range the controls \
-                 give it. Widen the minimum or maximum (minimum_resistance_ohm, \
-                 maximum_inductance_h, ...) if the value should go further, or limit the signal \
-                 in the controls (a limiter) to make the bound part of the model.",
+                "Check the unit of the signal (ohm, henry, farad or degree Celsius) and the range \
+                 the controls give it. Widen the minimum or maximum (minimum_resistance_ohm, \
+                 maximum_inductance_h, maximum_temperature_c, ...) if the value should go \
+                 further, or limit the signal in the controls (a limiter) to make the bound part \
+                 of the model.",
             ));
         }
         stats.load_frequency_limits = self

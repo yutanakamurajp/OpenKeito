@@ -165,12 +165,19 @@ def _needs_0_6(component: dict[str, Any]) -> bool:
     )
 
 
+def _needs_0_22(component: dict[str, Any]) -> bool:
+    """A transformer of more than two windings (format version 0.22)."""
+    return component["type"] == "transformer" and len(component.get("windings", [])) > 2
+
+
 #: The rank of a format version (``_version.rank``), for the converters.
 version_rank = _version.rank
 
 
 def model_version(components: list[dict[str, Any]]) -> str:
     """The model format version that the components need."""
+    if any(_needs_0_22(c) for c in components):
+        return "0.22"
     if any(_needs_0_6(c) for c in components):
         return "0.6"
     return "0.5" if any(c["type"] in FORMAT_0_5_TYPES for c in components) else "0.4"
