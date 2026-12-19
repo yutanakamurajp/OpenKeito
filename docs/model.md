@@ -38,8 +38,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.22"` is the current version;
-`"0.1"` to `"0.21"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.23"` is the current version;
+`"0.1"` to `"0.22"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -48,7 +48,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.22"` is the cur
 A model may use what its `version` has: a type or a field that a later version adds gets E102,
 whose hint names the version needed and what the versions up to it add. A version is two whole
 numbers joined by `.` and compared as numbers (`"0.10"` is later than `"0.9"`); `"0.010"` or
-`"0.23"` is not a supported version (E101). A model of an older version is also a model of
+`"0.24"` is not a supported version (E101). A model of an older version is also a model of
 every newer one, except for a few rules that changed what a model means where it leaves a
 matter out, and that no field names:
 
@@ -111,7 +111,7 @@ values in [0, 1000)). That can move the results in their last digits.
 | `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance and, from `"0.22"`, the temperature as a control signal and the PEM cell in its physical Tafel form ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (42 components and 41 control blocks in format version `"0.22"`).
+complete list (42 components and 42 control blocks in format version `"0.23"`).
 
 ## Results of a run
 
@@ -699,12 +699,15 @@ Every structured document that the tool writes names itself at its top level:
   ([partial initialization](#partial-initialization)); `"0.20"` adds the
   [`shaft`](#shaft-of-several-masses) and the [`saturation`](#magnetic-saturation) of a
 `synchronous_machine` and the [`induction_machine`](#induction-machines); `"0.21"` adds `"auto"` as
-  `simulation.threads`; `"0.22"` (the current version) adds `temperature_signal`,
+  `simulation.threads`; `"0.22"` adds `temperature_signal`,
   `minimum_temperature_c`, `maximum_temperature_c`, `reversible_voltage_slope_v_per_c` and the
   physical `tafel` block (in place of the coefficients of Ulleberg) to the
   [`electrolyzer_stack`](#electrolyzer-stack), and the
   [`transformer` of three to eight windings](#transformers-of-three-or-more-windings) with
-  `short_circuit` and `magnetizing_leakage`. Models of an older
+  `short_circuit` and `magnetizing_leakage`; `"0.23"` (the current version) adds the block
+  [`positive_sequence`](#positive-sequence), `hold_angle_inputs` and `hold_angle_minimum_pu` of
+  the `pll`, and `pll_hold_angle` of the `grid_following_converter` (any value of it, also
+  `"advance"`). Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
@@ -1895,7 +1898,7 @@ Measured in [partial_init.rs](../crates/openkeito-core/tests/partial_init.rs):
 `openkeito components` lists every block with its parameters and an example (format
 version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0.8"` for
 `expression`, `"0.14"` for the six blocks with a discrete state, `"0.16"` for
-`table_2d` and `"0.19"` for `frequency_meter`).
+`table_2d`, `"0.19"` for `frequency_meter` and `"0.23"` for `positive_sequence`).
 
 | Blocks | |
 |---|---|
@@ -1903,6 +1906,7 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0
 | `step`, `ramp`, `sine_wave`, `triangle_wave`, `time_series` | functions of time. `time_series` holds each value until the next time (`"interpolation": "step"`, default) or joins them by straight lines (`"linear"`) |
 | `integrator`, `lag`, `lead_lag`, `transfer_function`, `pi`, `delay`, `rate_limiter`, `initial_value` | with a state, integrated with the trapezoidal rule. `transfer_function` has `numerator` and `denominator` in descending powers of s (`[1, 2]` over `[1, 3, 2]` is (s + 2)/(s² + 3s + 2)) |
 | `abc_to_dq0`, `dq0_to_abc`, `pll`, `frequency_meter` | the rotating frame, the phase-locked loop and the frequency of the positive sequence ([below](#frequency-meter), `"0.19"`) |
+| `positive_sequence` | the positive sequence of three phase quantities by delayed-signal cancellation: its phase quantities, magnitude and angle ([below](#positive-sequence), `"0.23"`) |
 | `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude (a number, or from `"0.16"` the name of a signal; below 0 it acts as 0) with a priority (`"d"`, `"q"` or `"proportional"`, or from `"0.16"` a `priority_signal`: `"q"` while it is >= 0.5, `"d"` below), and two PI controllers with feedforward and a common limit of their output (a number, or from `"0.11"` the name of a signal; below 0 it acts as 0), which holds the integrals at the limit and, from `"0.16"`, while its `hold` signal is >= 0.5 |
 | `timer`, `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative` | with a discrete state (`"0.14"`), evaluated at the grid points; a logical input is true while it is >= 0.5 and a logical output is 0 or 1. `timer`: `"on_delay"` (default) gives 1 once the `input` has been true at every grid point for at least `delay_s`, 0 as soon as it is false; `"off_delay"` gives 1 while the input is true and until `delay_s` after the first grid point at which it is false; `count_from` (`"0.16"`) `"grid"` (default) counts the delay from that grid point, `"instant"` with `"switching": "interpolated"` from the instant within the step at which the solver switched an element on a gate signal and the input changed with it (a dead time between two gates; a model with such a timer solves its switching steps over the whole circuit, as with a latch). `flip_flop`: `set` alone gives 1, `reset` alone 0, neither keeps the output, both give the `dominant` one (`"reset"` by default); without `reset` a latch; `initial_output` (0 or 1) is the output before t = 0. `hysteresis`: 1 when the input is above `upper`, 0 when it is below `lower`, unchanged between (`initial_output` before t = 0). `sample_hold`: the input while `hold` is false; at the first grid point at which `hold` is true it takes the input there and keeps it. `sampler`: the input at the instants `offset_s` + n `period_s` (taken in a straight line between the grid points around an instant), held to the next one (`initial_output` before the first). `derivative`: (u − u at the grid point before) / `time_step_s`, `initial_output` at t = 0. With `"switching": "interpolated"` a `timer` whose delay runs out within a step, and a `flip_flop`, `hysteresis` or `sample_hold` whose inputs change within it, drive a gate at that instant, as a `comparator` does |
 | `measurement`, `three_phase_measurement` | circuit quantities |
@@ -1914,7 +1918,14 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0
   `<name>.frequency_hz`, `<name>.d` and `<name>.q`; with `hold` (`"0.16"`), a signal >= 0.5
   holds its frequency (the integral and the proportional term stop; the held frequency is that
   of the integral, ω0 + I, without the proportional term Kp·e of the grid point before, and the
-  angle advances at it: θ(t + h) − θ(t) = 2π·f·h to 3.3e-16 rad). An input, a `gate` or an output names
+  angle advances at it: θ(t + h) − θ(t) = 2π·f·h to 3.3e-16 rad; with `hold_angle_inputs`
+  (`"0.23"`, three signals of a positive sequence, for example `<name>.a`, `.b`, `.c` of a
+  `positive_sequence`, which needs `hold`: E291 without it) the angle is that of those
+  signals, atan2(β₊, α₊), while their magnitude is at least `hold_angle_minimum_pu` (0 up to
+  but not including 1, default 0.02, E130 outside; needs `hold_angle_inputs`, E291 without
+  it) times `rated_amplitude`, and the held advance otherwise, the frequency staying
+  ω0 + I either way); `positive_sequence` gives `<name>.a`, `<name>.b`,
+  `<name>.c`, `<name>.magnitude` and `<name>.angle`. An input, a `gate` or an output names
   one of them: `{"type": "signal", "signal": "pll.theta"}` gives the column `S(pll.theta)`.
   Under `"switching": "interpolated"` the angle of a `pll` advances within a step at the
   frequency of the last grid point, so that every gate made from it through blocks without
@@ -2100,6 +2111,71 @@ by up to 2.5e-7 Hz for two periods. The signal `<load>.frequency_hz` is in force
 later, so that the block at one grid point and the load at the next agree (within 1.4e-14 Hz in
 the test). Unlike a `pll` it has no loop to tune and measures the frequency of the positive
 sequence over one period; a `pll` follows its angle within a step.
+
+### Positive sequence
+
+```json
+{"type": "positive_sequence", "name": "v_pos", "inputs": ["v.a", "v.b", "v.c"],
+ "nominal_frequency_hz": 60.0}
+```
+
+Format version `"0.23"`. The positive sequence of three phase quantities by delayed-signal
+cancellation (DSC). With s = α + jβ = ⅔ (a + e^{j2π/3} b + e^{j4π/3} c) the space vector of the
+inputs (the zero sequence does not enter it) and T = 1/`nominal_frequency_hz`, the block gives
+
+```text
+y(t) = (s(t) + j s(t − T/4)) / 2        p_α = (α − β_d)/2,  p_β = (β + α_d)/2
+```
+
+with α_d, β_d the components of s(t − T/4). At the nominal frequency a positive sequence has
+s(t − T/4) = −j s(t), so y = s; a negative sequence has s(t − T/4) = +j s(t) and gives 0.
+
+- **Outputs.** `<name>.a`, `<name>.b`, `<name>.c` (the phase quantities of the positive
+  sequence, in the unit of the inputs), `<name>.magnitude` (their peak value, √(p_α² + p_β²))
+  and `<name>.angle` (rad, in [−π, π], the angle of phase a, so that
+  `<name>.a` = `<name>.magnitude` cos(`<name>.angle`); it is 0.0 when the magnitude is 0, never
+  NaN). The angle is that of a `pll` locked on the inputs.
+- **The delay** T/4 = 1/(4 f0) is a whole number of steps or not: the vector is kept at the
+  grid points and joined by a straight line as in `delay`, an error of second order in the step
+  (at 60 Hz and 50 µs 2.8e-5 pu for a positive sequence of 1 pu with a negative one of
+  0.5 pu, 2.0e-5 pu for the positive sequence alone; about 7.4e-3 pu at 1 ms; a quarter period that is a whole number of steps, as at 50 Hz with a
+  step of 10 µs to 1 ms, is exact to 1e-9 and better). W241 asks for at least 10 steps in a
+  quarter period (h ≤ 1/(40 f0), 417 µs at 60 Hz). It also appears where the quarter period
+  is a whole number of steps (5 steps at 50 Hz and 1 ms), where the interpolation error is 0:
+  the warning is then about the coarse resolution of the transients that follow a step of the
+  inputs, not about the interpolation. `nominal_frequency_hz` is the rated
+  frequency of the system, not the measured one; a quarter period of more than 1e8 steps is
+  E130 as for `delay`.
+- **History before t = 0.** The vector at t − mh for m ≥ 1 is s(0) e^{−j2π f0 m h}: the
+  vector of t = 0 turned back at the nominal frequency. A balanced steady state at the nominal
+  frequency is therefore followed from the first grid point (within 2e-5 pu at 60 Hz and 50 µs,
+  and no W220), where a constant history, as `delay` has, would be wrong by up to 45° and 0.29
+  pu for a quarter period. A start that is not balanced (a negative sequence from t = 0)
+  has an error for a quarter period.
+- **After a step of the inputs** (a fault starting or cleared) the output is the mean
+  (s_new + s_old)/2 for a quarter period, and the new vector from then on (to 1e-12 where the
+  quarter period is a whole number of steps). For a fault with a jump of −66° and a remaining
+  voltage of 0.43 pu the output has an angle of −18.5° and a magnitude of 0.62 pu in that
+  quarter period (4.2 ms at 60 Hz): what a controller takes from the angle or the
+  magnitude is wrong for that time.
+- **Off the nominal frequency** f the angle of the positive sequence is off by
+  (π/4)(1 − f/f0) (+0.75° at 59 Hz and −0.75° at 61 Hz for a nominal frequency of 60 Hz), its magnitude is
+  multiplied by cos((π/4)(1 − f/f0)), and a negative sequence leaks with the gain
+  sin((π/4)|1 − f/f0|) (1.31 % for 1 Hz at 60 Hz; at a nominal frequency of 50 Hz, 0.9° and
+  1.57 % for 1 Hz). Giving 60 Hz to a system of 50 Hz leaves 7.5° and 13.1 %.
+- **Harmonics.** The 5th (negative) and 7th (positive) harmonics, and the 17th and 19th, are
+  cancelled (gain 0); the 11th (negative) and 13th (positive) pass with gain 1 (to 1e-9 in
+  the tests). Harmonics of a zero sequence (3rd, 9th) do not enter. A voltage with many 11th
+  and 13th harmonics (the switching of a converter) disturbs the angle; below 0.02 pu of
+  magnitude the angle of a 1 % harmonic content has an error of about 10° rms.
+- **Held angle of a `pll`.** The outputs `<name>.a`, `.b`, `.c` are what the `pll` takes as
+  `hold_angle_inputs` to follow the voltage while it holds
+  (the `pll_hold_angle` of a [grid-following converter](#grid-following-converter)).
+- **Loops.** The output depends on the inputs at the same grid point (direct feedthrough), so
+  a loop of blocks that passes through `positive_sequence` and no block with a state is E171;
+  with one (an `integrator`, a `lag`, a `delay` of a step or more) it is allowed.
+  The block keeps the vectors of a quarter period: it has a state (it is told by `commit`
+  like `delay`).
 
 ### Control DLLs
 
@@ -2332,16 +2408,69 @@ zero-sequence current (its reactor has 1000 times the impedance for it).
   at twice the frequency (from 0.01 to 1.09 pu in a fault of two phases to ground: the hold
   starts once and ends once). In a fault of 0.1 pu the loop keeps 50.0007 Hz where it swings
   by 7.3 Hz without the hold, and after the clearing it locks again within a swing of 1.03
-  Hz (`crates/openkeito-core/tests/frt.rs`, `examples/frt.json`). The held frame keeps the
-  angle that the voltage had before the fault: the jump of the angle at the start of the
-  fault stays as an error of the frame while the hold lasts (to follow the angle of the
-  positive sequence while holding the frequency is issue #134). The held frequency is ω0 + I,
+  Hz (`crates/openkeito-core/tests/frt.rs`, `examples/frt.json`). By default the held frame
+  keeps the angle that the voltage had before the fault and advances it at the held
+  frequency: the jump of the angle at the start of the fault stays as an error of the frame
+  for as long as the hold lasts (see `pll_hold_angle` below). The held frequency is ω0 + I,
   that of the integral of the loop: a hold that starts in a transient of the loop does not
   keep its proportional term (in the case of a rectifier below, a fault between two phases
   held 47.2 Hz of a 60 Hz grid with it, 58.4 Hz without it). In a rectifier whose active
   current is 0 in a fault that leaves about 0.42 pu at the converter, the dc voltage fell to
   1113 V with the hold (0.5/0.6 pu) and to 1743 V without it, from 3058 V; in a fault
-  between two phases of the same case to 2674 V with the hold and to 2655 V without it. In the steady-state initialization the diodes
+  between two phases of the same case to 2674 V with the hold and to 2655 V without it.
+  **`pll_hold_angle`** (format `"0.23"`, needs `pll_freeze_voltage_pu`, E291 without it)
+  chooses the angle of the held loop: `"advance"` (the default, the behaviour above, to the
+  last bit as when the field is left out) or `"positive_sequence"`, with which the converter
+  makes a [`positive_sequence`](#positive-sequence) block `PV1.pos` (signals `PV1.pos.a`,
+  `.b`, `.c`, `.magnitude`, `.angle`) from its terminal voltage at `rated_frequency_hz`, and
+  its `pll` takes `hold_angle_inputs` = those phases with `hold_angle_minimum_pu` 0.02. While
+  the loop holds, its angle is then the angle of the positive sequence of the terminal voltage
+  (θ = atan2(β₊, α₊)) wherever its magnitude is at least 0.02 of the rated amplitude, and
+  advances at the held frequency below that; the frame of the control stays on the voltage
+  through the jump of the angle at the start of a fault. When the hold ends the loop goes on
+  from that angle and the held integral, with no jump. The held frequency, and with it the
+  output `PV1.pll.frequency_hz`, stays ω0 + I: it is not the rate of the angle. In the
+  rectifier case above (a fault of 30 Ω to ground at a 230 kV bus, 0.42 pu at the converter,
+  a jump of the angle of about 60°) the dc voltage falls to 2095 V (1743 V without the hold,
+  1113 V with the hold of the old angle) and the frequency of the loop, averaged over one
+  period of 60 Hz, stays between 59.3 and 60.0 Hz from the start of the fault to 0.5 s after
+  its clearing (49.6 to 70.1 Hz without the hold). The instantaneous frequency of the loop
+  after the clearing swings by up to 0.7 Hz from 60 Hz with the positive-sequence angle
+  and by 19.0 Hz without the hold, so the two kinds of number are not to be compared. In the converter of
+  `examples/frt.json` with a reactive current of 0.8 pu as reference, in its first fault
+  (0.47 pu through 0.03 Ω, a jump of the angle of about 60°), the mean error of the
+  frame is 0.01° where the old hold has 56°, so that the reference gives 0.0007 pu of active
+  power where the old hold gives 0.31 pu; in a fault of
+  two phases to ground or between two phases the frame is on the positive sequence within
+  0.05°, and the swing of the frequency after the clearing is 2 to 3 Hz where the old hold
+  has 29 to 35 Hz (`crates/openkeito-core/tests/frt.rs`, `examples/frt_positive_sequence.json`).
+  Some things to know:
+  - For a quarter period (T/4, 4.2 ms at 60 Hz) after the start of the hold, and again after
+    the clearing, the output of the block is the mean of the old and the new vector (a
+    [step of its inputs](#positive-sequence)): at the start of the fault the angle is −18.5°
+    where the voltage has −66°, and after a clearing the hold is still on (it ends a period
+    after the voltage is back), so the frame is off for that time and the power of a converter
+    that clears from 0 Ω to ground swings (in a case with 0 Ω at 230 kV the maximum of the
+    active power after the clearing is, against 1.42 times its value before the fault
+    without the hold, 1.47 within 0.5 s of the clearing and 1.54 to 1.61 over the second
+    after it: the number depends on the window). Starting the hold later would end the swing, but
+    in an unbalanced fault it would switch the hold on and off.
+  - Below 0.02 of the rated amplitude the angle of the positive sequence is noise (an error of 10°
+    rms with 1 % of harmonics at 0.02 pu): the loop then advances its old angle at the held
+    frequency. A fault through 5 Ω at 230 kV leaves about 0.1 pu at the converter and 0 Ω about
+    0.02 pu; a guard above the voltage that is left (`hold_angle_minimum_pu` 0.05 at a
+    fault of 1 Ω, 0.10 at 2 or 3 Ω in that case) brings the old angle back and the dc voltage
+    falls as with the old hold. With exactly 0 V at the terminal `atan2(0, 0)` is never
+    taken. There is no hysteresis at the guard: a fault that stays near it can make the angle
+    jump between the angle of the voltage and the advanced one.
+  - The delay of the block is T/4 at `rated_frequency_hz`, so a frequency off the rated one
+    gives an angle error of 45°·(1 − f/f₀) and a leak of the negative sequence; the 11th and 13th
+    harmonics pass unchanged. The converter makes the block with its rated frequency; a
+    time step coarser than T/40 gives W241 (at `pll_hold_angle` of the converter, as for a
+    `positive_sequence` block written by hand).
+  The default stays `"advance"` so that no recorded result moves (`examples/frt.json` is as
+  before); a later format version can change it if no case needs the old behavior.
+  In the steady-state initialization the diodes
   of a converter on the [dc part](#steady-state-initialization) are part of the dc solution
   (blocking, with their leakage): a rectifier that can be blocked starts at its dc operating
   point to rounding.
@@ -3228,7 +3357,7 @@ errors, with W warnings.
 | E100–E102 | validation | `format` and `version`; a model that uses what its version does not have |
 | E110, E111, E113, W112, W114 | validation | `time_step_s`, `end_time_s`, the number of steps and of recorded rows |
 | E120–E126 | validation | names of components, nodes and buses; the ends of a component of N conductors (E126: both `buses` and `nodes`, neither, or ends of different lengths or of more than 12 nodes) |
-| E130–E138 | validation | values of components: not finite or out of range, orders of times and values, matrices that are not symmetric or positive definite, vector groups, phases of a fault |
+| E130–E138 | validation | values of components (and of the `hold_angle_minimum_pu` of a `pll`, which is 0 or more and below 1): not finite or out of range, orders of times and values, matrices that are not symmetric or positive definite, vector groups, phases of a fault |
 | E139 | validation | a coupled branch whose resistances and inductances differ by too many orders of magnitude between the sequences to be solved, checked for every stage coefficient that the run uses |
 | E140–E145, W142–W144 | validation | topology: no reference, nodes not connected to `gnd`, loops of ideal branches, nodes whose voltage nothing holds (now, or later in the run); gains of dependent sources that make the equations singular (E144), equations with dependent sources that are singular for any gains (E145: a loop of a `vcvs` output and a sense port whose measured current does not change the voltage that the `vcvs` measures, a node that only current sources and control ports reach), a loop of outputs and sense ports whose current only the gains determine (W144: the transresistance of a `ccvs`, or a measured current that changes the voltage that the `vcvs` of the loop measures) |
 | E150–E155 | validation | outputs: nodes, components and buses that do not exist, quantities that are not defined, an output listed twice |
@@ -3243,13 +3372,13 @@ errors, with W warnings.
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
 | E234, W236–W239 | validation | `phase_domain_line`: matrices of the wrong size, not finite or not symmetric, poles and residues that do not fit together, a pole outside the left half plane, no group, a conductance that is not positive definite at a stage coefficient of the run or between them (E234); a recorded fit outside the rule of the fit (W236); fitted functions whose two-port is not passive (W237); poles of Yc or of the correction faster than 2/`time_step_s` under the trapezoidal rule (W238); a residue of the propagation function above 10 times its pole (W239) |
-| E240–E244, W240 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, `table` waveforms, lookup tables (`piecewise_linear`, `table_2d`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240) |
+| E240–E244, W240, W241 | validation | control blocks and controlled sources: names of signals, transfer functions, time series, `table` waveforms, lookup tables (`piecewise_linear`, `table_2d`), `expression` blocks (E243: syntax errors, chained comparisons, undefined variables or functions, wrong argument counts, variable conflicts), signals that a component offers (E244); a controlled source without `steady_state` (W240); a `positive_sequence` whose quarter period holds fewer than 10 time steps (W241) |
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
 | W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor`, or the `temperature_signal` of an `electrolyzer_stack`, outside its limits (W272) |
 | E280–E284, W280–W282 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings, the masses, sections and torque shares of a `shaft` (E283), the open-circuit curve and `q_axis` of `saturation` (E284); an unbalanced start; a time step long for the torsional natural frequencies of a shaft (W281); an air-gap flux beyond the open-circuit curve (W282) |
-| E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` without `pll_freeze_voltage_pu`; of an `electrolyzer_stack`: `tafel` together with the coefficients of Ulleberg, and neither or only some of the three coefficient fields without `tafel`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
+| E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` or `pll_hold_angle` without `pll_freeze_voltage_pu`; of a `pll`: `hold_angle_inputs` without `hold`, `hold_angle_minimum_pu` without `hold_angle_inputs`; of an `electrolyzer_stack`: `tafel` together with the coefficients of Ulleberg, and neither or only some of the three coefficient fields without `tafel`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E302 | command | the threads of a batch could not be started (`--jobs`, `jobs=` in Python): no case ran and the output directory was left as it was |

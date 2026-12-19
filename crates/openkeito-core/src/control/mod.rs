@@ -34,6 +34,7 @@ mod ir;
 mod ir_tests;
 mod logic;
 mod nonlinear;
+mod positive_sequence;
 mod time;
 mod transforms;
 mod vector;
@@ -155,7 +156,7 @@ pub(crate) trait Block: Sync {
 
 /// Largest number of outputs of a block, except a dll block (whose outputs
 /// hold within a step).
-const MAX_OUTPUTS: usize = 4;
+const MAX_OUTPUTS: usize = 5;
 
 /// What the blocks are built from.
 pub(crate) struct Build<'a> {
@@ -267,6 +268,9 @@ fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
         model::Control::Dq0ToAbc(c) => Box::new(transforms::Dq0ToAbc::new(c, b)),
         model::Control::Pll(c) => Box::new(transforms::Pll::new(c, b)),
         model::Control::FrequencyMeter(c) => Box::new(transforms::FrequencyMeter::new(c, b)),
+        model::Control::PositiveSequence(c) => {
+            Box::new(positive_sequence::PositiveSequence::new(c, b))
+        }
         model::Control::ThreePhaseMeasurement(_) => {
             Box::new(blocks::ThreePhaseMeasurement::new(b.slot))
         }

@@ -733,6 +733,14 @@ const VERSION_ADDITIONS: [(FormatVersion, &[&str]); SUPPORTED.len() - 1] = [
             "short_circuit and magnetizing_leakage on transformer",
         ],
     ),
+    (
+        FormatVersion::V0_23,
+        &[
+            "positive_sequence",
+            "hold_angle_inputs and hold_angle_minimum_pu on pll",
+            "pll_hold_angle on grid_following_converter",
+        ],
+    ),
 ];
 
 /// "a", "a and b" or "a, b and c".
@@ -2369,13 +2377,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.23"));
+        let d = validate(&model("0.24"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.22\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.23\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20, 0.21, 0.22"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20, 0.21, 0.22, 0.23"
             ),
             "{}",
             d[0].hint

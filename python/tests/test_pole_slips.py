@@ -1,7 +1,8 @@
 """Pole slips of a grid-forming converter (openkeito.metrics.pole_slips and
 the requirement-file metric pole_slips, #95): synthetic angles whose slips
-are known exactly, the long faults of plan.md 6.13 counted again from the
-columns of the runs by another method, and requirement files."""
+are known exactly, the long faults of
+crates/openkeito-core/tests/grid_forming.rs counted again from the columns
+of the runs by another method, and requirement files."""
 
 from __future__ import annotations
 
@@ -104,8 +105,8 @@ def test_the_window_and_the_assumption_of_the_unwrapping():
 
 
 # ---------------------------------------------------------------------------
-# Long faults behind a short-circuit ratio of 1.2 (plan.md 6.13, the re-review of PR #92,
-# and crates/openkeito-core/tests/grid_forming.rs).
+# Long faults behind a short-circuit ratio of 1.2 (as in
+# crates/openkeito-core/tests/grid_forming.rs).
 
 S, V = 2.0, 6.6
 ZB = V * V / S
@@ -388,7 +389,7 @@ def test_a_window_that_starts_after_a_change_of_the_reference_starts_from_it():
     # difference goes from 0.5 rad to -2.47 rad and back, without a slip. A window that
     # starts after the jump takes the difference at its first row less the change of the
     # reference there, so that the lines of the odd multiples of pi stay where they are
-    # (without it, the review of f8a2e9b found, a crossing is seen where there is none).
+    # (without it, as a review found, a crossing is seen where there is none).
     h = 1e-4
     t = axis(h, 3.0)
     change = np.where(t >= 1.0, math.radians(170.0), 0.0) + 2 * math.pi * np.clip(t - 1.5, 0.0, 0.45)
@@ -405,7 +406,7 @@ def test_a_window_that_starts_after_a_change_of_the_reference_starts_from_it():
 
 
 def test_criteria_that_start_after_a_jump_or_a_change_of_frequency_judge_no_slip():
-    # As reported by the review of f8a2e9b: a jump of 170 degrees judged from 10 ms after it,
+    # As a review reported: a jump of 170 degrees judged from 10 ms after it,
     # and a step of 1 Hz for 0.45 s judged from its end, are no slip.
     doc = grid_forming(scr=[3], simulation={"end_time_s": 1.5},
                        disturbances=[{"name": "jump", "type": "phase_jump", "time_s": 0.2, "angle_deg": 170.0},

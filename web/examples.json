@@ -221,6 +221,13 @@
       "columns": ["V(pcc.a)", "I(PV.a)", "S(PV.v_magnitude)", "S(PV.p)", "S(PV.q)", "S(PV.pll.frequency_hz)", "S(PV.blocked)"]
     },
     {
+      "file": "frt_positive_sequence.json",
+      "group": "machines",
+      "title": "Fault ride-through, loop held on the positive-sequence angle",
+      "description": "The converter of the fault ride-through example with pll_hold_angle \"positive_sequence\": while its phase-locked loop holds, its angle is that of the positive sequence of the terminal voltage, so the frame stays on the voltage through the jump of the angle at the start of the 0.47 pu fault and the reactive current is reactive (0.40 pu of reactive power, no active power) where the old hold gives 0.16 and 0.37 pu.",
+      "columns": ["V(pcc.a)", "I(PV.a)", "S(PV.v_magnitude)", "S(PV.p)", "S(PV.q)", "S(PV.pll.frequency_hz)", "S(PV.pll.theta)", "S(PV.pos.angle)"]
+    },
+    {
       "file": "buck.json",
       "group": "power-electronics",
       "title": "Buck converter, open loop",

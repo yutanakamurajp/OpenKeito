@@ -22,8 +22,9 @@ use crate::catalog::{p, ComponentInfo, BUS};
 use crate::check::{self, positive, range_error};
 use crate::controls::{
     AbcToDq0, Constant, Control, Dominant, Dq0ToAbc, DqLimiter, DqPriority, Expression, FlipFlop,
-    Gain, Lag, LimitValue, Limiter, Measurement, PiDq, Pll, Product, Quantity, Quotient,
-    StartValue, Sum, ThreePhaseMeasurement, ThreePhaseQuantity, Timer, TimerMode, TimerStart,
+    Gain, Lag, LimitValue, Limiter, Measurement, PiDq, Pll, PositiveSequence, Product, Quantity,
+    Quotient, StartValue, Sum, ThreePhaseMeasurement, ThreePhaseQuantity, Timer, TimerMode,
+    TimerStart, DEFAULT_HOLD_ANGLE_MINIMUM_PU,
 };
 use crate::diagnostic::Diagnostic;
 use crate::model::{Initialization, Model, Simulation, GROUND};
@@ -181,6 +182,20 @@ impl PrioritySetting {
     }
 }
 
+/// The angle of the phase-locked loop of a grid-following converter while
+/// it holds (format 0.23, `pll_hold_angle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PllHoldAngle {
+    /// The angle advances at the held frequency, omega0 + I (default).
+    Advance,
+    /// The angle is that of the positive sequence of the terminal voltage,
+    /// by delayed-signal cancellation (a `positive_sequence` block
+    /// `<name>.pos`), as long as its magnitude is at least 0.02 of the
+    /// rated amplitude; the held frequency is still omega0 + I.
+    PositiveSequence,
+}
+
 /// What a blocked converter is (format 0.16, `block`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -310,6 +325,14 @@ pub struct GridFollowingConverter {
     /// pll_freeze_voltage_pu.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pll_release_voltage_pu: Option<f64>,
+    /// The angle of the loop while it holds (format 0.23): "advance"
+    /// (default) at the held frequency, omega0 + I, or "positive_sequence":
+    /// the angle of the positive sequence of the terminal voltage (signals
+    /// `<name>.pos.a`, `.b`, `.c`, `.magnitude` and `.angle`), which keeps
+    /// the frame of the control on the voltage through a fault with a jump
+    /// of the angle. Needs `pll_freeze_voltage_pu`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pll_hold_angle: Option<PllHoldAngle>,
     /// Time constant tau of the closed current loop in seconds: the gains
     /// are Kp = L / tau and Ki = R / tau. Must be > 0. Default 1e-3.
     #[serde(default = "default_current_time_constant")]
@@ -560,6 +583,16 @@ impl GridFollowingConverter {
                 initial_output: 0.0,
             }));
         }
+        // The positive sequence of the terminal voltage, whose angle the
+        // held loop takes.
+        let positive = self.pll_hold_angle == Some(PllHoldAngle::PositiveSequence);
+        if positive {
+            c.push(Control::PositiveSequence(PositiveSequence {
+                name: n("pos"),
+                inputs: PHASES.map(|ph| n(&format!("v_{ph}"))),
+                nominal_frequency_hz: self.rated_frequency_hz,
+            }));
+        }
         let omega_n = 2.0 * PI * self.pll_natural_frequency_hz;
         c.push(Control::Pll(Pll {
             name: n("pll"),
@@ -570,6 +603,8 @@ impl GridFollowingConverter {
             integral_gain_per_s: omega_n * omega_n,
             initial_angle_rad: None,
             hold: self.pll_freeze_voltage_pu.map(|_| n("pll_hold")),
+            hold_angle_inputs: positive.then(|| PHASES.map(|ph| n(&format!("pos.{ph}")))),
+            hold_angle_minimum_pu: positive.then_some(DEFAULT_HOLD_ANGLE_MINIMUM_PU),
         }));
         c.push(Control::AbcToDq0(AbcToDq0 {
             name: n("i_dq"),
@@ -807,6 +842,11 @@ impl GridFollowingConverter {
             || self.pll_release_voltage_pu.is_some()
     }
 
+    /// True when the converter writes a field of format 0.23.
+    fn uses_positive_sequence_fields(&self) -> bool {
+        self.pll_hold_angle.is_some()
+    }
+
     /// The behavior of the blocked converter: the one written, or "diodes"
     /// with dc nodes and "open" without.
     pub fn blocked_behavior(&self) -> BlockedBehavior {
@@ -855,6 +895,18 @@ impl GridFollowingConverter {
                      above 0 and at most 1.5, for example 0.3.",
                 );
             }
+        }
+        if self.pll_hold_angle.is_some() && self.pll_freeze_voltage_pu.is_none() {
+            d.push(Diagnostic::error(
+                "E291",
+                format!("{p}.pll_hold_angle"),
+                format!(
+                    "\"{}\" has \"pll_hold_angle\" without \"pll_freeze_voltage_pu\"",
+                    self.name
+                ),
+                "The angle of the loop is chosen while it holds: give the voltage below which \
+                 the loop holds in \"pll_freeze_voltage_pu\", or remove \"pll_hold_angle\".",
+            ));
         }
         if let Some(r) = self.pll_release_voltage_pu {
             match self.pll_freeze_voltage_pu {
@@ -1056,7 +1108,9 @@ impl ComponentSpec for GridFollowingConverter {
         "grid_following_converter"
     }
     fn since(&self) -> FormatVersion {
-        if self.uses_frt_fields() {
+        if self.uses_positive_sequence_fields() {
+            FormatVersion::V0_23
+        } else if self.uses_frt_fields() {
             FormatVersion::V0_16
         } else if self.dc_nodes.is_some() {
             FormatVersion::V0_11
@@ -1329,6 +1383,16 @@ impl ComponentSpec for GridFollowingConverter {
                  or raise current_time_constant_s.",
             ));
         }
+        if self.pll_hold_angle == Some(PllHoldAngle::PositiveSequence) {
+            // The block <name>.pos that the converter makes has a quarter
+            // period at the rated frequency.
+            d.extend(crate::controls::coarse_step_warning(
+                &format!("{p}.pll_hold_angle"),
+                &format!("{name}.pos"),
+                self.rated_frequency_hz,
+                h,
+            ));
+        }
         if sim.initialization == Initialization::SteadyState && self.steady_current().is_none() {
             d.push(Diagnostic::warning(
                 "W291",
@@ -1437,6 +1501,7 @@ impl ComponentSpec for GridFollowingConverter {
                 p("block", "", false, "Name of a signal that blocks the converter while it is >= 0.5 (version 0.16): the source is cut from its reactor, the current control holds its integrals and the dc side draws nothing; signals <name>.blocked and <name>.unblocked; columns I(<name>.a) etc. are then the currents of the reactor and I(<name>.source.a) etc. those of the sources. What the blocked converter is: blocked_behavior."),
                 p("blocked_behavior", "", false, "diodes | open (version 0.16, with block). diodes (default with dc_nodes): the phases reach the dc nodes through six diodes <name>.upper_diode.a etc., the antiparallel diodes of a bridge whose switches are off (switches <name>.source.a and <name>.bridge.a). open (default without dc_nodes): the source of each phase is cut at its next current zero."),
                 p("pll_freeze_voltage_pu", "pu", false, "Below this magnitude of the terminal voltage (version 0.16, 0 to 1.5) the phase-locked loop holds its frequency, and its angle advances at it (signals <name>.v_magnitude, <name>.pll_hold). Not held when omitted."),
+                p("pll_hold_angle", "", false, "advance | positive_sequence (version 0.23, needs pll_freeze_voltage_pu): the angle of the loop while it holds. advance (default): at the held frequency, omega0 + I. positive_sequence: the angle of the positive sequence of the terminal voltage (delayed-signal cancellation, signals <name>.pos.a, .b, .c, .magnitude, .angle), at least 0.02 pu of it; the held frequency stays omega0 + I. It keeps the control frame on the voltage in a fault with a jump of the angle."),
                 p("pll_release_voltage_pu", "pu", false, "The loop lets the frequency go once the magnitude is above this (version 0.16, >= pll_freeze_voltage_pu, a hysteresis). Default pll_freeze_voltage_pu."),
                 p("current_time_constant_s", "s", false, "Time constant tau of the closed current loop, > 0: Kp = L/tau, Ki = R/tau. Keep time_step_s below 0.2 tau. Default 1e-3."),
                 p("pll_natural_frequency_hz", "Hz", false, "Natural frequency of the phase-locked loop, > 0. Default 20."),
@@ -1513,6 +1578,84 @@ mod tests {
         // A signal leaves the current unknown.
         let c = converter(json!({"reference": {"type": "power", "active_power_mw": "p_cmd"}}));
         assert_eq!(c.steady_current(), None);
+    }
+
+    #[test]
+    fn the_hold_angle_of_the_loop_adds_the_positive_sequence_and_nothing_else() {
+        // "advance" and no field are the same blocks, to the last field.
+        let held = json!({"pll_freeze_voltage_pu": 0.5});
+        let plain = converter(held.clone());
+        let advance = converter(json!({"pll_freeze_voltage_pu": 0.5, "pll_hold_angle": "advance"}));
+        assert_eq!(plain.controls(5e-5), advance.controls(5e-5));
+        // "positive_sequence" adds the block <name>.pos on the terminal
+        // phases at the rated frequency, and the loop takes its phases.
+        let positive =
+            converter(json!({"pll_freeze_voltage_pu": 0.5, "pll_hold_angle": "positive_sequence"}));
+        let (a, b) = (plain.controls(5e-5), positive.controls(5e-5));
+        assert_eq!(b.len(), a.len() + 1);
+        let pos = b
+            .iter()
+            .find_map(|c| match c {
+                Control::PositiveSequence(p) => Some(p),
+                _ => None,
+            })
+            .expect("a positive_sequence block");
+        assert_eq!(pos.name, "PV1.pos");
+        assert_eq!(pos.nominal_frequency_hz, 50.0);
+        assert_eq!(
+            pos.inputs,
+            ["PV1.v_a", "PV1.v_b", "PV1.v_c"].map(String::from)
+        );
+        let pll = b
+            .iter()
+            .find_map(|c| match c {
+                Control::Pll(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            pll.hold_angle_inputs,
+            Some(["PV1.pos.a", "PV1.pos.b", "PV1.pos.c"].map(String::from))
+        );
+        assert_eq!(pll.hold_angle_minimum_pu, Some(0.02));
+        // Without it, the loop of the plain hold has neither field.
+        let pll = a
+            .iter()
+            .find_map(|c| match c {
+                Control::Pll(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            (&pll.hold_angle_inputs, pll.hold_angle_minimum_pu),
+            (&None, None)
+        );
+        // The loop through the circuit passes a block with a state.
+        let blocks = positive.controls(5e-5);
+        assert!(evaluation_plan(&blocks, 5e-5).is_ok());
+        let names = signal_names(&blocks);
+        for s in ["PV1.pos.a", "PV1.pos.magnitude", "PV1.pos.angle"] {
+            assert!(names.iter().any(|n| n == s), "{s} is missing");
+        }
+    }
+
+    #[test]
+    fn the_hold_angle_needs_the_hold_and_the_new_version() {
+        let mut v = json!({"name": "PV1", "bus": "b1", "rated_power_mva": 2.0, "rated_voltage_kv": 6.6,
+            "rated_frequency_hz": 50.0, "reference": {"type": "current", "d_pu": 0.5},
+            "pll_hold_angle": "positive_sequence"});
+        let mut d = Vec::new();
+        let c: GridFollowingConverter = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(c.since(), FormatVersion::V0_23);
+        c.check_frt("components[0]", &mut d);
+        assert_eq!(d.iter().map(|d| d.code).collect::<Vec<_>>(), ["E291"]);
+        assert!(d[0].hint.contains("pll_freeze_voltage_pu"), "{}", d[0].hint);
+        v["pll_freeze_voltage_pu"] = 0.5.into();
+        let c: GridFollowingConverter = serde_json::from_value(v).unwrap();
+        let mut d = Vec::new();
+        c.check_frt("components[0]", &mut d);
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(c.since(), FormatVersion::V0_23);
     }
 
     #[test]

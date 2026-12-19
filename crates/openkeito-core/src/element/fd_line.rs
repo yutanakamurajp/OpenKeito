@@ -446,7 +446,12 @@ impl<const M: usize> FdLink<M> {
             .iter()
             .map(|f| vec![Complex64::new(0.0, 0.0); f.poles.len()])
             .collect();
-        let delays = BergeronLine::delays(format!("{name}:delays"), &taus);
+        let mut delays = BergeronLine::delays(format!("{name}:delays"), &taus);
+        // A pure delay (no poles in Yc or P) reads as a `bergeron_line` after
+        // many actions; P convolved per stage does not (docs/adr/0007).
+        delays.allow_remap(
+            propagation.iter().all(|p| p.poles.is_empty()) && yc.iter().all(|y| y.poles.is_empty()),
+        );
         FdLink {
             name,
             n,
@@ -887,6 +892,37 @@ impl<const M: usize> Element for FdLink<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_line_without_poles_in_yc_and_p_reads_by_the_remap() {
+        // After the lock under 2S-DIRK the delays of a line read by the
+        // remap of the cells only when Yc and P are constants (a pure delay,
+        // a `bergeron_line` in effect); a pole in either keeps the reading
+        // of 0.24.1 (docs/adr/0007).
+        let (pole, residue) = (
+            [model::PoleValue::Real(-1e4)],
+            [model::PoleValue::Real(1e2)],
+        );
+        let constant = || Rational::new(0.01, &[], &[]);
+        let fitted = || Rational::new(0.01, &pole, &residue);
+        for (yc, p, remap) in [
+            (constant(), constant(), true),
+            (fitted(), constant(), false),
+            (constant(), fitted(), false),
+            (fitted(), fitted(), false),
+        ] {
+            let link = FdLink::<1>::new(
+                "L".into(),
+                [Some(0)],
+                [Some(1)],
+                [[1.0]],
+                vec![yc],
+                vec![p],
+                vec![1e-5],
+            );
+            assert_eq!(link.delays.remap_allowed(), remap);
+        }
+    }
 
     /// Poles q h of P: real from -0.001 to -100, and pairs.
     fn poles() -> Vec<Complex64> {

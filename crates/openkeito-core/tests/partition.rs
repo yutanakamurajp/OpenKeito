@@ -413,11 +413,20 @@ fn a_fault_factorizes_the_matrix_of_its_part_only() {
 
 #[test]
 fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
-    // Interpolated: 1.2e-2 apart when the lines read between the two
-    // neighbouring samples, 1.84e-2 with the cubic through the same place of
-    // four steps (a front read by the cubic overshoots by 1/16 of it, and
-    // the two runs commute at different instants within the steps).
-    for (switching, by_parts) in [("grid", 6e-2), ("interpolated", 2e-2)] {
+    // The parts on their own against the undivided run (`by_parts`). Up to
+    // 0.36.0, with the lines reading between neighbouring samples after 8
+    // actions: 0.97e-2 (grid) and 1.2e-2 (interpolated; 1.84e-2 with the
+    // cubic through the same place of four steps before the lock, whose
+    // front overshoots by 1/16). With the remap of the cells after the lock
+    // (docs/adr/0007) 7.06e-2 and 8.77e-2: the diodes act far more than 8
+    // times in the part of the line ends, and the remap, of first order
+    // across cells of unequal lengths, follows how each run splits its
+    // steps. These bounds are of the accuracy of the parts on their own; the
+    // divided runs still agree with each other to the bit (threads and
+    // orders, `check`) and with the undivided run to 6.8e-11 (grid) and
+    // 3.8e-7 (interpolated; 3.1e-6 measured on Linux) when the whole
+    // circuit takes the actions.
+    for (switching, by_parts) in [("grid", 8e-2), ("interpolated", 1e-1)] {
         // Solved over the whole circuit at every action, the divided run
         // takes the diode states on the solution as the undivided one, with
         // thresholds far above rounding (1e-6 of the largest values): both
@@ -438,13 +447,33 @@ fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
                 .collect()
         };
         assert_eq!(names(&whole), names(&joint));
+        // The lines read after the lock: the bridge, in the part of an end
+        // of both lines, acts more than 8 times.
+        let bridge = |r: &Run| {
+            r.stats
+                .events
+                .iter()
+                .filter(|e| e.component.starts_with('D'))
+                .count()
+        };
+        assert!(
+            bridge(&divided) > 8 && bridge(&whole) > 8,
+            "{}",
+            bridge(&divided)
+        );
         assert!(
             joint.stats.events.len() > 10,
             "{}",
             joint.stats.events.len()
         );
+        // The instants within steps agree to 5.7e-11 s on Windows and
+        // 4.76e-10 s on Linux (1e-12 up to 0.36.0): a remap weight is an
+        // overlap over the length of a cell, so an instant moved by rounding
+        // within a short part moves what the lines read by that over the
+        // length of the part.
+        let instants = if switching == "grid" { 1e-12 } else { 1e-9 };
         for (a, b) in whole.stats.events.iter().zip(&joint.stats.events) {
-            assert!((a.time_s - b.time_s).abs() < 1e-12, "{a:?} {b:?}");
+            assert!((a.time_s - b.time_s).abs() < instants, "{a:?} {b:?}");
         }
         if switching == "interpolated" {
             assert!(joint.stats.split_steps > 10);
@@ -453,18 +482,20 @@ fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
         // With the parts on their own, the switch that closes in the third
         // part no longer settles the diodes of the bridge, nor splits its
         // step: the bridge commutes at its own instants. The runs are then
-        // 5.1e-2 (grid; a diode turns at another grid point) and 1.2e-2
+        // 7.1e-2 (grid; a diode turns at another grid point) and 8.8e-2
         // apart, far less than either is from the solution at a tenth of the
         // step (up to 0.5, at the fronts of the waves on the lines), and the
-        // division does not take it further from there.
+        // division takes it no further from there, but at one front under
+        // grid (below).
         let mut fine = rectifier("interpolated");
         fine["simulation"]["time_step_s"] = json!(2e-6);
         let fine = run(&fine, "off", 1);
         // The largest error lies at the fronts of the waves; the root mean
         // square over the run sees the rest of it (both: within 2 % and 5 %
-        // of the undivided run's; the largest is 1.0101 times the undivided
-        // one at U(RD), interpolated: the parts on their own act at other
-        // instants, and a line reads the old way for good after its eighth
+        // of the undivided run's but the one column under grid below; the
+        // largest otherwise is 1.010 times the undivided one at I(LINE2.1.b),
+        // grid, and the largest rms 1.049: the parts on their own act at other
+        // instants, and a line reads by the remap for good after its eighth
         // action, at another time than in the undivided run).
         for c in 0..whole.columns.len() {
             let errors = |r: &Run| -> (f64, f64) {
@@ -477,8 +508,18 @@ fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
                 (max / largest, (square / rows as f64).sqrt() / largest)
             };
             let ((undivided, undivided_rms), (own, own_rms)) = (errors(&whole), errors(&divided));
+            // Grid: the largest error of I(LINE2.1.c) is 3.27 times the
+            // undivided one with the remap (within 1.02 up to 0.36.0), at a
+            // front that the parts on their own read through other cells;
+            // its rms is 1.049 times. The other 29 checks stay at 0.98 to
+            // 1.01 and keep the bound 1.02.
+            let largest = if switching == "grid" && whole.columns[c] == "I(LINE2.1.c)" {
+                3.5
+            } else {
+                1.02
+            };
             assert!(
-                own <= 1.02 * undivided,
+                own <= largest * undivided,
                 "{switching} {}: {own:e} against {undivided:e}",
                 whole.columns[c]
             );

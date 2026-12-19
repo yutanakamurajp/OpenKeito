@@ -396,7 +396,7 @@ fn side_1(load: Load, s: &[String], bus: Option<&str>) -> (Vec<serde_json::Value
             // With 1e6 ohm the estimate of the dependent sources is 7.6
             // times that of the transformer (6.3e7 against 8.3e6): a
             // crossing 1.1e-8 s before a grid point is moved to it in one
-            // run and not in the other (plan.md 6.14).
+            // run and not in the other.
             c.push(json!({"type": "resistor", "name": "RG", "nodes": ["neg", "gnd"], "resistance_ohm": 100.0}));
             currents.push("RDC".into());
         }

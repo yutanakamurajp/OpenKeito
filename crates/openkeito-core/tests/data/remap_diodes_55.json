@@ -1,0 +1,295 @@
+{
+ "format": "openkeito-model",
+ "version": "0.17",
+ "name": "remap_diodes_55",
+ "simulation": {
+  "time_step_s": 1e-06,
+  "end_time_s": 0.09999999999999999,
+  "method": "2s-dirk",
+  "initialization": "none",
+  "output_interval_steps": 10,
+  "switching": "interpolated",
+  "partitioning": "off"
+ },
+ "components": [
+  {
+   "type": "bergeron_line",
+   "name": "LN0",
+   "nodes": [
+    [
+     "n0"
+    ],
+    [
+     "n1"
+    ]
+   ],
+   "length_km": 1.0,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.6346634898901544
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      0.0005077307919121235
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      1.26051051107172e-07
+     ]
+    ]
+   }
+  },
+  {
+   "type": "bergeron_line",
+   "name": "LN1",
+   "nodes": [
+    [
+     "n1"
+    ],
+    [
+     "n2"
+    ]
+   ],
+   "length_km": 1.0,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.0
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      0.001131685424006656
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      8.836377837752536e-08
+     ]
+    ]
+   }
+  },
+  {
+   "type": "bergeron_line",
+   "name": "LN2",
+   "nodes": [
+    [
+     "n2"
+    ],
+    [
+     "n3"
+    ]
+   ],
+   "length_km": 1.0,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.0
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      0.0008100632682396062
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      9.999218971627443e-08
+     ]
+    ]
+   }
+  },
+  {
+   "type": "bergeron_line",
+   "name": "LN3",
+   "nodes": [
+    [
+     "n3"
+    ],
+    [
+     "n4"
+    ]
+   ],
+   "length_km": 1.0,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.0
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      0.0004430087726294465
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      5.6432291061899985e-08
+     ]
+    ]
+   }
+  },
+  {
+   "type": "capacitor",
+   "name": "Cn0",
+   "nodes": [
+    "n0",
+    "gnd"
+   ],
+   "capacitance_f": 1.305087057563694e-07
+  },
+  {
+   "type": "diode",
+   "name": "Dn1",
+   "nodes": [
+    "n1",
+    "n1d"
+   ],
+   "on_resistance_ohm": 0.10739165939938393,
+   "off_resistance_ohm": 10739165.939938392
+  },
+  {
+   "type": "capacitor",
+   "name": "CDn1",
+   "nodes": [
+    "n1d",
+    "gnd"
+   ],
+   "capacitance_f": 4.731817966273957e-08
+  },
+  {
+   "type": "resistor",
+   "name": "RDn1",
+   "nodes": [
+    "n1d",
+    "gnd"
+   ],
+   "resistance_ohm": 10739.165939938393
+  },
+  {
+   "type": "diode",
+   "name": "Dn2",
+   "nodes": [
+    "n2",
+    "n2d"
+   ],
+   "on_resistance_ohm": 0.10739165939938393,
+   "off_resistance_ohm": 10739165.939938392
+  },
+  {
+   "type": "capacitor",
+   "name": "CDn2",
+   "nodes": [
+    "n2d",
+    "gnd"
+   ],
+   "capacitance_f": 1.6249202582750886e-08
+  },
+  {
+   "type": "resistor",
+   "name": "RDn2",
+   "nodes": [
+    "n2d",
+    "gnd"
+   ],
+   "resistance_ohm": 10739.165939938393
+  },
+  {
+   "type": "capacitor",
+   "name": "Cn3",
+   "nodes": [
+    "n3",
+    "gnd"
+   ],
+   "capacitance_f": 1.9613588516047244e-07
+  },
+  {
+   "type": "inductor",
+   "name": "Ln3",
+   "nodes": [
+    "n3",
+    "gnd"
+   ],
+   "inductance_h": 0.00014906052276411944
+  },
+  {
+   "type": "diode",
+   "name": "Dn4",
+   "nodes": [
+    "n4",
+    "n4d"
+   ],
+   "on_resistance_ohm": 0.10739165939938393,
+   "off_resistance_ohm": 10739165.939938392
+  },
+  {
+   "type": "capacitor",
+   "name": "CDn4",
+   "nodes": [
+    "n4d",
+    "gnd"
+   ],
+   "capacitance_f": 5.016325244823686e-07
+  },
+  {
+   "type": "resistor",
+   "name": "RDn4",
+   "nodes": [
+    "n4d",
+    "gnd"
+   ],
+   "resistance_ohm": 10739.165939938393
+  },
+  {
+   "type": "voltage_source",
+   "name": "E",
+   "nodes": [
+    "e",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "sine",
+    "amplitude": 1.0,
+    "frequency_hz": 7242.298954383616
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "RE",
+   "nodes": [
+    "e",
+    "n0"
+   ],
+   "resistance_ohm": 2512.002039896852
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "n0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n1"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n2"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n3"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n4"
+  }
+ ]
+}

@@ -221,6 +221,7 @@ mod tests {
                                 | "blocked_behavior"
                                 | "pll_freeze_voltage_pu"
                                 | "pll_release_voltage_pu"
+                                | "pll_hold_angle"
                         ))
                     || (info.type_name == "dq_limiter" && k == "priority_signal")
                     // The temperature of a stack as a signal needs format
@@ -245,6 +246,7 @@ mod tests {
                     || (info.type_name == "induction_machine"
                         && k == "load_torque_signal")
                     || (matches!(info.type_name, "pi_dq" | "pll") && k == "hold")
+                    || (info.type_name == "pll" && matches!(k, "hold_angle_inputs" | "hold_angle_minimum_pu"))
                     // The example transformer has two windings; the pairs
                     // and the leakage in front of the magnetizing branch
                     // are for three or more (format 0.22).

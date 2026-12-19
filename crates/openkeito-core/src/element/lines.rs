@@ -64,6 +64,19 @@ impl Taps {
         }
     }
 
+    /// The straight line between the same place of the two steps around d
+    /// back (one and two steps below d = 2): what the trapezoidal rule reads
+    /// after `LOCK_ACTIONS` actions.
+    fn straight(d: f64) -> Taps {
+        let k = (d.floor() as i64).max(1);
+        let u = d - k as f64;
+        Taps {
+            nearest: k,
+            count: 2,
+            weights: [1.0 - u, u, 0.0, 0.0],
+        }
+    }
+
     /// The step furthest back.
     fn furthest(&self) -> i64 {
         self.nearest + self.count as i64 - 1
@@ -91,6 +104,11 @@ struct Sample<const M: usize> {
     /// of that end through the step of this sample do not use the cubic
     /// (`BergeronLine::look`).
     acts: u8,
+    /// The solution of a stage that ends a step of the method
+    /// (`Stage::commit`: the end of a regular step, of a part of a split
+    /// step or of a half step), and t = 0: the end of a cell of
+    /// `LineConst::remap`. False for a mark.
+    ends: bool,
 }
 
 impl<const M: usize> Sample<M> {
@@ -106,14 +124,36 @@ impl<const M: usize> Sample<M> {
 const BOTH_ENDS: u8 = 0b11;
 
 /// After this many actions in the parts of its two ends together, a line
-/// reads every delayed value the old way (the straight line between
-/// neighbouring samples, as up to 0.24.1) for the rest of the run. Each
-/// action makes both ends read the old way through the steps around it
-/// (`BergeronLine::look`); a reading that changes between the two ways
-/// again and again makes a passive circuit grow, at a period of about 10 to
-/// 20 steps even when both ends change together (docs/numerical-method.md,
-/// "Actions"), and a few changes do not.
+/// reads every delayed value in one way for the rest of the run. Each
+/// action makes both ends read the old way (the straight line between
+/// neighbouring samples, as up to 0.24.1) through the steps around it
+/// (`BergeronLine::look`); a reading that changes between two ways again
+/// and again makes a passive circuit grow, at a period of about 10 to 20
+/// steps even when both ends change together (docs/numerical-method.md,
+/// "Actions"), and a few changes do not. The way after the lock
+/// (`LineConst::waves_in`): under 2S-DIRK the remap of the cells
+/// (`LineConst::remap`) for a line that `LineConst::remap` allows, under
+/// the trapezoidal rule the straight line between the same place of two
+/// steps (`Taps::straight`) for a travel time that is not a whole number of
+/// steps, and the old way otherwise (docs/adr/0007).
 const LOCK_ACTIONS: u32 = 8;
+
+/// The weight of the second stage of 2S-DIRK in its quadrature (b of the
+/// method is (1 - gamma, gamma)): `LineConst::remap` reads a cell of two
+/// stages so where a cell of one stage reads it.
+const GAMMA: f64 = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+
+/// The cell that a stage reads by `LineConst::remap`: the step of the
+/// method that the stage belongs to, from `t0` to `t1` (in steps from
+/// t = 0), the number of the stage in it, and the number of its stages
+/// (1: a half step of backward Euler; 2: a regular step or a part).
+#[derive(Debug, Clone, Copy)]
+struct ReadCell {
+    t0: f64,
+    t1: f64,
+    role: usize,
+    stages: usize,
+}
 
 /// Where a value of the history is found.
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +173,9 @@ enum Look {
     Old(Reading),
     /// At the same place in the steps of `Taps`.
     Taps([Reading; 4]),
+    /// At the same place in the two steps of `Taps::straight`
+    /// (`LineConst::straight`).
+    Straight([Reading; 4]),
 }
 
 /// What is still to do about a switching action.
@@ -236,6 +279,14 @@ pub(crate) struct LineConst<const M: usize> {
     delay: [Delay; M],
     /// How a travel time that is not a whole number of steps is read.
     taps: [Taps; M],
+    /// How the trapezoidal rule reads it after `LOCK_ACTIONS` actions.
+    straight: [Taps; M],
+    /// Under 2S-DIRK the line reads by `remap` after `LOCK_ACTIONS`
+    /// actions: a `bergeron_line`, and the delays of a
+    /// `frequency_dependent_line` whose Yc and P have no poles (a pure
+    /// delay; `FdLink`). Not the delays of a line whose P is convolved per
+    /// stage (poles), which grew with the remap (docs/adr/0007).
+    remap: bool,
     /// Time steps to keep behind the present one.
     keep: u64,
     /// The steady state before t = 0: its angular frequency and the phasors
@@ -612,9 +663,14 @@ struct History<const M: usize> {
     last_act: [i64; 2],
     /// The number of actions in the part of each end so far.
     actions: [u32; 2],
+    /// The cell being solved (`LineConst::remap`): the place (in steps
+    /// from t = 0) of the last sample that ends a step of the method
+    /// (`Sample::ends`), where it starts, and the number of samples of
+    /// stages in it so far (marks left out).
+    cell: (f64, usize),
     /// (number of samples, step, `action`, `last_mark`, `acted`,
-    /// `last_act`, `actions`) stored by `save`.
-    saved: (u64, u64, Action, [f64; 2], u8, [i64; 2], [u32; 2]),
+    /// `last_act`, `actions`, `cell`) stored by `save`.
+    saved: Saved,
     /// The part of the present time step being solved, when the step is
     /// split at a switching instant (`begin_part`): its start and its length
     /// as fractions of the time step, and whether it ends at the grid point.
@@ -637,6 +693,13 @@ struct History<const M: usize> {
     /// with room for every step kept: an entry holds for the steps from
     /// `first_step` to the present one, which `at_places_of` checks.
     at_places: Vec<Option<[Waves<M>; 2]>>,
+    /// Beside `at_places` (the same ring): the complete time step is one
+    /// cell of two stages (`LineConst::remap`): a regular step of 2S-DIRK
+    /// without a mark, whose two samples are its stages and whose grid
+    /// point before it ends a cell. Its values at `places` are then those of
+    /// its stages, which the remap takes from `at_places` without searching
+    /// the samples.
+    one_cell: Vec<bool>,
     /// Per copy of the history for the other end (`Apart::published`, by
     /// the parity of the step): the number of the first sample changed since
     /// the copy was last brought up to date.
@@ -656,6 +719,30 @@ struct History<const M: usize> {
     start_edits: u64,
 }
 
+/// See `History::saved`.
+type Saved = (
+    u64,
+    u64,
+    Action,
+    [f64; 2],
+    u8,
+    [i64; 2],
+    [u32; 2],
+    (f64, usize),
+);
+
+/// `History::saved` before anything is saved.
+const NOTHING_SAVED: Saved = (
+    0,
+    0,
+    Action::None,
+    [f64::NEG_INFINITY; 2],
+    0,
+    [-1; 2],
+    [0; 2],
+    (0.0, 0),
+);
+
 impl<const M: usize> History<M> {
     fn new() -> Self {
         History {
@@ -669,18 +756,12 @@ impl<const M: usize> History<M> {
             acted: 0,
             last_act: [-1; 2],
             actions: [0; 2],
-            saved: (
-                0,
-                0,
-                Action::None,
-                [f64::NEG_INFINITY; 2],
-                0,
-                [-1; 2],
-                [0; 2],
-            ),
+            cell: (0.0, 0),
+            saved: NOTHING_SAVED,
             part: None,
             places: [None; 2],
             at_places: Vec::new(),
+            one_cell: Vec::new(),
             changed: [0; 2],
             start_actions: [[0; 2]; 2],
             undone: None,
@@ -698,6 +779,7 @@ impl<const M: usize> History<M> {
             a,
             marks: 0,
             acts: 0,
+            ends: true,
         });
         self.dropped = 0;
         self.first.clear();
@@ -708,6 +790,7 @@ impl<const M: usize> History<M> {
         self.acted = 0;
         self.last_act = [-1; 2];
         self.actions = [0; 2];
+        self.cell = (0.0, 0);
         self.changed = [0; 2];
         self.start_actions = [[0; 2]; 2];
         self.undone = None;
@@ -833,6 +916,7 @@ impl<const M: usize> History<M> {
                     a,
                     marks,
                     acts: 0,
+                    ends: false,
                 });
                 let at = self.step as f64 + fraction;
                 for (e, last) in self.last_mark.iter_mut().enumerate() {
@@ -877,7 +961,13 @@ impl<const M: usize> History<M> {
             a,
             marks: 0,
             acts: self.acted,
+            ends: stage.commit,
         });
+        self.cell = if stage.commit {
+            (position, 0)
+        } else {
+            (self.cell.0, self.cell.1 + 1)
+        };
         self.acted = 0;
         if place >= 1.0 {
             // The step is complete; the next one is whole unless
@@ -890,13 +980,46 @@ impl<const M: usize> History<M> {
             self.first
                 .push_back(self.dropped + self.samples.len() as u64);
             let values = self.values_at_places(self.step - 1);
+            let one_cell = values.is_some() && self.is_one_cell(self.step - 1);
             let mask = self.at_places.len().wrapping_sub(1);
             if let Some(slot) = self.at_places.get_mut((self.step - 1) as usize & mask) {
                 *slot = values;
             }
+            if let Some(slot) = self.one_cell.get_mut((self.step - 1) as usize & mask) {
+                *slot = one_cell;
+            }
             return true;
         }
         false
+    }
+
+    /// True when the complete time step `step`, which has no mark, is one
+    /// cell of two stages (`one_cell`).
+    #[inline(never)]
+    fn is_one_cell(&self, step: u64) -> bool {
+        let i = (step - self.first_step) as usize;
+        let (start, end) = (self.first[i], self.first[i + 1]);
+        let (Some(first), Some(1.0)) = (self.places[0], self.places[1]) else {
+            return false;
+        };
+        end == start + 2
+            && start > self.dropped
+            && self.sample(start - 1).ends
+            && !self.sample(start).ends
+            && self.sample(start).fraction == first
+            && self.sample(start + 1).ends
+            && self.sample(start + 1).fraction == 1.0
+    }
+
+    /// The ring entry of `at_places` of the time step `step` when that step
+    /// is complete, kept and one cell of two stages (`one_cell`).
+    #[inline(always)]
+    fn one_cell_of(&self, step: u64) -> Option<&[Waves<M>; 2]> {
+        let mask = self.at_places.len().wrapping_sub(1);
+        if !*self.one_cell.get(step as usize & mask)? {
+            return None;
+        }
+        self.at_places_of(step as i64)
     }
 
     fn begin_part(&mut self, h: f64, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
@@ -917,13 +1040,15 @@ impl<const M: usize> History<M> {
             self.acted,
             self.last_act,
             self.actions,
+            self.cell,
         );
     }
 
     fn restore(&mut self) {
-        let (samples, step, action, last_mark, acted, last_act, actions) = self.saved;
+        let (samples, step, action, last_mark, acted, last_act, actions, cell) = self.saved;
         self.edits += 1;
         self.actions = actions;
+        self.cell = cell;
         self.action = action;
         self.last_mark = last_mark;
         self.acted = acted;
@@ -973,15 +1098,20 @@ impl<const M: usize> History<M> {
         } else {
             to.first.clone_from(&self.first);
         }
-        if to.at_places.len() == self.at_places.len() && to.step <= self.step {
+        if to.at_places.len() == self.at_places.len()
+            && to.one_cell.len() == self.one_cell.len()
+            && to.step <= self.step
+        {
             // The values of the steps completed since.
             let mask = self.at_places.len().wrapping_sub(1);
             for step in to.step..self.step {
                 let k = step as usize & mask;
                 to.at_places[k] = self.at_places[k];
+                to.one_cell[k] = self.one_cell[k];
             }
         } else {
             to.at_places.clone_from(&self.at_places);
+            to.one_cell.clone_from(&self.one_cell);
         }
         // What the other end reads besides (`LineConst::look`,
         // `tap_values`): not the state of a step being solved.
@@ -1251,7 +1381,18 @@ impl<const M: usize> LineConst<M> {
     ) -> Waves<M> {
         let mut looks: [Option<[Look; 2]>; M] = [None; M];
         let mut e = [[0.0; M]; 2];
+        let cell = self.remap_cell(hists, at, stage, regular);
         for (k, mode) in self.modes.iter().enumerate().take(self.n) {
+            if let Some(cell) = cell {
+                let a = [
+                    self.remap(hists[0], k, 0, cell),
+                    self.remap(hists[1], k, 1, cell),
+                ];
+                let (across, back) = (0.5 * (1.0 + mode.rho), 0.5 * (1.0 - mode.rho));
+                e[0][k] = across * a[1] + back * a[0];
+                e[1][k] = across * a[0] + back * a[1];
+                continue;
+            }
             let a = match self.tap_values(hists, at, k, stage, regular) {
                 Some(a) => a,
                 None => {
@@ -1273,6 +1414,201 @@ impl<const M: usize> LineConst<M> {
             e[1][k] = across * a[0] + back * a[1];
         }
         e
+    }
+    /// The cell of `stage` (`ReadCell`) when the line reads it by `remap`:
+    /// under 2S-DIRK, after `LOCK_ACTIONS` actions, in a line that allows it
+    /// (`LineConst::remap`). The cell runs from the end of the last step of
+    /// the method (`History::cell`) to the end of the step of the method of
+    /// the stage: the stage itself when it commits (the end of a regular
+    /// step, of a part or of a half step), else the end of its part.
+    #[inline(always)]
+    fn remap_cell(
+        &self,
+        hists: [&History<M>; 2],
+        at: &History<M>,
+        stage: &Stage,
+        regular: Option<usize>,
+    ) -> Option<ReadCell> {
+        if !self.remap
+            || self.trapezoidal
+            || stage.is_initial()
+            || at.samples.is_empty()
+            || Self::actions_read(hists, at) < LOCK_ACTIONS
+        {
+            return None;
+        }
+        let (start, length) = match at.part {
+            Some((start, length, _)) => (start, length),
+            None => (0.0, 1.0),
+        };
+        let t1 = if stage.commit {
+            at.step as f64 + at.place(stage)
+        } else {
+            at.step as f64 + start + length
+        };
+        let (t0, count) = at.cell;
+        let role = regular.unwrap_or(count);
+        // A stage that commits as the first of its cell is a cell of one
+        // stage (a half step of backward Euler); else of two.
+        let stages = if stage.commit && role == 0 { 1 } else { 2 };
+        Some(ReadCell {
+            t0,
+            t1: t1.max(t0 + 1e-12),
+            role,
+            stages,
+        })
+    }
+    /// `a` of mode `k` at `end` for the stage of `cell`, one travel time
+    /// back, by the remap of the cells of `h` (docs/adr/0007): every cell
+    /// of the history (a regular step, a part of a split step or a half
+    /// step: the samples up to one that ends a step of the method, marks
+    /// left out) that overlaps the cell moved back by the travel time,
+    /// weighted by the length of the overlap over that of the cell, with
+    /// its value of the same stage. From a cell of two stages to one of one
+    /// the weights b of the method, (1 - gamma) and gamma; from one of one
+    /// to one of two its value for both stages. The weights are not
+    /// negative, the same for every stage, add up to 1 for a cell read, and
+    /// weighted by the length of the cells that read add up to at most the
+    /// length of a cell read: a lossless line between passive terminations
+    /// does not grow, whatever the actions (checked by numbers; the
+    /// algebraic proof is open). On regular steps this is the straight line
+    /// between the same place of two steps; on cells of unequal lengths it
+    /// is of first order.
+    #[inline(never)]
+    fn remap(&self, h: &History<M>, k: usize, end: usize, cell: ReadCell) -> f64 {
+        let q = self.modes[k].tau / self.step_s;
+        let (a, b) = (cell.t0 - q, cell.t1 - q);
+        let length = cell.t1 - cell.t0;
+        let mut total = 0.0;
+        if a < 0.0 {
+            // Before t = 0: the value of each step at the place of the stage.
+            let c = self.regular[cell.role.min(1)]
+                .or(self.regular[0])
+                .map_or(1.0, |s| s.time_fraction);
+            let mut j = a.floor();
+            while j < b.min(0.0) {
+                let lo = a.max(j);
+                let hi = b.min(j + 1.0).min(0.0);
+                if hi > lo {
+                    total += (hi - lo) / length * self.before_start(k, (j + c) * self.step_s)[end];
+                }
+                j += 1.0;
+            }
+            if b <= 0.0 {
+                return total;
+            }
+        }
+        let a = a.max(0.0);
+        match Self::remap_kept(h, k, end, cell, a, b, total) {
+            Some(kept) => {
+                debug_assert!(
+                    !kept.is_finite()
+                        || kept.to_bits()
+                            == Self::remap_samples(h, k, end, cell, a, b, total).to_bits(),
+                    "the remap from `at_places` differs from that of the samples"
+                );
+                kept
+            }
+            None => Self::remap_samples(h, k, end, cell, a, b, total),
+        }
+    }
+    /// `remap` from `total` (what lies before t = 0) over the cells of `h`
+    /// that overlap [a, b] (in steps from t = 0, a >= 0), when every one of
+    /// them is a complete time step of one cell of two stages
+    /// (`History::one_cell`): from `History::at_places`, the same numbers in
+    /// the same order as `remap_samples`, without searching the samples.
+    /// `None` otherwise.
+    #[inline(always)]
+    fn remap_kept(
+        h: &History<M>,
+        k: usize,
+        end: usize,
+        cell: ReadCell,
+        a: f64,
+        b: f64,
+        mut total: f64,
+    ) -> Option<f64> {
+        let length = cell.t1 - cell.t0;
+        let mut step = a.floor() as u64;
+        loop {
+            let v = h.one_cell_of(step)?;
+            let x = if cell.stages == 1 {
+                (1.0 - GAMMA) * v[0][end][k] + GAMMA * v[1][end][k]
+            } else {
+                v[cell.role.min(1)][end][k]
+            };
+            let (start, stop) = (step as f64, step as f64 + 1.0);
+            let (lo, hi) = (a.max(start), b.min(stop));
+            if hi > lo {
+                total += (hi - lo) / length * x;
+            }
+            if stop >= b - 1e-12 {
+                return Some(total);
+            }
+            step += 1;
+        }
+    }
+    /// `remap` from `total` over the cells of `h` that overlap [a, b],
+    /// from the samples.
+    #[inline(never)]
+    fn remap_samples(
+        h: &History<M>,
+        k: usize,
+        end: usize,
+        cell: ReadCell,
+        a: f64,
+        b: f64,
+        mut total: f64,
+    ) -> f64 {
+        let length = cell.t1 - cell.t0;
+        let first_step = (a.floor() as u64).max(h.first_step).min(h.step);
+        // From the grid point at the start of the first step, which ends a
+        // cell.
+        let start = h.first[(first_step - h.first_step) as usize] - 1;
+        let count_all = h.dropped + h.samples.len() as u64;
+        let mut cell_start = first_step as f64;
+        // The values of the first two stages of a cell and of its last.
+        let mut values = [0.0_f64; 2];
+        let mut count = 0usize;
+        let mut last;
+        let mut step = first_step;
+        for number in start + 1..count_all {
+            while let Some(&next) = h.first.get((step + 1 - h.first_step) as usize) {
+                if number < next {
+                    break;
+                }
+                step += 1;
+            }
+            let sample = h.sample(number);
+            if sample.marks != 0 {
+                continue;
+            }
+            let v = sample.a[end][k];
+            if count < 2 {
+                values[count] = v;
+            }
+            last = v;
+            count += 1;
+            if sample.ends {
+                let place = step as f64 + sample.fraction;
+                let (lo, hi) = (a.max(cell_start), b.min(place));
+                if hi > lo {
+                    let x = match (count, cell.stages) {
+                        (2, 1) => (1.0 - GAMMA) * values[0] + GAMMA * values[1],
+                        (2, _) => values[cell.role.min(1)],
+                        (1, _) => values[0],
+                        _ => last,
+                    };
+                    total += (hi - lo) / length * x;
+                }
+                cell_start = place;
+                count = 0;
+                if place >= b - 1e-12 {
+                    break;
+                }
+            }
+        }
+        total
     }
     /// `a` of mode `k` at both ends where `look` reads the cubic through
     /// four steps (`Look::Taps`) for the stage `regular` of a regular step,
@@ -1340,11 +1676,13 @@ impl<const M: usize> LineConst<M> {
     /// those steps reach t = 0 or an action in the part of either end, both
     /// ends read one travel time back by linear interpolation between the
     /// neighbouring samples (the old way), which keeps the jump of an action
-    /// sharp; after `LOCK_ACTIONS` actions the line reads the old way for
-    /// good. A whole number of steps reads that place directly; at a grid
+    /// sharp. A whole number of steps reads that place directly; at a grid
     /// point with an action, 2S-DIRK reads the value before the action and
-    /// the trapezoidal rule the one after it (the old way after
-    /// `LOCK_ACTIONS` actions).
+    /// the trapezoidal rule the one after it. After `LOCK_ACTIONS` actions
+    /// the trapezoidal rule reads a travel time that is not a whole number
+    /// of steps by the straight line between the same place of two steps
+    /// (`Taps::straight`), through the steps with actions too, and the rest
+    /// (that `remap` does not read) the old way.
     #[inline]
     fn look(
         &self,
@@ -1360,10 +1698,12 @@ impl<const M: usize> LineConst<M> {
                 Ok((step, fraction)) => hists[e].find(step, fraction, 1 << e),
             })
         };
-        if stage.is_initial()
-            || at.samples.is_empty()
-            || Self::actions_read(hists, at) >= LOCK_ACTIONS
-        {
+        if stage.is_initial() || at.samples.is_empty() {
+            return [one_back(0), one_back(1)];
+        }
+        let locked = Self::actions_read(hists, at) >= LOCK_ACTIONS;
+        let straight = locked && self.trapezoidal;
+        if locked && !(straight && matches!(self.delay[k], Delay::Fraction(_))) {
             return [one_back(0), one_back(1)];
         }
         let x = at.place(stage);
@@ -1377,7 +1717,11 @@ impl<const M: usize> LineConst<M> {
                 [one_back(0), one_back(1)]
             }
             Delay::Fraction(_) => {
-                let taps = &self.taps[k];
+                let taps = if straight {
+                    &self.straight[k]
+                } else {
+                    &self.taps[k]
+                };
                 let lo = (m - taps.furthest()) as f64 + x;
                 let hi = (m - taps.nearest) as f64 + x;
                 if lo <= 1e-9 && hi > 1e-9 {
@@ -1394,16 +1738,22 @@ impl<const M: usize> LineConst<M> {
                             hists[e].at_place(j as u64, x, ends)
                         };
                     }
-                    Look::Taps(r)
+                    if straight {
+                        Look::Straight(r)
+                    } else {
+                        Look::Taps(r)
+                    }
                 };
                 // An action in the part of an end among the steps read: the
                 // samples of those steps are not at the same places, and
                 // the cubic through them is not the filter whose growth is
                 // bounded. Both ends read the old way there: one end by the
                 // cubic and the other the old way is a filter that can grow.
+                // The straight line after the lock reads through them.
                 let (first, last) = (m - taps.furthest(), m - taps.nearest);
-                if (0..2)
-                    .any(|e| hists[e].acted_in(first, last, e) || hists[e].marked_in(lo, hi, e))
+                if !straight
+                    && (0..2)
+                        .any(|e| hists[e].acted_in(first, last, e) || hists[e].marked_in(lo, hi, e))
                 {
                     return [one_back(0), one_back(1)];
                 }
@@ -1430,15 +1780,14 @@ impl<const M: usize> LineConst<M> {
         look: &Look,
         undo: Option<u64>,
     ) -> f64 {
-        match look {
-            Look::Old(r) => self.value_at(h, k, end, *r, undo),
-            Look::Taps(r) => {
-                let taps = &self.taps[k];
-                (0..taps.count).fold(0.0, |s, i| {
-                    s + taps.weights[i] * self.value_at(h, k, end, r[i], undo)
-                })
-            }
-        }
+        let (r, taps) = match look {
+            Look::Old(r) => return self.value_at(h, k, end, *r, undo),
+            Look::Taps(r) => (r, &self.taps[k]),
+            Look::Straight(r) => (r, &self.straight[k]),
+        };
+        (0..taps.count).fold(0.0, |s, i| {
+            s + taps.weights[i] * self.value_at(h, k, end, r[i], undo)
+        })
     }
     /// `a` of mode `k` at `end` at `reading` of `h` (`undo` as in
     /// `value_of`).
@@ -1562,6 +1911,8 @@ impl<const M: usize> BergeronLine<M> {
                 trapezoidal: false,
                 delay: [Delay::Whole(1); M],
                 taps: [Taps::of(1.5); M],
+                straight: [Taps::straight(1.5); M],
+                remap: true,
                 keep: 3,
                 steady: None,
                 regular: [None; 2],
@@ -1730,7 +2081,23 @@ impl<const M: usize> BergeronLine<M> {
                 .collect(),
             resistance_coupling: 0.0,
         };
-        Self::new(name, [None; M], [None; M], &modes)
+        let mut line = Self::new(name, [None; M], [None; M], &modes);
+        // A line with poles (`allow_remap`) reads as before the remap.
+        line.c.remap = false;
+        line
+    }
+
+    /// Lets a line that only delays (`delays`) read by the remap after
+    /// `LOCK_ACTIONS` actions under 2S-DIRK (`LineConst::remap`): the delays
+    /// of a `frequency_dependent_line` whose Yc and P have no poles.
+    pub(crate) fn allow_remap(&mut self, allow: bool) {
+        self.c.remap = allow;
+    }
+
+    /// `allow_remap` as set (for the tests of `FdLink`).
+    #[cfg(test)]
+    pub(crate) fn remap_allowed(&self) -> bool {
+        self.c.remap
     }
 
     /// What every mode receives at each end for `stage` of the present
@@ -1959,6 +2326,7 @@ impl<const M: usize> Element for BergeronLine<M> {
             } else {
                 self.c.delay[k] = Delay::Fraction(steps);
                 self.c.taps[k] = Taps::of(steps);
+                self.c.straight[k] = Taps::straight(steps);
                 longest = longest
                     .max(steps.ceil())
                     .max(self.c.taps[k].furthest() as f64);
@@ -1977,19 +2345,12 @@ impl<const M: usize> Element for BergeronLine<M> {
         self.hist.samples = VecDeque::with_capacity(room);
         self.hist.first = VecDeque::with_capacity(self.c.keep as usize + 2);
         self.hist.at_places = vec![None; (self.c.keep as usize + 2).next_power_of_two()];
+        self.hist.one_cell = vec![false; self.hist.at_places.len()];
         // No sample yet: the solution at t = 0+ brings the first.
         self.begin([[0.0; M]; 2]);
         self.hist.samples.clear();
         self.c.steady = None;
-        self.hist.saved = (
-            0,
-            0,
-            Action::None,
-            [f64::NEG_INFINITY; 2],
-            0,
-            [-1; 2],
-            [0; 2],
-        );
+        self.hist.saved = NOTHING_SAVED;
         self.c.regular = [None; 2];
         self.hist.places = [None; 2];
         for (j, stage) in stages.regular.iter().enumerate().take(2) {
@@ -2861,6 +3222,259 @@ mod tests {
         let p1 = l.hist.place(&stages.regular[1]);
         assert!((p0 - GAMMA).abs() < 1e-14, "p0 = {p0}");
         assert_eq!(p1, 1.0);
+    }
+
+    /// Advances `l` over one part [a, b] of the present step (fractions of
+    /// the step) with the regular stages and `v(place)`.
+    fn part(l: &mut BergeronLine, stages: &Stages, a: f64, b: f64, v: impl Fn(f64) -> f64) {
+        let (h, s) = (stages.time_step_s, l.hist.step as f64);
+        l.begin_part((s + a) * h, (s + b) * h, b >= 1.0);
+        for stage in &stages.regular {
+            let x = solution(l, stage, v(s + l.hist.place(stage)));
+            l.advance(stage, &x);
+        }
+    }
+
+    /// A line of 2S-DIRK (h = 10 us, travel time `q` steps) whose history
+    /// holds cells of every kind: regular steps, steps split into parts of
+    /// 0.37 and 0.63 and of 0.21 and 0.79, and half steps of backward Euler,
+    /// with `v(place)` at end 0 (it sends 2 v).
+    fn varied_cells(q: f64, steps: u64, v: impl Fn(f64) -> f64) -> (BergeronLine, Stages) {
+        let (mut l, stages) = started(q * 1e-5, Method::TwoStageDirk, v(0.0));
+        for s in 0..steps {
+            match s % 6 {
+                1 => {
+                    part(&mut l, &stages, 0.0, 0.37, &v);
+                    part(&mut l, &stages, 0.37, 1.0, &v);
+                }
+                3 => step(&mut l, &stages.half_steps, &v),
+                4 => {
+                    part(&mut l, &stages, 0.0, 0.21, &v);
+                    part(&mut l, &stages, 0.21, 1.0, &v);
+                }
+                _ => step(&mut l, &stages.regular, &v),
+            }
+        }
+        (l, stages)
+    }
+
+    /// The cells of `h` (`LineConst::remap`): for every sample kept, the
+    /// number of its cell (counted from the first kept; `None` for the
+    /// sample that ends the cell before them), and the place where each cell
+    /// ends (in steps from t = 0).
+    fn cells_of(h: &History<3>) -> (Vec<Option<usize>>, Vec<f64>, f64) {
+        let count = h.dropped + h.samples.len() as u64;
+        let (mut cell, mut ends, mut start) = (Vec::new(), Vec::new(), None);
+        for number in h.dropped..count {
+            let i = h.first.partition_point(|&f| f <= number);
+            let step = h.first_step as f64 + i as f64 - 1.0;
+            let s = h.sample(number);
+            assert_eq!(s.marks, 0);
+            if start.is_none() {
+                assert!(s.ends);
+                start = Some(step + s.fraction);
+                cell.push(None);
+                continue;
+            }
+            cell.push(Some(ends.len()));
+            if s.ends {
+                ends.push(step + s.fraction);
+            }
+        }
+        (cell, ends, start.unwrap())
+    }
+
+    #[test]
+    fn the_remap_on_regular_steps_is_the_straight_line_of_the_same_place() {
+        // tau = 7.3 steps: a stage of a regular step reads its own place in
+        // the steps 7 and 8 back, by 0.7 and 0.3, as the trapezoidal rule
+        // reads after the lock (`Taps::straight`).
+        let q = 7.3;
+        let (mut l, stages) = started(q * 1e-5, Method::TwoStageDirk, 0.4);
+        let v = |place: f64| (place * 0.83).sin() + 0.4 * (place * 0.21).cos();
+        for _ in 0..20 {
+            step(&mut l, &stages.regular, v);
+        }
+        let straight = Taps::straight(q);
+        assert_eq!((straight.nearest, straight.count), (7, 2));
+        let m = l.hist.step as f64;
+        for (j, stage) in stages.regular.iter().enumerate() {
+            let x = stage.time_fraction;
+            let cell = ReadCell {
+                t0: m,
+                t1: m + 1.0,
+                role: j,
+                stages: 2,
+            };
+            let got = l.c.remap(&l.hist, 0, 0, cell);
+            let expected = straight.weights[0] * 2.0 * v(m - 7.0 + x)
+                + straight.weights[1] * 2.0 * v(m - 8.0 + x);
+            assert!(
+                (got - expected).abs() < 1e-14,
+                "stage {j}: {got} {expected}"
+            );
+            // Read from the kept values, to the bit as from the samples.
+            let kept = LineConst::remap_kept(&l.hist, 0, 0, cell, m - q, m + 1.0 - q, 0.0);
+            let searched = LineConst::remap_samples(&l.hist, 0, 0, cell, m - q, m + 1.0 - q, 0.0);
+            assert_eq!(kept.map(f64::to_bits), Some(searched.to_bits()));
+        }
+    }
+
+    #[test]
+    fn the_remap_reads_every_cell_by_weights_that_cannot_make_a_line_grow() {
+        // On cells of every kind and length, read by cells of other lengths
+        // (half steps of one stage among them), the weight w_nj with which
+        // the cell n reads the cell j (`remap` of a history that holds 1 in
+        // the cell j and 0 elsewhere) is not negative, the weights of a cell
+        // read add up to 1, and those of a cell j weighted by the lengths L_n
+        // of the cells that read it add up to at most its length L_j.
+        let q = 23.37;
+        let (l, _) = varied_cells(q, 40, |p| p.sin());
+        let (cell, ends, start) = cells_of(&l.hist);
+        let lengths: Vec<f64> = (0..ends.len())
+            .map(|j| ends[j] - if j == 0 { start } else { ends[j - 1] })
+            .collect();
+        assert!(lengths.contains(&0.5) && lengths.iter().any(|&x| x < 0.3));
+        // Cells that read, from 1 step after the first kept to the present
+        // step, moved back by the travel time.
+        let (from, to) = (l.hist.first_step as f64 + 1.0, l.hist.step as f64);
+        let mut read = Vec::new();
+        let mut t = from;
+        for length in [0.5, 0.5, 1.0, 0.43, 0.57, 1.0, 0.11, 0.89, 1.0]
+            .iter()
+            .cycle()
+        {
+            if t + length > to {
+                break;
+            }
+            // A half step of one stage, else two.
+            read.push((t, t + length, if *length == 0.5 { 1 } else { 2 }));
+            t += length;
+        }
+        assert!(read.len() > 15);
+        // columns[j][n] = w_nj.
+        let columns: Vec<Vec<f64>> = (0..lengths.len())
+            .map(|j| {
+                let mut h = l.hist.clone();
+                // Read from the samples alone.
+                h.one_cell.fill(false);
+                for (s, c) in h.samples.iter_mut().zip(&cell) {
+                    s.a[0][0] = if *c == Some(j) { 1.0 } else { 0.0 };
+                }
+                read.iter()
+                    .map(|&(t0, t1, stages)| {
+                        let by_role: Vec<f64> = (0..stages)
+                            .map(|role| {
+                                let c = ReadCell {
+                                    t0: t0 + q,
+                                    t1: t1 + q,
+                                    role,
+                                    stages,
+                                };
+                                l.c.remap(&h, 0, 0, c)
+                            })
+                            .collect();
+                        // The same weights for every stage.
+                        assert!(by_role.iter().all(|&x| x == by_role[0]), "{by_role:?}");
+                        by_role[0]
+                    })
+                    .collect()
+            })
+            .collect();
+        let weights: Vec<Vec<f64>> = (0..read.len())
+            .map(|n| columns.iter().map(|column| column[n]).collect())
+            .collect();
+        for (n, row) in weights.iter().enumerate() {
+            assert!(row.iter().all(|&w| w >= 0.0), "cell {n}: {row:?}");
+            let sum: f64 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-12, "cell {n}: {sum}");
+        }
+        for (j, &length) in lengths.iter().enumerate() {
+            let column: f64 = read
+                .iter()
+                .zip(&weights)
+                .map(|(&(t0, t1, _), row)| (t1 - t0) * row[j])
+                .sum();
+            assert!(column <= length + 1e-12, "cell {j}: {column} > {length}");
+        }
+    }
+
+    #[test]
+    fn the_remap_maps_two_stages_to_one_by_the_weights_of_the_method() {
+        // A half step of backward Euler (one stage) that lies within a
+        // regular step one travel time back reads (1 - gamma) x_gamma +
+        // gamma x_1 of its two stages; both stages of a cell that lies
+        // within a half step read its one value.
+        let q = 10.1;
+        let v = |place: f64| 1.0 + place * place;
+        let (mut l, stages) = started(q * 1e-5, Method::TwoStageDirk, v(0.0));
+        for _ in 0..12 {
+            step(&mut l, &stages.regular, v);
+        }
+        step(&mut l, &stages.half_steps, v);
+        for _ in 0..2 {
+            step(&mut l, &stages.regular, v);
+        }
+        let m = l.hist.step as f64;
+        // [m + 0.2, m + 0.7] reads [m - 9.9, m - 9.4], within the regular
+        // step m - 10.
+        let cell = ReadCell {
+            t0: m + 0.2,
+            t1: m + 0.7,
+            role: 0,
+            stages: 1,
+        };
+        let got = l.c.remap(&l.hist, 0, 0, cell);
+        let s = m - 10.0;
+        let expected = 2.0 * ((1.0 - GAMMA) * v(s + GAMMA) + GAMMA * v(s + 1.0));
+        assert!(
+            (got - expected).abs() < 1e-13 * expected,
+            "{got} {expected}"
+        );
+        // The half step was step 12: its first half [12, 12.5] holds
+        // 2 v(12.5).
+        for role in 0..2 {
+            let cell = ReadCell {
+                t0: 12.1 + q,
+                t1: 12.4 + q,
+                role,
+                stages: 2,
+            };
+            let got = l.c.remap(&l.hist, 0, 0, cell);
+            assert!((got - 2.0 * v(12.5)).abs() < 1e-13 * got, "{role}: {got}");
+        }
+    }
+
+    #[test]
+    fn the_remap_reads_the_kept_values_as_the_samples() {
+        // On a history of cells of every kind, `remap_kept` reads what
+        // `remap_samples` does, to the bit, wherever every cell it reads is
+        // a regular step, and declines elsewhere.
+        let q = 13.6;
+        let (l, _) = varied_cells(q, 60, |p| (p * 0.7).sin() + 0.1 * p);
+        let (mut kept, mut declined) = (0, 0);
+        let mut t0 = l.hist.first_step as f64 + 0.5;
+        while t0 + 1.0 < l.hist.step as f64 {
+            for (length, role, stages) in [(1.0, 0, 2), (1.0, 1, 2), (0.5, 0, 1), (0.37, 1, 2)] {
+                let cell = ReadCell {
+                    t0: t0 + q,
+                    t1: t0 + q + length,
+                    role,
+                    stages,
+                };
+                let (a, b) = (t0, t0 + length);
+                let searched = LineConst::remap_samples(&l.hist, 0, 0, cell, a, b, 0.25);
+                match LineConst::remap_kept(&l.hist, 0, 0, cell, a, b, 0.25) {
+                    Some(x) => {
+                        kept += 1;
+                        assert_eq!(x.to_bits(), searched.to_bits(), "{t0} {length}");
+                    }
+                    None => declined += 1,
+                }
+            }
+            t0 += 0.29;
+        }
+        assert!(kept > 30 && declined > 30, "{kept} {declined}");
     }
 
     /// Time of `rhs` and `advance` per line and step in a ring of n lines,

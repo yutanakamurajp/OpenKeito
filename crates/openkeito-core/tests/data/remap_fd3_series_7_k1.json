@@ -1,0 +1,254 @@
+{
+ "format": "openkeito-model",
+ "version": "0.17",
+ "name": "remap_fd3_series_7_k1",
+ "simulation": {
+  "time_step_s": 1e-06,
+  "end_time_s": 0.04,
+  "method": "2s-dirk",
+  "initialization": "none",
+  "output_interval_steps": 4,
+  "switching": "interpolated"
+ },
+ "components": [
+  {
+   "type": "frequency_dependent_line",
+   "name": "LN",
+   "nodes": [
+    [
+     "s0",
+     "s1",
+     "s2"
+    ],
+    [
+     "r0",
+     "r1",
+     "r2"
+    ]
+   ],
+   "transform": [
+    [
+     1.9430895280990614,
+     -0.30800639621897846,
+     0.7003535349441153
+    ],
+    [
+     0.8235632215192998,
+     0.5720938670166479,
+     0.7496734215643835
+    ],
+    [
+     -0.24171405863261888,
+     0.7896968563718967,
+     0.8837636589
+    ]
+   ],
+   "modes": [
+    {
+     "travel_time_s": 1.2800815872542613e-06,
+     "characteristic_admittance": {
+      "constant_s": 0.05813852507820412,
+      "poles_per_s": [],
+      "residues_s_per_s": []
+     },
+     "propagation": {
+      "constant": 1.0,
+      "poles_per_s": [],
+      "residues_per_s": []
+     }
+    },
+    {
+     "travel_time_s": 1.5471944984233135e-05,
+     "characteristic_admittance": {
+      "constant_s": 0.057230098648605676,
+      "poles_per_s": [],
+      "residues_s_per_s": []
+     },
+     "propagation": {
+      "constant": 1.0,
+      "poles_per_s": [],
+      "residues_per_s": []
+     }
+    },
+    {
+     "travel_time_s": 2.9909525859294646e-06,
+     "characteristic_admittance": {
+      "constant_s": 0.02347040930946304,
+      "poles_per_s": [],
+      "residues_s_per_s": []
+     },
+     "propagation": {
+      "constant": 1.0,
+      "poles_per_s": [],
+      "residues_per_s": []
+     }
+    }
+   ]
+  },
+  {
+   "type": "capacitor",
+   "name": "Cs0",
+   "nodes": [
+    "s0",
+    "s0x"
+   ],
+   "capacitance_f": 1.7595848878362654e-07
+  },
+  {
+   "type": "inductor",
+   "name": "Ls0",
+   "nodes": [
+    "s0x",
+    "gnd"
+   ],
+   "inductance_h": 1.1869042052496377e-06
+  },
+  {
+   "type": "inductor",
+   "name": "Lr0",
+   "nodes": [
+    "r0",
+    "gnd"
+   ],
+   "inductance_h": 0.00018587982885747656
+  },
+  {
+   "type": "capacitor",
+   "name": "Cs1",
+   "nodes": [
+    "s1",
+    "gnd"
+   ],
+   "capacitance_f": 1.1873642610470048e-08
+  },
+  {
+   "type": "inductor",
+   "name": "Ls1",
+   "nodes": [
+    "s1",
+    "gnd"
+   ],
+   "inductance_h": 2.263128917650176e-05
+  },
+  {
+   "type": "capacitor",
+   "name": "Cr1",
+   "nodes": [
+    "r1",
+    "gnd"
+   ],
+   "capacitance_f": 1.0086104889539515e-07
+  },
+  {
+   "type": "inductor",
+   "name": "Ls2",
+   "nodes": [
+    "s2",
+    "gnd"
+   ],
+   "inductance_h": 1.380002464369902e-05
+  },
+  {
+   "type": "capacitor",
+   "name": "Cr2",
+   "nodes": [
+    "r2",
+    "r2x"
+   ],
+   "capacitance_f": 2.011062681594908e-08
+  },
+  {
+   "type": "inductor",
+   "name": "Lr2",
+   "nodes": [
+    "r2x",
+    "gnd"
+   ],
+   "inductance_h": 5.892967292747354e-06
+  },
+  {
+   "type": "current_source",
+   "name": "J",
+   "nodes": [
+    "gnd",
+    "s0"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 0.01
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "E",
+   "nodes": [
+    "e",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 1.0
+   }
+  },
+  {
+   "type": "controlled_switch",
+   "name": "S1",
+   "nodes": [
+    "e",
+    "s0"
+   ],
+   "gate": "g",
+   "on_resistance_ohm": 0.11401435379623821,
+   "off_resistance_ohm": 18134.56108111136
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "s0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "s1"
+  },
+  {
+   "type": "node_voltage",
+   "node": "s2"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r1"
+  },
+  {
+   "type": "node_voltage",
+   "node": "r2"
+  }
+ ],
+ "controls": [
+  {
+   "type": "constant",
+   "name": "duty",
+   "value": 0.545500769175016
+  },
+  {
+   "type": "triangle_wave",
+   "name": "car",
+   "frequency_hz": 508726.83341676835,
+   "minimum": 0.0,
+   "maximum": 1.0,
+   "phase_deg": 178.85801664727032
+  },
+  {
+   "type": "comparator",
+   "name": "g",
+   "inputs": [
+    "duty",
+    "car"
+   ]
+  }
+ ]
+}

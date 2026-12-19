@@ -5,7 +5,7 @@ flow (README, "From a power flow"), and the phasor solve is exact up to
 rounding. What is left is the convergence tolerance of pandapower's Newton
 method (tolerance_mva = 1e-8 on a base of sn_mva): differences of about
 1e-10 pu in voltage and 1e-8 relative in branch power. The tests allow 1e-6,
-far inside the 0.1 % of plan.md 6.2.
+far inside the 0.1 % that the converter aims at.
 """
 
 from __future__ import annotations

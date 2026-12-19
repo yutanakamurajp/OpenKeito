@@ -38,7 +38,7 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// The current version of the model format ("0.22"): what a new model
+/// The current version of the model format ("0.23"): what a new model
 /// declares.
 #[wasm_bindgen(js_name = formatVersion)]
 pub fn format_version() -> String {

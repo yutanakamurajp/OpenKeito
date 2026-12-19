@@ -547,7 +547,7 @@ fn random_graphs_of_every_type_of_block_give_the_same_bits() {
         compared += pair.steps;
     }
     // Every type but the dll block was drawn, with loops and with errors.
-    assert_eq!(seen_types.len(), 40, "types drawn: {seen_types:?}");
+    assert_eq!(seen_types.len(), 41, "types drawn: {seen_types:?}");
     assert!(graphs > 100, "{graphs} graphs");
     assert!(loops > 20, "{loops} loops");
     // The blocks with a preview read only inputs that are direct, which the

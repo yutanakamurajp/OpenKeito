@@ -48,3 +48,5 @@ none.
 | [0003](0003-electrolyzer-temperature-as-a-control-signal.md) | The temperature of an electrolyzer stack is a control signal; the thermal model stays outside the component | Accepted |
 | [0004](0004-n-winding-transformer-reduced-leakage-matrix.md) | Write the leakage of a single-phase transformer of N windings as one reduced matrix referred to winding 0 | Accepted |
 | [0005](0005-pem-electrolyzer-in-physical-tafel-form.md) | PEM cells are given to an electrolyzer stack in the physical Tafel form | Accepted |
+| [0006](0006-pll-holds-the-positive-sequence-angle.md) | A held phase-locked loop follows the angle of the positive sequence; the extraction is a control block | Accepted |
+| [0007](0007-line-reads-delayed-waves-by-cell-remap-after-lock.md) | After many actions, a line reads its delayed waves by a remap of the solved cells | Accepted |

@@ -2025,14 +2025,18 @@ steps, never a value of another stage.
   cubic does not ring on it. The four steps of such a reading are not at the same places
   (the step of an action is split at its instant, or holds the second sample), so the cubic
   through them would not be the filter whose growth is bounded either. After 8 actions in
-  the parts of its two ends together a line reads the old way for good, also for a whole
+  the parts of its two ends together a line reads in one way for good, also for a whole
   number of steps; an action in a part that holds both ends counts for each end, so a line
-  whose ends are in one part (a ring, a resistance from end to end) reads so after 4. A
-  `bergeron_line` then reads as up to 0.24.1. A `frequency_dependent_line` reads the delayed
-  values so too, but keeps its convolution of P per stage (below), so it does not return to
+  whose ends are in one part (a ring, a resistance from end to end) is locked after 4. Under
+  2S-DIRK a `bergeron_line`, and a `frequency_dependent_line` whose Yc and P have no poles,
+  then read by the remap of the cells (below); under the trapezoidal rule a travel time that
+  is not a whole number of steps reads the straight line between the same place of two
+  steps, through the steps with actions too. The rest reads the old way: a whole number of
+  steps under the trapezoidal rule, a `phase_domain_line`, and a `frequency_dependent_line`
+  with poles, which keeps its convolution of P per stage (below), so it does not return to
   0.24.1: run so from its first travel time on, it differed from 0.24.1 by 0.7 to 1.4 % of
   the largest values on a lossless line of three conductors and 1.5 to 3.7 % on a fitted
-  line of one. These rules are not proved; they come from the
+  line of one. The rules before the lock are not proved; they come from the
   spectral radius of the one-step matrix of a lossless line between lossless one-ports (L,
   C, L and C in series or in parallel, τ/h from 2 to 20, 90 cases) and from scans (below).
   With both ends by the cubic no radius exceeds 1, and with both the old way 1 of 90 does
@@ -2044,10 +2048,48 @@ steps, never a value of another stage.
   (the old way through 4 of them) exceed 1 where the old way does not in 5 of 90 at k = 10
   and 2 of 90 at k = 20 and 50, and holding the old way 40 steps longer still in 1 of 90 at
   k = 50; such lines grew in the scans too (to 5e2 in 4e5 steps). A few changes do not
-  make a line grow; the lock after 8 actions keeps them few. Then a line that switches
-  often reads the delayed values as up to 0.24.1 and grows where 0.24.1 grew (below). Up to the previous
-  version of this change an end kept at most one mark per 20 steps and read the old way
-  only near its own actions; now every action is marked.
+  make a line grow; the lock after 8 actions keeps them few. Up to 0.36.0 a line read the
+  old way after the lock, so a line that switches often grew where 0.24.1 grew (below); the
+  readings after the lock now are those of the next item. Up to the previous version of
+  the change that brought the cubic an end kept at most one mark per 20 steps and read the
+  old way only near its own actions; now every action is marked.
+- **Remap after the lock** ([ADR 0007](adr/0007-line-reads-delayed-waves-by-cell-remap-after-lock.md)).
+  A cell is a step of the method: a regular step, a part of a split step or a half step of
+  backward Euler, from the end of the last stage that ends one (`commit`) to the end of its
+  own. A stage of the cell n reads, one travel time back, every cell j that the cell n moved
+  back by τ overlaps, with the weight w_nj = |(C_n − τ) ∩ C_j| / L_n, and from the cell j
+  its value of the same rank: the stage of the same number from a cell of two stages, the
+  one value from a cell of one, and (1 − γ)·x_γ + γ·x_1, the weights b of the method, from
+  a cell of two stages for a cell of one. The weights are not negative, the same for every
+  stage, add up to 1, and weighted by the lengths of the cells that read add up to at most
+  the length of the cell read. Two facts found by numbers make this a reading that cannot
+  make a lossless line between passive terminations grow, whatever the actions: the two
+  stage values of a 2S-DIRK step have the inner product P = [[1, γ(1−γ)], [γ(1−γ), γ]] in
+  which every passive termination tried reflects with a norm of at most 1 (one- and
+  two-ports of L, C and R, 310 000 frequency points, at most 1 + 3e-12), and a step of any
+  length L satisfies V₁ − V₀ ≤ (L/4)(‖E‖²_P′ − ‖a‖²_P′), P′ = P/ΣP, with the physical
+  energy V of the termination (200 000 random steps, to 8e-16); a half step of backward
+  Euler satisfies it with the plain norm. P′ has the row sums b, and b is the only map from
+  two stages to one that keeps a constant and does not expand P′. The algebraic proof of the
+  two facts is open. The reading of 0.24.1 mixes the stages (the first stage reads the
+  samples of the second) and is not a contraction in P, which is the growth of #161; a
+  remap that read the half steps as part of a cell of two stages, or passed the first-stage
+  value to a cell of one, grew in a network of lines with diodes (1.2e5 and 3.6e9 in 1e5
+  steps; `line_stability.rs`). On regular steps the remap is the straight line between the
+  same place of two steps; across cells of unequal lengths it is of first order. The
+  history keeps, per complete step, whether it is one cell of two stages, and reads those
+  from the values kept at the places of the regular stages, to the bit as from the samples.
+  A `frequency_dependent_line` with poles is left out: with P convolved per stage over the
+  parts of a split step the remap grew in three fitted lines that the old way kept bounded.
+  The trapezoidal rule is left out of the remap too (its storage holds the derivative of the
+  step before, and the remap grew in 4 of its runs); its straight line of the same place
+  grew in none of the scans but has no proof. The cost is accuracy: the root mean square
+  error of a PWM load (3-phase RL switched every k steps, h = 1 µs) on a three-conductor
+  `bergeron_line`, against a twentieth of the step, is 11.68, 13.35, 9.03, 6.71 and 5.22 % in
+  0.36.0 and 17.73, 20.81, 17.40, 10.59 and 6.92 % now at k = 1, 2, 5, 20 and 100 (+33 to
+  +93 % for k = 5 to 100); `pwm_inverters_8_divided` changes (the other examples do not, to
+  the bit), and in a divided run whose parts take their own actions the remap follows the
+  parts' own split steps (`partition.rs`).
 - In a step that is split at switching instants the stages lie at the times of the parts;
   the element is told where each part lies in the step and keeps their solutions as
   samples like any others. A reading of a place within such a step takes the sample at
@@ -2068,43 +2110,55 @@ steps, never a value of another stage.
   4e4 steps) 18 and 5 of 480 on random lines and 0 and 0 of 480 on the fitted ones; two
   ends switched 6 and 0 of 480; a line with a resistance in parallel and one end switched
   5 and 5 of 480 (lines that switch often read as in 0.24.1). Under the trapezoidal rule
-  none grew in 0.24.1 or now. W223 was given in none of these runs. A second set of
+  none grew in 0.24.1 or now. W223 was given in none of these runs. (The counts "now" of
+  these first scans are of 0.36.0, before the remap after the lock; they were not run
+  again.) A second set of
   circuits, made independently to check this change (one and three conductors of
   `bergeron_line`, lossless and all-pass `frequency_dependent_line`, 40 fitted lines,
   networks of lines with diodes and arresters solved whole and divided, switches in series
-  and at the ends acting every 1 to 21 steps): of 19 820 runs 144 grew in 0.24.1 and 53
-  now. Two of them 0.24.1 kept below 3: one is level at 1e-16 (rounding), and one (three
+  and at the ends acting every 1 to 21 steps): of 19 820 runs 144 grew in 0.24.1, 53 in
+  0.36.0 and 15 now. Run four times longer, 39 of the 53 of 0.36.0 still grow (lines that
+  switch often and read as in 0.24.1 after the lock) and 1 of the 15 now: a fitted line with
+  poles switched every step, which grows in 0.24.1 too; of the other 14, 9 are networks with
+  diodes whose slow transient reaches the end of the window in every version, 3 are level
+  and 2 are level at 1e-16 (rounding; the 2 that 0.24.1 keeps below 3). Two runs of 0.36.0
+  that 0.24.1 kept bounded (lossless `frequency_dependent_line`, switched every step or
+  every 2 steps, to 1.6e13 and 1.3e4 at 16 times the length) are bounded now. Of the 53 of
+  0.36.0 two 0.24.1 kept below 3: one is level at 1e-16 (rounding), and one (three
   conductors, a switch in series every 2 steps) grows in 0.24.1 as well when run four times
-  longer (to 5.6e3; now to 1.2e10). With a switch of 1e9 / 1e10 ohm at one or both ends
-  acting every 2 to 20 steps (2 700 runs) none grows now that 0.24.1 kept bounded. Under the
-  trapezoidal rule, with a line end switched within every step or every 5 or 20 steps (1 080
-  runs of the second set), 26 grew in 0.24.1 and 10 now, those 10 switched every step and
-  with the same values as in 0.24.1 (up to 3.7e57): lines that switch often grow where 0.24.1 grew, under either
-  method. A rerun of the second set by those who made it (15 920 runs) counted 135 in
-  0.24.1 and 45 now, the same picture. A later count with an end switched within every
+  longer (to 5.6e3; in 0.36.0 to 1.2e10). With a switch of 1e9 / 1e10 ohm at one or both
+  ends acting every 2 to 20 steps (2 700 runs) 32 grew in 0.24.1, 25 in 0.36.0 and none
+  now. Under the trapezoidal rule, with a line end switched within every step or every 5 or
+  20 steps (1 080 runs of the second set), 26 grew in 0.24.1, 10 in 0.36.0 (switched every
+  step, with the same values as in 0.24.1, up to 3.7e57) and none now. No run of these
+  scans that 0.24.1 kept bounded grows now. A rerun of the second set by those who made it
+  (15 920 runs) counted 135 in 0.24.1 and 45 in 0.36.0 (not run again with the remap). A
+  later count with an end switched within every
   step only (#169; a `bergeron_line` of one and of three conductors and a
   `frequency_dependent_line` of three, weakly damped, switched at one end, at both ends, by
   a resistance and a switch from end to end, and in series with the source, 90 circuits
-  each: 1 080 runs of 4e4 steps under the trapezoidal rule, in 0.24.2 and now) found 29
+  each: 1 080 runs of 4e4 steps under the trapezoidal rule, in 0.24.2 and 0.36.0) found 29
   growing, the same 29 with the same ratios in both versions: W223 was given in 20 (ratios
   1.2e6 to 3.7e57), 7 completed without it (all on the `frequency_dependent_line`: ratios
   5.98, 6.15, 10.7, 460, 948, 2 340 and 9.5e8) and 2 failed (2e181). This count and the
   26 and 10 above differ in their circuits (every step against every 1, 5 or 20 steps)
-  and in the versions they compare (0.24.2 and now against 0.24.1 and the head of this
-  change); they have not been reconciled. The circuits of the scans that grew in 0.24.1, or with
+  and in the versions they compare (0.24.2 and 0.36.0 against 0.24.1 and the head of the
+  change that brought the cubic); they have not been reconciled, and that count was not run
+  again with the remap. The circuits of the scans that grew in 0.24.1, or with
   the forms tried before (the quadratic per stage, the cubic through actions, an end apart
   from the other near actions), are in `line_stability.rs`. The cubic reading is what stops
   the growth of #161: with the convolution of P per stage taken out (back to straight lines
   from one solution to the next) none of the first scans grew either.
-- **Limit (#169).** An end that switches within every step locks its line in the reading
-  of 0.24.1 after 8 actions, so such a line can grow as it did in 0.24.1, under the
-  default 2S-DIRK as under the trapezoidal rule, and W223 does not always report it (7 of
-  the 29 of the later count above completed without it). The growth comes from the two
-  ends reading differently, which can give the one-step matrix an eigenvalue above 1; it
-  is left for further work. Where a line end switches within every step (PWM at a line
-  end, a switch in series with a line), run the model again with another `time_step_s`
-  and with the other `method` and compare, and check that the largest values of the
-  output do not keep rising towards the end of the run.
+- **Limit.** After the lock a `frequency_dependent_line` with poles in Yc or P and a
+  `phase_domain_line` read as in 0.24.1, so such a line whose end switches within every
+  step can grow as it did in 0.24.1 (1 of the 19 820 runs above still grows when run four
+  times longer: a fitted line, switched every step, that grows in 0.24.1 too), and W223 does
+  not always report it. The bound of the remap rests on facts checked by numbers, not on a
+  proof, and the straight line of the trapezoidal rule has none. A `bergeron_line` that
+  switches often is less accurate than up to 0.36.0 (above). Where a line end switches
+  within every step (PWM at a line end, a switch in series with a line), run the model
+  again with another `time_step_s` and with the other `method` and compare, and check that
+  the largest values of the output do not keep rising towards the end of the run.
 
 **Phasors.** With a(t − τ) → e^{−jωτ}·A the same equations give, per mode with
 p = e^{−jωτ}, the admittance (1 − p)/((1 + pρ)·z) to equal voltages at both ends and

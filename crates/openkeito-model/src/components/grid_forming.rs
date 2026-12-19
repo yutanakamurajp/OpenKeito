@@ -1026,6 +1026,8 @@ impl GridFormingConverter {
                 integral_gain_per_s: omega_n * omega_n,
                 initial_angle_rad: None,
                 hold: None,
+                hold_angle_inputs: None,
+                hold_angle_minimum_pu: None,
             }));
             c.push(gain(
                 "omega_pll",

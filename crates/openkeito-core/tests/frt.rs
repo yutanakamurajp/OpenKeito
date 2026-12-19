@@ -638,3 +638,591 @@ fn in_an_unbalanced_fault_the_loop_stays_held() {
         / ((0.25 - 0.11) / 2e-5);
     assert!(held > 0.99, "{held}");
 }
+
+// ---------------------------------------------------------------------------
+// The angle of the held loop (format 0.23, `pll_hold_angle`).
+
+/// What the loop does below `pll_freeze_voltage_pu`.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    /// No hold at all.
+    Free,
+    /// The hold that was there: the angle advances at omega0 + I.
+    Advance,
+    /// The angle of the positive sequence of the voltage.
+    Positive,
+}
+
+/// The converter of examples/frt_positive_sequence.json (1 MVA, 690 V,
+/// 50 Hz, on a grid of about 7.5 MVA) with a current reference of
+/// `d_pu`, `q_pu`, a fault of `phases` through `rf` ohm from 0.1 s to 0.2 s,
+/// and the hold `hold` below 0.5 pu (released above 0.6 pu).
+fn ride(
+    hold: Hold,
+    phases: &[&str],
+    ground: bool,
+    rf: f64,
+    (freeze, release): (f64, f64),
+    reference: (f64, f64),
+) -> Value {
+    let mut m: Value =
+        serde_json::from_str(include_str!("../../../examples/frt_positive_sequence.json")).unwrap();
+    let components = m["components"].as_array_mut().unwrap();
+    components.retain(|c| c["name"] != "F2");
+    for c in components.iter_mut() {
+        if c["name"] == "F1" {
+            c["phases"] = json!(phases);
+            c["ground"] = ground.into();
+            c["fault_resistance_ohm"] = rf.into();
+        }
+        if c["name"] == "PV" {
+            let pv = c.as_object_mut().unwrap();
+            pv.remove("block");
+            pv.insert("priority".into(), "reactive".into());
+            pv.remove("pll_hold_angle");
+            match hold {
+                Hold::Free => {
+                    pv.remove("pll_freeze_voltage_pu");
+                    pv.remove("pll_release_voltage_pu");
+                }
+                Hold::Advance | Hold::Positive => {
+                    pv.insert("pll_freeze_voltage_pu".into(), freeze.into());
+                    pv.insert("pll_release_voltage_pu".into(), release.into());
+                    let word = if hold == Hold::Advance {
+                        "advance"
+                    } else {
+                        "positive_sequence"
+                    };
+                    pv.insert("pll_hold_angle".into(), word.into());
+                }
+            }
+            // The converter of the example has one of the fields at most
+            // once more: keep the reference as numbers.
+            pv.insert(
+                "reference".into(),
+                json!({"type": "current", "d_pu": reference.0, "q_pu": reference.1}),
+            );
+        }
+    }
+    m["controls"] = json!([]);
+    m["simulation"]["end_time_s"] = 0.3.into();
+    m["outputs"] = json!([
+        {"type": "signal", "signal": "PV.pll.d"},
+        {"type": "signal", "signal": "PV.pll.q"},
+        {"type": "signal", "signal": "PV.pll.theta"},
+        {"type": "signal", "signal": "PV.pll.frequency_hz"},
+        {"type": "signal", "signal": "PV.p"},
+        {"type": "signal", "signal": "PV.q"}
+    ]);
+    m
+}
+
+/// A reactive current of 0.8 pu in the frame of the loop: on the voltage's
+/// own frame no active power.
+const REACTIVE: (f64, f64) = (0.0, -0.8);
+const THREE_PHASES: [&str; 3] = ["a", "b", "c"];
+/// 0.03 ohm on the grid of 0.063 ohm: 0.47 pu and a jump of the angle
+/// of about 60 degrees.
+const RESISTIVE: f64 = 0.03;
+
+impl Run {
+    /// The mean of a column over [t0, t1).
+    fn window_mean(&self, name: &str, t0: f64, t1: f64) -> f64 {
+        let k = self.col(name);
+        let (mut sum, mut n) = (0.0, 0.0);
+        for (t, r) in self.t.iter().zip(&self.rows) {
+            if *t >= t0 && *t < t1 {
+                sum += r[k];
+                n += 1.0;
+            }
+        }
+        sum / n
+    }
+
+    /// The error in degrees of the angle of the loop against the positive
+    /// sequence of the voltage over whole periods: the angle of the mean of
+    /// d + j q, in which a negative sequence averages out.
+    fn angle_error_deg(&self, t0: f64, t1: f64) -> f64 {
+        let d = self.window_mean("S(PV.pll.d)", t0, t1);
+        let q = self.window_mean("S(PV.pll.q)", t0, t1);
+        q.atan2(d).to_degrees()
+    }
+
+    /// The largest |f - 50 Hz| of the loop from `t0` on.
+    fn frequency_swing(&self, t0: f64) -> f64 {
+        let k = self.col("S(PV.pll.frequency_hz)");
+        self.t
+            .iter()
+            .zip(&self.rows)
+            .filter(|(t, _)| **t >= t0)
+            .fold(0.0_f64, |m, (_, r)| m.max((r[k] - 50.0).abs()))
+    }
+
+    fn all_finite(&self) -> bool {
+        self.rows.iter().all(|r| r.iter().all(|v| v.is_finite()))
+    }
+}
+
+#[test]
+fn in_a_resistive_fault_the_frame_stays_on_the_voltage_and_the_reactive_current_is_reactive() {
+    // 0.47 pu and a jump of the angle of about 60 degrees at the start: the
+    // loop that holds the old angle keeps the frame off the voltage by it
+    // for the whole fault, and the current the reference makes reactive
+    // is active in the voltage's frame. Following the positive sequence
+    // puts the frame on the voltage from a quarter period after the start.
+    let r = |hold| {
+        run(&ride(
+            hold,
+            &THREE_PHASES,
+            true,
+            RESISTIVE,
+            (0.5, 0.6),
+            REACTIVE,
+        ))
+    };
+    let (free, advance, positive) = (r(Hold::Free), r(Hold::Advance), r(Hold::Positive));
+    // Three whole periods in the fault, long after the quarter period of
+    // the start.
+    let window = (0.13, 0.19);
+    let errors = [&free, &advance, &positive].map(|r| r.angle_error_deg(window.0, window.1));
+    let powers = [&free, &advance, &positive].map(|r| r.window_mean("S(PV.p)", window.0, window.1));
+    eprintln!("frame error {errors:?} deg, active power {powers:?} pu");
+    assert!(errors[2].abs() <= 1.0, "{errors:?}");
+    assert!(errors[1].abs() > 30.0, "{errors:?}");
+    assert!(powers[2].abs() <= 0.01, "{powers:?}");
+    assert!(powers[1].abs() > 0.2, "{powers:?}");
+    // Long after the clearing the loop is locked again.
+    assert!((positive.window_mean("S(PV.pll.frequency_hz)", 0.28, 0.3) - 50.0).abs() < 1e-3);
+    assert!(positive.angle_error_deg(0.28, 0.3).abs() < 0.1);
+}
+
+#[test]
+fn the_dc_voltage_of_an_electrolyzer_falls_least_with_the_positive_sequence_angle() {
+    // examples-scale case: a 60 MW electrolyzer behind a rectifier of 100 MVA
+    // on a 230 kV grid (60 Hz, 50 us), a three-phase fault of 30 ohm at the
+    // PCC from 1.0 s to 1.1 s. Without the hold the minimum of the dc
+    // voltage is 1743 V (3050 V before the fault), with the hold of the old
+    // angle 1113 V, and with the positive sequence 2095 V.
+    let run_with = |hold| run(&electrolyzer(hold, 30.0));
+    let min_vdc = |r: &Run| {
+        let k = r.col("S(vdc)");
+        r.t.iter()
+            .zip(&r.rows)
+            .filter(|(t, _)| **t >= 0.9)
+            .fold(f64::INFINITY, |m, (_, row)| m.min(row[k]))
+    };
+    let (free, advance, positive) = (
+        run_with(Hold::Free),
+        run_with(Hold::Advance),
+        run_with(Hold::Positive),
+    );
+    let (vf, va, vp) = (min_vdc(&free), min_vdc(&advance), min_vdc(&positive));
+    eprintln!("minimum dc voltage: free {vf:.0} V, held {va:.0} V, positive sequence {vp:.0} V");
+    assert!(vp >= 2000.0, "{vp}");
+    assert!(vp > vf + 200.0, "{vp} {vf}");
+    assert!(vp > va + 800.0, "{vp} {va}");
+    // The frame is on the voltage in the fault, and the frequency does not
+    // swing as it does without the hold.
+    let error = |r: &Run| {
+        let (d, q) = (
+            r.window_mean("S(EL.v_d)", 1.02, 1.07),
+            r.window_mean("S(EL.v_q)", 1.02, 1.07),
+        );
+        q.atan2(d).to_degrees()
+    };
+    let (ea, ep) = (error(&advance), error(&positive));
+    eprintln!("frame error: held {ea:.1} deg, positive sequence {ep:.2} deg");
+    assert!(ep.abs() <= 1.0 && ea.abs() > 20.0, "{ea} {ep}");
+    let swing = |r: &Run| {
+        let k = r.col("S(EL.pll.frequency_hz)");
+        r.t.iter()
+            .zip(&r.rows)
+            .filter(|(t, _)| **t >= 1.1)
+            .fold(0.0_f64, |m, (_, row)| m.max((row[k] - 60.0).abs()))
+    };
+    let (sf, sp) = (swing(&free), swing(&positive));
+    eprintln!("swing of the frequency after the clearing: free {sf:.1} Hz, positive {sp:.1} Hz");
+    assert!(sp < 0.2 * sf, "{sp} {sf}");
+}
+
+/// The electrolyzer case: the file's loop of EL as it is written (held
+/// below 0.5 pu), without the hold, or with `pll_hold_angle`, for a fault
+/// of `rf` ohm.
+fn electrolyzer(hold: Hold, rf: f64) -> Value {
+    let mut m: Value =
+        serde_json::from_str(include_str!("data/electrolyzer_frt_3lg_30ohm.json")).unwrap();
+    for c in m["components"].as_array_mut().unwrap() {
+        match c["name"].as_str() {
+            Some("F1") => c["fault_resistance_ohm"] = rf.into(),
+            Some("EL") => {
+                let el = c.as_object_mut().unwrap();
+                match hold {
+                    Hold::Free => {
+                        el.remove("pll_freeze_voltage_pu");
+                        el.remove("pll_release_voltage_pu");
+                    }
+                    Hold::Advance => {
+                        el.insert("pll_hold_angle".into(), "advance".into());
+                    }
+                    Hold::Positive => {
+                        el.insert("pll_hold_angle".into(), "positive_sequence".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if hold == Hold::Free {
+        m["outputs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| o["signal"] != "EL.pll_hold");
+    }
+    m
+}
+
+#[test]
+fn unbalanced_faults_keep_the_frame_on_the_positive_sequence() {
+    // Two phases to ground, two phases, one phase to ground (held below
+    // 0.9 pu, as the voltage of the phases does not go below 0.5 pu): the
+    // positive-sequence angle follows the voltage with a mean error of
+    // under 1 degree, where the held old angle is off by degrees and the
+    // frequency swings by tens of Hz when the fault is cleared.
+    type Case<'a> = (&'a str, &'a [&'a str], bool, f64, (f64, f64));
+    let cases: [Case; 3] = [
+        ("2LG", &["b", "c"], true, RESISTIVE, (0.5, 0.6)),
+        ("2LL", &["b", "c"], false, RESISTIVE, (0.5, 0.6)),
+        ("1LG", &["a"], true, RESISTIVE, (0.9, 0.95)),
+    ];
+    for (name, phases, ground, rf, thresholds) in cases {
+        let r = |hold| run(&ride(hold, phases, ground, rf, thresholds, REACTIVE));
+        let (advance, positive) = (r(Hold::Advance), r(Hold::Positive));
+        let (ea, ep) = (
+            advance.angle_error_deg(0.12, 0.14),
+            positive.angle_error_deg(0.12, 0.14),
+        );
+        let (sa, sp) = (advance.frequency_swing(0.2), positive.frequency_swing(0.2));
+        eprintln!(
+            "{name}: frame error {ea:.2} -> {ep:.2} deg, swing after it {sa:.1} -> {sp:.1} Hz"
+        );
+        assert!(ep.abs() <= 1.0, "{name}: {ep}");
+        assert!(positive.all_finite(), "{name}");
+        // After the clearing the swing is smaller than that of the old
+        // hold (by a factor of ten in the 2-phase faults, where the old
+        // angle has run on at the held frequency); never larger by more
+        // than the noise where the hold is barely entered (1 phase).
+        if name == "1LG" {
+            assert!(sp <= sa + 0.5, "{name}: {sp} {sa}");
+        } else {
+            assert!(sp < 0.25 * sa && sp < 5.0, "{name}: {sp} {sa}");
+        }
+    }
+}
+
+#[test]
+fn the_default_guard_avoids_the_noise_of_a_zero_voltage_and_the_old_angle_of_a_weak_one() {
+    // The resistance of a three-phase fault leaves the converter from 0
+    // to 0.1 pu (0 to 5 ohm at the PCC of a 230 kV case): the guard of
+    // 0.02 pu is below every voltage that still has an angle, so the frame
+    // follows it, and below the noise of zero voltage, so it does not
+    // follow that.
+    let ohms = [0.0, 0.00126, 0.0015, 0.0019, 0.0032, 0.0062];
+    for rf in ohms {
+        let r = |hold| run(&ride(hold, &THREE_PHASES, true, rf, (0.5, 0.6), REACTIVE));
+        let (advance, positive) = (r(Hold::Advance), r(Hold::Positive));
+        assert!(positive.all_finite(), "{rf}");
+        let e = positive.angle_error_deg(0.13, 0.19);
+        let power = positive.window_mean("S(PV.p)", 0.13, 0.19);
+        let old = advance.angle_error_deg(0.13, 0.19);
+        eprintln!("{rf} ohm: frame error {old:.1} -> {e:.2} deg, active power {power:.4} pu");
+        assert!(e.abs() <= 5.0, "{rf}: {e}");
+        assert!(power.abs() <= 0.01, "{rf}: {power}");
+        if rf > 0.0 {
+            assert!(old.abs() > 30.0, "{rf}: {old}");
+        }
+    }
+    // The case of the electrolyzer: 0, 0.5, 1, 2 and 5 ohm at 230 kV leave
+    // 0.02, 0.024, 0.03, 0.051 and 0.098 pu at the converter. The minimum
+    // of the dc voltage is not below that without the hold (2228, 1941,
+    // 1786, 1680, 1385 V in the recorded study) and not below that of the
+    // old hold (2219, 1866, 1409, 273, 223 V); the dc voltage does not go
+    // above the chopper's threshold (the noise of a guard of 0 makes the
+    // chopper act at 3500 V).
+    for rf in [0.0, 0.5, 1.0, 2.0, 5.0] {
+        let vdc = |hold| {
+            let r = run(&electrolyzer(hold, rf));
+            let k = r.col("S(vdc)");
+            let post = r.t.iter().zip(&r.rows).filter(|(t, _)| **t >= 0.9);
+            post.fold((f64::INFINITY, 0.0_f64), |(lo, hi), (_, row)| {
+                (lo.min(row[k]), hi.max(row[k]))
+            })
+        };
+        let (free, advance, positive) = (vdc(Hold::Free), vdc(Hold::Advance), vdc(Hold::Positive));
+        eprintln!(
+            "{rf} ohm: minimum dc voltage free {:.0}, held {:.0}, positive {:.0} V (maximum {:.0})",
+            free.0, advance.0, positive.0, positive.1
+        );
+        assert!(positive.0 >= free.0 - 10.0, "{rf}: {positive:?} {free:?}");
+        assert!(
+            positive.0 >= advance.0 - 10.0,
+            "{rf}: {positive:?} {advance:?}"
+        );
+        assert!(positive.1 < 3300.0, "{rf}: {positive:?}");
+    }
+}
+
+/// Three phases of an amplitude that follows the table `times_s` /
+/// `values` (per unit) at 50 Hz, a loop that holds all along and takes
+/// the angle of their positive sequence, and the outputs of both.
+fn sweep_model(times_s: &[f64], values: &[f64], end: f64) -> Value {
+    let mut controls = vec![
+        json!({"type": "time_series", "name": "amp", "times_s": times_s, "values": values,
+            "interpolation": "linear"}),
+        json!({"type": "constant", "name": "hold", "value": 1.0}),
+    ];
+    for (k, ph) in ["a", "b", "c"].iter().enumerate() {
+        controls.push(
+            json!({"type": "sine_wave", "name": format!("s{ph}"), "amplitude": 1.0,
+            "frequency_hz": 50.0, "phase_deg": -120.0 * k as f64}),
+        );
+        controls.push(json!({"type": "product", "name": format!("x{ph}"),
+            "inputs": ["amp", format!("s{ph}")]}));
+    }
+    controls.push(json!({"type": "positive_sequence", "name": "pos",
+        "inputs": ["xa", "xb", "xc"], "nominal_frequency_hz": 50.0}));
+    controls.push(
+        json!({"type": "pll", "name": "pll", "inputs": ["xa", "xb", "xc"],
+        "nominal_frequency_hz": 50.0, "rated_amplitude": 1.0, "proportional_gain": 177.7,
+        "integral_gain_per_s": 15791.0, "hold": "hold",
+        "hold_angle_inputs": ["pos.a", "pos.b", "pos.c"]}),
+    );
+    json!({"format": "openkeito-model", "version": "0.23",
+        "simulation": {"time_step_s": 1e-5, "end_time_s": end},
+        "components": [
+            {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+            {"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 1.0}
+        ],
+        "controls": controls,
+        "outputs": [{"type": "signal", "signal": "pll.theta"},
+            {"type": "signal", "signal": "pll.frequency_hz"},
+            {"type": "signal", "signal": "pos.magnitude"},
+            {"type": "signal", "signal": "pos.angle"}]})
+}
+
+#[test]
+fn the_held_angle_is_finite_across_the_guard_and_at_zero_voltage() {
+    // The amplitude goes from 1 pu down through the guard (0.02 pu) to
+    // exactly 0, stays there, comes back across the guard to 0.04, falls
+    // below it again and returns to 1. Over the whole run the loop holds.
+    // Above the guard its angle is that of the positive sequence; below it,
+    // and at 0 V where atan2(0, 0) would have no meaning, it advances at the
+    // held frequency, which stays omega0 + I = 50 Hz.
+    let times = [0.0, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14];
+    let values = [1.0, 1.0, 0.0, 0.0, 0.04, 0.01, 0.03, 1.0];
+    let r = run(&sweep_model(&times, &values, 0.16));
+    assert!(r.all_finite());
+    let (theta, f) = (r.values("S(pll.theta)"), r.values("S(pll.frequency_hz)"));
+    let (magnitude, angle) = (r.values("S(pos.magnitude)"), r.values("S(pos.angle)"));
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let wrap = |x: f64| x.rem_euclid(two_pi);
+    let (mut zero, mut below, mut above, mut crossings) = (0, 0, 0, 0);
+    let mut worst_follow: f64 = 0.0;
+    let mut worst_advance: f64 = 0.0;
+    for k in 1..r.t.len() {
+        assert!((0.0..two_pi).contains(&theta[k]), "{k}: {}", theta[k]);
+        assert!((f[k] - 50.0).abs() < 1e-9, "{k}: {}", f[k]);
+        let (m, m_before) = (magnitude[k], magnitude[k - 1]);
+        if (m >= 0.02) != (m_before >= 0.02) {
+            crossings += 1;
+        }
+        // The ramps of the amplitude land on the guard to rounding: those
+        // rows may fall on either side of it.
+        if (m - 0.02).abs() < 1e-9 || (m_before - 0.02).abs() < 1e-9 {
+            continue;
+        }
+        if m >= 0.02 {
+            above += 1;
+            // The angle of the positive sequence at the grid point itself.
+            let e = wrap(theta[k] - angle[k] + std::f64::consts::PI) - std::f64::consts::PI;
+            worst_follow = worst_follow.max(e.abs());
+        } else {
+            if m == 0.0 {
+                zero += 1;
+            } else {
+                below += 1;
+            }
+            // From the angle of the grid point before, the step of the
+            // held frequency, unless that one followed the inputs (its
+            // angle is wrapped to [0, 2 pi) in either case).
+            if m_before < 0.02 {
+                let step =
+                    wrap(theta[k] - theta[k - 1] + std::f64::consts::PI) - std::f64::consts::PI;
+                worst_advance = worst_advance.max((step - two_pi * f[k] * 1e-5).abs());
+            }
+        }
+    }
+    eprintln!(
+        "rows above the guard {above}, below {below}, at 0 V {zero}, crossings {crossings}; \
+         follows to {worst_follow:e} rad, advances to {worst_advance:e} rad"
+    );
+    assert!(
+        zero > 1000 && below > 1000 && above > 1000,
+        "{zero} {below} {above}"
+    );
+    assert_eq!(crossings, 4);
+    assert!(worst_follow < 1e-9, "{worst_follow}");
+    assert!(worst_advance < 1e-9, "{worst_advance}");
+}
+
+#[test]
+fn a_hold_from_the_start_in_the_steady_state_has_the_positive_sequence_exact() {
+    // The loop holds from t = 0 (pll_freeze_voltage_pu 1.5, above the
+    // 1 pu of the steady state) in the steady-state initialization. The
+    // block of the positive sequence fills its history with the vector of
+    // t = 0 turned back at the rated frequency, so the angle is that of the
+    // voltage from the first grid point: no jump of 54 degrees for a quarter
+    // period, and no W220 for a control that does not start in its steady
+    // state.
+    let mut m = ride(
+        Hold::Positive,
+        &THREE_PHASES,
+        true,
+        RESISTIVE,
+        (1.5, 1.5),
+        (0.8, 0.0),
+    );
+    m["simulation"]["initialization"] = "steady_state".into();
+    m["simulation"]["end_time_s"] = 0.08.into();
+    m["outputs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "signal", "signal": "PV.pll_hold"}));
+    let r = run(&m);
+    // The loop holds at every grid point, from t = 0.
+    assert!(r.values("S(PV.pll_hold)").iter().all(|h| *h == 1.0));
+    assert!(!r.codes().contains(&"W220"), "{:?}", r.codes());
+    let worst =
+        r.t.iter()
+            .zip(&r.rows)
+            .filter(|(t, _)| **t <= 0.02)
+            .fold(0.0_f64, |w, (_, row)| {
+                let (d, q) = (row[r.col("S(PV.pll.d)")], row[r.col("S(PV.pll.q)")]);
+                w.max(q.atan2(d).to_degrees().abs())
+            });
+    eprintln!("largest frame error in the first 20 ms: {worst:.4} deg");
+    assert!(worst < 1e-3, "{worst}");
+}
+
+#[test]
+fn advance_is_the_hold_that_was_there_to_the_last_bit() {
+    // Writing "advance" is writing nothing: the same blocks, the same bits.
+    let mut with_word = ride(
+        Hold::Advance,
+        &THREE_PHASES,
+        true,
+        RESISTIVE,
+        (0.5, 0.6),
+        REACTIVE,
+    );
+    let without = {
+        let mut m = with_word.clone();
+        m["version"] = "0.16".into();
+        for c in m["components"].as_array_mut().unwrap() {
+            if c["name"] == "PV" {
+                c.as_object_mut().unwrap().remove("pll_hold_angle");
+            }
+        }
+        m
+    };
+    with_word["version"] = "0.23".into();
+    let (a, b) = (run(&with_word), run(&without));
+    assert_eq!(a.columns, b.columns);
+    assert_eq!(a.bits(), b.bits());
+    // The positive sequence is another loop.
+    let positive = run(&ride(
+        Hold::Positive,
+        &THREE_PHASES,
+        true,
+        RESISTIVE,
+        (0.5, 0.6),
+        REACTIVE,
+    ));
+    assert_ne!(positive.bits(), a.bits());
+}
+
+#[test]
+fn what_the_hold_angle_needs_is_reported() {
+    let mut m = ride(
+        Hold::Positive,
+        &THREE_PHASES,
+        true,
+        RESISTIVE,
+        (0.5, 0.6),
+        REACTIVE,
+    );
+    assert!(codes(&m).iter().all(|c| *c != "E291"), "{:?}", codes(&m));
+    // Without the voltage that starts the hold there is no hold to choose
+    // the angle of.
+    let pv = |m: &mut Value| -> serde_json::Map<String, Value> {
+        let all = m["components"].as_array_mut().unwrap();
+        all.iter_mut()
+            .find(|c| c["name"] == "PV")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .clone()
+    };
+    let mut converter = pv(&mut m);
+    converter.remove("pll_freeze_voltage_pu");
+    converter.remove("pll_release_voltage_pu");
+    let mut without = m.clone();
+    for c in without["components"].as_array_mut().unwrap() {
+        if c["name"] == "PV" {
+            *c = Value::Object(converter.clone());
+        }
+    }
+    assert_eq!(codes(&without), ["E291"]);
+    // The format before the field has no such word.
+    m["version"] = "0.22".into();
+    assert_eq!(codes(&m), ["E102"]);
+}
+
+#[test]
+fn a_zero_minimum_still_never_takes_the_angle_of_nothing() {
+    // With hold_angle_minimum_pu 0 every magnitude passes the guard, but
+    // not 0 itself: at exactly 0 V (and at -0.0, whose atan2 would be -pi
+    // or pi) the angle goes on at the held frequency, 50 Hz, from 0.3 rad.
+    for zero in [0.0, -0.0] {
+        let mut controls = vec![json!({"type": "constant", "name": "hold", "value": 1.0})];
+        for ph in ["xa", "xb", "xc"] {
+            controls.push(json!({"type": "constant", "name": ph, "value": zero}));
+        }
+        controls.push(json!({"type": "positive_sequence", "name": "pos",
+            "inputs": ["xa", "xb", "xc"], "nominal_frequency_hz": 50.0}));
+        controls.push(
+            json!({"type": "pll", "name": "pll", "inputs": ["xa", "xb", "xc"],
+            "nominal_frequency_hz": 50.0, "rated_amplitude": 1.0, "proportional_gain": 177.7,
+            "integral_gain_per_s": 15791.0, "initial_angle_rad": 0.3, "hold": "hold",
+            "hold_angle_inputs": ["pos.a", "pos.b", "pos.c"], "hold_angle_minimum_pu": 0.0}),
+        );
+        let m = json!({"format": "openkeito-model", "version": "0.23",
+            "simulation": {"time_step_s": 1e-5, "end_time_s": 0.03},
+            "components": [
+                {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+                {"type": "resistor", "name": "R1", "nodes": ["n1", "gnd"], "resistance_ohm": 1.0}
+            ],
+            "controls": controls,
+            "outputs": [{"type": "signal", "signal": "pll.theta"}]});
+        let r = run(&m);
+        assert!(r.all_finite());
+        let theta = r.values("S(pll.theta)");
+        let two_pi = 2.0 * std::f64::consts::PI;
+        for (k, th) in theta.iter().enumerate().skip(1) {
+            let expected = (0.3 + two_pi * 50.0 * 1e-5 * k as f64).rem_euclid(two_pi);
+            assert!(
+                (th - expected).abs() < 1e-9,
+                "{zero} row {k}: {th} {expected}"
+            );
+        }
+    }
+}

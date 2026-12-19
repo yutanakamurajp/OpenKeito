@@ -1,0 +1,55 @@
+{
+  "format": "openkeito-model",
+  "version": "0.23",
+  "name": "compat 0.23",
+  "description": "0.23 adds the control block positive_sequence (the positive sequence of three phase quantities by delayed-signal cancellation), hold_angle_inputs and hold_angle_minimum_pu on pll (the held loop takes the angle of the positive sequence) and pll_hold_angle on grid_following_converter.",
+  "simulation": {
+    "time_step_s": 5e-05,
+    "end_time_s": 0.02
+  },
+  "components": [
+    {
+      "type": "three_phase_controlled_source",
+      "name": "VSC1",
+      "bus": "b1",
+      "signals": ["e.a", "e.b", "e.c"],
+      "impedance": {"type": "sequence", "r1_ohm": 0.1, "l1_h": 0.001, "r0_ohm": 0.1, "l0_h": 0.001}
+    },
+    {
+      "type": "grid_following_converter",
+      "name": "PV",
+      "bus": "b1",
+      "rated_power_mva": 0.01,
+      "rated_voltage_kv": 0.4,
+      "rated_frequency_hz": 50.0,
+      "reference": {"type": "current", "d_pu": 0.5, "q_pu": 0.0},
+      "pll_freeze_voltage_pu": 0.5,
+      "pll_hold_angle": "positive_sequence"
+    },
+    {
+      "type": "three_phase_load",
+      "name": "LD1",
+      "bus": "b1",
+      "rated_voltage_kv": 0.4,
+      "rated_frequency_hz": 50.0,
+      "active_power_mw": 0.01,
+      "reactive_power_mvar": 0.0
+    }
+  ],
+  "controls": [
+    {"type": "ramp", "name": "angle", "slope_per_s": 314.1592653589793},
+    {"type": "constant", "name": "e_d", "value": 326.6},
+    {"type": "constant", "name": "e_q", "value": 0.0},
+    {"type": "dq0_to_abc", "name": "e", "d": "e_d", "q": "e_q", "angle": "angle"},
+    {"type": "three_phase_measurement", "name": "v", "quantity": {"type": "bus_voltage", "bus": "b1"}},
+    {"type": "positive_sequence", "name": "v_pos", "inputs": ["v.a", "v.b", "v.c"], "nominal_frequency_hz": 50.0},
+    {"type": "constant", "name": "hold", "value": 0.0},
+    {"type": "pll", "name": "pll", "inputs": ["v.a", "v.b", "v.c"], "nominal_frequency_hz": 50.0, "rated_amplitude": 326.6, "proportional_gain": 177.7, "integral_gain_per_s": 15791.0, "hold": "hold", "hold_angle_inputs": ["v_pos.a", "v_pos.b", "v_pos.c"], "hold_angle_minimum_pu": 0.02}
+  ],
+  "outputs": [
+    {"type": "bus_voltage", "bus": "b1"},
+    {"type": "signal", "signal": "v_pos.magnitude"},
+    {"type": "signal", "signal": "v_pos.angle"},
+    {"type": "signal", "signal": "pll.theta"}
+  ]
+}

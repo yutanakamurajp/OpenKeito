@@ -5,6 +5,30 @@ OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもと�
 
 ## Unreleased
 
+## 0.37.0 (2026-12-19)
+
+モデル形式を `"0.23"` に上げる（制御ブロック `positive_sequence`、`pll` の `hold_angle_inputs`・`hold_angle_minimum_pu`、`grid_following_converter` の `pll_hold_angle`）。形式 `"0.22"` までのモデルは読み書きとも今までと同じ。
+
+### Features
+
+* **model/core:** モデル形式を `"0.23"` に上げ、制御ブロック `positive_sequence` を足した（`pll` の保持中の角を正相に合わせる機能の土台）。3 相の信号 `inputs`（[a, b, c]）と `nominal_frequency_hz`（f0、> 0、定格周波数で、測った周波数ではない）から、遅れ信号の打ち消し（DSC）で正相を取り出す。αβ のベクトル s = α + jβ = ⅔(a + e^{j2π/3} b + e^{j4π/3} c) に対し y(t) = (s(t) + j s(t − T/4))/2、T = 1/f0（p_α = (α − β_d)/2、p_β = (β + α_d)/2）。出力は `<名前>.a`・`.b`・`.c`（正相の相量）、`.magnitude`（その波高）、`.angle`（rad、[−π, π]、大きさ 0 のとき 0.0、NaN は出さない）で、`pll` が同期したときの角と同じ。T/4 の遅れは `delay` と同じ履歴と直線補間（刻みについて 2 次精度）で、T/4 が刻みの整数倍なら 1e-9 以内（50 Hz・10 µs など）、そうでなければ補間の分（60 Hz・50 µs で、逆相 0.5 pu があれば 2.8e-5 pu、正相 1 pu だけなら 2.0e-5 pu）。**t = 0 より前の履歴は t = 0 のベクトルを f0 で戻した値**（s(−mh) = s(0) e^{−j2π f0 m h}）で埋めるので、平衡の定常から始めるモデルは最初の格子点から 2e-5 pu 以内で、W220 も出ない（定数の履歴の `delay` では最初の T/4 で最大 45°・0.29 pu 外れる）。事故の始まり・除去のような階段では、最初の T/4 は (s_new + s_old)/2、そのあとは s_new（解析式と 1e-12）。f0 からのずれ f では角が (π/4)(1 − f/f0)（60 Hz の 59 Hz で +0.75°）、大きさが cos((π/4)(1 − f/f0)) 倍、逆相が sin((π/4)|1 − f/f0|)（1.31 %）漏れ、5・7 次（と 17・19 次）は 0、11・13 次は 1 で通る（式と 1e-3 の相対、高調波は 1e-9）。出力は同じ格子点の入力に依る（直達あり）ので、状態を持つブロックを通らない閉ループは E171。ブロックは出力を 5 つ持つので、制御の評価の 1 ブロックあたりの出力の上限（`MAX_OUTPUTS`）を 4 から 5 にした（既存のブロックの結果は変わらない）。**`positive_sequence` を書かないモデルは、展開・要素・結果・`summary.json` の `solver`・`benchmarks/work_counts.json` がビットまで同じ**（`examples/` 49 件と `benchmarks/models/` 3 件の出力が前の版とバイト一致）。設計判断は ADR 0006。
+* **model:** 新しい診断 **W241**（`positive_sequence` の T/4 が刻みの 10 倍より短い、つまり刻みが 1/(40 f0) より粗い。補間の誤差が刻みの 2 乗で増える）。`nominal_frequency_hz` が 0 以下・有限でない、または T/4 が刻みの 1e8 倍を超えるときは E130、形式 `"0.22"` 以前の宣言で使うと E102。
+* **web:** 制御ブロック `positive_sequence` の記号を足した。
+* **model/core:** `pll` に任意の `hold_angle_inputs`（3 つの信号 [a, b, c]、`hold` が要る。なければ E291）と `hold_angle_minimum_pu`（既定 0.02、`rated_amplitude` に対する比、0 以上 1 未満で、`hold_angle_inputs` が要る。範囲外は E130、`hold_angle_inputs` なしは E291）を足した（形式 `"0.23"`、前の版では E102）。保持中（`hold` が 0.5 以上）、入力の正相ベクトルの大きさがガード以上なら θ はその角 atan2(β₊, α₊) になり、未満（大きさ 0 を含む。atan2(0, 0) は取らない）なら今までどおり θ に保持した周波数の分を足す。保持する周波数と `frequency_hz` の出力は今までどおり ω0 + I（角の進む速さではない）。保持が終わると、その θ と保持した積分から跳びなしに続ける。`hold_angle_inputs` を書かない `pll` の計算は今までと同じで、`examples/` 49 件と `benchmarks/models/` 3 件の出力は前の版とバイトまで同じ、`benchmarks/work_counts.json` の既存の項目も変わらない。
+* **model/core:** `grid_following_converter` に任意の `pll_hold_angle`（`"advance"`、既定で今までの保持。`"positive_sequence"` は端子電圧から `<名前>.pos`（`positive_sequence`、定格周波数）を作り、`pll` の `hold_angle_inputs` に `<名前>.pos.a`・`.b`・`.c` を、`hold_angle_minimum_pu` に 0.02 を渡す）を足した（形式 `"0.23"`）。`pll_freeze_voltage_pu` がなければ E291。事故の始まりの位相の跳びが保持中の座標の誤りとして残らない。水電解の事例（30 Ω の 3 相地絡、事故前 3050 V）で直流電圧の最小は、保持なし 1743 V・今までの保持 1113 V に対して 2095 V、保持中の座標の誤りは 0.4°（今までの保持は 60°）、除去後の周波数の振れは 19.0 Hz（保持なし）に対して 0.7 Hz。事故の始まりと除去の直後の T/4 は `positive_sequence` の出力が新旧の平均になり、座標が一時ずれる。書かない・`"advance"` のときは展開も結果も変わらない。
+* **model:** 新しい例題 `examples/frt_positive_sequence.json`（`examples/frt.json` に `pll_hold_angle: "positive_sequence"` を足したもの。`frt.json` は変えない）。最初の事故（0.47 pu、位相の跳び約 60°）で、`frt.json` は無効電力 0.16 pu・有効電力 0.37 pu、こちらは無効電力 0.40 pu・有効電力 0。
+* **web:** 例題 `frt_positive_sequence.json` を足した（50 件）。
+
+### Bug Fixes
+
+* **core:** 端がよく開閉する線路が 0.24.1 と同じように発散するのを直した。線路の両端の区域の動作が合わせて 8 回を超えたあと（固定のあと）の遅れた波の読み方を、2S-DIRK の `bergeron_line` と極の無い（Yc・P が定数の）`frequency_dependent_line` では**解いたセルの重ね合わせ（remap）**に替えた。セルは方法の 1 刻み（規則的な刻み、分割刻みの部分、後退 Euler の半刻み）で、段は 1 遅れ時間前に重なるセルを重なりの長さで重みづけ、同じ順の段の値を読む（2 段のセルを 1 段のセルが読むときは方法の重み b = (1 − γ, γ)）。重みは負でなく、段に依らず、行和 1、長さで重みづけた列和がセルの長さ以下で、2S-DIRK の段の内積 P と散逸不等式（数で確かめた事実、代数の証明は未）から、受動な終端の間の無損失の線路は動作がどう並んでも増えない。台形則では固定のあと、刻みの整数倍でない遅れを同じ場所の 2 刻みの直線で読む。極のある `frequency_dependent_line`、`phase_domain_line`、台形則の整数倍の遅れ、固定の前の読み方は変えていない（ビットまで同じ）。線路と開閉の回路 19,820 通りで、比 3 を超えるものが 53 → 15（4 倍の長さで増え続けるものは 39 → 1、残る 1 は 0.24.1 でも発散する極のある当てはめた線路）、台形則 1,080 通りで 10 → 0、ほとんど電流の流れないスイッチの 2,700 通りで 25 → 0、0.24.1 で有界なものを新しく発散させたものは 0。0.24.2 から発散していた無損失の `frequency_dependent_line` の 2 回路も有界になった。**精度の代償**: 規則的な刻みでは同じ場所の 2 刻みの直線、長さの違うセルでは 1 次なので、よく開閉する `bergeron_line` の精度が下がる（3 導体の線路の PWM の負荷、h/20 の解との rms 誤差が 5〜100 刻みごとの開閉で 9.03〜5.22 % → 17.40〜6.92 %、+33〜+93 %）。`examples/` は `pwm_inverters_8_divided` 以外ビット一致で、`benchmarks/work_counts.json` は `pwm_inverters_8_divided` の 4 つの数（事象 7,307 → 7,303、分解 10,293 → 10,286、再解 4,935 → 4,931、解 10,520 → 10,519）が変わる。部分ごとに動作を取る分割の計算は分けない計算から離れる（`partition.rs` のダイオードの回路で 0.97 % → 7.1 %（grid）、1.2 % → 8.8 %（interpolated））。設計判断は ADR 0007。
+
+### Documentation
+
+* **docs:** 設計判断 ADR 0007「多くの動作のあと、線路は解いたセルの重ね合わせで遅れた波を読む」を足した。`docs/numerical-method.md` の「Actions」「Scans」「Limit」と `docs/capabilities.md` を書き直した。
+* **docs:** 公開する文書とテストのコメントから、公開しない開発メモへの言及と、公開の履歴で辿れないコミットの参照を除いた（`CHANGELOG.md` の過去の版の項目、`paper/README.md` の出典の書き方）。公開しない開発メモだけを書いた項目 1 行を除き、公開項目の内容と数値は変えていない。
+* **docs:** 設計判断 ADR 0006「保持中の PLL は正相の角に従い、正相の取り出しは制御ブロックにする」を足した。`docs/model.md` に「Positive sequence」の節と W241、形式 `"0.23"` を足した。
+
 ## 0.36.0 (2026-12-18)
 
 モデル形式を `"0.22"` に上げる（電解槽 `electrolyzer_stack` の温度の信号と PEM セルの `tafel`、3〜8 巻線の単相 `transformer` とその `short_circuit`・`magnetizing_leakage`）。2 巻線の `transformer` は読み書き・回路・結果とも今までどおりで、例 47 件と `examples/grid_test` の CSV は変更前とバイトまで同じ、`benchmarks/work_counts.json` の既存の値も変わらない（新しい例 1 件の分を足した）。
@@ -799,7 +823,7 @@ issue #85: `"switching": "interpolated"` の刻みの中の先読みで `pll` �
 
 ### Tests
 
-* **py:** 公開前の検査（`scripts/check_public_manifest.py`）で、著者の名前を書くと決めた行だけを許し、ほかの行の名前（手元のパスなど）は今までどおり止める（#74）
+* **py:** 公開前の検査で、著者の名前を書くと決めた行だけを許し、ほかの行の名前（手元のパスなど）は今までどおり止める（#74）
 
 ## 0.16.0 (2026-11-28)
 
@@ -825,15 +849,15 @@ issue #69: 同じ形式 `0.10` で、`expression` に比較・論理の演算子
 
 ### Documentation & Paper
 
-* **docs:** `docs/model.md` の Expression（演算子の優先順位の表、真偽の値、NaN と短絡しないこと、関数 20 個と定義域、値が飛ぶ式の切り替えの時刻、版による名前の予約）、形式 `0.10` の説明、E251・E243 の説明、`docs/numerical-method.md`（先読みの段落: 比較の式は `comparator` と同じ）、`README.md`（形式の版、例の表）、`crates/openkeito-wasm/README.md`（`acos`・`asin` は最後の桁が違いうる、`floor` などは同じ、比較の境目の注意、差の表）、`web/README.md`（`web/dist` 54 ファイル・4.64 MB、27 例）、schema に出る `expression` の `inputs`・`expression` の説明（`0.10` で予約される名前、演算子の一覧への手がかり）、`plan.md`（6.15 の決定と結果、8 章・9 章）（#69）
-* **docs:** `docs/model.md`（Dependent sources の節、Loops、E142 の説明、形式 `0.10`、`simulation.switching` の既定、診断の表 E140–E145・W142–W144）、`docs/numerical-method.md`（Dependent sources の節: 書き込みの表、非対称な行列、検査、部分。文献に Vlach・Singhal を追加、Verification）、`README.md`（例の表）、`AGENTS.md`、`web/README.md`（記号の表、`web/dist` 53 ファイル・4.62 MB）、`crates/openkeito-wasm/README.md`（コマンドとの差）、`scripts/README.md`（図記号の照合表に 4 種を「規格に無い記号」として追加）、`docs/performance.md`、`plan.md`（6.13 の版の表、6.14 の決定と結果、8 章・9 章）
+* **docs:** `docs/model.md` の Expression（演算子の優先順位の表、真偽の値、NaN と短絡しないこと、関数 20 個と定義域、値が飛ぶ式の切り替えの時刻、版による名前の予約）、形式 `0.10` の説明、E251・E243 の説明、`docs/numerical-method.md`（先読みの段落: 比較の式は `comparator` と同じ）、`README.md`（形式の版、例の表）、`crates/openkeito-wasm/README.md`（`acos`・`asin` は最後の桁が違いうる、`floor` などは同じ、比較の境目の注意、差の表）、`web/README.md`（`web/dist` 54 ファイル・4.64 MB、27 例）、schema に出る `expression` の `inputs`・`expression` の説明（`0.10` で予約される名前、演算子の一覧への手がかり）（#69）
+* **docs:** `docs/model.md`（Dependent sources の節、Loops、E142 の説明、形式 `0.10`、`simulation.switching` の既定、診断の表 E140–E145・W142–W144）、`docs/numerical-method.md`（Dependent sources の節: 書き込みの表、非対称な行列、検査、部分。文献に Vlach・Singhal を追加、Verification）、`README.md`（例の表）、`AGENTS.md`、`web/README.md`（記号の表、`web/dist` 53 ファイル・4.62 MB）、`crates/openkeito-wasm/README.md`（コマンドとの差）、`docs/performance.md`
 
 ### Tests & Performance
 
 * **core, model:** 閉じた式（4 種、ポートが gnd に付かない回路も）、反転増幅器の刻みによらない利得、1 刻み遅れの版の増え方、RC の充電の次数、精密整流の零点、定常と scan、部分の分け方、理想変圧器 2 通りとの比較、検査とソルバの一致（E142・E143 と W142・W143・E200）、利得による特異（E144）と利得によらない特異（E145: `vcvs` の出力と `cccs`・`ccvs` の測る口、利得 0・0.5・1・2・−3。電流源と制御の口にしかつながらない節点）の区別、測った電流が戻るループ（W144 で閉じた式と 1.9e-16（許容 1e-12）、β = 0・k = 0 は E144）、600 未知数を超える組（W144 と実行の E200）のテストを足した。修正を外すと落ちることを 13 か所で確かめた
 * v0.15.0 の例 24 件の CSV 57 ファイルと `validate` の文書がバイト単位で同じ。例 11 件の計算時間は 0.15.0 と −1.0〜+0.5 %（`docs/performance.md`）
 * **model, cli:** `expression` の比較・論理と 6 関数のテストを足した（#69）: 優先順位（20 組の、括弧を省いた式と C の規則で括弧を補った式の命令の列が同じ）、比較の連鎖の E243 と列、単独の `=`・`&`・`|`、真理値表（6 つの比較と 2 つの論理を −1・−0・0・0.5・1・NaN の 36 組で、`!` を 6 つで、ビット単位）、短絡しないこと、`acos`・`asin` の閉じた値と定義域の端（±1 は有限、1 + 2⁻⁵² は NaN）、`floor`・`ceil`・`trunc`・`round` の ±0・±0.5・±1.5・±2.5・0.49999999999999994・2⁵² − 0.5・2⁵³（ビット単位）、版による E102 と名前の予約、`acos` の E251 と止まる前の 12 行。例 `expression_logic.json` は、同じゲートを `sign`・`abs` で書いた式、`comparator` 2 つと `product` で組んだものと、`grid`・`interpolated` の両方で `result.csv`・`events.csv` がバイト単位で同じ。`interpolated` の切り替えの時刻は asin(a)/ω などの閉じた式と 1e-12 s 以内（[crates/openkeito-cli/tests/expression_logic.rs](crates/openkeito-cli/tests/expression_logic.rs)、[crates/openkeito-model/tests/expression_logic.rs](crates/openkeito-model/tests/expression_logic.rs)）。直しを外すと落ちることを 10 か所で確かめた
-* v0.15.0 の例 24 件の CSV 57 ファイルと、#70 をマージした main（6e71850）の例 26 件の CSV 61 ファイルが、#69 のあとでも `validate` の文書とともにバイト単位で同じ。式を使う例 `expression_control.json`（100 万刻みに延ばし、1 つの P コアに固定して交互に 15 回の中央値を 3 組）の計算時間は 0.15.0 と −0.7〜+0.4 %（#69）
+* v0.15.0 の例 24 件の CSV 57 ファイルと、#70 をマージした時点の main の例 26 件の CSV 61 ファイルが、#69 のあとでも `validate` の文書とともにバイト単位で同じ。式を使う例 `expression_control.json`（100 万刻みに延ばし、1 つの P コアに固定して交互に 15 回の中央値を 3 組）の計算時間は 0.15.0 と −0.7〜+0.4 %（#69）
 
 ## 0.15.0 (2026-11-27)
 
@@ -853,7 +877,7 @@ M11 段 2（#53〜#55 系統連系の試験）: SCR・X/R からの系統の等�
 ### Documentation & Paper
 
 * **paper:** `paper/figures/grid_tests.py`（18 ケースの有効電力の応答と判定の表、PLL 80 Hz の不安定な変換器）を `paper/make.py` と [python/tests/test_paper_figures.py](python/tests/test_paper_figures.py) に追加
-* **docs:** `docs/python.md`（Grid-connection tests、Response metrics、Requirement files）、`docs/model.md`（診断 E510〜E517 の行）、`README.md`・`AGENTS.md`・`paper/README.md`・`plan.md`（M11 段 2 の結果、段 1 の残り 3 つの決定）を更新。`docs/numerical-method.md`（刻みの中の頂点の preview、PWM インバータの 25 µs と PI 電流制御の数字）、`docs/performance.md`（頂点を見ても計算時間は変わらない）、`docs/model.md`（`thyristor` のゲートのパルス）、`paper/README.md`・`paper/figures/pwm_accuracy.py`（25 µs の数字）を直した
+* **docs:** `docs/python.md`（Grid-connection tests、Response metrics、Requirement files）、`docs/model.md`（診断 E510〜E517 の行）、`README.md`・`AGENTS.md`・`paper/README.md` を更新。`docs/numerical-method.md`（刻みの中の頂点の preview、PWM インバータの 25 µs と PI 電流制御の数字）、`docs/performance.md`（頂点を見ても計算時間は変わらない）、`docs/model.md`（`thyristor` のゲートのパルス）、`paper/README.md`・`paper/figures/pwm_accuracy.py`（25 µs の数字）を直した
 
 ## 0.14.0 (2026-11-27)
 
@@ -877,7 +901,7 @@ M11 段 1（#49 サイリスタ、#48 三相 PWM インバータの大きい刻�
 ### Documentation & Paper
 
 * **paper:** `paper/figures/pwm_accuracy.py`（刻みごとの誤差と 20 µs の波形）と `paper/figures/thyristor_rectifier.py`（α ごとの平均直流電圧の誤差と `grid` の 1 次の誤差）を `paper/make.py` と [python/tests/test_paper_figures.py](python/tests/test_paper_figures.py) に追加
-* **docs:** `docs/model.md`（形式 `0.9`、`thyristor`）、`docs/numerical-method.md`（サイリスタ、大きい刻みの三相 PWM インバータ）、`docs/performance.md`（PWM インバータの計算時間、8 台の系統）、`README.md`・`web/README.md`・`paper/README.md`・`scripts/README.md`（IEC 60617 照合表 59 種）・`AGENTS.md`・`plan.md`（M11 段 1 の結果と 9 章の未決）を更新
+* **docs:** `docs/model.md`（形式 `0.9`、`thyristor`）、`docs/numerical-method.md`（サイリスタ、大きい刻みの三相 PWM インバータ）、`docs/performance.md`（PWM インバータの計算時間、8 台の系統）、`README.md`・`web/README.md`・`paper/README.md`・`AGENTS.md` を更新
 
 ## 0.13.0 (2026-11-25)
 
@@ -895,7 +919,7 @@ M10 段 2〜4（AI 制御用 Python コールバック口、結果不変ホッ�
 ### Documentation, Web & Paper
 
 * **paper:** `paper/figures/ieee39_diagram.py`、`paper/figures/expression_control.py`、`paper/figures/ai_control.py` を `paper/make.py` と [python/tests/test_paper_figures.py](python/tests/test_paper_figures.py) に追加
-* **docs, web, scripts:** `docs/{model,performance,python}.md`、`web/README.md`（Firefox 動作確認記録）、`scripts/README.md`（IEC 60617 チェックリスト 58 種更新）、`plan.md`（3 章改定・RMS 設計メモ・OpenEMT 比較計画・ONNX クレート評価設計メモ・段 2〜4 結果）を更新
+* **docs, web:** `docs/{model,performance,python}.md`、`web/README.md`（Firefox 動作確認記録）を更新
 
 ## 0.12.0 (2026-11-25)
 
@@ -944,8 +968,8 @@ M8 (#26 実用 GUI 拡充と #41 公開準備の下ごしらえ): 回路図と�
 
 ### Build & Documentation
 
-* 公開マニフェスト（`scripts/public_manifest.json`・`scripts/check_public_manifest.py`、公開切り出し時の `public_redactions` 除外ルールと `--strict` / `--export-dir` 対応）、Rust 外部クレート 133 件の `THIRD-PARTY-LICENSES` 生成・検証（`scripts/generate_licenses.py`）、CI（`.github/workflows/ci.yml`）の `--remap-path-prefix` と厳格マニフェスト検証、技術宿題メモ（`scripts/README.md`）を追加
-* 公開向け整理として `docs/performance.md` から外部解析ソフトとの比較節を削除し、`docs/numerical-method.md`・`crates/openkeito-core/tests/steady_state.rs` の 2S-DIRK 誤差記述から固有製品名・ローカル比較表現を削除、`README.md`・`web/README.md`・`docs/model.md`・`docs/python.md`・`AGENTS.md`・`plan.md`・`CITATION.cff` を更新
+* Rust 外部クレート 133 件の `THIRD-PARTY-LICENSES` 生成・検証（`scripts/generate_licenses.py`）、CI（`.github/workflows/ci.yml`）の `--remap-path-prefix` と厳格マニフェスト検証を追加
+* 公開向け整理として `docs/performance.md` から外部解析ソフトとの比較節を削除し、`docs/numerical-method.md`・`crates/openkeito-core/tests/steady_state.rs` の 2S-DIRK 誤差記述から固有製品名・ローカル比較表現を削除、`README.md`・`web/README.md`・`docs/model.md`・`docs/python.md`・`AGENTS.md`・`CITATION.cff` を更新
 
 ## 0.9.0 (2026-11-23)
 
@@ -964,7 +988,7 @@ M7: 読み込み誤り (`E001`) の一括返却、1 本の推移での停止機�
 
 ### Documentation
 
-* `docs/model.md`（形式 `0.6`、`E001` 一括返却・`json_path`・重複キー、`E700`）、`docs/python.md`（YNyn6、再並列・タップ切替）、`docs/numerical-method.md`、`README.md`、`plan.md`、`CITATION.cff` を更新
+* `docs/model.md`（形式 `0.6`、`E001` 一括返却・`json_path`・重複キー、`E700`）、`docs/python.md`（YNyn6、再並列・タップ切替）、`docs/numerical-method.md`、`README.md`、`CITATION.cff` を更新
 
 ## 0.8.0 (2026-11-23)
 
@@ -1078,55 +1102,53 @@ M5: WebAssembly のモジュールとブラウザのページ、PSS と 3 時刻
 
 * **mcp:** `openkeito-mcp` は、ルート (既定は起動時の作業フォルダ) の外のパスを断る。相対パスはルートからの相対になった。
   外のファイルを使うには、`--root <フォルダ>` か環境変数 `OPENKEITO_MCP_ROOT` でルートを替えるか、`--allow-any-path` を
-  付けて起動する (740e221)
-* **cli:** 不正なモデルの文書の `errors` から警告が外れ、`warnings` に入る (4a0c1c5)
+  付けて起動する
+* **cli:** 不正なモデルの文書の `errors` から警告が外れ、`warnings` に入る
 * **cli:** ライブラリのコマンドと `batch` は feature `native` (既定で有効) に移った。`default-features = false` で使うと
-  無くなる (851d84e)
+  無くなる
 
 ### Features
 
 * **wasm:** クレート `openkeito-wasm` (wasm32-unknown-unknown、単一スレッド。`validate`・`run`・`scan`・`schema`・
-  `components` を JSON の文字列で受けて返す。一括実行のファイルは E600) と、Node でネイティブと比べるテスト (b5bef61)
+  `components` を JSON の文字列で受けて返す。一括実行のファイルは E600) と、Node でネイティブと比べるテスト
 * **web:** ブラウザでソルバを動かすページ `web/` (例の実行と波形、モデルの編集と診断、周波数スキャン。Cloudflare Pages の
-  手順つき) (c3a797c)
-* **cli:** ファイルを使わない実行 `run_texts`・`scan_texts` (851d84e)
+  手順つき)
+* **cli:** ファイルを使わない実行 `run_texts`・`scan_texts`
 * **py:** PowSyBl の変換で、変圧器の時計数をモデルで回せる (`phase_angle_clocks="rotate"`。既定は `ignore`)。短絡データの
-  零相の励磁リアクタンス `xm` を読む (f4ed264、b3f02a9)
+  零相の励磁リアクタンス `xm` を読む
 * **py:** 推移の計算の同期機に PSS (IEEE Std 421.5 の PSS1A 形。`openkeito.transition.PSS`、`add_machine_controls(pss=...)`)。
-  有効電力が定格の 10 % に満たない機には付けず、警告に出す。`measure(end_time_s=...)` (a5b8667)
+  有効電力が定格の 10 % に満たない機には付けず、警告に出す。`measure(end_time_s=...)`
 * **py:** 計画値の 3 時刻以上を 1 本の推移の計算でつなぐ (`build_sequence`、`transition(times=[...])`、
   `run_transitions(chain=True)`、`measure(time=...)`、`TransitionRun.time_rows`、`switch_delay_s`、区間ごとの長さのリスト)
-  (ce766b9)
-* **mcp:** `--root`・`--allow-any-path`・`--version`、`run_transitions` の `chain`・`times` (740e221、d900dd0)
-* 例 `examples/transition_three_times.json` (78afdbd)
+* **mcp:** `--root`・`--allow-any-path`・`--version`、`run_transitions` の `chain`・`times`
+* 例 `examples/transition_three_times.json`
 
 ### Bug Fixes
 
-* **model:** スキャンでダイオードをオフとみなす警告 (W192) を検証で出す (1d5843b)
-* **model:** 直列インピーダンスの条件 (E139) を、実行が使う段の係数の全部で確かめる (3fb50f0)
-* **model:** 読み込みの誤り (E001) の hint と位置を、実際の値から作る (8d4fef1)
-* **core:** 同じ時刻に開いて閉じたダイオードをイベントに残さない (4130b1f)
-* **py:** CGMES 3.0 の同期機の `r0`・`x0`・`r2`・`x2` を pu として読んでいた (b3f02a9)
+* **model:** スキャンでダイオードをオフとみなす警告 (W192) を検証で出す
+* **model:** 直列インピーダンスの条件 (E139) を、実行が使う段の係数の全部で確かめる
+* **model:** 読み込みの誤り (E001) の hint と位置を、実際の値から作る
+* **core:** 同じ時刻に開いて閉じたダイオードをイベントに残さない
+* **py:** CGMES 3.0 の同期機の `r0`・`x0`・`r2`・`x2` を pu として読んでいた
 * **py:** 推移の計算で、定格の無い発電機の定格を全部の時刻から決める。これまでは初めの時刻の出力から決めていて、
-  出力が増える機が調速機の弁の上限に当たっていた (b1d1cac)
+  出力が増える機が調速機の弁の上限に当たっていた
 * **py:** 推移の計算で、負荷の有効電力だけを計画したときなどに、入り切りする部分がインダクタンスだけになり、実行が
-  t = 0 の E200 で止まることがあった。そのような部分に 1 W を持たせる (38e71d9)
+  t = 0 の E200 で止まることがあった。そのような部分に 1 W を持たせる
 
 ### Performance Improvements
 
-* **core:** 小さい回路の 1 刻みから、分割の確認と毎刻みの確保を除く (降圧チョッパで 215 → 168 ns/刻み) (174b758)
+* **core:** 小さい回路の 1 刻みから、分割の確認と毎刻みの確保を除く (降圧チョッパで 215 → 168 ns/刻み)
 
 ### Refactoring・Documentation・Build
 
-* **core:** 計時を `clock::Stopwatch` にまとめる (wasm で差し替えられる) (3a2fa28)
-* **core:** テストの補助関数を `tests/common` にまとめる (d4b0343)
+* **core:** 計時を `clock::Stopwatch` にまとめる (wasm で差し替えられる)
+* **core:** テストの補助関数を `tests/common` にまとめる
 * README を整え、モデル・Python・MCP の説明を `docs/model.md`・`docs/python.md`・`docs/mcp.md` に分けた。`CONTRIBUTING.md`、
-  `SECURITY.md`、`CITATION.cff`、issue と PR のテンプレートを足した (dbc2439、fd99144)
-* 文献の書誌を出版社の記録で確かめて直した (23260ad)
-* `paper/`: 図表を再現するスクリプトと材料の整理。任意の extra `paper` (84428b7、0a3838b)
+  `SECURITY.md`、`CITATION.cff`、issue と PR のテンプレートを足した
+* 文献の書誌を出版社の記録で確かめて直した
+* `paper/`: 図表を再現するスクリプトと材料の整理。任意の extra `paper`
 * crates.io・PyPI 向けのメタデータ (`rust-version` 1.85 を宣言)。CI で依存のライセンスを `cargo deny` で確かめる
-  (f360221、df667af)
-* **ci:** ワークフローは手で始めたときだけ動く。マージの基準は手元の Windows の検査 (4ce107a)
+* **ci:** ワークフローは手で始めたときだけ動く。マージの基準は手元の Windows の検査
 
 ## 0.5.0 (2026-11-22)
 
@@ -1148,61 +1170,58 @@ M4: 分布定数線路、非線形素子、制御ブロック、同期機、変�
 ### ⚠ BREAKING CHANGES
 
 * **core:** `Element::prepare(&[f64])` は `prepare(&Stages)` に、`apply_gate` は `read_signals` になった。素子は `Send` で
-  あること。素子が受け取る解と右辺は、自分の部分回路のスライスになった (3d159e1、c5846df)
+  あること。素子が受け取る解と右辺は、自分の部分回路のスライスになった
 
 ### Features
 
 * **model:** モデル形式 0.5。部品と制御ブロックを族ごとのモジュールに分け、部品を足すときに触る所を族のファイルと
-  一覧の 1 行にした (13f32af、7f143fb、6c38637)
-* **core:** 段ごとの動作点の反復 (収束しなければ E205)、素子に渡す刻み幅と段の表、信号の出入りの口 (3d159e1)
+  一覧の 1 行にした
+* **core:** 段ごとの動作点の反復 (収束しなければ E205)、素子に渡す刻み幅と段の表、信号の出入りの口
 * **core:** 分布定数線路 `bergeron_line`。損失は R/4・R/2・R/4 に集中、多相はモード変換 (平衡な線路は Clarke 変換、
   行列で与えた線路は L·C の固有ベクトル)。フェーザ解・定常初期化・周波数スキャンに対応。E230・E231、W230・W231
-  (15c4527、84d26c8)
 * **core:** 区分線形の `nonlinear_resistor` (表と、避雷器のべき乗の式)、`nonlinear_inductor`、`transformer` と
-  `three_phase_transformer` の `saturation`。E260〜E264、W260・W261 (294c510)
+  `three_phase_transformer` の `saturation`。E260〜E264、W260・W261
 * **core:** 制御ブロック 21 種 (伝達関数、積分器、1 次遅れ、進み遅れ、むだ時間、リミッタ、変化率リミッタ、不感帯、
   積・商・関数、選択、t = 0 の値の保持、時間関数、abc/dq0 変換、PLL、三相の測定)、状態を通る閉ループ、三相の部品と
-  素子の信号の測定、制御電源 4 種。E240〜E244、E250・E251、W240 (d8a9561)
+  素子の信号の測定、制御電源 4 種。E240〜E244、E250・E251、W240
 * **core:** `simulation.switching` = `interpolated`: 切り替え時刻で刻みを 2 つに分けて解く。既定は `grid` のまま。
-  W270 (33727c6、7ff5478)
+  W270
 * **core:** ダイオードと制御スイッチの抵抗が既定のまま、遮断中の電圧が 10 kV を超えると W271。抵抗の決め方を README と
-  カタログに書いた (12cfef5、66c3dfb)
+  カタログに書いた
 * **core:** 同期機 `synchronous_machine` (dq 軸のモデル 2.2 と 2.1、運動方程式、界磁電圧と機械トルクの信号、潮流からの
-  初期化)。E280〜E282、W280 (23981ff、a37a529、a3a0b40)
+  初期化)。E280〜E282、W280
 * **model:** 系統連系インバータの平均値モデル `grid_following_converter` (PLL、dq の電流制御、電流と電圧の制限) と、
-  制御ブロック `dq_limiter`・`pi_dq`。E290、W290〜W293 (ecf924f、88a017d)
+  制御ブロック `dq_limiter`・`pi_dq`。E290、W290〜W293
 * **core:** `bergeron_line` で回路を部分に分け、部分ごとの行列で解く。`simulation.partitioning` (`auto`・`every_line`・
-  `off`) と `simulation.threads` (既定 1)。逐次と並列の結果はビット単位で同じ。E301、W301 (b816cde、c5846df、2f24cf6)
+  `off`) と `simulation.threads` (既定 1)。逐次と並列の結果はビット単位で同じ。E301、W301
 * **model:** 理想素子のループ (E142) と、電圧を支えるものの無いノード (E143) を検証で見つける。スイッチや故障の時刻で
-  後から起きる場合は W142・W143 (6a41180)
+  後から起きる場合は W142・W143
 * **cli:** `openkeito run --threads N`。`summary.json` に、動作点の反復・制御ループの反復・刻みの中の切り替えの回数、
-  部分の数とスレッド数 (67b45ed、a25f59a、b330868、2f24cf6)
+  部分の数とスレッド数
 * **py:** 変換器で、発電機を同期機に (`generators="machine"`)、sgen・蓄電池を変換器に (`inverter_model="converter"`)
-  選べる (889a47c、3f793cd)
+  選べる
 * **py:** PowSyBl の変換で、短絡データ (x″、零相、結線、接地) を、IIDM の拡張、CGMES の EQ の SC の属性、引数
-  `short_circuit_data` から読む (68ca01b)
+  `short_circuit_data` から読む
 * **py:** 計画値の変化を追う推移の計算 `openkeito.transition` と、`pandapower`・`powsybl` の `transition`・
-  `run_transitions` (404b5de)
-* **mcp:** 道具 `run_transitions`。CGMES のファイルの短絡の属性を MCP の道具でも読む (46564c9、a785234)
+  `run_transitions`
+* **mcp:** 道具 `run_transitions`。CGMES のファイルの短絡の属性を MCP の道具でも読む
 
 ### Bug Fixes
 
-* **core:** 零相と正相の比が大きい結合 RL で、履歴項の行列の積が桁を落とし、t = 0+ の電圧がずれていた (45977b8)
-* **model:** 測定が選んだ端子・相の列が無いことを、`run` でなく `validate` で知らせる (f93c521)
+* **core:** 零相と正相の比が大きい結合 RL で、履歴項の行列の積が桁を落とし、t = 0+ の電圧がずれていた
+* **model:** 測定が選んだ端子・相の列が無いことを、`run` でなく `validate` で知らせる
 
 ### Performance
 
 * **core:** `bergeron_line` の履歴の読み出しを刻みごとに 1 回にした。輪状の基準系統で `pi_line` の 0.87〜1.02 倍
-  (5425711)
 * **core:** 族ごとのモジュール分けで遅くなった分を、小さな補助関数の `#[inline]` で戻した。分割しない回路の 1 段を、
-  部分の手間なしで解く (1e17f39、1e70a91)
+  部分の手間なしで解く
 
 ### Documentation
 
 * `docs/performance.md` の数字を、コアを固定して取り直した (速いコアと遅いコアが混在する機械で、以前の値は 8〜25 %
   長かった)。線路の分割と並列、M4 の部品、推移の計算の時間を足した
 * `docs/numerical-method.md` に、M4 の部品と方法、比べて捨てた方式の表、文献を足した
-* plan.md に M4 の設計・結果・決定事項を書き、M4 を済、M5 を次にした
 
 ## 0.4.1 (2026-11-22)
 
@@ -1221,32 +1240,31 @@ M0〜M3 のレビュー (issue #8〜#23) で見つかった不具合の修正。
   (E139)、1e12 を超える刻みの数 (E113) を拒み、出力が 1e8 行を超えると警告する (W114)。刻みの数は整数から 1e-6
   以内なら丸める。`pi_line` だけが接地につながる系統を E140 にしていた。ケース名は、大文字と小文字だけの違い、
   末尾の点、Windows のデバイス名、バッチ自身のファイル名を拒む (E402)。バッチの inline モデルは JSON のまま持ち、
-  モデルでもパスでもない値は E403。E001 の文面を文書の種類に合わせた (48a4dc4)
+  モデルでもパスでもない値は E403。E001 の文面を文書の種類に合わせた
 * **core:** `step` 波形の電源が、指定の時刻より 0.29 刻み (2S-DIRK)・0.5 刻み (台形則) 早く効いていた。スイッチと
   同じく、`time_s` 以後の最初の格子点の出力のあとで値を変える。結合 RL の行列が丸めで特異になると panic していた
   (E204)。電流零点を待ったまま終わったスイッチと故障を警告にする (W221)。失敗した実行でも、そこまでのイベントと
-  回数を返す。格子点と時刻を比べる許容を、長い実行でも足りるようにした (fee03cd)
+  回数を返す。格子点と時刻を比べる許容を、長い実行でも足りるようにした
 * **cli:** `--force` は、実行の前に前の結果のファイルを消す。失敗した実行の summary にイベントとソルバの回数を
   書く。バッチの inline モデルの誤りは、そのケースの診断になる。Python の `run_batch` でもケース名を検査し
   (`out` の外に書けた)、既にあるバッチの結果は `force` なしでは拒む。`validate` がバッチファイルを見分け、
-  ケースのモデルも検証する。run と scan、バッチの要約の書き出しの重複をまとめた (89179b0)
+  ケースのモデルも検証する。run と scan、バッチの要約の書き出しの重複をまとめた
 * **py:** pandapower のタップは、潮流が当てる場合 (`tap_changer_type` が Ratio・Symmetrical・Ideal で `tap_side`
   が hv・lv) だけ当てる (母線電圧が 4.8e-2 pu ずれていた)。片端が開いた枝、休止中の母線につながる線路を残す。
   `g_us_per_km` を入れる。開いた側がデルタの変圧器を、無負荷の電力で表す。`schedule_from_opf` (AC) が無効電力も
   計画値に入れる。計画した電力は潮流に入る値 (`scaling` で割る)。外乱の名前の重複、存在しない母線の故障、
-  収束しない時刻、NaN の計画値を、分かるエラーにする。潮流の設定を `power_flow_options` で渡せる (1431a0d)
+  収束しない時刻、NaN の計画値を、分かるエラーにする。潮流の設定を `power_flow_options` で渡せる
 * **mcp:** pickle ファイルを読まない。pandapower の JSON が、pandapower 自身の書かないモジュールの物体を名指し
   していたら拒む。既存のファイルは `force` なしでは上書きしない。使い方の誤りを、理由の付いた ToolError にする。
   `query_results` は `max_rows` 行・20 000 個の値・500 列までを返し、列の多いモデルの summary は列名だけを返す
-  (1f6041d)
 
 ### Documentation
 
-* README・AGENTS・numerical-method・plan に、上の動作と、モデル形式の版 (0.4)、M3 の状況を書いた (357eeca)
+* README・AGENTS・numerical-method に、上の動作と、モデル形式の版 (0.4)、M3 の状況を書いた
 
 ### Build・CI
 
-* Python の lint (pyflakes) と、Python 3.10 のジョブを加えた (2ba09bd)
+* Python の lint (pyflakes) と、Python 3.10 のジョブを加えた
 
 ## 0.4.0 (2026-11-21)
 
@@ -1258,27 +1276,27 @@ Python・潮流からの初期化・計画値・MCP (計画の M3)。Python パ�
 ### Features
 
 * **cli:** 実行をライブラリ (`openkeito_cli`) にし、`openkeito batch` (ケースの並列実行、`batch-summary.json`・
-  `batch-metrics.csv`) と、summary の列ごとの統計 (`result.statistics`) を加えた。新しい診断は E400〜E402 (46c1a33)
+  `batch-metrics.csv`) と、summary の列ごとの統計 (`result.statistics`) を加えた。新しい診断は E400〜E402
 * **py:** Python パッケージ `openkeito` (PyO3 の abi3 拡張 `openkeito._native` と純 Python の包み)。`run`・`scan`・
-  `validate`・`schema`・`components`・`run_batch`、numpy の列、`OpenKeitoError` の診断 (59777bb)
-* **core:** 三相の負荷 (定インピーダンス) と三相の電流源を追加し、形式を 0.4 にした (cbf46f7)
-* **model:** 計画値ファイルの形式と検証を追加。新しい診断は E500〜E507 (76e0556)
-* **cli:** `openkeito validate` が計画値ファイルを検証し、`openkeito schema --schedule` を加えた (565269a)
+  `validate`・`schema`・`components`・`run_batch`、numpy の列、`OpenKeitoError` の診断
+* **core:** 三相の負荷 (定インピーダンス) と三相の電流源を追加し、形式を 0.4 にした
+* **model:** 計画値ファイルの形式と検証を追加。新しい診断は E500〜E507
+* **cli:** `openkeito validate` が計画値ファイルを検証し、`openkeito schema --schedule` を加えた
 * **py:** pandapower からの変換 (潮流解を定常値にする)、計画値 (`Schedule`)、OPF からの計画値
-  (`schedule_from_opf`)、時間断面 (`run_time_slices`) を追加 (754e631)
-* **core:** 三相の理想変圧器 (対称な移相器) `three_phase_ideal_transformer` を追加 (451b136)
+  (`schedule_from_opf`)、時間断面 (`run_time_slices`) を追加
+* **core:** 三相の理想変圧器 (対称な移相器) `three_phase_ideal_transformer` を追加
 * **py:** PowSyBl (CGMES) からの変換と、IIDM の計画値・時間断面を追加。既定の潮流は計画値を守り、最大の発電機を
-  スラックにし、残る不つり合いを母線の発電機に持たせる (68cb473)
-* **mcp:** MCP サーバー `openkeito-mcp` (9 つの道具) を追加 (102f5fa)
+  スラックにし、残る不つり合いを母線の発電機に持たせる
+* **mcp:** MCP サーバー `openkeito-mcp` (9 つの道具) を追加
 
 ### Refactoring
 
-* **py:** 変換器の共通部分 (対応表、潮流との比較、時間断面) を `openkeito.convert` に分けた (463660c)
+* **py:** 変換器の共通部分 (対応表、潮流との比較、時間断面) を `openkeito.convert` に分けた
 
 ### Build・CI
 
-* Python パッケージをビルドして pytest を走らせるジョブを 3 OS に加え (e7ac0d0)、pandapower (e23bd27)、pypowsybl と
-  MCP SDK (0e2c7b8) を入れた
+* Python パッケージをビルドして pytest を走らせるジョブを 3 OS に加え、pandapower、pypowsybl と
+  MCP SDK を入れた
 
 ## 0.3.0 (2026-11-21)
 
@@ -1292,24 +1310,24 @@ Python・潮流からの初期化・計画値・MCP (計画の M3)。Python パ�
 * **core:** 三相の部品と故障を追加。三相電源 (内部インピーダンス付き)、結合 RL、π 形線路 (区間数)、単相変圧器、
   三相変圧器 (単相器 3 台のバンク。Yy0/6・Yd1/5/7/11・Dy1/5/7/11・Dd0/6)、故障 (相・地絡・故障抵抗・相ごとの電流零点での除去)。
   母線 `b` の相はノード `b.a`・`b.b`・`b.c`。新しい診断は E124、E133〜E138、E153、E154、E173。故障電流を対称座標法と、
-  変圧器を等価回路と、π 形線路を分布定数の解と比べるテストを含む (f593aa0)
+  変圧器を等価回路と、π 形線路を分布定数の解と比べるテストを含む
 * **core:** 定常初期化 (`simulation.initialization`: `"steady_state"`) と周波数スキャン (`frequency_scan`) を追加。
-  密行列の LU を実数と複素数で共通にした。新しい診断は E180〜E182、W183、W184、E190〜W193、E203、W220 (5f09b9d)
-* **cli:** `openkeito scan` (`scan.csv`) と、定常初期化の summary (`initialization`) と `phasors.csv` を追加 (0ef50c6)
+  密行列の LU を実数と複素数で共通にした。新しい診断は E180〜E182、W183、W184、E190〜W193、E203、W220
+* **cli:** `openkeito scan` (`scan.csv`) と、定常初期化の summary (`initialization`) と `phasors.csv` を追加
 * **core:** 疎行列の LU (faer。列の並べ替えは 1 回、分解の前に行の尺度合わせ) を加え、`simulation.linear_solver`
-  (`auto`・`dense`・`sparse`) で選べるようにした。`auto` は未知数 16 以上で疎行列。M1・M1.5 の回路は密行列のまま (2621bcd)
-* **cli:** summary の `solver` に、使った線形ソルバと条件数の見積もりの最大を出す (e61819e)
+  (`auto`・`dense`・`sparse`) で選べるようにした。`auto` は未知数 16 以上で疎行列。M1・M1.5 の回路は密行列のまま
+* **cli:** summary の `solver` に、使った線形ソルバと条件数の見積もりの最大を出す
 
 ### Bug Fixes
 
 * **core:** t = 0+ の解で電源を ε (1e-6 刻み) の時刻に取る。電源に直接つながるコンデンサの電流が t = 0+ で 0 になり、
-  台形則ではその誤った導関数が減衰せずに残っていた (M1 から)。M1・M1.5 の例で変わるのは最初の行だけ (bc0b828)
-* **core:** `scan.csv` の相互インピーダンスの列名を `Zmag(n;m)` にした。コンマで見出しの欄が余分に分かれていた (ab4d8f5)
+  台形則ではその誤った導関数が減衰せずに残っていた (M1 から)。M1・M1.5 の例で変わるのは最初の行だけ
+* **core:** `scan.csv` の相互インピーダンスの列名を `Zmag(n;m)` にした。コンマで見出しの欄が余分に分かれていた
 
 ### Build・CI
 
-* テストのビルドを opt-level 1 にした (f652f49)
-* openkeito-core が wasm32-unknown-unknown でビルドできることを CI で確かめる (dea6f03)
+* テストのビルドを opt-level 1 にした
+* openkeito-core が wasm32-unknown-unknown でビルドできることを CI で確かめる
 
 ## 0.2.0 (2026-11-21)
 
@@ -1323,9 +1341,9 @@ Python・潮流からの初期化・計画値・MCP (計画の M3)。Python パ�
   (既定 1 mΩ・1 MΩ)。状態が変わった格子点で全ダイオードの状態を確定し、決まらなければ E202 にする。制御ブロックは
   constant、gain、sum、triangle_wave、comparator、pi、measurement で、出力は次の刻みに効く。新しい診断は E102、E132、
   E170〜E172、E202。降圧チョッパ (連続・不連続導通、PI 制御) と単相ブリッジ整流器 (抵抗負荷・コンデンサ入力) を
-  厳密解と教科書の式に比べるテストを含む (18aa6ab)
+  厳密解と教科書の式に比べるテストを含む
 * **cli:** `events.csv` に全部のスイッチ動作を書き、`summary.json` に解き直しの回数と計算時間の内訳 (`timing`) を加えた。
-  `summary.json` の `events` は先頭 100 件になり、`event_count` と部品ごとの件数が付く (3dd5fa5)
+  `summary.json` の `events` は先頭 100 件になり、`event_count` と部品ごとの件数が付く
 
 ## 0.1.0 (2026-11-20)
 
@@ -1334,6 +1352,6 @@ Python・潮流からの初期化・計画値・MCP (計画の M3)。Python パ�
 
 ### Features
 
-* **model:** JSON のモデル形式と検証を追加。単位をフィールド名に入れ、未知のフィールドと指数文字のない数値 (`1.1141-6`) はエラーにして直し方を返す。部品の一覧と JSON Schema を出せる (a8c0e14)
-* **core:** 節点解析と 2S-DIRK・台形則のソルバを追加。R・L・C、電圧源・電流源、理想スイッチ (時刻指定、電流零点での開放) に対応し、解析解と比べるテストを含む (9338003)
-* **cli:** `openkeito` コマンド (`validate`、`run`、`schema`、`components`) を追加。`run` は `result.csv` と `summary.json` を書く (9eac891)
+* **model:** JSON のモデル形式と検証を追加。単位をフィールド名に入れ、未知のフィールドと指数文字のない数値 (`1.1141-6`) はエラーにして直し方を返す。部品の一覧と JSON Schema を出せる
+* **core:** 節点解析と 2S-DIRK・台形則のソルバを追加。R・L・C、電圧源・電流源、理想スイッチ (時刻指定、電流零点での開放) に対応し、解析解と比べるテストを含む
+* **cli:** `openkeito` コマンド (`validate`、`run`、`schema`、`components`) を追加。`run` は `result.csv` と `summary.json` を書く

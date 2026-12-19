@@ -291,7 +291,28 @@ pub struct Pll {
     /// advances at it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<String>,
+    /// The three phase signals [a, b, c] of a positive sequence (format
+    /// 0.23, for example the outputs `<name>.a`, `.b` and `.c` of a
+    /// `positive_sequence` block); needs `hold`. While the loop holds, its
+    /// angle is the angle of these signals instead of the angle advanced at
+    /// the held frequency, as long as their magnitude is not below
+    /// `hold_angle_minimum_pu`. The held frequency and the output
+    /// `frequency_hz` stay omega0 + I.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_angle_inputs: Option<[String; 3]>,
+    /// The smallest magnitude of `hold_angle_inputs`, as a fraction of
+    /// `rated_amplitude`, from which the held angle follows them (format
+    /// 0.23); below it the angle advances at the held frequency. 0 <= value
+    /// < 1; default 0.02 ([`DEFAULT_HOLD_ANGLE_MINIMUM_PU`]). Needs
+    /// `hold_angle_inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_angle_minimum_pu: Option<f64>,
 }
+
+/// Default of `hold_angle_minimum_pu` of the `pll`: the noise of the
+/// delayed-signal cancellation, an angle error of 10 degrees rms at 0.02 per
+/// unit with 1 % of harmonics.
+pub const DEFAULT_HOLD_ANGLE_MINIMUM_PU: f64 = 0.02;
 
 impl ControlSpec for Pll {
     fn name(&self) -> &str {
@@ -301,7 +322,9 @@ impl ControlSpec for Pll {
         "pll"
     }
     fn since(&self) -> FormatVersion {
-        if self.hold.is_some() {
+        if self.hold_angle_inputs.is_some() || self.hold_angle_minimum_pu.is_some() {
+            FormatVersion::V0_23
+        } else if self.hold.is_some() {
             FormatVersion::V0_16
         } else {
             FormatVersion::V0_5
@@ -311,6 +334,11 @@ impl ControlSpec for Pll {
         let mut v = input_list(&self.inputs);
         if let Some(h) = &self.hold {
             v.push(("hold".to_string(), h.as_str()));
+        }
+        if let Some(i) = &self.hold_angle_inputs {
+            for (k, s) in i.iter().enumerate() {
+                v.push((format!("hold_angle_inputs[{k}]"), s.as_str()));
+            }
         }
         v
     }
@@ -345,6 +373,39 @@ impl ControlSpec for Pll {
         if let Some(v) = self.initial_angle_rad {
             finite(d, p, name, "initial_angle_rad", v);
         }
+        if self.hold_angle_inputs.is_some() && self.hold.is_none() {
+            d.push(Diagnostic::error(
+                "E291",
+                format!("{p}.hold_angle_inputs"),
+                format!("\"{name}\" has \"hold_angle_inputs\" without \"hold\""),
+                "The angle of the inputs is taken while the loop holds: name the signal that \
+                 holds it in \"hold\", or remove \"hold_angle_inputs\".",
+            ));
+        }
+        if let Some(v) = self.hold_angle_minimum_pu {
+            if self.hold_angle_inputs.is_none() {
+                d.push(Diagnostic::error(
+                    "E291",
+                    format!("{p}.hold_angle_minimum_pu"),
+                    format!(
+                        "\"{name}\" has \"hold_angle_minimum_pu\" without \"hold_angle_inputs\""
+                    ),
+                    "Name the three phase signals whose angle the held loop takes in \
+                     \"hold_angle_inputs\", or remove \"hold_angle_minimum_pu\".",
+                ));
+            }
+            if !(v.is_finite() && (0.0..1.0).contains(&v)) {
+                range_error(
+                    d,
+                    p,
+                    name,
+                    "hold_angle_minimum_pu",
+                    v,
+                    "The smallest magnitude from which the held angle follows the inputs is a \
+                     fraction of rated_amplitude, 0 or more and below 1; the default is 0.02.",
+                );
+            }
+        }
     }
     fn info() -> ComponentInfo {
         ComponentInfo {
@@ -360,6 +421,8 @@ impl ControlSpec for Pll {
                 p("integral_gain_per_s", "rad/s^2", true, "Ki: natural frequency sqrt(Ki) rad/s."),
                 p("initial_angle_rad", "rad", false, "theta at t = 0. When omitted: the angle of the inputs at t = 0 (the loop starts locked)."),
                 p("hold", "", false, "Name of a signal that holds the frequency while it is >= 0.5 (version 0.16): the integral and the proportional term stop, the held frequency is that of the integral, omega0 + I (without the proportional term Kp e of the grid point before), and the angle advances at it."),
+                p("hold_angle_inputs", "", false, "Three signal names [a, b, c] of a positive sequence, for example <name>.a, <name>.b, <name>.c of a positive_sequence block (version 0.23, needs hold). While the loop holds, its angle is the angle of these signals when their magnitude is at least hold_angle_minimum_pu of rated_amplitude, and advances at omega0 + I otherwise. The frequency (and frequency_hz) stays omega0 + I. When the hold ends the loop goes on from that angle."),
+                p("hold_angle_minimum_pu", "pu", false, "Smallest magnitude of hold_angle_inputs, as a fraction of rated_amplitude, 0 <= value < 1 (version 0.23, needs hold_angle_inputs). Default 0.02, the noise of the delayed-signal cancellation: a value above the voltage of the fault brings back the old angle of the plain hold."),
             ]),
             example: json!({"type": "pll", "name": "pll", "inputs": ["v.a", "v.b", "v.c"], "nominal_frequency_hz": 50.0, "rated_amplitude": 5389.0, "proportional_gain": 177.7, "integral_gain_per_s": 15791.0, "initial_angle_rad": 0.0}),
         }

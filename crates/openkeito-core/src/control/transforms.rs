@@ -221,6 +221,10 @@ pub(super) struct Pll {
     next: [f64; 4],
     /// A signal that holds the frequency while it is >= 0.5.
     hold: Option<usize>,
+    /// The phases of the positive sequence whose angle the held angle
+    /// follows, and the smallest magnitude (in the units of the inputs) at
+    /// which it does.
+    hold_angle: Option<([usize; 3], f64)>,
 }
 
 /// Passes of Newton's method; it converges in two or three while
@@ -243,6 +247,14 @@ impl Pll {
             t_prev: 0.0,
             next: [0.0; 4],
             hold: p.hold.as_deref().map(|s| b.signal(s)),
+            hold_angle: p.hold_angle_inputs.as_ref().map(|i| {
+                (
+                    b.three(i),
+                    p.hold_angle_minimum_pu
+                        .unwrap_or(model::DEFAULT_HOLD_ANGLE_MINIMUM_PU)
+                        * p.rated_amplitude,
+                )
+            }),
         }
     }
 }
@@ -264,9 +276,19 @@ impl Block for Pll {
             // out: taken in a transient it would hold a frequency off by
             // it), the integral and the angle advancing at it; no error is
             // taken in, and the error of the trapezoidal rule starts afresh
-            // when the hold ends.
+            // when the hold ends. With `hold_angle_inputs` the angle is
+            // that of the positive sequence, as long as its magnitude is
+            // not below the minimum (an angle of nothing is noise, and
+            // atan2(0, 0) is not an angle): the loop then goes on from it.
             let omega = self.omega0 + self.integral;
-            let theta = self.theta + ctx.h * omega;
+            let mut theta = self.theta + ctx.h * omega;
+            if let Some((inputs, minimum)) = self.hold_angle {
+                let [alpha, beta, _] = to_dq0(inputs.map(|k| signals[k]), 0.0);
+                let magnitude = alpha.hypot(beta);
+                if magnitude > 0.0 && magnitude >= minimum {
+                    theta = beta.atan2(alpha);
+                }
+            }
             let dq0 = to_dq0(x, theta);
             let theta = wrapped(theta, 2.0 * PI);
             self.next = [theta, self.integral, 0.0, omega];

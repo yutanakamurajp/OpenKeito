@@ -389,6 +389,7 @@ export const CONTROL = {
   dq0_to_abc: mark("dq0/abc", 8),
   pll: mark("PLL", 9),
   frequency_meter: mark("f⁺", 11),
+  positive_sequence: mark("V⁺ DSC", 8),
   three_phase_measurement: mark("meas 3~", 8),
   dq_limiter: mark("|dq| lim", 8),
   pi_dq: mark("PI dq", 8.5),

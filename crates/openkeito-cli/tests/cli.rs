@@ -328,7 +328,8 @@ fn schema_and_components_are_machine_readable() {
             "sampler",
             "derivative",
             "table_2d",
-            "frequency_meter"
+            "frequency_meter",
+            "positive_sequence"
         ]
     );
 }

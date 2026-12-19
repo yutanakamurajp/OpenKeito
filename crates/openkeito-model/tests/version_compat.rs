@@ -99,7 +99,7 @@ fn every_fixture_is_refused_at_the_version_before_its_own() {
 
 #[test]
 fn a_version_that_is_not_supported_is_refused_with_e101() {
-    for text in ["0.23", "0.010", "1.0", "latest"] {
+    for text in ["0.24", "0.010", "1.0", "latest"] {
         let errors = load_str(&declared_as(FormatVersion::V0_1, text)).unwrap_err();
         assert_eq!(errors.len(), 1, "{text}: {errors:#?}");
         assert_eq!(errors[0].code, "E101");

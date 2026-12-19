@@ -15,6 +15,7 @@ mod expression;
 mod logic;
 mod measurement;
 mod nonlinear;
+mod positive_sequence;
 mod time;
 mod transforms;
 mod vector;
@@ -31,6 +32,7 @@ pub use expression::*;
 pub use logic::*;
 pub use measurement::*;
 pub use nonlinear::*;
+pub use positive_sequence::*;
 pub use time::*;
 pub use transforms::*;
 pub use vector::*;
@@ -284,6 +286,7 @@ control_types! {
     #[serde(rename = "table_2d")]
     Table2d,
     FrequencyMeter,
+    PositiveSequence,
 }
 
 impl Control {

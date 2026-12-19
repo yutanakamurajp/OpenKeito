@@ -11,6 +11,11 @@
 //!   a switch that carries almost nothing every few steps stay bounded.
 //! - A `frequency_dependent_line` whose P is an all-pass (|P| = 1, residues
 //!   of both signs) stays bounded between inductors and when open.
+//! - Lines switched within the steps far more than 8 times (after the
+//!   lock, which reads by the remap of the cells under 2S-DIRK and by the
+//!   straight line of the same place under the trapezoidal rule), and a
+//!   network of lines with diodes whose half steps are cells of one stage,
+//!   stay bounded (docs/adr/0007).
 //! - A circuit that grows by itself completes with W223.
 //! - A `phase_domain_line` of 6 conductors, 2.9 km, whose P_g convolved
 //!   over the whole step grew without bound under 2S-DIRK, stays bounded
@@ -257,8 +262,7 @@ fn a_line_end_switched_within_the_steps_stays_bounded() {
     // inductance and capacitances, with a resistance at one far end
     // switched within every step (`switching` "interpolated", 4e4 steps):
     // cases of a scan of 480 that grew under 2S-DIRK in v0.24.1 (to the
-    // growth in parentheses). After 8 actions the line reads the old way;
-    // cases switched every 14 steps that grew in v0.24.1 grow so again.
+    // growth in parentheses).
     for (name, text, before) in [
         (
             "k = 1, 3.29 steps",
@@ -472,4 +476,129 @@ fn a_phase_domain_line_that_grew_without_the_convolution_per_stage_stays_bounded
         eprintln!("phase_domain_line 2.9 km {method}: growth {g:.5}");
         assert!(g <= 1.001, "{method}: {g}");
     }
+}
+
+/// The model of `text` run `times` times as long.
+fn longer(text: &str, times: f64) -> Value {
+    let mut model: Value = serde_json::from_str(text).unwrap();
+    let end = model["simulation"]["end_time_s"].as_f64().unwrap();
+    model["simulation"]["end_time_s"] = json!(end * times);
+    model
+}
+
+#[test]
+fn a_line_that_switches_often_stays_bounded_after_the_lock() {
+    // Lossless lines between weakly damped L and C, switched within the
+    // steps (`switching` "interpolated", h = 1 us) far more than 8 times:
+    // after the lock the line reads by the remap of its cells under 2S-DIRK
+    // and by the straight line of the same place under the trapezoidal rule
+    // (docs/adr/0007). Before, it read as in 0.24.1 and grew to the value in
+    // parentheses (the growth at the length run here).
+    for (name, text, times, grew) in [
+        // Bounded in 0.24.1, growing since the lock (with W223 at 16 times
+        // the length: 1.3e4); a `frequency_dependent_line` without poles.
+        (
+            "frequency-dependent, a resistance at one end, every 2 steps, 1.6e5 steps",
+            include_str!("data/remap_fd3_end_117_k2.json"),
+            4.0,
+            "10.5",
+        ),
+        (
+            "frequency-dependent, a switch in series, every step, 1.6e5 steps",
+            include_str!("data/remap_fd3_series_7_k1.json"),
+            4.0,
+            "1.9e3",
+        ),
+        // Growing in 0.24.1 too.
+        (
+            "one conductor, a switch in series, every step, 4e4 steps",
+            include_str!("data/remap_b1_series_32_k1.json"),
+            1.0,
+            "1.3e17",
+        ),
+        (
+            "three conductors, both ends, every step, trapezoidal, 4e4 steps",
+            include_str!("data/remap_b3_both_18_k1_trapezoidal.json"),
+            1.0,
+            "2.2e57",
+        ),
+    ] {
+        let r = run(&longer(text, times));
+        let g = growth(&r);
+        eprintln!("{name}: growth {g:.4} (before: {grew})");
+        assert!(r.stats.events.len() > 1000, "{name}");
+        assert!(g <= 3.0, "{name}: {g}");
+        assert!(r.stats.warnings.iter().all(|w| w.code != "W223"), "{name}");
+    }
+}
+
+#[test]
+fn a_network_of_lines_with_diodes_and_half_steps_stays_bounded_after_the_lock() {
+    // Four lines in a chain (one of them with losses) between capacitances,
+    // an inductance and three diodes with snubbers, fed by a source behind
+    // a resistance, 1e5 steps of 1 us, solved whole: the diodes act far
+    // more than 8 times, and a diode that stops at a current zero takes two
+    // half steps of backward Euler, cells of one stage. The remap reads a
+    // cell of two stages for one of one by the weights b of the method
+    // (`LineConst::remap`); passing the value of the first stage instead,
+    // or reading the half steps as cells of two stages, made these grow to
+    // 1.2e5 ("interpolated") and 3.6e9 ("grid").
+    for (name, text) in [
+        ("interpolated", include_str!("data/remap_diodes_55.json")),
+        ("grid", include_str!("data/remap_diodes_55_grid.json")),
+    ] {
+        let r = run(&serde_json::from_str(text).unwrap());
+        let g = growth(&r);
+        eprintln!("diodes, {name}: growth {g:.4}");
+        assert!(r.stats.events.len() > 1000, "{name}");
+        assert!(g <= 3.0, "{name}: {g}");
+        assert!(r.stats.warnings.iter().all(|w| w.code != "W223"), "{name}");
+    }
+}
+
+#[test]
+fn a_fitted_frequency_dependent_line_keeps_its_reading_after_the_lock() {
+    // The remap of the cells after the lock is for lines without poles
+    // (docs/adr/0007). Fitted `frequency_dependent_line`s of three
+    // conductors (Yc and P with 9 to 15 poles, travel times of 1.26 to 1.27
+    // steps, a resistance at one end switched within every step, 6e4 steps)
+    // keep the reading of 0.24.1: read by the remap, with P convolved per
+    // stage, they grew to the value in parentheses. That a pole in Yc alone
+    // keeps the reading too is checked in `fd_line.rs`.
+    for (name, text, grew) in [
+        (
+            "1.27 steps",
+            include_str!("data/remap_fitted_fd3_97_k1.json"),
+            "1.0e2",
+        ),
+        (
+            "1.26 steps",
+            include_str!("data/remap_fitted_fd3_1_k1.json"),
+            "8.3",
+        ),
+    ] {
+        let r = run(&serde_json::from_str(text).unwrap());
+        let g = growth(&r);
+        eprintln!("fitted frequency-dependent, {name}: growth {g:.4} (by the remap: {grew})");
+        assert!(r.stats.events.len() > 1000, "{name}");
+        assert!(g <= 3.0, "{name}: {g}");
+        assert!(r.stats.warnings.iter().all(|w| w.code != "W223"), "{name}");
+    }
+}
+
+#[test]
+fn the_trapezoidal_rule_keeps_the_straight_line_of_the_same_place_after_the_lock() {
+    // A `bergeron_line` of three conductors between weakly damped L and C,
+    // both ends switched within the steps every 5 steps, 4e4 steps of the
+    // trapezoidal rule: after the lock it reads the straight line between
+    // the same place of two steps (docs/adr/0007). Read by the remap of the
+    // cells, as under 2S-DIRK, it grew to 8.6e23 (1.5e96 in 1.6e5 steps).
+    let r = run(
+        &serde_json::from_str(include_str!("data/remap_b3_both_24_k5_trapezoidal.json")).unwrap(),
+    );
+    let g = growth(&r);
+    eprintln!("three conductors, both ends, every 5 steps, trapezoidal: growth {g:.4}");
+    assert!(r.stats.events.len() > 1000);
+    assert!(g <= 3.0, "{g}");
+    assert!(r.stats.warnings.iter().all(|w| w.code != "W223"));
 }
