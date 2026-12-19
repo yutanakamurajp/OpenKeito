@@ -40,6 +40,10 @@ pub(super) struct Timer {
     next_on: bool,
     /// The delay starts at an instant within a step (`accept`).
     from_instant: bool,
+    /// The instants within the present step that `take_instant` took in,
+    /// in increasing order, each with the state (`on`, `since`) before it:
+    /// `rewind` goes back to them when the solver discards a part.
+    taken: Vec<(f64, bool, Option<f64>)>,
 }
 
 impl Timer {
@@ -53,6 +57,7 @@ impl Timer {
             on: false,
             next_on: false,
             from_instant: t.count_from == model::TimerStart::Instant,
+            taken: Vec::new(),
         }
     }
 
@@ -97,6 +102,7 @@ impl Block for Timer {
     fn commit(&mut self, _ctx: &Context, _signals: &[f64]) {
         self.since = self.next_since;
         self.on = self.next_on;
+        self.taken.clear();
     }
     fn has_preview(&self) -> bool {
         true
@@ -148,6 +154,26 @@ impl Block for Timer {
     }
     fn accepts_only_at_instants(&self) -> bool {
         true
+    }
+    fn instant_pending(&self, signals: &[f64]) -> bool {
+        self.from_instant && self.delay > 0.0 && truth(signals[self.input]) != self.on
+    }
+    fn take_instant(&mut self, t: f64, signals: &[f64]) {
+        if !self.from_instant || self.delay <= 0.0 {
+            return;
+        }
+        self.taken.push((t, self.on, self.since));
+        self.accept(t, signals);
+    }
+    fn rewind(&mut self, t: f64) {
+        while let Some(&(at, on, since)) = self.taken.last() {
+            if at <= t {
+                break;
+            }
+            self.on = on;
+            self.since = since;
+            self.taken.pop();
+        }
     }
     fn has_vertices(&self) -> bool {
         self.delay > 0.0

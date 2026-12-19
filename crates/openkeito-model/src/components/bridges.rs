@@ -18,8 +18,11 @@ use super::three_phase::{BusRef, PHASES};
 use super::{ComponentInitialization, ComponentSpec, SteadyState, Terminal, TwoStateResistance};
 use crate::catalog::{name, p, ComponentInfo};
 use crate::check::{self, range_error};
-use crate::controls::{Comparator, Constant, Control, Timer, TimerMode, TimerStart};
+use crate::controls::{
+    Comparator, Constant, Control, Timer, TimerMode, TimerStart, SHORT_DELAY_STEPS,
+};
 use crate::diagnostic::Diagnostic;
+use crate::model::{Simulation, Switching};
 use crate::version::FormatVersion;
 
 /// The four elements of a phase leg, in the order of the columns: the
@@ -140,7 +143,9 @@ impl TwoLevelBridge {
     /// comparators `<name>.complement.<phase>` (1 while the gate is < 0.5);
     /// with a dead time the on-delay timers `<name>.upper_gate.<phase>` and
     /// `<name>.lower_gate.<phase>`, which count from the instant within a
-    /// step at which the gate changed (`count_from` "instant", issue #129).
+    /// step at which the gate changed (`count_from` "instant"),
+    /// also where nothing switches there (a pulse shorter than the dead
+    /// time).
     pub fn controls(&self) -> Vec<Control> {
         let mut v = Vec::new();
         if self.lower_gates.is_none() {
@@ -258,6 +263,41 @@ impl ComponentSpec for TwoLevelBridge {
             }
         }
     }
+    fn check_simulation(&self, sim: &Simulation, p: &str, d: &mut Vec<Diagnostic>) {
+        // With switching "grid" the timers of the dead time count whole
+        // steps: a dead time between multiples of the step is rounded up.
+        // Non-positive or non-finite values are already reported by
+        // `check_parameters` (E130); do not add W273 on top of them.
+        let h = sim.time_step_s;
+        let Some(t) = self.dead_time_s.filter(|&t| t.is_finite() && t > 0.0) else {
+            return;
+        };
+        let steps = t / h;
+        if sim.switching() != Switching::Grid
+            || (steps - steps.round()).abs() <= 1e-9
+            || steps >= SHORT_DELAY_STEPS
+        {
+            return;
+        }
+        let whole = (steps - 1e-9).ceil();
+        d.push(Diagnostic::warning(
+            "W273",
+            format!("{p}.dead_time_s"),
+            format!(
+                "the dead time of \"{}\" ({t:e} s) is {steps:.2} time steps: with switching \
+                 \"grid\" the timers of the bridge count whole steps, and it is {:e} s",
+                self.name,
+                whole * h
+            ),
+            format!(
+                "Set simulation.switching to \"interpolated\": the dead time then counts from \
+                 the instant within the step at which the gate changed and is dead_time_s. Or \
+                 choose dead_time_s as a multiple of time_step_s ({h:e} s), or a time step of at \
+                 most {:e} s (a tenth of the dead time).",
+                t / SHORT_DELAY_STEPS
+            ),
+        ));
+    }
     fn connections(&self) -> Vec<(String, String)> {
         let [plus, minus] = &self.dc_nodes;
         let phases = self.bus.nodes();
@@ -290,7 +330,7 @@ impl ComponentSpec for TwoLevelBridge {
         ComponentInfo {
             type_name: "two_level_bridge",
             category: "circuit",
-            summary: "Two-level three-phase bridge (version 0.16): in each phase leg a controlled_switch with an antiparallel diode from dc_nodes[0] to the phase (upper arm) and from the phase to dc_nodes[1] (lower arm). It is the twelve elements <name>.<device>.<phase> (device upper_switch, upper_diode, lower_switch, lower_diode), built in the order upper switches a, b, c, upper diodes, lower switches, lower diodes; a model that writes them and the blocks of the bridge in that order gives the same result to the last bit. The lower arms follow lower_gates, or the complement of gates (the constant <name>.threshold 0.5 and the comparators <name>.complement.<phase>). With dead_time_s every switch turns on only after its gate has been true for that time (on-delay timers <name>.upper_gate.<phase> and <name>.lower_gate.<phase>, count_from \"instant\": with switching \"interpolated\" the delay starts at the instant within the step at which the gate changed, so that the dead time is dead_time_s; with \"grid\" it is rounded up to whole steps). A bridge with a dead time and switching \"interpolated\" switches over the whole circuit, not part by part.",
+            summary: "Two-level three-phase bridge (version 0.16): in each phase leg a controlled_switch with an antiparallel diode from dc_nodes[0] to the phase (upper arm) and from the phase to dc_nodes[1] (lower arm). It is the twelve elements <name>.<device>.<phase> (device upper_switch, upper_diode, lower_switch, lower_diode), built in the order upper switches a, b, c, upper diodes, lower switches, lower diodes; a model that writes them and the blocks of the bridge in that order gives the same result to the last bit. The lower arms follow lower_gates, or the complement of gates (the constant <name>.threshold 0.5 and the comparators <name>.complement.<phase>). With dead_time_s every switch turns on only after its gate has been true for that time (on-delay timers <name>.upper_gate.<phase> and <name>.lower_gate.<phase>, count_from \"instant\": with switching \"interpolated\" the delay starts at the instant within the step at which the gate changed, also after a pulse shorter than the dead time, so that the dead time is dead_time_s to the shortest part of a step; with \"grid\" it is rounded up to whole steps, and a dead time of fewer than 10 steps that is not a whole number of them gives warning W273). A bridge with a dead time and switching \"interpolated\" switches over the whole circuit, not part by part.",
             sign_convention: "Currents I(<name>.<device>.<phase>) and voltages U(<name>.<device>.<phase>) of the twelve elements, each positive from its first node to its second: an upper switch from dc_nodes[0] to the phase, an upper diode from the phase to dc_nodes[0] (anode, cathode), a lower switch from the phase to dc_nodes[1], a lower diode from dc_nodes[1] to the phase.",
             parameters: vec![
                 name(),
@@ -298,7 +338,7 @@ impl ComponentSpec for TwoLevelBridge {
                 p("dc_nodes", "", true, "[positive, negative] dc node names."),
                 p("gates", "", true, "Names of the gate signals of the upper arms of phases a, b and c; a switch is on while its gate is >= 0.5."),
                 p("lower_gates", "", false, "Names of the gate signals of the lower arms. Omitted: the complement of gates (on while the gate is < 0.5)."),
-                p("dead_time_s", "s", false, "Delay of the turn-on of every switch, >= 0. Omitted or 0: none."),
+                p("dead_time_s", "s", false, "Delay of the turn-on of every switch, >= 0. Omitted or 0: none. With switching \"grid\" it is rounded up to whole time steps (W273 below 10 steps)."),
                 p("on_resistance_ohm", "ohm", false, "Resistance of every switch and diode while conducting, > 0. Default 1e-3."),
                 p("off_resistance_ohm", "ohm", false, "Resistance of every switch and diode while blocking, > on_resistance_ohm. Default 1e6. Elements left at the defaults that block more than 10 kV give warning W271."),
             ],

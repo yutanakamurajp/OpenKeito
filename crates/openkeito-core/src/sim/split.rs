@@ -38,6 +38,11 @@ const MAX_CORNERS: usize = 10;
 /// In a step with more corners, a corner is sharp when its slope jumps by at
 /// least this fraction of the steepest slope that the waveform has there.
 const SHARP_CORNER: f64 = 0.5;
+/// The largest number of changes of the inputs of timers that count from
+/// instants taken in by one search for the end of a part
+/// (`Simulator::next_scheduled`); a later one counts from the instant that
+/// ends the part or from the grid point.
+const MAX_TIMER_INSTANTS: usize = 64;
 /// The fraction above which a part is never refused.
 pub(super) const SAFE_PART: f64 = 0.05;
 /// The largest condition estimate allowed for the matrix of a part. A part
@@ -343,6 +348,14 @@ impl Simulator {
             .any(|&i| self.elements[i].would_switch(&w.preview))
     }
 
+    /// True when the input of a timer that counts from instants, in the
+    /// control signals previewed at time `t`, differs from its state.
+    fn timer_input_changed(&self, t: f64, w: &mut Work) -> bool {
+        self.controls
+            .preview_with_overrides(t, &mut w.preview, &w.overrides);
+        self.controls.instant_pending(&w.preview)
+    }
+
     /// The earliest switching instant after `ta` that is known before the
     /// part from `ta` is solved and leaves at least `min_part` up to the
     /// grid point `t1`: a time at which an element acts on its own, or the
@@ -352,6 +365,13 @@ impl Simulator {
     /// there, at the vertices of the carriers within it: a pulse that
     /// begins and ends within the part is widest at a vertex. Later
     /// instants are left to the grid point.
+    ///
+    /// On the way, an input of a timer that counts from instants that
+    /// changes before the first switching, at an instant where no element
+    /// switches, is found by the same bisection and taken in by the timers
+    /// there (`Controls::take_instant`); no part ends at it. A part that is
+    /// discarded for a zero crossing gives these instants back
+    /// (`Controls::rewind`).
     pub(super) fn next_scheduled(
         &mut self,
         ta: f64,
@@ -374,33 +394,69 @@ impl Simulator {
             .filter(|&t| t < t1 - min_part);
         let mut gate = None;
         if !self.signal_readers.is_empty() && !self.controls.is_empty() {
-            let mut end = at.unwrap_or(t1);
-            let mut switches = self.would_switch_at(end, w);
-            if !switches && self.controls.has_vertices() {
-                self.controls.vertices(ta, end, &mut w.vertices);
-                for k in 0..w.vertices.len() {
-                    let v = w.vertices[k];
-                    if self.would_switch_at(v, w) {
-                        end = v;
-                        switches = true;
-                        break;
+            let timers = self.controls.has_instant_timers();
+            // Where the search starts: `ta`, then the last instant at which
+            // a timer that counts from instants took in a change of its
+            // input (nothing switches before it).
+            let mut from = ta;
+            let mut taken = 0;
+            loop {
+                let mut end = at.unwrap_or(t1);
+                let mut switches = self.would_switch_at(end, w);
+                if !switches && self.controls.has_vertices() {
+                    self.controls.vertices(from, end, &mut w.vertices);
+                    for k in 0..w.vertices.len() {
+                        let v = w.vertices[k];
+                        if self.would_switch_at(v, w) {
+                            end = v;
+                            switches = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if switches {
-                let (mut lo, mut hi) = (ta, end);
-                for _ in 0..40 {
-                    let mid = 0.5 * (lo + hi);
-                    if self.would_switch_at(mid, w) {
-                        hi = mid;
-                    } else {
-                        lo = mid;
+                let (mut lo, mut hi) = (from, end);
+                if switches {
+                    for _ in 0..40 {
+                        let mid = 0.5 * (lo + hi);
+                        if self.would_switch_at(mid, w) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
                     }
                 }
-                if hi < t1 - min_part {
+                // The input of a timer that counts from instants changed
+                // before the first switching (or within the part, when
+                // nothing switches) at an instant where no element switches:
+                // the timers take that instant in, and the search starts
+                // again from it with their new states (the delay that
+                // starts there runs out at a vertex). An input that changes
+                // with a switching is taken in by `act`.
+                if timers && taken < MAX_TIMER_INSTANTS {
+                    let probe = if switches { lo } else { end };
+                    if probe > from && self.timer_input_changed(probe, w) {
+                        let (mut a, mut b) = (from, probe);
+                        for _ in 0..40 {
+                            let mid = 0.5 * (a + b);
+                            if self.timer_input_changed(mid, w) {
+                                b = mid;
+                            } else {
+                                a = mid;
+                            }
+                        }
+                        self.controls
+                            .preview_with_overrides(b, &mut w.preview, &w.overrides);
+                        self.controls.take_instant(b, &w.preview);
+                        from = b;
+                        taken += 1;
+                        continue;
+                    }
+                }
+                if switches && hi < t1 - min_part {
                     gate = Some(hi);
                     at = Some(if hi <= ta + min_part { ta } else { hi });
                 }
+                break;
             }
         }
         at.map(|at| Scheduled { at, gate })
@@ -734,6 +790,12 @@ impl Simulator {
                     let mut t_star = ta;
                     if theta * length > min_part {
                         t_star = ta + theta * length;
+                    }
+                    // The timers forget the changes of their inputs that
+                    // they took in after the crossing: the search from it
+                    // finds them again.
+                    self.controls.rewind(t_star);
+                    if t_star > ta {
                         split = true;
                         let first = stages.part(kind, (t_star - ta) / h);
                         for e in self.elements.iter_mut() {

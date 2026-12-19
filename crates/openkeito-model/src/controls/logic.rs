@@ -19,6 +19,11 @@ const SINCE: FormatVersion = FormatVersion::V0_14;
 
 const LOGICAL: &str = "Name of the input signal; true while it is >= 0.5.";
 
+/// A delay of fewer time steps than this that counts from the grid point
+/// after its input changed, or that is rounded up to whole steps, is warned
+/// of (W273): its error, up to one step, is then more than a tenth of it.
+pub(crate) const SHORT_DELAY_STEPS: f64 = 10.0;
+
 /// E130 unless `v` is 0 or 1.
 fn zero_or_one(d: &mut Vec<Diagnostic>, p: &str, name: &str, field: &str, v: f64) {
     if v != 0.0 && v != 1.0 {
@@ -51,8 +56,11 @@ pub enum TimerStart {
     #[default]
     Grid,
     /// With switching "interpolated", from the instant within a step at which
-    /// the solver switches an element on a control signal (a gate) and the
-    /// input has changed with it; otherwise from the grid point.
+    /// the input changed: where the solver switches an element on a control
+    /// signal (a gate) that the input changed with, or, where nothing
+    /// switches, where the solver finds the change by the bisection of the
+    /// preview that finds the instants of gates. An input that changes only
+    /// at grid points counts from the grid point.
     Instant,
 }
 
@@ -69,8 +77,8 @@ impl TimerStart {
 /// input is true and until delay_s after the first grid point at which it is
 /// false again. With switching "interpolated" the instant at which the time
 /// runs out within a step drives a gate there; with `count_from` "instant"
-/// the delay also starts at the instant within a step at which a gate that
-/// the input follows has switched (a dead time between two gates).
+/// the delay also starts at the instant within a step at which the input
+/// changed (a dead time between two gates).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Timer {
@@ -126,7 +134,7 @@ impl ControlSpec for Timer {
                 p("input", "", true, LOGICAL),
                 p("delay_s", "s", true, "Delay, >= 0."),
                 p("mode", "", false, "\"on_delay\" (default) or \"off_delay\"."),
-                p("count_from", "", false, "\"grid\" (default): a change of the input within a step starts the delay at the next grid point. \"instant\" (format 0.16): with switching \"interpolated\", at the instant within the step at which the solver switches an element on a gate signal that the input has changed with (a dead time between gates); a model with such a timer switches over the whole circuit (as with a latch)."),
+                p("count_from", "", false, "\"grid\" (default): a change of the input within a step starts the delay at the next grid point. \"instant\" (format 0.16): with switching \"interpolated\", at the instant within the step at which the input changed (a dead time between gates; also where nothing switches at that instant, found as the instant of a gate is); an input that changes only at grid points counts from the grid point. A model with such a timer switches over the whole circuit (as with a latch). A timer that counts from grid points under \"interpolated\", whose input changes within steps and whose delay is shorter than 10 steps, gives warning W273."),
             ]),
             example: json!({"type": "timer", "name": "trip_uv", "input": "undervoltage", "delay_s": 0.3}),
         }

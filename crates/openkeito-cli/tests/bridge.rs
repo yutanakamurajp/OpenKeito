@@ -201,8 +201,35 @@ fn same_files(case: Case) {
     let (result_hand, events_hand, summary_hand) = files(&by_hand(case));
     assert!(result == result_hand, "result.csv differs: {case:?}");
     assert!(events == events_hand, "events.csv differs: {case:?}");
-    for key in ["warnings", "events"] {
-        assert_eq!(summary[key], summary_hand[key], "{key}: {case:?}");
+    assert_eq!(
+        summary["events"], summary_hand["events"],
+        "events: {case:?}"
+    );
+    // The same warnings, except W273 of a dead time that switching "grid"
+    // rounds up to whole steps: the bridge gives it at its dead_time_s, and
+    // the timers written by hand are not checked for it.
+    let rounded = case.switching == "grid"
+        && case
+            .dead_time_s
+            .is_some_and(|t| t > 0.0 && (t / 1e-5 - (t / 1e-5).round()).abs() > 1e-9);
+    let mut warnings = summary["warnings"].as_array().unwrap().clone();
+    let w273: Vec<Value> = warnings
+        .iter()
+        .filter(|w| w["code"] == "W273")
+        .cloned()
+        .collect();
+    warnings.retain(|w| w["code"] != "W273");
+    assert_eq!(
+        json!(warnings),
+        summary_hand["warnings"],
+        "warnings: {case:?}"
+    );
+    assert_eq!(w273.len(), usize::from(rounded), "W273: {case:?}");
+    for w in &w273 {
+        assert!(
+            w["path"].as_str().unwrap().ends_with("].dead_time_s"),
+            "{w}"
+        );
     }
     let header = result.lines().next().unwrap();
     assert!(header.contains("I(VSC.upper_switch.a)"), "{header}");

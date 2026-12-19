@@ -12,7 +12,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.37.0"
+version = "0.37.1"
 edition = "2021"
 # The oldest toolchain that builds and tests the workspace (the job `msrv` of
 # .github/workflows/ci.yml); the dependencies ask for it (pyo3, clap).
@@ -61,9 +61,9 @@ js-sys = "0.3"
 # The crates of the workspace: path for the build here, version for crates.io
 # (a dependency by path alone is refused there). A release changes these with
 # `version` above (AGENTS.md, "Versions and releases").
-openkeito-model = { path = "crates/openkeito-model", version = "0.37.0" }
-openkeito-core = { path = "crates/openkeito-core", version = "0.37.0" }
-openkeito-cli = { path = "crates/openkeito-cli", version = "0.37.0", default-features = false }
+openkeito-model = { path = "crates/openkeito-model", version = "0.37.1" }
+openkeito-core = { path = "crates/openkeito-core", version = "0.37.1" }
+openkeito-cli = { path = "crates/openkeito-cli", version = "0.37.1", default-features = false }
 
 # Debug builds keep line tables only (file and line in backtraces and panics,
 # no variable information) and the dependencies none; without incremental

@@ -598,3 +598,235 @@ fn the_three_phase_switch_in_a_divided_circuit_on_one_and_two_threads() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A protection trip with the breaker delay in one run is the two-run
+// workaround: find the time of the trip in a first run, open the
+// breaker at that time plus its delay in a second.
+
+/// A 6.6 kV feeder with a three-phase fault at the load from 40 ms on that
+/// is not removed, behind the breaker `CB` (its fields are `breaker`).
+fn feeder(switching: &str, breaker: Value, controls: Vec<Value>) -> Value {
+    let mut cb = json!({"type": "three_phase_switch", "name": "CB", "buses": ["src", "b1"],
+        "initially_closed": true});
+    for (k, v) in breaker.as_object().unwrap() {
+        cb[k] = v.clone();
+    }
+    model(
+        json!({"time_step_s": 2e-5, "end_time_s": 0.2, "switching": switching,
+            "initialization": "steady_state"}),
+        vec![
+            json!({"type": "three_phase_source", "name": "G", "bus": "src",
+                "line_voltage_rms_v": 6600.0, "frequency_hz": 50.0,
+                "impedance": {"type": "sequence", "r1_ohm": 0.1, "l1_h": 0.004,
+                    "r0_ohm": 0.2, "l0_h": 0.008}}),
+            cb,
+            json!({"type": "three_phase_load", "name": "LD", "bus": "b1", "neutral": "gnd",
+                "rated_voltage_kv": 6.6, "rated_frequency_hz": 50.0,
+                "active_power_mw": 1.0, "reactive_power_mvar": 0.3}),
+            json!({"type": "fault", "name": "F", "bus": "b1", "phases": ["a", "b", "c"],
+                "ground": true, "fault_resistance_ohm": 0.5, "start_time_s": 0.04}),
+        ],
+        controls,
+        vec![
+            json!({"type": "bus_voltage", "bus": "b1"}),
+            json!({"type": "branch_current", "component": "CB"}),
+            json!({"type": "signal", "signal": "tripped"}),
+        ],
+    )
+}
+
+/// The relay: the current of phase a against 400 A, held over its zeros for
+/// 10 ms, latched; `cb_command` is its trip after the delay `delay_s` of the
+/// breaker, or 1 (never tripped) when `trip` is false.
+fn relay(delay_s: f64, trip: bool) -> Vec<Value> {
+    let mut c = vec![
+        json!({"type": "measurement", "name": "i_a",
+            "quantity": {"type": "branch_current", "component": "CB", "phase": "a"}}),
+        json!({"type": "expression", "name": "over", "inputs": ["i_a"], "expression": "abs(i_a) > 400"}),
+        json!({"type": "timer", "name": "pickup", "input": "over", "delay_s": 0.01, "mode": "off_delay"}),
+        json!({"type": "flip_flop", "name": "tripped", "set": "pickup", "dominant": "set"}),
+        json!({"type": "timer", "name": "open_cmd", "input": "tripped", "delay_s": delay_s}),
+    ];
+    c.push(if trip {
+        json!({"type": "expression", "name": "cb_command", "inputs": ["open_cmd"], "expression": "1 - open_cmd"})
+    } else {
+        json!({"type": "constant", "name": "cb_command", "value": 1.0})
+    });
+    c
+}
+
+#[test]
+fn a_protection_trip_in_one_run_is_the_two_run_workaround() {
+    for switching in ["interpolated", "grid"] {
+        // 2500 steps of 20 us, and a delay that ends within a step.
+        for (delay_s, whole_steps) in [(0.05, true), (0.050007, false)] {
+            // One run: the breaker follows the trip of the relay.
+            let one = feeder(
+                switching,
+                json!({"command": "cb_command"}),
+                relay(delay_s, true),
+            );
+            let (result_one, events_one, summary) = files(&one);
+            assert_eq!(
+                codes(&summary),
+                ["W183"],
+                "{switching} {delay_s}: {summary}"
+            );
+            // Two runs: the first (the breaker never commanded) gives the
+            // time of the trip, the second opens the breaker at that time
+            // plus the delay.
+            let (first, _, _) = files(&feeder(
+                switching,
+                json!({"command": "cb_command"}),
+                relay(delay_s, false),
+            ));
+            let t_trip = column(&first, "time_s")
+                .into_iter()
+                .zip(column(&first, "S(tripped)"))
+                .find(|(_, tripped)| *tripped >= 0.5)
+                .unwrap_or_else(|| panic!("{switching} {delay_s}: no trip"))
+                .0;
+            let (result_two, events_two, _) = files(&feeder(
+                switching,
+                json!({"open_time_s": t_trip + delay_s}),
+                relay(delay_s, true),
+            ));
+            let opened = |text: &str| -> Vec<(f64, String, String)> {
+                events(text)
+                    .into_iter()
+                    .filter(|(_, name, _)| name.starts_with("CB."))
+                    .collect()
+            };
+            let (a, b) = (opened(&events_one), opened(&events_two));
+            // Each phase opens, at its own current zero, after the delay.
+            assert_eq!(a.len(), 3, "{switching} {delay_s}: {events_one}");
+            assert!(a.iter().all(|(_, _, action)| action == "open"));
+            assert!(
+                a.iter().all(|(t, _, _)| *t > t_trip + delay_s),
+                "{switching} {delay_s}: {a:?}"
+            );
+            // Each phase opens at the first zero of its own current after the
+            // command: its current keeps its sign from the command up to the
+            // opening, and is nil after it.
+            let time = column(&result_one, "time_s");
+            for (t_open, name, _) in &a {
+                let i = column(&result_one, &format!("I({name})"));
+                let peak = i.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let before: Vec<f64> = time
+                    .iter()
+                    .zip(&i)
+                    .filter(|(t, _)| **t >= t_trip + delay_s && *t < t_open)
+                    .map(|(_, v)| *v)
+                    .collect();
+                assert!(!before.is_empty(), "{switching} {delay_s} {name}");
+                assert!(
+                    before.iter().all(|v| *v * before[0] > 0.0),
+                    "{switching} {delay_s} {name}: the current crosses zero before it opens"
+                );
+                assert!(
+                    time.iter()
+                        .zip(&i)
+                        .filter(|(t, _)| **t > *t_open)
+                        .all(|(_, v)| v.abs() <= 1e-9 * peak),
+                    "{switching} {delay_s} {name}: current after the opening"
+                );
+            }
+            if whole_steps {
+                assert!(
+                    result_one == result_two,
+                    "{switching} {delay_s}: result.csv differs"
+                );
+                assert!(
+                    events_one == events_two,
+                    "{switching} {delay_s}: events.csv differs\n{events_one}\n{events_two}"
+                );
+            } else {
+                assert_eq!(a.len(), b.len(), "{switching} {delay_s}: {a:?} {b:?}");
+                for (x, y) in a.iter().zip(&b) {
+                    assert_eq!((&x.1, &x.2), (&y.1, &y.2));
+                    assert!((x.0 - y.0).abs() <= 1e-12, "{switching}: {x:?} vs {y:?}");
+                }
+                let header = result_one.lines().next().unwrap();
+                assert_eq!(header, result_two.lines().next().unwrap());
+                for name in header.split(',').skip(1) {
+                    let (x, y) = (column(&result_one, name), column(&result_two, name));
+                    assert_eq!(x.len(), y.len(), "{name}");
+                    let scale = x.iter().fold(0.0_f64, |m, v| m.max(v.abs())).max(1e-300);
+                    let worst = x
+                        .iter()
+                        .zip(&y)
+                        .fold(0.0_f64, |m, (u, v)| m.max((u - v).abs()));
+                    assert!(
+                        worst <= 1e-12 * scale,
+                        "{switching} {delay_s} {name}: {worst:e} of {scale:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The command is a level.
+
+/// The command of a trip pulse that starts 1 ms after a current zero and
+/// lasts 2 ms, and the time at which it falls. The next current zero is 10 ms
+/// after the one before, so the pulse ends while the breaker waits for it.
+fn pulse() -> (f64, Vec<Value>) {
+    let t_fall = ((current_zero_after(0.02) + 1e-3) / 1e-5).ceil() * 1e-5;
+    (t_fall, command(t_fall, Some(t_fall + 0.002)))
+}
+
+#[test]
+fn a_command_that_returns_while_the_breaker_waits_for_the_zero_cancels_the_opening() {
+    for switching in ["interpolated", "grid"] {
+        let (t_fall, controls) = pulse();
+        let m = rl_circuit(
+            1e-5,
+            switching,
+            0.06,
+            json!({"type": "switch", "initially_closed": true, "command": "cmd"}),
+            controls,
+        );
+        let (_, ev, _) = files(&m);
+        // The command is back before the zero (32.9 ms) and nothing opens.
+        assert!(current_zero_after(t_fall) > t_fall + 0.002);
+        assert_eq!(events(&ev), [], "{switching}: {ev}");
+    }
+}
+
+#[test]
+fn a_command_that_a_latch_holds_opens_the_breaker_at_the_zero() {
+    for switching in ["interpolated", "grid"] {
+        let (t_fall, _) = pulse();
+        // The same pulse, held by a flip-flop that the pulse sets.
+        let controls = vec![
+            json!({"type": "step", "name": "on", "time_s": t_fall, "before": 0.0, "after": 1.0}),
+            json!({"type": "step", "name": "off", "time_s": t_fall + 0.002, "before": 0.0, "after": -1.0}),
+            json!({"type": "sum", "name": "pulse", "inputs": ["on", "off"], "signs": [1.0, 1.0]}),
+            json!({"type": "flip_flop", "name": "tripped", "set": "pulse", "dominant": "set"}),
+            json!({"type": "expression", "name": "cmd", "inputs": ["tripped"], "expression": "1 - tripped"}),
+        ];
+        let m = rl_circuit(
+            1e-5,
+            switching,
+            0.06,
+            json!({"type": "switch", "initially_closed": true, "command": "cmd"}),
+            controls,
+        );
+        let (_, ev, _) = files(&m);
+        let ev = events(&ev);
+        assert_eq!(ev.len(), 1, "{switching}: {ev:?}");
+        assert_eq!((ev[0].1.as_str(), ev[0].2.as_str()), ("CB", "open"));
+        let zero = current_zero_after(t_fall);
+        if switching == "interpolated" {
+            assert!((ev[0].0 - zero).abs() < 1e-9, "{ev:?} vs {zero}");
+        } else {
+            assert!(
+                ev[0].0 >= zero && ev[0].0 < zero + 1e-5 * (1.0 + 1e-9),
+                "{ev:?}"
+            );
+        }
+    }
+}

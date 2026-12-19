@@ -409,3 +409,287 @@ fn an_action_just_after_the_start_is_not_judged_with_instants_within_steps() {
     assert!(loaded.is_ok_and(|l| l.warnings.is_empty()));
     single(errors(circuit), "E143");
 }
+
+/// The warnings of a model of format 0.16 (a switch with a `command`) that
+/// loads, with a constant signal `cmd` that is its command.
+fn warnings_with_command(components: Value) -> Vec<Diagnostic> {
+    let mut m = model(components);
+    m["version"] = json!("0.16");
+    m["controls"] = json!([{"type": "constant", "name": "cmd", "value": 1.0}]);
+    match load_str(&m.to_string()) {
+        Ok(loaded) => loaded.warnings,
+        Err(e) => panic!("model must load: {e:#?}"),
+    }
+}
+
+fn breaker(nodes: [&str; 2], closed: bool) -> Value {
+    json!({"type": "switch", "name": "CB", "nodes": nodes, "initially_closed": closed,
+           "command": "cmd"})
+}
+
+fn three_phase_breaker(closed: bool) -> Value {
+    json!({"type": "three_phase_switch", "name": "CB", "buses": ["b1", "b2"],
+           "initially_closed": closed, "command": "cmd"})
+}
+
+#[test]
+fn a_command_that_opens_a_breaker_and_leaves_a_node_floating_is_a_warning() {
+    let d = single(
+        warnings_with_command(json!([
+            dc("E1", ["n1", "gnd"], 1.0),
+            breaker(["n1", "n2"], true),
+            current("J1", ["gnd", "n2"]),
+        ])),
+        "W143",
+    );
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(d.path, "components[1]");
+    assert!(
+        d.message.starts_with(
+            "if the command of \"CB\" (switch) opens it, nothing holds the voltage of the nodes n2"
+        ),
+        "{}",
+        d.message
+    );
+    // With a resistor across the breaker, or a resistor at the node, the
+    // node keeps its voltage.
+    assert!(warnings_with_command(json!([
+        dc("E1", ["n1", "gnd"], 1.0),
+        breaker(["n1", "n2"], true),
+        current("J1", ["gnd", "n2"]),
+        resistor("R1", ["n2", "gnd"]),
+    ]))
+    .is_empty());
+    // An open breaker that its command closes gives no floating node.
+    assert!(warnings_with_command(json!([
+        dc("E1", ["n1", "gnd"], 1.0),
+        breaker(["n1", "n2"], false),
+        resistor("R1", ["n2", "gnd"]),
+    ]))
+    .is_empty());
+}
+
+#[test]
+fn a_command_that_closes_a_breaker_and_makes_a_loop_is_a_warning() {
+    let network = |closed: bool| {
+        json!([
+            dc("E1", ["n1", "gnd"], 1.0),
+            dc("E2", ["n2", "gnd"], 1.0),
+            breaker(["n1", "n2"], closed),
+        ])
+    };
+    let d = single(warnings_with_command(network(false)), "W142");
+    assert_eq!(d.path, "components[2]");
+    assert!(
+        d.message
+            .starts_with("if the command of \"CB\" (switch) closes it, "),
+        "{}",
+        d.message
+    );
+    for name in ["\"E1\"", "\"E2\"", "\"CB\""] {
+        assert!(d.message.contains(name), "{}", d.message);
+    }
+    // Closed at t = 0 is an error, whatever the command.
+    let e = errors_with_command(network(true));
+    assert!(e.iter().any(|d| d.code == "E142"), "{e:#?}");
+    // With a resistor in the loop there is nothing to say.
+    assert!(warnings_with_command(json!([
+        dc("E1", ["n1", "gnd"], 1.0),
+        dc("E2", ["n2", "gnd"], 1.0),
+        {"type": "switch", "name": "CB", "nodes": ["n1", "n2"], "command": "cmd",
+         "on_resistance_ohm": 1e-3},
+    ]))
+    .is_empty());
+}
+
+fn errors_with_command(components: Value) -> Vec<Diagnostic> {
+    let mut m = model(components);
+    m["version"] = json!("0.16");
+    m["controls"] = json!([{"type": "constant", "name": "cmd", "value": 1.0}]);
+    load_str(&m.to_string()).expect_err("model must be rejected")
+}
+
+#[test]
+fn each_phase_of_a_three_phase_breaker_is_checked_in_the_other_state() {
+    // Opening: the nodes of bus b2 are held only by the breaker.
+    let d = warnings_with_command(json!([
+        three_phase_source("S1", "b1", false),
+        three_phase_breaker(true),
+        {"type": "three_phase_current_source", "name": "J1", "bus": "b2",
+         "current_rms_a": 10.0, "frequency_hz": 50.0},
+    ]));
+    assert_eq!(d.len(), 3, "{d:#?}");
+    assert!(d.iter().all(|d| d.code == "W143"), "{d:#?}");
+    assert!(
+        d[0].message.starts_with(
+            "if the command of \"CB\" (three_phase_switch) opens phase a, nothing holds the voltage of the nodes b2.a"
+        ),
+        "{}",
+        d[0].message
+    );
+    // Closing: two ideal sources joined phase by phase.
+    let d = warnings_with_command(json!([
+        three_phase_source("S1", "b1", false),
+        three_phase_source("S2", "b2", false),
+        three_phase_breaker(false),
+    ]));
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert!(d.iter().all(|d| d.code == "W142"), "{d:#?}");
+    assert!(
+        d[0].message
+            .starts_with("if the command of \"CB\" (three_phase_switch) closes phase a, "),
+        "{}",
+        d[0].message
+    );
+    // A load behind the breaker, or sources with an impedance, give nothing.
+    assert!(warnings_with_command(json!([
+        three_phase_source("S1", "b1", true),
+        three_phase_breaker(true),
+        load("LD", "b2"),
+    ]))
+    .is_empty());
+    assert!(warnings_with_command(json!([
+        three_phase_source("S1", "b1", true),
+        three_phase_source("S2", "b2", true),
+        three_phase_breaker(false),
+    ]))
+    .is_empty());
+}
+
+#[test]
+fn a_breaker_is_checked_in_each_state_that_the_actions_by_times_lead_to() {
+    // S1 closes at 3 ms and opens at 6 ms. CB, closed by its command at a
+    // moment when S1 is closed, joins the two sources through S1: a loop that
+    // neither the state at t = 0 nor the one after the last action has.
+    let d = single(
+        warnings_with_command(json!([
+            dc("E1", ["n1", "gnd"], 1.0),
+            dc("E2", ["n3", "gnd"], 1.0),
+            {"type": "switch", "name": "S1", "nodes": ["n1", "n2"], "close_time_s": 3e-3,
+             "open_time_s": 6e-3, "open_at_current_zero": false},
+            breaker(["n2", "n3"], false),
+            resistor("R1", ["n2", "gnd"]),
+        ])),
+        "W142",
+    );
+    assert_eq!(d.path, "components[3]");
+    assert!(
+        d.message
+            .starts_with("if the command of \"CB\" (switch) closes it, "),
+        "{}",
+        d.message
+    );
+    for name in ["\"E1\"", "\"E2\"", "\"S1\"", "\"CB\""] {
+        assert!(d.message.contains(name), "{}", d.message);
+    }
+}
+
+#[test]
+fn what_the_actions_by_times_give_is_not_said_again_for_a_breaker() {
+    // S1 opens at 0.5 ms and leaves n1 floating (W143, said once), and S2
+    // closes at 2 ms onto a loop (W142, said once). CB has nothing to do
+    // with either.
+    let d = warnings_with_command(json!([
+        current("J1", ["gnd", "n1"]),
+        {"type": "switch", "name": "S1", "nodes": ["n1", "n2"], "initially_closed": true,
+         "open_time_s": 5e-4},
+        resistor("R1", ["n2", "gnd"]),
+        dc("E1", ["n5", "gnd"], 1.0),
+        dc("E2", ["n6", "gnd"], 1.0),
+        {"type": "switch", "name": "S2", "nodes": ["n5", "n6"], "close_time_s": 2e-3},
+        dc("E3", ["n7", "gnd"], 1.0),
+        breaker(["n7", "n8"], true),
+        resistor("R2", ["n8", "gnd"]),
+    ]));
+    let codes: Vec<&str> = d.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["W143", "W142"], "{d:#?}");
+    assert!(d[0].message.starts_with("after the action of \"S1\""));
+    assert!(d[1].message.starts_with("after the action of \"S2\""));
+}
+
+#[test]
+fn each_phase_of_a_three_phase_breaker_has_its_warning() {
+    // Opening a phase leaves its node of b2 floating: one warning for each
+    // phase, in the order a, b, c, and none for the three together (they
+    // have nothing new).
+    let d = warnings_with_command(json!([
+        three_phase_source("S1", "b1", false),
+        three_phase_breaker(true),
+        {"type": "three_phase_current_source", "name": "J1", "bus": "b2",
+         "current_rms_a": 10.0, "frequency_hz": 50.0},
+    ]));
+    assert_eq!(d.len(), 3, "{d:#?}");
+    for (k, phase) in ["a", "b", "c"].into_iter().enumerate() {
+        assert_eq!(d[k].code, "W143");
+        assert_eq!(d[k].path, "components[1]");
+        let start = format!(
+            "if the command of \"CB\" (three_phase_switch) opens phase {phase}, nothing holds the voltage of the nodes b2.{phase}"
+        );
+        assert!(d[k].message.starts_with(&start), "{}", d[k].message);
+        assert!(!d[k].message.contains("all three"), "{}", d[k].message);
+    }
+    // Closing: the loop through the same components is one loop, said once
+    // (for phase a).
+    let d = single(
+        warnings_with_command(json!([
+            three_phase_source("S1", "b1", false),
+            three_phase_source("S2", "b2", false),
+            three_phase_breaker(false),
+        ])),
+        "W142",
+    );
+    assert!(
+        d.message
+            .starts_with("if the command of \"CB\" (three_phase_switch) closes phase a, "),
+        "{}",
+        d.message
+    );
+}
+
+#[test]
+fn the_three_phases_of_a_breaker_open_together_are_a_state_of_their_own() {
+    // A load in a star without a neutral connection: the nodes hold each
+    // other while one phase is closed, and nothing holds them when all three
+    // are open.
+    let star = |phase: &str| {
+        json!({"type": "resistor", "name": format!("R{phase}"),
+               "nodes": [format!("b2.{phase}"), "n0"], "resistance_ohm": 10.0})
+    };
+    let d = single(
+        warnings_with_command(json!([
+            three_phase_source("S1", "b1", false),
+            three_phase_breaker(true),
+            star("a"),
+            star("b"),
+            star("c"),
+        ])),
+        "W143",
+    );
+    assert!(
+        d.message.starts_with(
+            "if the command of \"CB\" (three_phase_switch) opens all three phases, nothing holds the voltage of the nodes "
+        ),
+        "{}",
+        d.message
+    );
+    for node in ["b2.a", "b2.b", "b2.c", "n0"] {
+        assert!(d.message.contains(node), "{}", d.message);
+    }
+}
+
+#[test]
+fn the_warnings_of_the_breakers_are_limited_in_number() {
+    // Nine breakers that leave a node floating, as the actions by times do:
+    // eight warnings.
+    let mut components = Vec::new();
+    for k in 0..9 {
+        components.push(dc(&format!("E{k}"), [&format!("a{k}"), "gnd"], 1.0));
+        components.push(json!({"type": "switch", "name": format!("CB{k}"),
+            "nodes": [format!("a{k}"), format!("b{k}")], "initially_closed": true,
+            "command": "cmd"}));
+        components.push(current(&format!("J{k}"), ["gnd", &format!("b{k}")]));
+    }
+    let d = warnings_with_command(Value::Array(components));
+    assert_eq!(d.len(), 8, "{d:#?}");
+    assert!(d.iter().all(|d| d.code == "W143"));
+}

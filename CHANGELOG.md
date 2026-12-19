@@ -5,6 +5,28 @@ OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもと�
 
 ## Unreleased
 
+## 0.37.1 (2026-12-19)
+
+モデル形式は `"0.23"` のまま。`examples/` 50 件と `benchmarks/models/` 3 件の出力・`benchmarks/work_counts.json` は前の版と変わらない。
+
+### Features
+
+* **model:** 新しい診断 **W273**（検証時）。`switching: "interpolated"` で、格子点から数える（`count_from` が `"grid"`、既定）`timer` の入力が刻みの中で変わり（搬送波・`sine_wave`・`ramp`・`time_series`・格子点の間の `step`・`pll` の角から、刻みの中で入力に従うブロックを通って届く）、`delay_s` が 10 刻みより短いとき、遅れが最大 1 刻み長くなることを知らせる（ヒントは `"count_from": "instant"`）。測定量や動的ブロックからの入力、`"instant"`、10 刻み以上の遅れには出ない。`switching: "grid"` で `two_level_bridge` の `dead_time_s` が刻みの整数倍でなく 10 刻みより短いとき（整数の刻みに切り上げられる）にも出す。例とベンチマークの 53 モデルでは 0 件。
+
+### Bug Fixes
+
+* **core:** `count_from: "instant"` の `timer` が、素子の開閉を伴わない入力の変化でも刻みの中の瞬時から遅れを数えるようにした（`switching: "interpolated"`）。これまでは、その瞬時に解がゲートの信号で素子を開閉したときだけ瞬時を取り込み、そうでなければ次の格子点から数えていたので、遅れが最大 1 刻み長くなっていた。部分の終わりを探すときに、`"instant"` のタイマーの入力が変わった瞬時をゲートと同じ先読みの二分法（40 回）で探し、タイマーだけがその瞬時を取り込む（刻みは分けない）。素子の開閉と同時の変化は今までどおり開閉のときに取り込む。部分がダイオードなどのゼロ交差で短くなったときは、交差より後に取り込んだ瞬時を戻し、交差から探し直す（戻さないと、交差のあとに入力が立ち上がった off-delay が、立ち上がりより前から 1 を保つ）。h = 5 µs・遅れ 2 µs で、デッドタイムより短いパルス（変調率 0.995、`two_level_bridge` 自身も当たる）・利用者が自分でずらした下アームのゲート・タイマーの連鎖・スイッチを単独で保持する off-delay の 4 つの型の誤差が、最大 4.7〜5.0 µs から 1e-17 s 程度になった（試験は 1e-12 s 以内）。**結果が変わるのは、`"instant"` のタイマーの入力が素子の開閉と同時でない瞬時に変わるモデルだけ**で、`examples/` 50 件と `benchmarks/models/` 3 件の `result`・`events` は前の版とバイトまで同じ、`benchmarks/work_counts.json` も変わらない。`two_level_bridge` と手で書いた 12 素子は、短いパルスを含む場合もバイトまで同じ。形式の版は変えず、`count_from` の既定は `"grid"` のまま。刻みの中の瞬時は格子点や前の瞬時から `min_part`（刻みの 1e-6、行列の条件が悪いと最大 5 %）以内なら寄せられるので、遅れはその範囲で `delay_s` からずれうる。設計判断は ADR 0008。
+* **model:** `command` で開閉する `switch`・`three_phase_switch` にも、開閉のあとのループ（W142）と浮いた節点（W143）の警告が出るようにした。今までは時刻（`close_time_s`・`open_time_s`）で動くスイッチにだけ出て、指令で開閉する遮断器は `validate` で見つからず、実行の途中で E200 になっていた。`command` のあるスイッチは `initially_closed` と反対の状態（`three_phase_switch` は相ごと、と 3 相まとめて）を、t = 0 と時刻で動くスイッチ・事故の各動作のあとの状態のそれぞれを土台に調べ、「if the command of "CB" (switch) opens it」のように言う（信号は実行でしか分からないので、その状態にならないこともある）。それぞれの状態にすでにある輪・浮いた節点は重ねて言わない。`examples/` 50 件と `benchmarks/models/` 3 件に新しい警告は出ず、出力・`benchmarks/work_counts.json` は変わらない。
+
+### Tests
+
+* **cli:** 保護のトリップと遮断器の遅れを 1 回の実行で書いたモデルが、2 回回し（1 回目でトリップの時刻を取り、2 回目で `open_time_s` をその時刻＋遅れにする）と一致することを固定した（`breaker.rs`）。遅れが刻みの整数倍なら `result.csv`・`events.csv` がバイトまで一致（`grid`・`interpolated`）、刻みの中で終わる遅れでも事象の時刻は 1e-12 s、列は相対 1e-12 以内で、各相は指令のあとの自分の最初の電流零点で開く。指令はレベルで、零点を待つ間に 0.5 以上へ戻ると開極をやめること、`flip_flop` で保持すれば零点で開くことも固定した。
+
+### Documentation
+
+* **docs:** 設計判断 ADR 0008「瞬時から数えるタイマーは、入力が変わった瞬時を先読みで見つけて取り込む」を足した。`docs/model.md` の `timer` と「Two-level bridge」（`min_part` の範囲で `dead_time_s` に一致し、1e-12 s は例での値で保証ではないこと）、診断の表（W273）、`docs/numerical-method.md` を書き直した。
+* **docs:** `docs/model.md` の「Breakers」に、指令がレベルであること（零点を待つ間に戻ると開極を取り消す）、トリップ優先の組み方（`flip_flop` の `dominant: "set"`）、保護のトリップ 1 回回しと 2 回回しの一致、W142／W143 が `command` の状態も見ることを書き、診断の表を直した。`docs/capabilities.md` の遮断器の行に 1 回回しの一致を足した。
+
 ## 0.37.0 (2026-12-19)
 
 モデル形式を `"0.23"` に上げる（制御ブロック `positive_sequence`、`pll` の `hold_angle_inputs`・`hold_angle_minimum_pu`、`grid_following_converter` の `pll_hold_angle`）。形式 `"0.22"` までのモデルは読み書きとも今までと同じ。

@@ -2,7 +2,7 @@
 //! block type is checked by its `ComponentSpec` or `ControlSpec`
 //! (`components`, `controls`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::check::{
     check_bus, check_component, check_node, check_signal, positive, singular_gains, topology,
@@ -11,9 +11,9 @@ use crate::check::{
 use crate::components::{
     expanded, owner_of_block, ActivePowerControl, Branch, BusRef, Component,
     ComponentInitialization, ConverterCircuit, CurrentLimitMethod, DampingReference,
-    LimitGainScaling, SteadyState,
+    LimitGainScaling, SteadyState, Switch, PHASES,
 };
-use crate::controls::{evaluation_plan, signal_names, Scope};
+use crate::controls::{evaluation_plan, signal_names, Scope, TimerStart, SHORT_DELAY_STEPS};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::model::*;
 use crate::version::SUPPORTED;
@@ -214,6 +214,9 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
         c.spec().check(&p, &scope, &mut d);
     }
     check_algebraic_loops(&with_converters, &mut d);
+    if step_ok {
+        check_timers_counting_from_grid_points(model, &with_converters, &mut d);
+    }
 
     if let Some(outputs) = &model.outputs {
         let mut seen_columns: HashMap<String, usize> = HashMap::new();
@@ -1105,6 +1108,127 @@ fn check_algebraic_loops(model: &Model, d: &mut Vec<Diagnostic>) {
     }
 }
 
+/// The signals of `controls` that change within a time step under switching
+/// "interpolated", where the solver previews them: those of the sources of
+/// time (a carrier, a sine, a ramp, a time series, a step between grid
+/// points, the angle of a pll) and of the blocks that follow their inputs
+/// within the step (the blocks without a state, and the timers, flip-flops,
+/// hysteresis blocks and track-and-hold blocks) from such a signal.
+/// Measured quantities, the blocks of dynamics, controllers and DLLs hold
+/// their values over the step.
+fn signals_moving_within_steps(controls: &[Control], h: f64) -> HashSet<String> {
+    let source = |c: &Control| match c {
+        Control::TriangleWave(_)
+        | Control::SineWave(_)
+        | Control::Ramp(_)
+        | Control::TimeSeries(_) => true,
+        Control::Step(s) => {
+            let r = s.time_s / h;
+            (r - r.round()).abs() > 1e-9
+        }
+        _ => false,
+    };
+    let follows = |c: &Control| {
+        matches!(
+            c,
+            Control::Gain(_)
+                | Control::Sum(_)
+                | Control::Comparator(_)
+                | Control::Limiter(_)
+                | Control::DeadBand(_)
+                | Control::Product(_)
+                | Control::Quotient(_)
+                | Control::Function(_)
+                | Control::Selector(_)
+                | Control::PiecewiseLinear(_)
+                | Control::Table2d(_)
+                | Control::Expression(_)
+                | Control::AbcToDq0(_)
+                | Control::Dq0ToAbc(_)
+                | Control::DqLimiter(_)
+                | Control::Timer(_)
+                | Control::FlipFlop(_)
+                | Control::Hysteresis(_)
+                | Control::SampleHold(_)
+        )
+    };
+    let mut moving = HashSet::new();
+    for c in controls {
+        if source(c) {
+            moving.extend(c.signal_names());
+        } else if let Control::Pll(p) = c {
+            moving.insert(format!("{}.theta", p.name));
+        }
+    }
+    // Through the blocks that follow their inputs, until nothing is added
+    // (a loop passes through a block with a state).
+    loop {
+        let before = moving.len();
+        for c in controls.iter().filter(|c| follows(c)) {
+            if c.inputs().iter().any(|(_, s)| moving.contains(*s)) {
+                moving.extend(c.signal_names());
+            }
+        }
+        if moving.len() == before {
+            return moving;
+        }
+    }
+}
+
+/// W273 for a timer of the model that counts from grid points (`count_from`
+/// "grid") under switching "interpolated", whose input changes within time
+/// steps and whose delay is shorter than `SHORT_DELAY_STEPS` steps: the delay
+/// starts at the grid point after the change, up to one step late. The
+/// blocks of `expanded` (the model with the blocks of its converters) give
+/// the signals that the timers may read.
+fn check_timers_counting_from_grid_points(
+    model: &Model,
+    expanded: &Model,
+    d: &mut Vec<Diagnostic>,
+) {
+    let h = model.simulation.time_step_s;
+    if model.simulation.switching() != Switching::Interpolated {
+        return;
+    }
+    let short = |t: &&crate::controls::Timer| {
+        t.count_from == TimerStart::Grid && t.delay_s > 0.0 && t.delay_s < SHORT_DELAY_STEPS * h
+    };
+    if !model
+        .controls
+        .iter()
+        .any(|c| matches!(c, Control::Timer(t) if short(&t)))
+    {
+        return;
+    }
+    let moving = signals_moving_within_steps(&expanded.controls, h);
+    for (i, c) in model.controls.iter().enumerate() {
+        let Control::Timer(t) = c else { continue };
+        if !short(&t) || !moving.contains(&t.input) {
+            continue;
+        }
+        d.push(Diagnostic::warning(
+            "W273",
+            format!("controls[{i}].delay_s"),
+            format!(
+                "the delay of timer \"{}\" ({:e} s, {:.2} time steps) counts from the grid \
+                 point after its input \"{}\" changes, and that input changes within time \
+                 steps: the output comes up to one time step ({h:e} s) later than delay_s \
+                 after the change",
+                t.name,
+                t.delay_s,
+                t.delay_s / h,
+                t.input
+            ),
+            format!(
+                "Write \"count_from\": \"instant\" (format \"0.16\" or later) in the timer: \
+                 the delay then counts from the instant within the step at which the input \
+                 changed. Or use a time step of at most {:e} s (a tenth of the delay).",
+                t.delay_s / SHORT_DELAY_STEPS
+            ),
+        ));
+    }
+}
+
 /// Every node must reach gnd through components; otherwise its voltage has no
 /// reference and the circuit equations are singular.
 fn check_connectivity(model: &Model, nodes: &BTreeSet<&str>, d: &mut Vec<Diagnostic>) {
@@ -1502,6 +1626,8 @@ fn check_ideal_branches(model: &Model, d: &mut Vec<Diagnostic>) {
 
     // The states that the actions of the switches and faults lead to.
     let grid_points: BTreeSet<u64> = switching.iter().flat_map(|(_, k)| k).copied().collect();
+    // The states of the switches and faults at t = 0 and after each action.
+    let mut snapshots = vec![states.clone()];
     let mut known_loops = start.loops;
     let mut known_floating: BTreeSet<usize> = start.floating.into_iter().collect();
     let (mut loop_warnings, mut floating_warnings) = (0, 0);
@@ -1518,6 +1644,9 @@ fn check_ideal_branches(model: &Model, d: &mut Vec<Diagnostic>) {
         }
         if !changed {
             continue;
+        }
+        if !snapshots.contains(&states) {
+            snapshots.push(states.clone());
         }
         let found = topology(nodes.names.len(), &fixed, &states.concat());
         let after = format!(
@@ -1574,6 +1703,126 @@ fn check_ideal_branches(model: &Model, d: &mut Vec<Diagnostic>) {
             }
             floating_warnings += 1;
         }
+    }
+
+    // A switch commanded by a signal is in the state of `initially_closed`
+    // above; its command can put it in the other one at any time, in each
+    // of the states that the actions by times lead to. What the states
+    // themselves have was said above.
+    let mut loops_seen = known_loops;
+    let mut floating_seen = known_floating;
+    let (mut loop_warnings, mut floating_warnings) = (0, 0);
+    for (i, c) in model.components.iter().enumerate() {
+        for (what, opens, flipped) in flipped_by_command(c) {
+            let mut edges = Vec::new();
+            for s in &flipped {
+                nodes.branches(&Component::Switch(s.clone()), i, 0.0, &mut edges);
+            }
+            let others: Vec<(usize, Edge)> = fixed
+                .iter()
+                .filter(|(owner, _)| *owner != i)
+                .cloned()
+                .collect();
+            for snapshot in &snapshots {
+                let all_states: Vec<(usize, Edge)> = snapshot
+                    .concat()
+                    .into_iter()
+                    .chain(edges.iter().cloned())
+                    .collect();
+                let found = topology(nodes.names.len(), &others, &all_states);
+                let after = format!(
+                    "if the command of \"{}\" ({}) {} {what}",
+                    c.name(),
+                    c.type_name(),
+                    if opens { "opens" } else { "closes" }
+                );
+                for members in found.loops {
+                    if loops_seen.contains(&members) {
+                        continue;
+                    }
+                    if loop_warnings < MAX_SWITCHING_WARNINGS {
+                        d.push(
+                            Diagnostic::warning(
+                                "W142",
+                                format!("components[{i}]"),
+                                format!(
+                                "{after}, {} form a loop of ideal branches: the current around \
+                                 the loop cannot be determined and the run fails there (E200)",
+                                named(model, &members)
+                            ),
+                                LOOP_HINT,
+                            )
+                            .about_components(names_of(model, &members)),
+                        );
+                    }
+                    loop_warnings += 1;
+                    loops_seen.push(members);
+                }
+                let floating: Vec<usize> = found
+                    .floating
+                    .into_iter()
+                    .filter(|n| floating_seen.insert(*n))
+                    .collect();
+                if !floating.is_empty() {
+                    if floating_warnings < MAX_SWITCHING_WARNINGS {
+                        d.push(
+                            Diagnostic::warning(
+                                "W143",
+                                format!("components[{i}]"),
+                                format!(
+                                    "{after}, nothing holds the voltage of the nodes {}: the run \
+                                 fails there (E200), or at the current zero at which the switch \
+                                 opens",
+                                    listed(&nodes, &floating).join(", ")
+                                ),
+                                FLOATING_HINT,
+                            )
+                            .about_nodes(
+                                listed(&nodes, &floating)
+                                    .into_iter()
+                                    .filter(|n| !n.contains(':')),
+                            ),
+                        );
+                    }
+                    floating_warnings += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The states other than `initially_closed` that the command of `c` can put
+/// its contacts in, if `c` is a `switch` or a `three_phase_switch` with a
+/// `command`: what changes ("it", "phase a", "all three phases"), whether
+/// the command opens it, and the switches of the state. A three-phase switch
+/// opens or closes each phase at its own current zero, so each phase on its
+/// own and all three together are states.
+fn flipped_by_command(c: &Component) -> Vec<(String, bool, Vec<Switch>)> {
+    let flip = |s: &Switch| Switch {
+        initially_closed: !s.initially_closed,
+        ..s.clone()
+    };
+    match c {
+        Component::Switch(s) if s.command.is_some() => {
+            vec![("it".to_string(), s.initially_closed, vec![flip(s)])]
+        }
+        Component::ThreePhaseSwitch(t) if t.command.is_some() => {
+            let phases = t.phases();
+            let mut states: Vec<(String, bool, Vec<Switch>)> = (0..3)
+                .map(|k| {
+                    let mut v = phases.to_vec();
+                    v[k] = flip(&phases[k]);
+                    (format!("phase {}", PHASES[k]), t.initially_closed, v)
+                })
+                .collect();
+            states.push((
+                "all three phases".to_string(),
+                t.initially_closed,
+                phases.iter().map(flip).collect(),
+            ));
+            states
+        }
+        _ => Vec::new(),
     }
 }
 

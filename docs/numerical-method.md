@@ -940,10 +940,31 @@ hold give the solver the output they would have at a time within the next step w
 inputs previewed (`preview`): a gate driven by a timer switches at t_s + d, also when that
 instant lies within a step (`crates/openkeito-core/tests/logic_blocks.rs`); a run of the
 input that starts within the step is timed from the next grid point, or, with `count_from`
-`"instant"` (format `"0.16"`), from the instant within the step at which the solver
-switched an element on a previewed gate and the input changed with it (`accept`, below):
-the dead time between the two gates of a leg is then the delay itself, to 1e-12 s
-(`the_dead_time_counts_from_the_instant_of_the_gate` in `crates/openkeito-cli/tests/bridge.rs`). The solver previews
+`"instant"` (format `"0.16"`), from the instant within the step at which the input
+changed: the instant at which the solver switched an element on a previewed gate that the
+input changed with (`accept`, below), or, where no element switches, the instant that the
+search for the end of a part finds by the same bisection of the preview that finds the
+instant of a gate (40 halvings), which the timers alone take in (`take_instant`) without
+ending a part there. The dead time between the two gates of a leg is then the delay itself,
+to 1e-12 s (`the_dead_time_counts_from_the_instant_of_the_gate` in
+`crates/openkeito-cli/tests/bridge.rs`), also after a pulse shorter than the delay, for a
+lower gate offset by the user, along a chain of timers and for an off-delay that alone
+holds a switch (`crates/openkeito-cli/tests/instant_timer.rs`; 1e-17 s in those runs at
+h = 5 µs and d = 2 µs, where counting from the grid point was up to 5 µs late). A part that
+a zero crossing cuts short gives back the instants that the timers took in after the
+crossing (`rewind`), and the search from the crossing finds them again: kept, an off-delay
+whose input rose after the crossing would hold its 1 before that rise. A switching instant
+of an element — where a gate switches one or where the delay runs out and switches one —
+within `min_part` of a grid point or of the instant before it is moved there (see the
+shortest part, below), whereas the bisected instant that `take_instant` takes in where
+nothing switches ends no part and is not itself rounded; the delay still counts to within
+`min_part` (1e-6 of the step, up to 5 % of it for an ill-conditioned matrix), and the
+1e-12 s is what the runs give, not a bound. A pulse
+of the input that begins and ends within one part is seen only where the preview looks, as
+for a gate. An input that changes only at grid points (a measured quantity, a block of
+dynamics) counts from the grid point, which is exact for it. W273 warns of a timer that
+counts from grid points under `interpolated` whose input changes within steps and whose
+delay is shorter than 10 steps (its delay then comes up to one step late). The solver previews
 the time t_s + d itself, as it does the vertices of a carrier, so that a delay that runs
 out just before its input falls at the end of the step still closes the switch for the
 rest of the step (with h = 100 µs, an input true over [1.0, 1.3) ms and d = 0.25 ms: closed

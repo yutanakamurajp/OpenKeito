@@ -124,6 +124,25 @@ pub(crate) trait Block: Sync {
         false
     }
 
+    /// True for a timer that counts from instants (`accepts` and
+    /// `accepts_only_at_instants`) whose input in the previewed `signals`
+    /// differs from its state: its input changed within the step at an
+    /// instant that it has not taken in.
+    fn instant_pending(&self, _signals: &[f64]) -> bool {
+        false
+    }
+
+    /// For a timer that counts from instants: its input changed at `t`
+    /// within a step, where no element switched; it takes the previewed
+    /// `signals` in as `accept` does, and keeps what it was before so that
+    /// `rewind` can go back.
+    fn take_instant(&mut self, _t: f64, _signals: &[f64]) {}
+
+    /// The solver discarded the part of the step after `t` (a zero crossing
+    /// came first): the instants later than `t` that `take_instant` took in
+    /// are given back.
+    fn rewind(&mut self, _t: f64) {}
+
     /// True for a block whose output is a function of time that turns
     /// within a step (a carrier), or that changes at a time it knows in
     /// advance (a timer whose delay runs out); only these are asked for
@@ -318,6 +337,9 @@ pub(crate) struct Controls {
     stateful: Vec<usize>,
     /// The blocks whose output turns within a step (see `Block::vertices`).
     turning: Vec<usize>,
+    /// The timers that count from instants (`Block::accepts` and
+    /// `Block::accepts_only_at_instants`).
+    instant_timers: Vec<usize>,
     /// The blocks that call a DLL.
     external: Vec<usize>,
     names: Vec<String>,
@@ -442,6 +464,12 @@ impl Controls {
         let turning = (0..blocks.len())
             .filter(|&i| blocks[i].has_vertices())
             .collect();
+        let instant_timers = (0..blocks.len())
+            .filter(|&i| {
+                let b = &blocks[i];
+                b.has_state() && b.accepts() && b.accepts_only_at_instants()
+            })
+            .collect();
         let external = controls
             .iter()
             .enumerate()
@@ -471,6 +499,7 @@ impl Controls {
             plan,
             stateful,
             turning,
+            instant_timers,
             external,
             values: vec![0.0; names.len()],
             names,
@@ -670,6 +699,39 @@ impl Controls {
             let b = &self.blocks[i];
             b.accepts() && (interpolated || !b.accepts_only_at_instants())
         })
+    }
+
+    /// True when a timer counts from instants within steps.
+    pub fn has_instant_timers(&self) -> bool {
+        !self.instant_timers.is_empty()
+    }
+
+    /// True when the input of a timer that counts from instants, in the
+    /// previewed `signals`, differs from its state (see
+    /// `Block::instant_pending`).
+    pub fn instant_pending(&self, signals: &[f64]) -> bool {
+        self.instant_timers
+            .iter()
+            .any(|&i| self.blocks[i].instant_pending(signals))
+    }
+
+    /// The input of a timer that counts from instants changed at `t` within
+    /// a step, where no element switched: the timers that count from
+    /// instants, and no other block, take the previewed `signals` in (see
+    /// `Block::take_instant`).
+    pub fn take_instant(&mut self, t: f64, signals: &[f64]) {
+        for &i in &self.instant_timers {
+            self.blocks[i].take_instant(t, signals);
+        }
+    }
+
+    /// The solver discarded the part of the step after `t`: the timers give
+    /// back the instants later than `t` that they took in (see
+    /// `Block::rewind`).
+    pub fn rewind(&mut self, t: f64) {
+        for &i in &self.instant_timers {
+            self.blocks[i].rewind(t);
+        }
     }
 
     /// True when a block has vertices within steps (see `Block::vertices`).

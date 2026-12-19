@@ -50,3 +50,4 @@ none.
 | [0005](0005-pem-electrolyzer-in-physical-tafel-form.md) | PEM cells are given to an electrolyzer stack in the physical Tafel form | Accepted |
 | [0006](0006-pll-holds-the-positive-sequence-angle.md) | A held phase-locked loop follows the angle of the positive sequence; the extraction is a control block | Accepted |
 | [0007](0007-line-reads-delayed-waves-by-cell-remap-after-lock.md) | After many actions, a line reads its delayed waves by a remap of the solved cells | Accepted |
+| [0008](0008-instant-timer-reads-input-changes-by-preview.md) | A timer that counts from instants takes the instant at which its input changes, found by preview | Accepted |

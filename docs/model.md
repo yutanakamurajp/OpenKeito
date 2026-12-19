@@ -636,7 +636,8 @@ Every structured document that the tool writes names itself at its top level:
   the state at t = 0 (a `switch` with `close_time_s` 0 is closed, a fault with
   `start_time_s` 0 is on). A state that the switches and faults reach later in the run by
   their times is checked the same way and gives the warnings W142 and W143, which name
-  the component that acts and the time; a contact that opens at a current zero opens
+  the component that acts and the time (for a `switch` or `three_phase_switch` with a
+  `command`, the state that the command can lead to: "if the command of … opens it"); a contact that opens at a current zero opens
   later than its command, so a loop that lasts only until then is not seen. A component
   with a resistance, an inductance or a capacitance holds its nodes: a `diode` and a
   `controlled_switch` (or `thyristor`) by their off resistance, and a node between capacitors has the
@@ -1290,16 +1291,31 @@ name, nodes, gate and resistances, and nothing is approximated.
   (`crates/openkeito-cli/tests/bridge.rs`).
 - With `switching` `interpolated` the dead time counts from the instant within the step at
   which the gate changed (the timers count from the instant at which the solver turns the
-  other switch of the leg off): the turn-on comes `dead_time_s` after that turn-off, to
-  1e-12 s in `examples/two_level_bridge.json` (2 µs) at steps of 1, 5 and 10 µs
+  other switch of the leg off, or, where nothing switches, from the instant at which the
+  gate changed, found by the bisection of the preview that finds the instants of gates):
+  the turn-on comes `dead_time_s` after that turn-off, to 1e-12 s in
+  `examples/two_level_bridge.json` (2 µs) at steps of 1, 5 and 10 µs
   (`the_dead_time_counts_from_the_instant_of_the_gate` in `bridge.rs`). The fundamental of
   `V(out.a)` over the last period is then 269.0 V, against 276.7 V without a dead time.
+  After a pulse of the gate shorter than the dead time (a modulation index near 1, where the
+  other switch of the leg never turned on and nothing switches where the pulse ends) a switch
+  still turns on `dead_time_s` after its gate rose, to 1e-12 s at 5 and 10 µs
+  (`crates/openkeito-cli/tests/instant_timer.rs`, with a gate of the user's own, a chain of
+  timers and an off-delay that alone holds a switch). This is exact to the rounding of the
+  switching instants within a step: a switching instant of an element — where a gate switches
+  one or where the delay runs out and switches one — closer than the shortest part of a step
+  (`min_part`, 1e-6 of the step, up to 5 % of it for an ill-conditioned matrix) to a grid
+  point or to the instant before it is moved there (the bisected instant that `take_instant`
+  takes in where nothing switches ends no part and is not itself rounded), so the dead time
+  is `dead_time_s` to within `min_part` (4 ps at 5 µs where a gate changes within 4 ps of a
+  grid point); the 1e-12 s above is what the examples and tests give, not a bound.
   A bridge with a dead time and `interpolated` solves its switching steps over the whole
   circuit, not part by part (`solver.switching_whole_reason` `"a latch"`, see
   [numerical-method.md](numerical-method.md#parts-of-a-circuit-that-are-solved-on-their-own)).
   With `grid` both instants lie on grid points, so the dead time is `dead_time_s` rounded up
   to a whole number of steps, ⌈T_d/h⌉·h: always 5 µs in that example with `grid` (a
-  fundamental of 253.2 V).
+  fundamental of 253.2 V). A dead time shorter than 10 steps that is not a whole number of
+  steps gives W273 with `grid`.
 - `topology` draws the bridge as one component with the terminals `dc_nodes[0]`, `bus` and
   `dc_nodes[1]`; its blocks are listed with `owner` the bridge.
 - `examples/two_level_bridge.json` is a sine-PWM inverter with an LC filter.
@@ -1326,9 +1342,34 @@ voltage zero:
   [steady-state initialization](#steady-state-initialization). A signal that falls at a
   grid point opens the switch exactly as `open_time_s` at that time would: the same
   `result.csv` and `events.csv` to the last bit (`crates/openkeito-cli/tests/breaker.rs`).
+- The command is a level, not a pulse. While the switch waits for the first current zero
+  after an opening command, a command that is back at ≥ 0.5 cancels the opening: the
+  switch stays closed and nothing is written to `events.csv`. A trip that is a short pulse
+  must therefore be kept (below), or it is lost when it ends before the zero. In
+  `breaker.rs` a 2 ms pulse that starts 1 ms after a current zero opens nothing, and the
+  same pulse kept by a `flip_flop` opens the switch at the next current zero of the R-L
+  circuit, within 1e-9 s with `interpolated` (step 10 µs).
 - Protection is made of control blocks: a [`timer`](#controls) for the pickup and the
   delay, a `flip_flop` that keeps the trip, and a timer that resets it to reclose
-  (`examples/breaker_reclose.json`).
+  (`examples/breaker_reclose.json`). For a breaker that a trip always opens, even when the
+  reclosing signal comes at the same instant (trip-free), give the `flip_flop`
+  `"dominant": "set"`: with its default `"reset"` a set and a reset at one instant leave it
+  reset. The delay of the breaker is a `timer` between the latch and `command`, and a
+  protection trip with that delay in one run gives the same `result.csv` and `events.csv`
+  to the last bit as the two runs that were needed before (find the time of the trip in
+  the first, set `open_time_s` to that time plus the delay in the second), when the delay
+  is a whole number of steps, with `grid` and with `interpolated`; for a delay that ends
+  within a step the times of the events agree within 1e-12 s and the columns within a
+  relative 1e-12 (`breaker.rs`, a 6.6 kV feeder with a fault at the load and steps of
+  20 µs).
+- Validation looks at the state that `command` can lead to as well as at
+  `initially_closed`: the state of the other kind of the switch (taken in each state that
+  the switches and faults commanded by times lead to, at t = 0 and after each action), for each phase of a
+  `three_phase_switch` and for all three together, is checked for loops of ideal branches
+  (W142) and for nodes that nothing holds (W143), as it is for the actions of a switch
+  commanded by times. The warning says "if the command of "CB" (switch) opens it" or
+  "closes it" (a phase of a three-phase switch: "opens phase a"), because the signal is
+  only known in the run, so the state may never occur.
 - `close_at_voltage_zero` (default false): after the closing command the switch closes at
   the first zero of the voltage across it, `V(nodes[0]) - V(nodes[1])` (a change of sign
   since the command, or a voltage below 1e-9 of its peak since the switch opened). With
@@ -1908,7 +1949,7 @@ version `"0.5"` for all but the first seven, `"0.7"` for `piecewise_linear`, `"0
 | `abc_to_dq0`, `dq0_to_abc`, `pll`, `frequency_meter` | the rotating frame, the phase-locked loop and the frequency of the positive sequence ([below](#frequency-meter), `"0.19"`) |
 | `positive_sequence` | the positive sequence of three phase quantities by delayed-signal cancellation: its phase quantities, magnitude and angle ([below](#positive-sequence), `"0.23"`) |
 | `dq_limiter`, `pi_dq` | a vector in the rotating frame: the limit of its magnitude (a number, or from `"0.16"` the name of a signal; below 0 it acts as 0) with a priority (`"d"`, `"q"` or `"proportional"`, or from `"0.16"` a `priority_signal`: `"q"` while it is >= 0.5, `"d"` below), and two PI controllers with feedforward and a common limit of their output (a number, or from `"0.11"` the name of a signal; below 0 it acts as 0), which holds the integrals at the limit and, from `"0.16"`, while its `hold` signal is >= 0.5 |
-| `timer`, `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative` | with a discrete state (`"0.14"`), evaluated at the grid points; a logical input is true while it is >= 0.5 and a logical output is 0 or 1. `timer`: `"on_delay"` (default) gives 1 once the `input` has been true at every grid point for at least `delay_s`, 0 as soon as it is false; `"off_delay"` gives 1 while the input is true and until `delay_s` after the first grid point at which it is false; `count_from` (`"0.16"`) `"grid"` (default) counts the delay from that grid point, `"instant"` with `"switching": "interpolated"` from the instant within the step at which the solver switched an element on a gate signal and the input changed with it (a dead time between two gates; a model with such a timer solves its switching steps over the whole circuit, as with a latch). `flip_flop`: `set` alone gives 1, `reset` alone 0, neither keeps the output, both give the `dominant` one (`"reset"` by default); without `reset` a latch; `initial_output` (0 or 1) is the output before t = 0. `hysteresis`: 1 when the input is above `upper`, 0 when it is below `lower`, unchanged between (`initial_output` before t = 0). `sample_hold`: the input while `hold` is false; at the first grid point at which `hold` is true it takes the input there and keeps it. `sampler`: the input at the instants `offset_s` + n `period_s` (taken in a straight line between the grid points around an instant), held to the next one (`initial_output` before the first). `derivative`: (u − u at the grid point before) / `time_step_s`, `initial_output` at t = 0. With `"switching": "interpolated"` a `timer` whose delay runs out within a step, and a `flip_flop`, `hysteresis` or `sample_hold` whose inputs change within it, drive a gate at that instant, as a `comparator` does |
+| `timer`, `flip_flop`, `hysteresis`, `sample_hold`, `sampler`, `derivative` | with a discrete state (`"0.14"`), evaluated at the grid points; a logical input is true while it is >= 0.5 and a logical output is 0 or 1. `timer`: `"on_delay"` (default) gives 1 once the `input` has been true at every grid point for at least `delay_s`, 0 as soon as it is false; `"off_delay"` gives 1 while the input is true and until `delay_s` after the first grid point at which it is false; `count_from` (`"0.16"`) `"grid"` (default) counts the delay from that grid point, `"instant"` with `"switching": "interpolated"` from the instant within the step at which the input changed: the instant at which the solver switched an element on a gate signal that the input changed with, or, where nothing switches, the instant found by the same bisection of the preview (a pulse shorter than the delay, a gate of the user's own, a chain of timers, an off-delay that alone holds a switch; a dead time between two gates; a model with such a timer solves its switching steps over the whole circuit, as with a latch). An input that changes only at grid points (a measured quantity, a block of dynamics) counts from the grid point either way. A `timer` that counts from grid points under `interpolated`, whose input changes within steps (it follows a carrier or another source of time) and whose delay is shorter than 10 steps, gives W273. `flip_flop`: `set` alone gives 1, `reset` alone 0, neither keeps the output, both give the `dominant` one (`"reset"` by default); without `reset` a latch; `initial_output` (0 or 1) is the output before t = 0. `hysteresis`: 1 when the input is above `upper`, 0 when it is below `lower`, unchanged between (`initial_output` before t = 0). `sample_hold`: the input while `hold` is false; at the first grid point at which `hold` is true it takes the input there and keeps it. `sampler`: the input at the instants `offset_s` + n `period_s` (taken in a straight line between the grid points around an instant), held to the next one (`initial_output` before the first). `derivative`: (u − u at the grid point before) / `time_step_s`, `initial_output` at t = 0. With `"switching": "interpolated"` a `timer` whose delay runs out within a step, and a `flip_flop`, `hysteresis` or `sample_hold` whose inputs change within it, drive a gate at that instant, as a `comparator` does |
 | `measurement`, `three_phase_measurement` | circuit quantities |
 | `dll` | a control DLL with the IEEE/Cigre DLL interface (`"0.11"`, Windows x64, a build with the feature `dll`; see [Control DLLs](#control-dlls)) |
 
@@ -3359,7 +3400,7 @@ errors, with W warnings.
 | E120–E126 | validation | names of components, nodes and buses; the ends of a component of N conductors (E126: both `buses` and `nodes`, neither, or ends of different lengths or of more than 12 nodes) |
 | E130–E138 | validation | values of components (and of the `hold_angle_minimum_pu` of a `pll`, which is 0 or more and below 1): not finite or out of range, orders of times and values, matrices that are not symmetric or positive definite, vector groups, phases of a fault |
 | E139 | validation | a coupled branch whose resistances and inductances differ by too many orders of magnitude between the sequences to be solved, checked for every stage coefficient that the run uses |
-| E140–E145, W142–W144 | validation | topology: no reference, nodes not connected to `gnd`, loops of ideal branches, nodes whose voltage nothing holds (now, or later in the run); gains of dependent sources that make the equations singular (E144), equations with dependent sources that are singular for any gains (E145: a loop of a `vcvs` output and a sense port whose measured current does not change the voltage that the `vcvs` measures, a node that only current sources and control ports reach), a loop of outputs and sense ports whose current only the gains determine (W144: the transresistance of a `ccvs`, or a measured current that changes the voltage that the `vcvs` of the loop measures) |
+| E140–E145, W142–W144 | validation | topology: no reference, nodes not connected to `gnd`, loops of ideal branches, nodes whose voltage nothing holds (now, or later in the run: W142 and W143 follow the times of the switches and faults, and for a `switch` or `three_phase_switch` with a `command` the state that the command can lead to, "if its command opens/closes it"); gains of dependent sources that make the equations singular (E144), equations with dependent sources that are singular for any gains (E145: a loop of a `vcvs` output and a sense port whose measured current does not change the voltage that the `vcvs` measures, a node that only current sources and control ports reach), a loop of outputs and sense ports whose current only the gains determine (W144: the transresistance of a `ccvs`, or a measured current that changes the voltage that the `vcvs` of the loop measures) |
 | E150–E155 | validation | outputs: nodes, components and buses that do not exist, quantities that are not defined, an output listed twice |
 | E160 | validation | a model without components |
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
@@ -3376,7 +3417,7 @@ errors, with W warnings.
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
-| W270–W272 | run | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor`, or the `temperature_signal` of an `electrolyzer_stack`, outside its limits (W272) |
+| W270–W273 | run; validation (W273) | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor`, or the `temperature_signal` of an `electrolyzer_stack`, outside its limits (W272); a delay shorter than 10 time steps counted from grid points although it starts within a step (W273): with `interpolated`, a `timer` with `count_from` `"grid"` whose input changes within steps (it follows a carrier, a sine, a ramp, a time series, a `step` between grid points or the angle of a `pll` through blocks that follow their inputs within the step), and with `grid`, the `dead_time_s` of a `two_level_bridge` that is not a whole number of steps |
 | E280–E284, W280–W282 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings, the masses, sections and torque shares of a `shaft` (E283), the open-circuit curve and `q_axis` of `saturation` (E284); an unbalanced start; a time step long for the torsional natural frequencies of a shaft (W281); an air-gap flux beyond the open-circuit curve (W282) |
 | E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` or `pll_hold_angle` without `pll_freeze_voltage_pu`; of a `pll`: `hold_angle_inputs` without `hold`, `hold_angle_minimum_pu` without `hold_angle_inputs`; of an `electrolyzer_stack`: `tafel` together with the coefficients of Ulleberg, and neither or only some of the three coefficient fields without `tafel`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
