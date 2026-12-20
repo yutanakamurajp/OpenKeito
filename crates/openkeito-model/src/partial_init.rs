@@ -166,11 +166,25 @@ fn phases_to(bus: [String; 3], neutral: &str) -> Vec<(String, String)> {
 fn step_branches(c: &Component, model: &Model) -> StepBranches {
     let none = Vec::new;
     let (carries, inductances) = match c {
+        Component::Inductor(l) if l.artificial_line => (
+            c.node_names()
+                .into_iter()
+                .map(|n| (n, GROUND.to_string()))
+                .collect(),
+            none(),
+        ),
         Component::Inductor(l) => (none(), vec![(l.nodes[0].clone(), l.nodes[1].clone())]),
         Component::ControlledInductor(l) => {
             (none(), vec![(l.nodes[0].clone(), l.nodes[1].clone())])
         }
         Component::NonlinearInductor(_) => (none(), none()),
+        Component::CoupledRl(r) if r.artificial_line => (
+            c.node_names()
+                .into_iter()
+                .map(|n| (n, GROUND.to_string()))
+                .collect(),
+            none(),
+        ),
         Component::CoupledRl(r) => {
             let [from, to] = r.ends().node_lists();
             (none(), from.into_iter().zip(to).collect())

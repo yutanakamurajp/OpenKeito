@@ -14,7 +14,7 @@ from . import _native
 
 __all__ = ["CURRENT", "SUPPORTED", "rank", "at_least", "newest", "raise_to"]
 
-#: The current version of the model format ("0.23").
+#: The current version of the model format ("0.24").
 CURRENT: str = _native.format_version()
 #: Every version of the model format this build reads, oldest first.
 SUPPORTED: tuple[str, ...] = tuple(_native.supported_format_versions())

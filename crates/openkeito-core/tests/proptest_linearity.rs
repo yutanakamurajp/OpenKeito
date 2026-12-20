@@ -187,6 +187,7 @@ fn build_homogeneity_model(case: &HomogeneityCase, k: f64, steps: usize) -> Mode
             nodes: ["n2".to_string(), "n3".to_string()],
             inductance_h: case.l1,
             initial_current_a: i0,
+            artificial_line: false,
             initialization: ComponentInitialization::Include,
         }),
         Component::Capacitor(Capacitor {
@@ -496,6 +497,7 @@ fn build_superposition_model(
                 nodes: ["n2".to_string(), "n3".to_string()],
                 inductance_h: case.l1,
                 initial_current_a: 0.0,
+                artificial_line: false,
                 initialization: ComponentInitialization::Include,
             }),
             Component::Capacitor(Capacitor {
@@ -548,6 +550,7 @@ fn build_superposition_model(
                 nodes: ["n4".to_string(), "n5".to_string()],
                 inductance_h: case.l2,
                 initial_current_a: 0.0,
+                artificial_line: false,
                 initialization: ComponentInitialization::Include,
             }),
             Component::Resistor(Resistor {

@@ -1898,3 +1898,86 @@ windowed multi-step chunks (`L <= 16`) and chunk-level `auto` search. The 8-, 16
   17.315 µs on 1T (`0.274×`, 3.65×), and 20 µs reaches 7.333 µs on 8T against 27.476 µs on 1T
   (`0.267×`, 3.75×). The default `"auto"` threshold is left unchanged here to preserve bit-exact
   compatibility across existing models.
+
+## Artificial one-step lines and explicit decoupling
+
+Marking a series `inductor` or `coupled_rl` branch with `"artificial_line": true` (format
+`"0.24"`, [ADR 0010](adr/0010-artificial-one-step-line-for-explicit-decoupling.md)) replaces the
+inductance with a one-step travelling-wave line (τ = h, Z_c = L / h, added shunt capacitance
+C = h² / L). Because τ = h, `solver.switching_by_parts` is disabled across the whole circuit
+(`solver.switching_whole_reason`: `"a travel time of one step"`), and windowed multi-step
+chunks do not activate; quiet steps without scheduled actions or active zero-crossing watches
+(`plain_step`) still execute in parallel across parts.
+
+Release build (`cargo build --release --locked`), Intel Core Ultra 9 285K pinned to P cores
+(1T: mask `0x400`, 2T: `0xC00`, 4T: `0x3C00`, 8T and `auto`: `0xC03C03`), binary output
+(`--result-format binary`), median of 5 interleaved rounds of `(timing.run_s - timing.output_s) / steps`
+in microseconds per step (Date: 2026-12-20). All configurations match bit for bit across
+1T, 2T, 4T, 8T, and `auto` (`result.okbin` and `events.csv` SHA-256 verified identical across
+thread counts for every model).
+
+### Lumped AC rings and two-area AC networks
+
+- `ring_100_pi`: `benchmarks/models/ring_100_pi.json` extended to 0.2 s (20 000 steps at 10 µs,
+  `switching: "grid"`, 483 unknowns, bolted fault at `b50`, 4 action steps). Divided into 4
+  parts (cuts `L12`, `L37`, `L62`, `L87`) or 8 parts (`L5`, `L17`, `L30`, `L42`, `L55`, `L67`,
+  `L80`, `L92`) by splitting each cut `pi_line` into a `coupled_rl` with `"artificial_line": true`
+  plus its shunt capacitors.
+- `ring_300_pi`: 300-bus 66 kV ring of 10 km `pi_line` sections with 30 source–transformer
+  infeeds and a 1 Ω three-phase fault at `b150` from 0.04 to 0.08 s (1 443 unknowns, 10 000
+  steps at 10 µs, `switching: "interpolated"`, 796 action steps). Divided into 4 or 8 parts
+  away from `b150` in the same way.
+- Two-area 50 Hz AC networks: `examples/artificial_line_two_area.json` (4 buses, 27 unknowns,
+  2 parts of 15 and 12 unknowns, 1 Ω fault at `b1`, 10 µs) and a 24-bus two-area feeder
+  (2 × 12 buses, 87 unknowns, 2 parts of 45 and 42 unknowns, 1 Ω fault at `a1_6`, 10 µs, 0.2 s,
+  953 action steps).
+
+| Model | Parts (largest unknowns) | `sw_by_parts` | Action steps | 1T (µs) | 2T (µs) | 4T (µs) | 8T (µs) | `auto` (µs) | Best vs undivided (vs 1T) | Steady-state / fault max voltage diff |
+|---|---|---|---|---:|---:|---:|---:|---:|---|---|
+| `ring_100_pi`, undivided | 1 (483) | `false` | 0 / 20k | 20.045 | — | — | — | — | 1.00× (baseline) | baseline |
+| `ring_100_pi`, 4 parts (4 artificial lines) | 4 (132) | `false` | 4 / 20k | 19.888 | **11.759** | 13.603 | — | 13.857 | **1.70×** (1.69× at 2T) | `5.13e-6` / 11.6 % (RMS 1.09 %)¹ |
+| `ring_100_pi`, 8 parts (8 artificial lines) | 8 (75) | `false` | 4 / 20k | 19.747 | 14.567 | 11.746 | 9.377 | **9.235** | **2.17×** (2.14× at `auto`) | `1.79e-5` / 19.5 % (RMS 1.70 %)¹ |
+| `ring_300_pi`, undivided | 1 (1 443) | `false` | 0 / 10k | 68.274 | — | — | — | — | 1.00× (baseline) | baseline |
+| `ring_300_pi`, 4 parts (4 artificial lines) | 4 (369) | `false` | 796 / 10k | 61.219 | 51.969 | **40.136** | — | 40.177 | **1.70×** (1.53× at 4T) | **`3.44e-7`** / **`5.57e-6`** (0.0006 %) |
+| `ring_300_pi`, 8 parts (8 artificial lines) | 8 (186) | `false` | 796 / 10k | 59.286 | 44.524 | 32.727 | 26.005 | **25.884** | **2.64×** (2.29× at `auto`) | **`4.86e-6`** / **`5.05e-5`** (0.0051 %) |
+| Two-area 50 Hz (24 buses), undivided | 1 (87) | `false` | 0 / 20k | 3.439 | — | — | — | — | 1.00× (baseline) | baseline |
+| Two-area 50 Hz (24 buses), 2 parts (1 artificial line) | 2 (45) | `false` | 953 / 20k | 3.335 | 3.404 | — | — | 3.363 | 1.03× (1T²) | **`2.00e-5`** / **`0.744 %`** (RMS 0.010 %) |
+
+¹ `ring_100_pi` uses a bolted (0 Ω) fault under `switching: "grid"`; a one-step shift in the
+grid-point current-zero clearing time shifts the post-fault transient peak while steady state
+stays within `1.8e-5`. Under `switching: "interpolated"` with a 1 Ω fault (`ring_300_pi`,
+two-area 24-bus, and `examples/artificial_line_two_area.json`—steady-state diff `8.02e-6`,
+fault max diff `0.364 %` at `output_interval_steps: 2` and `0.403 %` undecimated, RMS
+`0.014 %`), both steady-state (`≤ 1e-4`) and fault voltage differences (`≤ 1 %`) remain small.
+² With 87 unknowns and fewer than 200 work units total, `plain_step` keeps 1 thread because
+cross-core synchronization would exceed the per-step solve time; dividing still cuts the
+largest matrix in half and keeps 1T/2T/`auto` bit-identical.
+
+### Counter-example: continuous-switching PWM circuits
+
+Replacing even **one** of the eight 50 km `bergeron_line` links in
+`benchmarks/models/pwm_inverters_8_divided.json` (86 unknowns, 8 parts, 6 000 steps at 10 µs)
+with a `coupled_rl` carrying `"artificial_line": true` (plus its shunt capacitors) sets
+`switching_by_parts` to `false` (`"a travel time of one step"`) and disables both per-part
+switching (`step_parts`) and windowed multi-step chunks (`L = 15`). Because diodes and PWM
+gates are active on every step (`interpolated`: 6 000 / 6 000 action steps; `grid`:
+4 380–4 402 / 6 000), the entire circuit falls back to serial whole-circuit stepping:
+
+| Model (8 PWM inverters, 10 µs, 0.06 s) | `sw_by_parts` | Window `L` | 1T (µs) | 4T (µs) | 8T (µs) | `auto` (µs) | 8T change vs physical |
+|---|---|---:|---:|---:|---:|---:|---|
+| `interpolated`, physical `bergeron_line` (8 links) | `true` | 15 | 19.243 | 8.222 | **6.020** | **5.985** | baseline (3.20× vs 1T) |
+| `interpolated`, **1 link replaced by `artificial_line`** (`τ = h`) | `false` | 1 | **57.756** | **57.848** | **57.959** | **57.634** | **9.63× slower** (3.00× slower even at 1T) |
+| `grid`, physical `bergeron_line` (8 links) | `true` | 15 | 11.610 | 5.399 | **3.993** | **4.109** | baseline (2.91× vs 1T) |
+| `grid`, **1 link replaced by `artificial_line`** (`τ = h`) | `false` | 1 | 12.240 | 13.203 | **13.239** | **13.220** | **3.32× slower** |
+
+- **Scope of artificial lines.** Use `"artificial_line": true` only to decouple large lumped AC
+  networks (synchronous machines, rare faults, large `pi_line`/`coupled_rl` cores) where almost
+  all steps are quiet (`plain_step`, e.g., 2.17× on 100-bus and 2.64× on 300-bus π-line rings).
+  Do not insert a one-step artificial line into circuits with continuous switching (PWM
+  inverters, diode or thyristor bridges); keep physical travelling-wave lines (`τ ≥ 2h`, or
+  `τ ≥ 3h` for windowed chunks) there instead.
+- **Note on `ring_100_pi` 4-part thread count.** Because `plain_step` does not run the
+  adaptive `ThreadChoice` search when `switching_by_parts` is `false`, `ring_100_pi` with 4
+  parts runs 4 threads under `auto` (`13.857 µs`) even though 2 threads are faster
+  (`11.759 µs`) at 132 unknowns per part; with 8 parts or 300 buses, 8 threads / `auto` is the
+  fastest configuration.

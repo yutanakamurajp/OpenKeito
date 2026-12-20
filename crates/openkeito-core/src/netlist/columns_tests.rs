@@ -21,12 +21,21 @@ struct Unchecked {
 
 impl Unchecked {
     fn of(m: &Model) -> Unchecked {
+        let h = m.simulation.time_step_s;
         Unchecked {
             line_modes: m
                 .components
                 .iter()
                 .map(|c| match c {
                     Component::BergeronLine(l) => Some(l.modes().expect("line parameters")),
+                    Component::Inductor(l) if l.artificial_line => Some(
+                        model::artificial_line_modes(&[vec![0.0]], &[vec![l.inductance_h]], h)
+                            .expect("artificial line parameters"),
+                    ),
+                    Component::CoupledRl(r) if r.artificial_line => Some(
+                        model::artificial_line_modes_of_impedance(&r.impedance, h)
+                            .expect("artificial line parameters"),
+                    ),
                     _ => None,
                 })
                 .collect(),

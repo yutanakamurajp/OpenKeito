@@ -252,6 +252,10 @@ mod tests {
                     // are for three or more (format 0.22).
                     || (info.type_name == "transformer"
                         && matches!(k, "short_circuit" | "magnetizing_leakage"))
+                    // An artificial one-step line is off by default and needs
+                    // format 0.24; the field is in the schema and parameters.
+                    || (matches!(info.type_name, "inductor" | "coupled_rl")
+                        && k == "artificial_line")
             };
             if info.category == "circuit" {
                 assert!(

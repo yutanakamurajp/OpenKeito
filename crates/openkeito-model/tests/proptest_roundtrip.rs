@@ -612,6 +612,7 @@ fn arb_versioned_model() -> BoxedStrategy<Model> {
                                 nodes: [node_name(a), node_name(b)],
                                 inductance_h: l,
                                 initial_current_a: i0,
+                                artificial_line: false,
                                 initialization: ComponentInitialization::Include,
                             }));
                         }
@@ -694,6 +695,7 @@ fn arb_versioned_model() -> BoxedStrategy<Model> {
                                     inductance_h: vec![vec![l11, l12], vec![l12, l22]],
                                 },
                                 impedance_changes: Vec::new(),
+                                artificial_line: false,
                                 initialization: ComponentInitialization::Include,
                             }));
                         }
@@ -877,6 +879,7 @@ fn arb_controls_switches_scan_model() -> BoxedStrategy<Model> {
                         nodes: ["n2".to_string(), "n3".to_string()],
                         inductance_h: 1e-3,
                         initial_current_a: 0.0,
+                        artificial_line: false,
                         initialization: ComponentInitialization::Include,
                     }),
                     Component::Capacitor(Capacitor {
@@ -1178,6 +1181,7 @@ proptest! {
             FormatVersion::V0_10,
             FormatVersion::V0_17,
             FormatVersion::V0_23,
+            FormatVersion::V0_24,
         ]),
         switching_choice in 0usize..3,
         time_step_s in log_uniform(1e-6, 1e-4),
@@ -1274,6 +1278,7 @@ proptest! {
             FormatVersion::V0_18,
             FormatVersion::V0_20,
             FormatVersion::V0_23,
+            FormatVersion::V0_24,
         ]),
         threshold_pu in prop_oneof![Just(None), (0.5f64..=1.05).prop_map(Some)],
         current_limit_pu in 1.1f64..=1.5,

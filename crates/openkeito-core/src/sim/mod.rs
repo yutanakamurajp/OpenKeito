@@ -31,8 +31,8 @@ use parts::{
 use pool::Pool;
 use report::push_event;
 pub use report::{
-    Column, PartBalanceReport, PhasorValue, RunStats, SteadyStateReport, SwitchEvent,
-    ThreadChoiceReport, ThreadDecision, Timing,
+    ArtificialLineReport, Column, PartBalanceReport, PhasorValue, RunStats, SteadyStateReport,
+    SwitchEvent, ThreadChoiceReport, ThreadDecision, Timing,
 };
 pub use stages::Stages;
 use steady::Steady;
@@ -411,6 +411,8 @@ pub struct Simulator {
     init_frequency: Option<f64>,
     /// Named nodes and their unknowns.
     named_nodes: Vec<(String, usize)>,
+    /// Artificial one-step travelling-wave lines (`artificial_line: true`).
+    artificial_lines: Vec<ArtificialLineReport>,
     /// The parts of the circuit that are solved on their own, and the
     /// elements that join them.
     layout: Layout,
@@ -843,6 +845,7 @@ impl Simulator {
             peaks: (0.0, 0.0),
             init_frequency,
             named_nodes,
+            artificial_lines: net.artificial_lines,
         })
     }
 
@@ -2135,6 +2138,7 @@ impl Simulator {
         stats.parts = self.layout.parts.len();
         stats.largest_part_unknowns = self.parts().into_iter().max().unwrap_or(0);
         stats.links = self.layout.links.len();
+        stats.artificial_lines = self.artificial_lines.clone();
         self.threads_used.set(1);
 
         // The steady state before t = 0: switches in their initial state,

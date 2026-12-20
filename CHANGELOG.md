@@ -5,6 +5,18 @@ OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもと�
 
 ## Unreleased
 
+## 0.39.0 (2026-12-20)
+
+モデル形式を `"0.24"` に上げる（`inductor`・`coupled_rl` の `artificial_line`）。形式 `"0.23"` までの既存 53 モデル（`examples/` 50 件と `benchmarks/models/` 3 件）の出力・`events.csv`・`benchmarks/work_counts.json` の既存項目は変わらない（新しい代表例 `examples/artificial_line_two_area.json` の項目のみ `benchmarks/work_counts.json` に追加）。
+
+### Features
+
+* **model, core, cli, web:** 明示指定した直列インダクタンス枝（`inductor`・`coupled_rl`）を伝搬時間 1 刻み（`τ = h`, `Z_c = L/h`, 付加並列容量 `C = h^2/L`）の人工分布定数線路へ置換して回路を分割する `"artificial_line": true`（既定 `false`、形式 `"0.24"`）を追加した。多相 `coupled_rl` は `L = S Sᵀ`, `S⁻¹ R S⁻ᵀ = Q Λ Qᵀ` の合同同時対角化により任意の対称 `L ≻ 0, R ⪰ 0` でモード間抵抗結合誤差 0 とし（数値丸め誤差の微小負固有値のみ 0 クランプし、許容外の不定値抵抗行列は拒否）、既存 `BergeronLine`（`R/4 - R/2 - R/4`）へ展開して出力列名 `I(<name>)` / `U(<name>)`・`I(<name>.a)` / `U(<name>.a)` を保つ。明示指定の人工線路は `partitioning: "auto"` でも再結合対象から除外する。診断は必須近似警告 **W350**（1 刻み遅延・付加容量・自己共振 `1/(2πh)`・λ/4 共振 `1/(4h)`・`f ≤ 1/(50h)` で短絡インピーダンス誤差 `≤ 1%`・PWM 等の常時スイッチング系統では `switching_by_parts` が無効になる旨のヒント）、未分割警告 **W351**（`partitioning: "off"` や非分割並列経路）、抵抗過大警告 **W230**（`R_k > Z_{c,k}`）、不正使用エラー **E350**（シャント枝・`impedance_changes`・非零 `initial_current_a`・`initialization: "zero_state"`・分解失敗）、および DC 定常初期化拒否 **E184** を備え、`summary.json` の `solver.artificial_lines` に人工線路使用時のみ記録する（未使用モデルはキーごと省略）。代表例 `examples/artificial_line_two_area.json`（2 領域 66 kV 50 Hz 系統、定常差 `8.02e-6`・故障電圧差 `0.364 %`・1T/2T ビット一致）を追加し、`web/examples.json`（51 件）と `benchmarks/work_counts.json`（新規 1 件のみ追加）に同期した。Web UI も形式 `"0.24"` とフォーム編集に対応。設計判断は ADR 0010。
+
+### Documentation
+
+* **docs:** 設計判断 ADR 0010「明示指定の伝搬時間 1 刻み人工線路による回路分割」を追加し、`docs/adr/README.md`・`docs/model.md`（形式 `"0.24"`・`artificial_line` 仕様・診断表 `E350, W350–W351, W230`・`summary.json` の `solver.artificial_lines`）・`docs/numerical-method.md`（定式化・合同同時対角化・Bergeron 損失配置・`plain_step`/`step_parts` 関係・適用限界）・`docs/capabilities.md`・`docs/performance.md`（`ring_100_pi` 2.17× / `ring_300_pi` 2.64×・2 領域 AC 系統・8 台 PWM インバータでの逆効果 9.6× 悪化の実測表）・`README.md`・`web/README.md`・`crates/openkeito-wasm/README.md`・`python/openkeito/_version.py` の版コメントを更新した。
+
 ## 0.38.0 (2026-12-20)
 
 モデル形式は `"0.23"` のまま。既存 53 モデル（`examples/` 50 件と `benchmarks/models/` 3 件）のうち 52 件は出力・`events.csv` とも前の版とバイトまで同じ。`benchmarks/models/pwm_inverters_8_divided.json`（10 µs）のみ部分ごとのピーク・条件数保持（ADR 0009）に伴う微小差があり、`benchmarks/work_counts.json` は同モデルと `capacitor_bank_sync`（`steps_with_actions` のみ 6000 → 967）を更新した。

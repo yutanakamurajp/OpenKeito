@@ -1301,6 +1301,9 @@ where
         "event_counts": counts,
     });
     let object = summary.as_object_mut().expect("summary is an object");
+    if !stats.artificial_lines.is_empty() {
+        object["solver"]["artificial_lines"] = json!(stats.artificial_lines);
+    }
     if let Some(choice) = &stats.thread_choice {
         // How the run chose the threads of its steps solved part by part
         // (only a run that searched: not one part, exact threads, one

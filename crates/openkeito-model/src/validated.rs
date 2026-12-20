@@ -121,9 +121,10 @@ struct Facts {
     /// The compiled expression of every `expression` block of the expanded
     /// model, by the index of the block.
     expressions: Vec<Option<CompiledExpression>>,
-    /// By the index of the component: the modes of a `bergeron_line`, the
-    /// vector group of a `three_phase_transformer` and the generator mass of
-    /// the shaft of a `synchronous_machine`.
+    /// By the index of the component: the modes of a `bergeron_line` or of an
+    /// `inductor`/`coupled_rl` with `artificial_line: true`, the vector group
+    /// of a `three_phase_transformer` and the generator mass of the shaft of a
+    /// `synchronous_machine`.
     line_modes: Vec<Option<LineModes>>,
     vector_groups: Vec<Option<(VectorGroup, VectorGroupKind)>>,
     shaft_generators: Vec<Option<usize>>,
@@ -149,6 +150,7 @@ impl Facts {
                 _ => None,
             })
             .collect();
+        let h = model.simulation.time_step_s;
         let line_modes = model
             .components
             .iter()
@@ -156,6 +158,18 @@ impl Facts {
                 Component::BergeronLine(l) => {
                     Some(l.modes().expect("validated: line parameters (E230, E231)"))
                 }
+                Component::Inductor(l) if l.artificial_line => Some(
+                    crate::components::artificial_line_modes(
+                        &[vec![0.0]],
+                        &[vec![l.inductance_h]],
+                        h,
+                    )
+                    .expect("validated: artificial_line parameters (E350)"),
+                ),
+                Component::CoupledRl(r) if r.artificial_line => Some(
+                    crate::components::artificial_line_modes_of_impedance(&r.impedance, h)
+                        .expect("validated: artificial_line parameters (E350)"),
+                ),
                 _ => None,
             })
             .collect();
@@ -273,8 +287,8 @@ impl ValidatedModel {
         }
     }
 
-    /// The modes of the `bergeron_line` `component` (the index of the
-    /// component).
+    /// The modes of the `bergeron_line` (or `inductor`/`coupled_rl` with
+    /// `artificial_line: true`) at `component` (the index of the component).
     ///
     /// For the solver (`openkeito-core`), which asks for it only in the
     /// branch of a component or block of that kind; hidden from the
@@ -282,12 +296,13 @@ impl ValidatedModel {
     ///
     /// # Panics
     ///
-    /// When `component` is not the index of a `bergeron_line`.
+    /// When `component` is not the index of a `bergeron_line` or artificial
+    /// line.
     #[doc(hidden)]
     pub fn line_modes(&self, component: usize) -> &LineModes {
         match &self.facts.line_modes[component] {
             Some(m) => m,
-            None => panic!("components[{component}] is not a bergeron_line"),
+            None => panic!("components[{component}] is not a bergeron_line or artificial line"),
         }
     }
 

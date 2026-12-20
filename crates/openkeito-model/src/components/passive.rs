@@ -6,13 +6,72 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::conductors::Ends;
+use super::lines::{artificial_line_modes, artificial_line_modes_of_impedance, LineModes};
 use super::three_phase::{BusRef, Impedance, SquareMatrix};
 use super::{ComponentInitialization, ComponentSpec};
 use crate::catalog::{self, p, with, ComponentInfo, COMMON_SIGN, IMPEDANCE};
 use crate::check::{check_impedance, order_error, positive, range_error};
-use crate::diagnostic::Diagnostic;
-use crate::model::Simulation;
+use crate::diagnostic::{Diagnostic, Severity};
+use crate::model::{Simulation, GROUND};
 use crate::version::FormatVersion;
+
+fn has_component_error(d: &[Diagnostic], p: &str) -> bool {
+    let own = format!("{p}.");
+    d.iter()
+        .any(|e| e.severity == Severity::Error && (e.path == p || e.path.starts_with(&own)))
+}
+
+fn artificial_line_w350(
+    name: &str,
+    p: &str,
+    h: f64,
+    modes: &LineModes,
+    sequence: bool,
+) -> Diagnostic {
+    let f_self = 1.0 / (2.0 * std::f64::consts::PI * h);
+    let f_qw = 1.0 / (4.0 * h);
+    let f_1pct = 1.0 / (50.0 * h);
+    let caps: Vec<f64> = modes
+        .modes
+        .iter()
+        .map(|m| m.travel_time_s / m.surge_impedance_ohm)
+        .collect();
+    let cap_desc = if caps.len() == 1 {
+        let c = caps[0];
+        format!(
+            "added shunt capacitance {c:.3e} F (~{:.3e} F per end)",
+            0.5 * c
+        )
+    } else if sequence && caps.len() == 3 {
+        let c0 = caps[0];
+        let c1 = caps[1];
+        format!("added modal shunt capacitance C1 = {c1:.3e} F, C0 = {c0:.3e} F (~half per end)")
+    } else {
+        let c_min = caps.iter().copied().fold(f64::INFINITY, f64::min);
+        let c_max = caps.iter().copied().fold(0.0_f64, f64::max);
+        format!(
+            "added modal shunt capacitance {c_min:.3e} to {c_max:.3e} F (~half per end across {} modes)",
+            caps.len()
+        )
+    };
+    Diagnostic::warning(
+        "W350",
+        format!("{p}.artificial_line"),
+        format!(
+            "\"{name}\" is approximated as an artificial travelling-wave line with a 1-step \
+             travel time (tau = {h:e} s), {cap_desc}, self-resonance {f_self:.3e} Hz and \
+             quarter-wave resonance {f_qw:.3e} Hz (short-circuit impedance error \
+             tan(omega*h)/(omega*h) - 1 is <= 1% for f <= {f_1pct:.3e} Hz)"
+        ),
+        "Remove \"artificial_line\" for the exact lumped branch or reduce time_step_s to lower \
+         the added capacitance (proportional to time_step_s^2). A large inductance in the \
+         neighbouring network lowers the resonance frequency below the branch self-resonance. \
+         Because the travel time is one time step, circuits with continuous switching (such as \
+         PWM converters or diodes) disable switching_by_parts and fall back to whole-circuit \
+         serial stepping.",
+    )
+    .about_components([name.to_string()])
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -215,6 +274,11 @@ pub struct Inductor {
     /// Current at t = 0 from nodes[0] to nodes[1], in ampere. Default 0.
     #[serde(default)]
     pub initial_current_a: f64,
+    /// Replace this series inductance with an artificial one-step travelling-wave
+    /// line (travel time `time_step_s`, characteristic impedance `inductance_h / time_step_s`)
+    /// to decouple its ends for circuit partitioning (format "0.24"). Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artificial_line: bool,
     /// Whether this component participates in `simulation.initialization = "steady_state"`.
     #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
     pub initialization: ComponentInitialization,
@@ -254,9 +318,86 @@ impl ComponentSpec for Inductor {
                 "Use a finite value.",
             );
         }
+        if self.artificial_line {
+            if self.nodes[0] == GROUND || self.nodes[1] == GROUND {
+                d.push(
+                    Diagnostic::error(
+                        "E350",
+                        format!("{p}.artificial_line"),
+                        format!(
+                            "\"{}\" has \"artificial_line\": true on a shunt branch connected to \
+                             \"gnd\", which cannot decouple two parts of a circuit",
+                            self.name
+                        ),
+                        "Remove \"artificial_line\" from branches connected to \"gnd\"; use it \
+                         only on a series branch between two non-ground nodes.",
+                    )
+                    .about_components([self.name.clone()]),
+                );
+            }
+            if self.initial_current_a.is_finite() && self.initial_current_a != 0.0 {
+                d.push(
+                    Diagnostic::error(
+                        "E350",
+                        format!("{p}.artificial_line"),
+                        format!(
+                            "\"{}\" has \"artificial_line\": true with non-zero \
+                             initial_current_a ({} A), which is not supported",
+                            self.name, self.initial_current_a
+                        ),
+                        "Set initial_current_a to 0 (or use \"initialization\": \"steady_state\" \
+                         for sinusoidal steady state), or remove \"artificial_line\".",
+                    )
+                    .about_components([self.name.clone()]),
+                );
+            }
+            if self.initialization == ComponentInitialization::ZeroState {
+                d.push(
+                    Diagnostic::error(
+                        "E350",
+                        format!("{p}.artificial_line"),
+                        format!(
+                            "\"{}\" has \"artificial_line\": true with \"initialization\": \
+                             \"zero_state\", which is not supported",
+                            self.name
+                        ),
+                        "Use \"initialization\": \"include\" or \"exclude\", or remove \
+                         \"artificial_line\".",
+                    )
+                    .about_components([self.name.clone()]),
+                );
+            }
+        }
     }
     fn check_simulation(&self, sim: &Simulation, p: &str, d: &mut Vec<Diagnostic>) {
         if !positive(self.inductance_h) {
+            return;
+        }
+        if self.artificial_line {
+            if has_component_error(d, p) {
+                return;
+            }
+            let h = sim.time_step_s;
+            let Some(modes) = artificial_line_modes(&[vec![0.0]], &[vec![self.inductance_h]], h)
+            else {
+                d.push(
+                    Diagnostic::error(
+                        "E350",
+                        format!("{p}.artificial_line"),
+                        format!(
+                            "cannot form an artificial one-step line for \"{}\" at \
+                             time_step_s = {h:e} s",
+                            self.name
+                        ),
+                        "Adjust inductance_h or time_step_s so Zc = L / time_step_s and \
+                         C = time_step_s^2 / L are finite and positive, or remove \
+                         \"artificial_line\".",
+                    )
+                    .about_components([self.name.clone()]),
+                );
+                return;
+            };
+            d.push(artificial_line_w350(&self.name, p, h, &modes, false));
             return;
         }
         if sim
@@ -289,6 +430,16 @@ impl ComponentSpec for Inductor {
                     "A",
                     false,
                     "Current at t = 0. Default 0.",
+                ),
+                p(
+                    "artificial_line",
+                    "",
+                    false,
+                    "Replace this series inductor with an artificial one-step travelling-wave \
+                     line (travel time time_step_s, characteristic impedance inductance_h / \
+                     time_step_s, added shunt capacitance time_step_s^2 / inductance_h) to \
+                     decouple its ends for circuit partitioning (format 0.24). Emits W350. \
+                     Default false.",
                 ),
             ]),
             example: json!({"type": "inductor", "name": "L1", "nodes": ["n2", "n3"], "inductance_h": 0.01, "initial_current_a": 0.0}),
@@ -744,6 +895,12 @@ pub struct CoupledRl {
     /// order (format 0.6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub impedance_changes: Vec<CoupledRlChange>,
+    /// Replace this coupled series RL branch with an artificial one-step
+    /// travelling-wave line (travel time `time_step_s`, modal characteristic
+    /// impedances `L_k / time_step_s`) to decouple its ends for circuit
+    /// partitioning (format "0.24"). Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artificial_line: bool,
     /// Whether this component participates in `simulation.initialization = "steady_state"`.
     #[serde(default, skip_serializing_if = "ComponentInitialization::is_include")]
     pub initialization: ComponentInitialization,
@@ -826,6 +983,128 @@ impl ComponentSpec for CoupledRl {
             }
             check_impedance(&ch.impedance, &format!("{cp}.impedance"), &self.name, n, d);
         }
+        if self.artificial_line {
+            let [from, to] = self.ends().node_lists();
+            if from.iter().all(|node| node == GROUND) || to.iter().all(|node| node == GROUND) {
+                d.push(
+                    Diagnostic::error(
+                        "E350",
+                        format!("{p}.artificial_line"),
+                        format!(
+                            "\"{}\" has \"artificial_line\": true on a shunt branch whose end is \
+                             all \"gnd\", which cannot decouple two parts of a circuit",
+                            self.name
+                        ),
+                        "Remove \"artificial_line\" from shunt branches connected to \"gnd\"; use \
+                         it only on a series branch between two ends.",
+                    )
+                    .about_components([self.name.clone()]),
+                );
+            }
+            if !self.impedance_changes.is_empty() {
+                d.push(
+                    Diagnostic::error(
+                        "E350",
+                        format!("{p}.artificial_line"),
+                        format!(
+                            "\"{}\" has \"artificial_line\": true with impedance_changes, which \
+                             is not supported",
+                            self.name
+                        ),
+                        "Remove impedance_changes or remove \"artificial_line\" from this \
+                         coupled_rl.",
+                    )
+                    .about_components([self.name.clone()]),
+                );
+            }
+            if self.initialization == ComponentInitialization::ZeroState {
+                d.push(
+                    Diagnostic::error(
+                        "E350",
+                        format!("{p}.artificial_line"),
+                        format!(
+                            "\"{}\" has \"artificial_line\": true with \"initialization\": \
+                             \"zero_state\", which is not supported",
+                            self.name
+                        ),
+                        "Use \"initialization\": \"include\" or \"exclude\", or remove \
+                         \"artificial_line\".",
+                    )
+                    .about_components([self.name.clone()]),
+                );
+            }
+        }
+    }
+    fn check_simulation(&self, sim: &Simulation, p: &str, d: &mut Vec<Diagnostic>) {
+        if !self.artificial_line || has_component_error(d, p) {
+            return;
+        }
+        let h = sim.time_step_s;
+        let Some(modes) = artificial_line_modes_of_impedance(&self.impedance, h) else {
+            d.push(
+                Diagnostic::error(
+                    "E350",
+                    format!("{p}.artificial_line"),
+                    format!(
+                        "cannot form an artificial one-step line for \"{}\" at \
+                         time_step_s = {h:e} s: modal congruence diagonalization failed or \
+                         produced non-finite surge impedance",
+                        self.name
+                    ),
+                    "Ensure inductance_h is symmetric positive definite and resistance_ohm is \
+                     symmetric positive semidefinite with well-conditioned values for this \
+                     time_step_s, or remove \"artificial_line\".",
+                )
+                .about_components([self.name.clone()]),
+            );
+            return;
+        };
+        let is_seq = matches!(self.impedance, Impedance::Sequence { .. });
+        d.push(artificial_line_w350(&self.name, p, h, &modes, is_seq));
+        let n = modes.modes.len();
+        let (indices, names): (Vec<usize>, Vec<String>) = if is_seq && n == 3 {
+            (
+                vec![0, 1],
+                vec![
+                    "zero sequence".to_string(),
+                    "positive sequence".to_string(),
+                    "positive sequence".to_string(),
+                ],
+            )
+        } else {
+            (
+                (0..n).collect(),
+                (0..n).map(|k| format!("mode {}", k + 1)).collect(),
+            )
+        };
+        let lossy: Vec<String> = indices
+            .into_iter()
+            .filter(|&k| modes.modes[k].resistance_ohm > modes.modes[k].surge_impedance_ohm)
+            .map(|k| {
+                format!(
+                    "{} ({:.4e} ohm against {:.4e} ohm)",
+                    names[k], modes.modes[k].resistance_ohm, modes.modes[k].surge_impedance_ohm
+                )
+            })
+            .collect();
+        if !lossy.is_empty() {
+            d.push(
+                Diagnostic::warning(
+                    "W230",
+                    format!("{p}.impedance"),
+                    format!(
+                        "the series resistance of artificial line \"{}\" is above its \
+                         characteristic impedance Zc = L / time_step_s: {}",
+                        self.name,
+                        lossy.join(", ")
+                    ),
+                    "The artificial line lumps the resistance as R/4 - R/2 - R/4 (Bergeron form), \
+                     whose error grows as (R/Zc)^2. Reduce time_step_s (raising Zc) or remove \
+                     \"artificial_line\" from this branch.",
+                )
+                .about_components([self.name.clone()]),
+            );
+        }
     }
     fn connections(&self) -> Vec<(String, String)> {
         self.ends().pairs()
@@ -857,6 +1136,7 @@ impl ComponentSpec for CoupledRl {
                 p("nodes", "", false, "[[from nodes], [to nodes]] of N branches (format 0.14): one node per branch at each end, 1 to 12 branches; the impedance matrices are N x N in this order. Give buses or nodes."),
                 p("impedance", "ohm, H", true, IMPEDANCE),
                 p("impedance_changes", "s, ohm, H", false, "Scheduled impedance changes (format 0.6): [{\"time_s\": .., \"impedance\": ..}] in strictly ascending order of time_s."),
+                p("artificial_line", "", false, "Replace this coupled series branch with an artificial one-step travelling-wave line (travel time time_step_s, modal characteristic impedances L_k / time_step_s, added shunt capacitance matrix time_step_s^2 * L^-1) to decouple its ends for circuit partitioning (format 0.24). Emits W350. Default false."),
             ],
             example: json!({"type": "coupled_rl", "name": "LOAD1", "buses": ["b2", "gnd"],
                 "impedance": {"type": "matrix", "resistance_ohm": [[40.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, 0.0, 40.0]], "inductance_h": [[0.05, 0.0, 0.0], [0.0, 0.05, 0.0], [0.0, 0.0, 0.05]]},

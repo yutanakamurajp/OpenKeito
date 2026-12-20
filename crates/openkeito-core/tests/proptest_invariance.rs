@@ -218,6 +218,7 @@ fn build_rename_model(
                 nodes: [n("n2"), n("n3")],
                 inductance_h: case.l1,
                 initial_current_a: i0,
+                artificial_line: false,
                 initialization: ComponentInitialization::Include,
             }),
             Component::Capacitor(Capacitor {
@@ -415,6 +416,7 @@ fn build_parallel_model(
             nodes: orient("n2", "n3", flips[2]),
             inductance_h: case.la1,
             initial_current_a: sign(flips[2]) * case.i0_a1,
+            artificial_line: false,
             initialization: ComponentInitialization::Include,
         }),
         Component::Inductor(Inductor {
@@ -422,6 +424,7 @@ fn build_parallel_model(
             nodes: orient("n2", "n3", flips[3]),
             inductance_h: case.la2,
             initial_current_a: sign(flips[3]) * case.i0_a2,
+            artificial_line: false,
             initialization: ComponentInitialization::Include,
         }),
         // Parallel capacitors between n3 and gnd
@@ -615,6 +618,7 @@ fn build_ladder_model(case: &LadderCase, solver: LinearSolver, steps: usize) -> 
             nodes: [mid, right.clone()],
             inductance_h: st.l_series,
             initial_current_a: 0.0,
+            artificial_line: false,
             initialization: ComponentInitialization::Include,
         }));
         components.push(Component::Capacitor(Capacitor {
@@ -792,6 +796,7 @@ fn build_divided_bergeron_model(case: &DividedBergeronCase, steps: usize) -> Mod
             nodes: [l_mid, GROUND.to_string()],
             inductance_h: case.l_load,
             initial_current_a: 0.0,
+            artificial_line: false,
             initialization: ComponentInitialization::Include,
         }));
         components.push(Component::Capacitor(Capacitor {

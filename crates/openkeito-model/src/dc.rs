@@ -90,7 +90,6 @@ pub(crate) fn has_dc_model(c: &Component) -> bool {
     matches!(
         c,
         Component::Resistor(_)
-            | Component::Inductor(_)
             | Component::Capacitor(_)
             | Component::ControlledInductor(_)
             | Component::ControlledCapacitor(_)
@@ -106,7 +105,7 @@ pub(crate) fn has_dc_model(c: &Component) -> bool {
             | Component::ElectrolyzerStack(_)
             | Component::GridFollowingConverter(_)
             | Component::GridFormingConverter(_)
-    )
+    ) || matches!(c, Component::Inductor(l) if !l.artificial_line)
 }
 
 /// True when the model solves a dc part in its steady-state initialization.

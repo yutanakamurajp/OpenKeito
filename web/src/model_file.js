@@ -4,7 +4,7 @@
 /// The newest version of the model format (docs/model.md): `formatVersion()`
 /// of the WebAssembly module, which the tests compare it with. It is written
 /// out here so that "New" needs no module.
-export const FORMAT_VERSION = "0.23";
+export const FORMAT_VERSION = "0.24";
 
 /// The model that "New" starts from: a source, a resistor and a capacitor,
 /// valid and quick to run, to be changed into what the reader wants.

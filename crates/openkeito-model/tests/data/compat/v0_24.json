@@ -1,0 +1,35 @@
+{
+  "format": "openkeito-model",
+  "version": "0.24",
+  "name": "compat 0.24",
+  "description": "0.24 adds artificial_line on inductor and coupled_rl to decouple a series branch with an artificial one-step travelling-wave line.",
+  "simulation": {
+    "time_step_s": 1e-05,
+    "end_time_s": 0.001
+  },
+  "components": [
+    {
+      "type": "voltage_source",
+      "name": "E1",
+      "nodes": ["n1", "gnd"],
+      "waveform": {"type": "sine", "amplitude": 100.0, "frequency_hz": 50.0}
+    },
+    {
+      "type": "inductor",
+      "name": "L1",
+      "nodes": ["n1", "n2"],
+      "inductance_h": 0.01,
+      "artificial_line": true
+    },
+    {
+      "type": "resistor",
+      "name": "R1",
+      "nodes": ["n2", "gnd"],
+      "resistance_ohm": 10.0
+    }
+  ],
+  "outputs": [
+    {"type": "node_voltage", "node": "n2"},
+    {"type": "branch_current", "component": "L1"}
+  ]
+}

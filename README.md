@@ -116,8 +116,8 @@ circuit switched onto 1 V:
 ```
 
 `openkeito schema` and `openkeito components` are the reference for field names, and
-[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.23"`,
-and models of older versions are read as before. `examples/` holds 50 examples, from this
+[docs/model.md](docs/model.md) has the conventions; the current format version is `"0.24"`,
+and models of older versions are read as before. `examples/` holds 51 examples, from this
 circuit to faults, travelling-wave lines (also of N conductors and frequency-dependent), surge
 arresters (also with a series gap), the skin effect as an RL ladder, synchronous and induction machines, grid-following and grid-forming
 converters (also riding through faults), rectifiers, a PWM inverter with a two-level bridge, breakers with a relay

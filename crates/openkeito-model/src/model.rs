@@ -43,7 +43,8 @@ pub const GROUND: &str = "gnd";
 pub struct Model {
     /// Must be "openkeito-model".
     pub format: String,
-    /// Format version: "0.23"; "0.22" for a model without the additions of
+    /// Format version: "0.24"; "0.23" for a model without the additions of
+    /// 0.24 (artificial_line on inductor and coupled_rl); "0.22" for a model without the additions of
     /// 0.23 (positive_sequence); "0.21" for a model without the additions of
     /// 0.22 (transformer of three to eight windings, short_circuit and
     /// magnetizing_leakage on transformer; temperature_signal,

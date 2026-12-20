@@ -125,6 +125,30 @@ pub struct PartBalanceReport {
     pub last_group_loads: Vec<f64>,
 }
 
+/// Summary of one series branch approximated as an artificial one-step
+/// travelling-wave line (`artificial_line: true`, format 0.24).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArtificialLineReport {
+    /// Component name.
+    pub component: String,
+    /// Propagation delay in time steps (1).
+    pub delay_steps: u32,
+    /// Propagation delay in seconds (`time_step_s`).
+    pub delay_s: f64,
+    /// Added modal shunt capacitance `C_k = delay_s / Zc_k = delay_s^2 / L_k`
+    /// in farad, in the order of the line's modes (length 1 for a single-phase
+    /// `inductor`, `N` for an `N`-conductor `coupled_rl`).
+    pub added_capacitance_f: Vec<f64>,
+    /// Branch LC self-resonance frequency `1 / (2 * pi * delay_s)` in Hz.
+    pub self_resonance_hz: f64,
+    /// Quarter-wave resonance frequency `1 / (4 * delay_s)` in Hz.
+    pub quarter_wave_hz: f64,
+    /// True when the line's two ends lie in different parts of the divided
+    /// circuit (false when `partitioning` is `"off"` or another non-decoupled
+    /// path keeps both ends in one part).
+    pub decouples_parts: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RunStats {
     pub unknowns: usize,
@@ -232,6 +256,10 @@ pub struct RunStats {
     /// The loads that measure their frequency, each with the number of grid
     /// points at which the deviation was held at the largest one.
     pub load_frequency_limits: Vec<(String, u64)>,
+    /// Series branches approximated as artificial one-step travelling-wave
+    /// lines (`artificial_line: true`). Empty when none are used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artificial_lines: Vec<ArtificialLineReport>,
 }
 
 /// The phasor of a recorded quantity.

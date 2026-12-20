@@ -1,6 +1,6 @@
 //! The versions of the model format: the one place that knows them.
 //!
-//! A model declares its version in the `version` field as text ("0.23").
+//! A model declares its version in the `version` field as text ("0.24").
 //! The program compares versions only as [`FormatVersion`] values, never as
 //! text: "0.10" is later than "0.9". [`SUPPORTED`] lists every version this
 //! crate reads, oldest first; a model of an older version is also a valid
@@ -14,10 +14,10 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// A version of the model format, `major.minor` ("0.23").
+/// A version of the model format, `major.minor` ("0.24").
 ///
-/// Versions are ordered by number: `0.9 < 0.10 < 0.23`. A value need not be
-/// a supported version ([`FormatVersion::is_supported`]): parsing "0.24"
+/// Versions are ordered by number: `0.9 < 0.10 < 0.24`. A value need not be
+/// a supported version ([`FormatVersion::is_supported`]): parsing "0.25"
 /// gives one that is not.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FormatVersion {
@@ -70,6 +70,7 @@ supported_versions!(
     V0_21 = (0, 21),
     V0_22 = (0, 22),
     V0_23 = (0, 23),
+    V0_24 = (0, 24),
 );
 
 impl FormatVersion {
@@ -110,7 +111,7 @@ impl FormatVersion {
     }
 
     /// The supported version written as `text`, or `None` for text that is
-    /// not one ("0.24", "0.010", "latest").
+    /// not one ("0.25", "0.010", "latest").
     pub fn supported(text: &str) -> Option<FormatVersion> {
         FormatVersion::parse(text).ok().filter(|v| v.is_supported())
     }
@@ -286,9 +287,9 @@ mod tests {
     #[test]
     fn the_versions_are_ordered_by_number_not_by_text() {
         assert!(FormatVersion::V0_9 < FormatVersion::V0_10);
-        assert!(FormatVersion::V0_10 < FormatVersion::V0_23);
+        assert!(FormatVersion::V0_10 < FormatVersion::V0_24);
         assert!(SUPPORTED.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(FormatVersion::CURRENT, FormatVersion::V0_23);
+        assert_eq!(FormatVersion::CURRENT, FormatVersion::V0_24);
         assert_eq!(FormatVersion::FIRST, FormatVersion::V0_1);
     }
 
@@ -306,9 +307,9 @@ mod tests {
 
     #[test]
     fn only_the_written_form_of_a_version_is_read() {
-        assert_eq!(FormatVersion::parse("0.24"), Ok(FormatVersion::new(0, 24)));
-        assert_eq!(FormatVersion::supported("0.24"), None);
-        assert_eq!(FormatVersion::new(0, 24).as_str(), None);
+        assert_eq!(FormatVersion::parse("0.25"), Ok(FormatVersion::new(0, 25)));
+        assert_eq!(FormatVersion::supported("0.25"), None);
+        assert_eq!(FormatVersion::new(0, 25).as_str(), None);
         assert_eq!(FormatVersion::new(1, 0).to_string(), "1.0");
         for text in [
             "", "0", "0.", ".1", "0.010", "00.1", "+0.1", "0.-1", " 0.1", "0.1 ", "0.1.0", "0,1",
@@ -327,7 +328,7 @@ mod tests {
         assert_eq!(FormatVersion::V0_10.previous(), Some(FormatVersion::V0_9));
         assert_eq!(FormatVersion::V0_9.next(), Some(FormatVersion::V0_10));
         assert_eq!(FormatVersion::CURRENT.next(), None);
-        assert_eq!(FormatVersion::new(0, 24).previous(), None);
+        assert_eq!(FormatVersion::new(0, 25).previous(), None);
     }
 
     #[test]

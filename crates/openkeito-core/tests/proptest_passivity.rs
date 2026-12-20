@@ -183,6 +183,7 @@ fn check_passive_rlc_case(case: &PassiveRlcCase, steps: usize, label: &str) {
                     nodes: [node_name(a), node_name(b)],
                     inductance_h: l,
                     initial_current_a: i0,
+                    artificial_line: false,
                     initialization: ComponentInitialization::Include,
                 }));
                 outputs.push(Output::BranchCurrent {
@@ -544,6 +545,7 @@ proptest! {
                         inductance_h: vec![vec![case.l11, l12], vec![l12, case.l22]],
                     },
                     impedance_changes: Vec::new(),
+                    artificial_line: false,
                     initialization: ComponentInitialization::Include,
                 }),
                 Component::Transformer(tx),
@@ -676,6 +678,7 @@ proptest! {
                     nodes: ["n2".to_string(), "n3".to_string()],
                     inductance_h: case.l1,
                     initial_current_a: case.i0,
+                    artificial_line: false,
                     initialization: ComponentInitialization::Include,
                 }),
                 Component::Resistor(Resistor {

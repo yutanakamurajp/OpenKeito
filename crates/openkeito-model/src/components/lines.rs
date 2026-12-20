@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::conductors::Ends;
-use super::three_phase::{sequence_matrix, square, BusRef, SquareMatrix};
+use super::three_phase::{sequence_matrix, square, BusRef, Impedance, SquareMatrix};
 use super::{ComponentInitialization, ComponentSpec};
 use crate::catalog::{self, p, ComponentInfo};
 use crate::check::{check_matrix, positive, range_error, sequence_of_three, sequence_values};
@@ -486,6 +486,167 @@ pub fn line_modes(per_km: &LineParameters, length_km: f64) -> Option<LineModes> 
         transform,
         resistance_coupling,
     })
+}
+
+/// Modes of an artificial transmission line approximating series R, L with
+/// travel time `tau_s` (one time step): `C_phase = tau_s^2 * L^{-1}`, so every
+/// mode has travel time `tau_s` and characteristic impedance `Z_c,k = L_k / tau_s`.
+///
+/// Simultaneously diagonalizes any symmetric positive-definite `L` and
+/// positive-semidefinite `R` by congruence (`L = S S^T`,
+/// `S^{-1} R S^{-T} = Q Lambda Q^T`, `W = Q^T S^{-1}` with unit-norm rows),
+/// giving zero modal resistance coupling (`resistance_coupling == 0.0`).
+pub fn artificial_line_modes(r: &[Vec<f64>], l: &[Vec<f64>], tau_s: f64) -> Option<LineModes> {
+    let n = l.len();
+    if n == 0
+        || !crate::matrix::is_square(l, n)
+        || !crate::matrix::is_square(r, n)
+        || !positive(tau_s)
+    {
+        return None;
+    }
+    let make_mode = |r_k: f64, l_k: f64| -> Option<LineMode> {
+        if !(positive(l_k) && r_k.is_finite() && r_k >= 0.0) {
+            return None;
+        }
+        let zc = l_k / tau_s;
+        let z_eff = zc + 0.25 * r_k;
+        let c_k = tau_s / zc;
+        if !(positive(zc) && positive(z_eff) && positive(1.0 / z_eff) && positive(c_k)) {
+            return None;
+        }
+        Some(LineMode {
+            surge_impedance_ohm: zc,
+            travel_time_s: tau_s,
+            resistance_ohm: r_k,
+        })
+    };
+    if n == 1 {
+        let mode = make_mode(r[0][0], l[0][0])?;
+        return Some(LineModes {
+            modes: vec![mode],
+            transform: vec![vec![1.0]],
+            resistance_coupling: 0.0,
+        });
+    }
+    let r_scale = r.iter().flatten().fold(0.0_f64, |acc, v| {
+        if v.is_finite() {
+            acc.max(v.abs())
+        } else {
+            f64::INFINITY
+        }
+    });
+    if !r_scale.is_finite() {
+        return None;
+    }
+    let s = cholesky(l)?;
+    let si = lower_inverse(&s);
+    if !si.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let a = mat_mul(&mat_mul(&si, r), &transposed(&si));
+    let mut symmetric = zeros(n);
+    for i in 0..n {
+        if !a[i][i].is_finite() {
+            return None;
+        }
+        symmetric[i][i] = a[i][i];
+        for j in 0..i {
+            let v = 0.5 * (a[i][j] + a[j][i]);
+            if !v.is_finite() {
+                return None;
+            }
+            symmetric[i][j] = v;
+            symmetric[j][i] = v;
+        }
+    }
+    let a_scale = symmetric
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    let r_tol = crate::check::MATRIX_TOLERANCE * r_scale;
+    let lambda_tol = 1e-12 * a_scale;
+    let (lambda, q) = jacobi(&symmetric);
+    let w_tilde = mat_mul(&transposed(&q), &si);
+    let mut transform = zeros(n);
+    let mut modes = Vec::with_capacity(n);
+    for k in 0..n {
+        if !lambda[k].is_finite() {
+            return None;
+        }
+        let norm2: f64 = w_tilde[k].iter().map(|v| v * v).sum();
+        let norm = norm2.sqrt();
+        if !positive(norm) {
+            return None;
+        }
+        for j in 0..n {
+            let entry = w_tilde[k][j] / norm;
+            if !entry.is_finite() {
+                return None;
+            }
+            transform[k][j] = entry;
+        }
+        let l_k = 1.0 / norm2;
+        let raw_r_k = lambda[k] * l_k;
+        // Clamp only tiny negative eigenvalues from floating-point roundoff
+        // (or matrix-tolerance noise accepted by `definiteness_ok`); reject
+        // genuinely indefinite resistance matrices.
+        if raw_r_k < -r_tol && lambda[k] < -lambda_tol {
+            return None;
+        }
+        let r_k = raw_r_k.max(0.0);
+        modes.push(make_mode(r_k, l_k)?);
+    }
+    Some(LineModes {
+        modes,
+        transform,
+        resistance_coupling: 0.0,
+    })
+}
+
+/// Modes of an artificial one-step line built from a `coupled_rl` [`Impedance`].
+/// Sequence parameters use the Clarke transformation (mode 0 zero-sequence,
+/// modes 1 and 2 positive-sequence); general matrices use congruence
+/// diagonalization ([`artificial_line_modes`]).
+pub fn artificial_line_modes_of_impedance(imp: &Impedance, tau_s: f64) -> Option<LineModes> {
+    if !positive(tau_s) {
+        return None;
+    }
+    match imp {
+        Impedance::Sequence {
+            r1_ohm,
+            l1_h,
+            r0_ohm,
+            l0_h,
+        } => {
+            let mut modes = Vec::with_capacity(3);
+            for (r_k, l_k) in [(*r0_ohm, *l0_h), (*r1_ohm, *l1_h), (*r1_ohm, *l1_h)] {
+                if !(positive(l_k) && r_k.is_finite() && r_k >= 0.0) {
+                    return None;
+                }
+                let zc = l_k / tau_s;
+                let z_eff = zc + 0.25 * r_k;
+                let c_k = tau_s / zc;
+                if !(positive(zc) && positive(z_eff) && positive(1.0 / z_eff) && positive(c_k)) {
+                    return None;
+                }
+                modes.push(LineMode {
+                    surge_impedance_ohm: zc,
+                    travel_time_s: tau_s,
+                    resistance_ohm: r_k,
+                });
+            }
+            Some(LineModes {
+                modes,
+                transform: clarke(),
+                resistance_coupling: 0.0,
+            })
+        }
+        Impedance::Matrix {
+            resistance_ohm,
+            inductance_h,
+        } => artificial_line_modes(resistance_ohm, inductance_h, tau_s),
+    }
 }
 
 /// How far the travel time of a mode may be below the time step and still

@@ -38,8 +38,8 @@ The methods behind them are in [numerical-method.md](numerical-method.md).
 }
 ```
 
-The top level has `format` (`"openkeito-model"`), `version` (`"0.23"` is the current version;
-`"0.1"` to `"0.22"` are read as before), the free texts `name` and
+The top level has `format` (`"openkeito-model"`), `version` (`"0.24"` is the current version;
+`"0.1"` to `"0.23"` are read as before), the free texts `name` and
 `description`, `simulation`, `components`, `controls`, `outputs` and, for `openkeito scan`,
 `frequency_scan`. A field that the schema does not have is an error.
 
@@ -48,7 +48,7 @@ The top level has `format` (`"openkeito-model"`), `version` (`"0.23"` is the cur
 A model may use what its `version` has: a type or a field that a later version adds gets E102,
 whose hint names the version needed and what the versions up to it add. A version is two whole
 numbers joined by `.` and compared as numbers (`"0.10"` is later than `"0.9"`); `"0.010"` or
-`"0.24"` is not a supported version (E101). A model of an older version is also a model of
+`"0.25"` is not a supported version (E101). A model of an older version is also a model of
 every newer one, except for a few rules that changed what a model means where it leaves a
 matter out, and that no field names:
 
@@ -80,7 +80,7 @@ values in [0, 1000)). That can move the results in their last digits.
 
 | Type | What it is |
 |---|---|
-| `resistor`, `inductor`, `capacitor` | linear R, L and C between two nodes |
+| `resistor`, `inductor`, `capacitor` | linear R, L and C between two nodes (`inductor` accepts optional [`artificial_line`](#artificial-one-step-lines), `"0.24"`) |
 | `voltage_source`, `current_source` | ideal sources with a waveform: `dc`, `sine`, `step` and, from `"0.17"`, `table`, `ramp`, `double_exponential` and `heidler` ([below](#source-waveforms)) |
 | `switch` | switch (circuit breaker) commanded by times or, from `"0.16"`, by a control signal ([`command`](#breakers)); ideal by default, or with `on_resistance_ohm` / `off_resistance_ohm` from `"0.13"`; opens at a current zero by default and closes at a voltage zero with `close_at_voltage_zero` (`"0.16"`) |
 | `three_phase_switch` | three-phase switch between two buses: a `switch` per phase, each opening and closing at its own zero ([below](#breakers), `"0.16"`) |
@@ -95,7 +95,7 @@ values in [0, 1000)). That can move the results in their last digits.
 | `three_phase_current_source` | balanced current injection |
 | `three_phase_load` | constant impedance in star for a given P and Q |
 | `voltage_dependent_load` | load whose powers follow its voltage (constant power, current or impedance, any exponent, ZIP) and whose P and Q can be control signals ([below](#voltage-dependent-load), `"0.17"`) |
-| `coupled_rl` | three (or [N](#lines-and-coupled-branches-of-n-conductors)) coupled series branches |
+| `coupled_rl` | three (or [N](#lines-and-coupled-branches-of-n-conductors)) coupled series branches (accepts optional [`artificial_line`](#artificial-one-step-lines), `"0.24"`) |
 | `pi_line` | line as cascaded pi sections, of three phases or N conductors |
 | `bergeron_line` | line with distributed constant parameters (travelling waves), of three phases or N conductors |
 | `frequency_dependent_line` | line whose parameters depend on the frequency: modes of a constant transformation, each with fitted rational functions ([below](#frequency-dependent-line), `"0.15"`) |
@@ -111,7 +111,7 @@ values in [0, 1000)). That can move the results in their last digits.
 | `electrolyzer_stack` | stack of electrolysis cells in series: the empirical cell voltage of the current density and the temperature (the form of Ulleberg 2003), with a double layer capacitance and, from `"0.22"`, the temperature as a control signal and the PEM cell in its physical Tafel form ([below](#electrolyzer-stack), `"0.16"`) |
 
 The control blocks are listed under [Controls](#controls). `openkeito components` is the
-complete list (42 components and 42 control blocks in format version `"0.23"`).
+complete list (42 components and 42 control blocks in format version `"0.24"`).
 
 ## Results of a run
 
@@ -519,11 +519,14 @@ Every structured document that the tool writes names itself at its top level:
   there on), `dense` or `sparse`. The summary reports the solver used and the largest
   condition estimate of its factorizations.
 - `simulation.partitioning` and `simulation.threads` (format version `"0.5"`): a
-  `bergeron_line` (and a `frequency_dependent_line` or `phase_domain_line`) has no matrix entry between its two ends,
+  `bergeron_line` (and a `frequency_dependent_line`, a `phase_domain_line`, or an
+  `inductor`/`coupled_rl` with [`"artificial_line": true`](#artificial-one-step-lines) from
+  format `"0.24"`) has no matrix entry between its two ends,
   so a circuit whose areas only such lines join is solved area by area, each part with its
   own matrix.
-  `partitioning` is `auto` (default: divided at these lines, where parts that a line joins
-  stay together up to 48 named nodes, 16 three-phase buses), `every_line` (divided at
+  `partitioning` is `auto` (default: divided at these lines, where parts that a physical line joins
+  stay together up to 48 named nodes, 16 three-phase buses; parts separated by an explicit
+  `artificial_line` are never merged back together), `every_line` (divided at
   every such line) or `off` (one matrix). A line whose buses another component also joins
   (a `pi_line` beside it, a transformer) does not divide. With `auto` the lines at which
   the parts that stay together are cut can depend on the order of the components: in
@@ -553,9 +556,23 @@ Every structured document that the tool writes names itself at its top level:
   `solver.parts`, `solver.largest_part_unknowns`, `solver.links` (lines between parts),
   `solver.threads` (the most threads that solved a step; it depends on the machine and
   on what the run measured, so it can differ between runs), `solver.switching_by_parts` with
-  `solver.switching_whole_reason` (why not), and `solver.steps_with_actions` with
+  `solver.switching_whole_reason` (why not), `solver.steps_with_actions` with
   `timing.action_steps_s` (the steps not solved as steps without an action, and their
-  time); W301 says
+  time), and—only when at least one component sets `"artificial_line": true`—`solver.artificial_lines`
+  (omitted when unused, so summaries of models without artificial lines are unchanged). Each
+  entry of `solver.artificial_lines` has:
+
+  | Field | Content |
+  |---|---|
+  | `component` | Name of the `inductor` or `coupled_rl` component |
+  | `delay_steps` | Travel time in time steps (always `1`) |
+  | `delay_s` | Travel time τ = `time_step_s` in seconds |
+  | `added_capacitance_f` | List of modal added shunt capacitances C_k = h² / L_k in farads (length 1 for `inductor`, N for N-conductor `coupled_rl`; zero-sequence first then two positive-sequence modes for sequence parameters) |
+  | `self_resonance_hz` | Branch self-resonance 1 / (2πh) in hertz |
+  | `quarter_wave_hz` | Quarter-wave resonance 1 / (4h) in hertz |
+  | `decouples_parts` | `true` when the two ends lie in different solved parts, `false` when `partitioning` is `"off"` or a parallel non-decoupled path keeps both ends in one part (W351) |
+
+  W301 says
   when `threads` asks for more than one thread in a circuit that is one part. In
   `openkeito batch`, cases that run at the same time use one thread each (also with
   `"auto"`). `simulation.threads` in the summary is what was asked for (a number or
@@ -705,10 +722,13 @@ Every structured document that the tool writes names itself at its top level:
   physical `tafel` block (in place of the coefficients of Ulleberg) to the
   [`electrolyzer_stack`](#electrolyzer-stack), and the
   [`transformer` of three to eight windings](#transformers-of-three-or-more-windings) with
-  `short_circuit` and `magnetizing_leakage`; `"0.23"` (the current version) adds the block
+  `short_circuit` and `magnetizing_leakage`; `"0.23"` adds the block
   [`positive_sequence`](#positive-sequence), `hold_angle_inputs` and `hold_angle_minimum_pu` of
   the `pll`, and `pll_hold_angle` of the `grid_following_converter` (any value of it, also
-  `"advance"`). Models of an older
+  `"advance"`); `"0.24"` (the current version) adds
+  [`artificial_line`](#artificial-one-step-lines) on `inductor` and `coupled_rl` (replacing a
+  series branch with an artificial one-step travelling-wave line to decouple parts of the
+  circuit, with mandatory warning W350). Models of an older
   version are read as before (in them, the names of the six functions stay free for signals and
   variables of an `expression`). A field of a later version written at its default value
   (`close_at_voltage_zero` false, `count_from` `"grid"`, as `zero_sequence_inverted` false
@@ -1246,6 +1266,69 @@ each a delay and an N×N matrix of rational functions, all with common poles wit
   conductors, 50 km, follows the exact solution of its line constants (numerical Laplace
   inversion) to an rms of 0.08 % (step 0.2 µs) and 0.70 % (1 µs) of the largest value of
   each column (`crates/openkeito-core/tests/pd_line.rs`).
+
+## Artificial one-step lines
+
+Format version `"0.24"` ([ADR 0010](adr/0010-artificial-one-step-line-for-explicit-decoupling.md)).
+A series `inductor` (single-phase) or `coupled_rl` (three-phase `buses` or 1 to 12 conductor
+`nodes`) accepts the optional boolean field `"artificial_line": true` (default `false`;
+setting it to `false` or omitting it changes nothing and does not require format `"0.24"`).
+The solver never inserts artificial lines automatically.
+
+```json
+{"type": "inductor", "name": "L_TIE", "nodes": ["n1", "n2"], "inductance_h": 0.015,
+ "artificial_line": true}
+{"type": "coupled_rl", "name": "TIE_RL", "buses": ["a2", "b2"],
+ "impedance": {"type": "sequence", "r1_ohm": 0.3, "l1_h": 0.015, "r0_ohm": 1.2, "l0_h": 0.045},
+ "artificial_line": true}
+```
+
+- **Approximation.** The branch inductance L is replaced by a travelling-wave line of fixed
+  one-step travel time τ = h (`time_step_s`), characteristic impedance Z_c = L / h, and added
+  shunt capacitance C = h² / L (roughly C / 2 to ground at each end; in phase coordinates for
+  multiphase `coupled_rl`, C_phase = h² L⁻¹). Series resistance R is placed in the Bergeron
+  R/4 − R/2 − R/4 form, and multiphase matrices are simultaneously diagonalized by congruence
+  so modal resistance coupling is zero for any symmetric L ≻ 0 and R ⪰ 0
+  ([numerical-method.md](numerical-method.md#artificial-one-step-lines)).
+  The short-circuit impedance relative error is tan(ωh) / (ωh) − 1, which stays at most
+  0.53 % (≤ 1 %) for frequencies f ≤ 1 / (50h).
+- **Output columns and end-current difference.** The component keeps its original output column
+  names (`I(<name>)` and `U(<name>)` for `inductor`; `I(<name>.a)`…`I(<name>.c)` or
+  `I(<name>.1)`…`I(<name>.N)` and `U(...)` for `coupled_rl`), so `"artificial_line": true` can
+  be toggled without editing `outputs` or control measurements. The reported branch current
+  `I(...)` is the current entering the sending end (`nodes[0]` or `buses[0]`); because of the
+  added shunt capacitance C = h² / L, the sending- and receiving-end currents differ by the
+  shunt charging current, of order O((h² / L) · dv/dt).
+- **Partitioning and `auto` merge exemption.** Under `"partitioning": "auto"` (the default) or
+  `"every_line"`, parts separated by an explicit `artificial_line` are never merged back
+  together regardless of part size (the 48-node merge rule of `"auto"` applies only to physical
+  lines). Under `"partitioning": "off"`, or whenever another non-decoupled component connects
+  the two ends in parallel, no split takes place and warning W351 is emitted.
+- **Switching steps and continuous-switching limitation.** Because τ = h, `solver.switching_by_parts`
+  is `false` with `solver.switching_whole_reason` `"a travel time of one step"`. Quiet steps
+  still run in parallel across parts (`plain_step`), which accelerates synchronous-machine and
+  fault-dominated AC networks. Circuits with continuous switching (PWM converters, diodes,
+  thyristors) fall back to whole-circuit serial stepping on every step and should not use
+  `artificial_line` ([performance.md](performance.md#artificial-one-step-lines-and-explicit-decoupling)).
+- **Restrictions and diagnostics.**
+  - **E102**: `"artificial_line": true` in a model with `version` `"0.23"` or older.
+  - **E350**: invalid use—a shunt branch (all nodes of one end equal to `"gnd"`), a `coupled_rl`
+    with `impedance_changes`, an `inductor` with non-zero `initial_current_a`, a component with
+    `"initialization": "zero_state"`, or failure of the modal decomposition (non-finite Z_c or
+    indefinite R).
+  - **E184**: artificial line on the dc part of `"initialization": "steady_state"`.
+  - **W350** (mandatory, in both `validate` and `run`): reports the 1-step delay, added modal
+    shunt capacitance C = h² / L (~half per end), branch self-resonance 1 / (2πh), quarter-wave
+    resonance 1 / (4h), the ≤ 1 % bound for f ≤ 1 / (50h), the effect of large neighbouring
+    inductances on resonance, and the continuous-switching limitation.
+  - **W351** (in both `validate` and `run`): `artificial_line` is enabled but does not decouple
+    parts (`partitioning` is `"off"` or a parallel non-decoupled path remains).
+  - **W230** (shared with `bergeron_line`): a mode of a `coupled_rl` artificial line has
+    R_k > Z_{c,k} = L_k / h (time constant L_k / R_k shorter than one step).
+- **Summary.** Every artificial line is recorded under `solver.artificial_lines` in
+  `summary.json` (key omitted when no component uses `artificial_line`).
+- `examples/artificial_line_two_area.json` decouples a two-area 66 kV 50 Hz network with a
+  single three-phase `coupled_rl` tie branch.
 
 ## Two-level bridge
 
@@ -3409,7 +3492,7 @@ errors, with W warnings.
 | E200–E208 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207); the equations can be solved, but rounding errors alone fix their solution (E208, below) |
 | E210 | run | writing the result failed |
 | W220–W225 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes); a factorization whose componentwise condition could not be bounded away from the limit of E208 within the iterations of its examination, so that it is neither shown unique nor shown not unique (W224: the run, the dc or phasor solution of the steady state, or the scan completes with the solution it has); under the trapezoidal rule, the alternation from step to step of the derivative of a capacitance or an inductance was growing at the end of the run (W225: a circuit of index 3; the run still completes) |
-| E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance; E230 also for a mode of a `frequency_dependent_line` and a group of a `phase_domain_line`; a travel time below two time steps, read by a straight line (W235, all three lines) |
+| E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance (W230 also for a `coupled_rl` with `artificial_line: true` when R_k > L_k / h); E230 also for a mode of a `frequency_dependent_line` and a group of a `phase_domain_line`; a travel time below two time steps, read by a straight line (W235, all three lines) |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
 | E234, W236–W239 | validation | `phase_domain_line`: matrices of the wrong size, not finite or not symmetric, poles and residues that do not fit together, a pole outside the left half plane, no group, a conductance that is not positive definite at a stage coefficient of the run or between them (E234); a recorded fit outside the rule of the fit (W236); fitted functions whose two-port is not passive (W237); poles of Yc or of the correction faster than 2/`time_step_s` under the trapezoidal rule (W238); a residue of the propagation function above 10 times its pole (W239) |
@@ -3427,6 +3510,7 @@ errors, with W warnings.
 | E320–E329, W320 | validation, run | control DLLs (`dll`): the path (E320), a build that does not load DLLs (E321), the outputs and parameters of the block (E322), a file that cannot be loaded or lacks a function (E323), the interface version or an RMS model (E324), ports (E325), parameters of the DLL (E326), the sample time (E327), an error that the DLL returned (E328), a `dll` block in a loop of blocks (E329), messages of the DLL and a failed `Model_Terminate` (W320) |
 | E330, E331, W330, W331 | validation; run (E331, W330, W331) | induction machines: both `load_torque` and `load_torque_signal` (E330); a steady state without a slip on the stable part of the torque-slip curve, a load torque beyond the largest torque at the solved voltage (E331); a steady state with no voltage at the terminals (a network that cannot drive a tenth of the no-load current of the machine), the machine starting at `initial_slip` without flux (W330); a speed below −0.01 pu (W331) |
 | E340–E342, W340 | validation | transformers of three or more windings ([above](#transformers-of-three-or-more-windings)): the number of windings and the lengths of the lists of rated voltages (E340); fields that do not fit the number of windings, pairs missing, given twice or not two windings i < j (E341); short-circuit reactances that are not those of a passive transformer, or `magnetizing_leakage` not less than the reactance of winding 0 with the others short-circuited (E342); short-circuit resistances whose matrix referred to winding 0 is not positive semidefinite, with the time constant of their growth (W340) |
+| E350, W350–W351 | validation | artificial one-step travelling-wave lines (`artificial_line: true` on `inductor` and `coupled_rl`, format `"0.24"`, requires `"0.24"` via E102): invalid use on a shunt branch, with `impedance_changes`, non-zero `initial_current_a`, `initialization: "zero_state"`, or decomposition failure (E350; dc steady-state part is rejected by E184); mandatory approximation notice giving the 1-step delay, added shunt capacitance, resonance estimates and continuous-switching limitation (W350; excessive modal resistance R_k > L_k / h also emits W230); artificial line that does not decouple parts because `partitioning` is `"off"` or a parallel non-decoupled path remains (W351) |
 | E400–E403 | validation | batch files |
 | E500–E507 | validation | schedule files (see [python.md](python.md#schedules-and-time-slices)) |
 | E510–E517 | Python | requirement files of grid-connection tests, checked by `openkeito.requirements` (see [python.md](python.md#requirement-files)) |

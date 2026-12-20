@@ -1,0 +1,128 @@
+{
+  "format": "openkeito-model",
+  "version": "0.24",
+  "name": "Two areas decoupled by an artificial one-step line",
+  "description": "Two 66 kV 50 Hz areas (each a source behind impedance, a 10 km pi_line feeder, and a load) joined by a three-phase coupled_rl tie branch with \"artificial_line\": true (format \"0.24\"). Replacing the tie inductance L with a one-step travelling-wave line (tau = h = 10 us, Z_c = L/h, added shunt capacitance C = h^2/L: 6.67 nF positive-sequence and 2.22 nF zero-sequence, self-resonance 15.9 kHz, quarter-wave 25.0 kHz) explicitly splits the circuit into two parts even under \"partitioning\": \"auto\" (explicit artificial lines are never merged back), while keeping the original I(TIE_RL.a..c) columns. Both validate and run emit warning W350 with the approximation parameters, and summary.json records the line under solver.artificial_lines. A three-phase fault to ground at bus b1 (40 to 80 ms, cleared at current zeros) stays within 1e-4 in steady state and 1 % during the fault relative to \"artificial_line\": false, with bit-identical results across thread counts.",
+  "simulation": {
+    "time_step_s": 1e-5,
+    "end_time_s": 0.1,
+    "initialization": "steady_state",
+    "switching": "interpolated",
+    "partitioning": "auto",
+    "threads": 2,
+    "output_interval_steps": 2
+  },
+  "components": [
+    {
+      "type": "three_phase_source",
+      "name": "GA",
+      "bus": "a1",
+      "line_voltage_rms_v": 66000.0,
+      "frequency_hz": 50.0,
+      "angle_deg": 0.0,
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.5,
+        "l1_h": 0.015,
+        "r0_ohm": 1.5,
+        "l0_h": 0.045
+      }
+    },
+    {
+      "type": "pi_line",
+      "name": "PL_A",
+      "buses": ["a1", "a2"],
+      "length_km": 10.0,
+      "sections": 1,
+      "per_km": {
+        "type": "sequence",
+        "r1_ohm_per_km": 0.06,
+        "l1_h_per_km": 0.001,
+        "c1_f_per_km": 1.1e-8,
+        "r0_ohm_per_km": 0.25,
+        "l0_h_per_km": 0.003,
+        "c0_f_per_km": 6.0e-9
+      }
+    },
+    {
+      "type": "three_phase_load",
+      "name": "LDA",
+      "bus": "a2",
+      "rated_voltage_kv": 66.0,
+      "rated_frequency_hz": 50.0,
+      "active_power_mw": 20.0,
+      "reactive_power_mvar": 5.0
+    },
+    {
+      "type": "coupled_rl",
+      "name": "TIE_RL",
+      "buses": ["a2", "b2"],
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.3,
+        "l1_h": 0.015,
+        "r0_ohm": 1.2,
+        "l0_h": 0.045
+      },
+      "artificial_line": true
+    },
+    {
+      "type": "three_phase_load",
+      "name": "LDB",
+      "bus": "b2",
+      "rated_voltage_kv": 66.0,
+      "rated_frequency_hz": 50.0,
+      "active_power_mw": 25.0,
+      "reactive_power_mvar": 6.0
+    },
+    {
+      "type": "pi_line",
+      "name": "PL_B",
+      "buses": ["b2", "b1"],
+      "length_km": 10.0,
+      "sections": 1,
+      "per_km": {
+        "type": "sequence",
+        "r1_ohm_per_km": 0.06,
+        "l1_h_per_km": 0.001,
+        "c1_f_per_km": 1.1e-8,
+        "r0_ohm_per_km": 0.25,
+        "l0_h_per_km": 0.003,
+        "c0_f_per_km": 6.0e-9
+      }
+    },
+    {
+      "type": "three_phase_source",
+      "name": "GB",
+      "bus": "b1",
+      "line_voltage_rms_v": 66000.0,
+      "frequency_hz": 50.0,
+      "angle_deg": -10.0,
+      "impedance": {
+        "type": "sequence",
+        "r1_ohm": 0.5,
+        "l1_h": 0.015,
+        "r0_ohm": 1.5,
+        "l0_h": 0.045
+      }
+    },
+    {
+      "type": "fault",
+      "name": "F1",
+      "bus": "b1",
+      "phases": ["a", "b", "c"],
+      "ground": true,
+      "fault_resistance_ohm": 1.0,
+      "start_time_s": 0.04,
+      "clear_time_s": 0.08,
+      "clear_at_current_zero": true
+    }
+  ],
+  "outputs": [
+    { "type": "bus_voltage", "bus": "a2" },
+    { "type": "bus_voltage", "bus": "b2" },
+    { "type": "bus_voltage", "bus": "b1" },
+    { "type": "branch_current", "component": "TIE_RL" },
+    { "type": "branch_current", "component": "F1" }
+  ]
+}

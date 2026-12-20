@@ -279,6 +279,21 @@ test("round-trip editing helpers preserve format/version and produce formatted J
   assert.equal(res.ok, true);
   assert.equal("initial_current_a" in res.model.components[2], false);
 
+  // Boolean artificial_line field is exposed on inductor and coupled_rl forms
+  for (const typeName of ["inductor", "coupled_rl"]) {
+    const entry = index.get(typeName);
+    const field = entry.fields.find((f) => f.name === "artificial_line");
+    assert.ok(field, `${typeName} catalog entry exposes artificial_line`);
+    assert.equal(field.kind, "boolean");
+    assert.equal(field.required, false);
+  }
+  res = setItemField(res.text, "components", 2, "artificial_line", true);
+  assert.equal(res.ok, true);
+  assert.equal(res.model.components[2].artificial_line, true);
+  res = setItemField(res.text, "components", 2, "artificial_line", undefined);
+  assert.equal(res.ok, true);
+  assert.equal("artificial_line" in res.model.components[2], false);
+
   res = updateSimulationField(res.text, "switching", "interpolated");
   assert.equal(res.ok, true);
   assert.equal(res.model.simulation.switching, "interpolated");

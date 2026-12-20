@@ -91,6 +91,21 @@ pub(super) fn inductor(b: &mut Builder, l: &model::Inductor) -> Expansion {
     Expansion::two_terminal(e, a, bb)
 }
 
+pub(super) fn inductor_artificial_line(
+    b: &mut Builder,
+    l: &model::Inductor,
+    modes: &model::LineModes,
+) -> Expansion {
+    let (a, bb) = b.two_nodes(&l.nodes);
+    let e = b.push(Box::new(element::BergeronLine::<3>::new(
+        l.name.clone(),
+        [a, None, None],
+        [bb, None, None],
+        modes,
+    )));
+    Expansion::two_terminal(e, a, bb)
+}
+
 pub(super) fn capacitor(b: &mut Builder, k: &model::Capacitor) -> Expansion {
     let (a, bb) = b.two_nodes(&k.nodes);
     let e = b.push(Box::new(element::Capacitor {
@@ -108,6 +123,36 @@ pub(super) fn capacitor(b: &mut Builder, k: &model::Capacitor) -> Expansion {
 
 pub(super) fn coupled_rl(b: &mut Builder, c: &model::CoupledRl) -> Expansion {
     by_conductors!(c.ends().count(), coupled_rl_of(b, c))
+}
+
+pub(super) fn coupled_rl_artificial_line(
+    b: &mut Builder,
+    c: &model::CoupledRl,
+    modes: &model::LineModes,
+) -> Expansion {
+    by_conductors!(c.ends().count(), coupled_rl_artificial_line_of(b, c, modes))
+}
+
+fn coupled_rl_artificial_line_of<const M: usize>(
+    b: &mut Builder,
+    c: &model::CoupledRl,
+    modes: &model::LineModes,
+) -> Expansion {
+    let ends = c.ends();
+    let labels = ends.labels();
+    let [from_names, to_names] = ends.node_lists();
+    let from: [_; M] = b.conductor_nodes(&from_names);
+    let to: [_; M] = b.conductor_nodes(&to_names);
+    let e = b.push(Box::new(element::BergeronLine::<M>::new(
+        c.name.clone(),
+        from,
+        to,
+        modes,
+    )));
+    Expansion {
+        currents: conductor_quantities(e, "", 0, 1.0, &labels),
+        voltages: conductor_differences(&from, &to, &labels),
+    }
 }
 
 fn coupled_rl_of<const M: usize>(b: &mut Builder, c: &model::CoupledRl) -> Expansion {

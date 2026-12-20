@@ -113,6 +113,34 @@
       }
     },
     {
+      "name": "artificial_line_two_area",
+      "model": "examples/artificial_line_two_area.json",
+      "counts": {
+        "artificial_lines": [{"added_capacitance_f":[2.222222222222223e-9,6.6666666666666685e-9,6.6666666666666685e-9],"component":"TIE_RL","decouples_parts":true,"delay_s":0.00001,"delay_steps":1,"quarter_wave_hz":24999.999999999996,"self_resonance_hz":15915.494309189531}],
+        "control_loop_iterations": 0,
+        "cycle_fallbacks": 0,
+        "event_count": 6,
+        "factorizations": 23,
+        "instant_limit_steps": 0,
+        "instants_within_steps": 3,
+        "largest_part_unknowns": 15,
+        "linear_solver": "dense",
+        "links": 1,
+        "max_operating_point_iterations_per_stage": 0,
+        "max_resolves_per_step": 0,
+        "operating_point_iterations": 0,
+        "parts": 2,
+        "resolves": 0,
+        "solves": 20022,
+        "split_steps": 3,
+        "steps": 10000,
+        "steps_with_actions": 944,
+        "switching_by_parts": false,
+        "switching_whole_reason": "a travel time of one step",
+        "unknowns": 27
+      }
+    },
+    {
       "name": "breaker_reclose",
       "model": "examples/breaker_reclose.json",
       "counts": {

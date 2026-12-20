@@ -193,6 +193,9 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
     let signals: BTreeSet<&str> = all_signals.iter().map(String::as_str).collect();
 
     check_connectivity(model, &nodes, &mut d);
+    if step_ok {
+        check_artificial_line_partitioning(model, &mut d);
+    }
 
     for (i, c) in model.components.iter().enumerate() {
         for (field, s) in c.spec().signals() {
@@ -444,6 +447,22 @@ fn additions(model: &Model) -> Vec<(FormatVersion, String)> {
                 if written {
                     v.push((FormatVersion::V0_22, format!("components[{i}].{field}")));
                 }
+            }
+        }
+        if let Component::Inductor(l) = c {
+            if l.artificial_line {
+                v.push((
+                    FormatVersion::V0_24,
+                    format!("components[{i}].artificial_line"),
+                ));
+            }
+        }
+        if let Component::CoupledRl(r) = c {
+            if r.artificial_line {
+                v.push((
+                    FormatVersion::V0_24,
+                    format!("components[{i}].artificial_line"),
+                ));
             }
         }
         if let Component::Switch(s) = c {
@@ -743,6 +762,10 @@ const VERSION_ADDITIONS: [(FormatVersion, &[&str]); SUPPORTED.len() - 1] = [
             "hold_angle_inputs and hold_angle_minimum_pu on pll",
             "pll_hold_angle on grid_following_converter",
         ],
+    ),
+    (
+        FormatVersion::V0_24,
+        &["artificial_line on inductor and coupled_rl"],
     ),
 ];
 
@@ -1285,6 +1308,126 @@ fn check_connectivity(model: &Model, nodes: &BTreeSet<&str>, d: &mut Vec<Diagnos
                 "Connect this part of the circuit to \"gnd\", for example through a large resistor."
             },
         ).about_nodes(about));
+    }
+}
+
+fn is_artificial_line(c: &Component) -> bool {
+    matches!(c, Component::Inductor(l) if l.artificial_line)
+        || matches!(c, Component::CoupledRl(r) if r.artificial_line)
+}
+
+fn decoupled_line_ends(c: &Component) -> Option<[Vec<String>; 2]> {
+    match c {
+        Component::BergeronLine(l) => Some(l.ends().node_lists()),
+        Component::FrequencyDependentLine(l) => Some(l.ends().node_lists()),
+        Component::PhaseDomainLine(l) => Some(l.ends().node_lists()),
+        Component::Inductor(l) if l.artificial_line => {
+            Some([vec![l.nodes[0].clone()], vec![l.nodes[1].clone()]])
+        }
+        Component::CoupledRl(r) if r.artificial_line => Some(r.ends().node_lists()),
+        _ => None,
+    }
+}
+
+/// W351: an artificial line that does not decouple two parts of the circuit
+/// (either because `simulation.partitioning` is `"off"` or because another
+/// non-decoupled path connects its two ends).
+fn check_artificial_line_partitioning(model: &Model, d: &mut Vec<Diagnostic>) {
+    let artificial: Vec<usize> = model
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            if !is_artificial_line(c) {
+                return false;
+            }
+            let p = format!("components[{i}]");
+            let own = format!("{p}.");
+            !d.iter()
+                .any(|e| e.severity == Severity::Error && (e.path == p || e.path.starts_with(&own)))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if artificial.is_empty() {
+        return;
+    }
+    if model.simulation.partitioning() == Partitioning::Off {
+        for i in artificial {
+            let name = model.components[i].name();
+            d.push(
+                Diagnostic::warning(
+                    "W351",
+                    format!("components[{i}].artificial_line"),
+                    format!(
+                        "\"{name}\" has \"artificial_line\": true, but simulation.partitioning \
+                         is \"off\", so the approximation is applied without dividing the circuit"
+                    ),
+                    "Set simulation.partitioning to \"auto\" or \"every_line\", or remove \
+                     \"artificial_line\" from this component.",
+                )
+                .about_components([name.to_string()]),
+            );
+        }
+        return;
+    }
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for c in &model.components {
+        for n in c.node_names() {
+            if n != GROUND && !index.contains_key(&n) {
+                let id = index.len();
+                index.insert(n, id);
+            }
+        }
+    }
+    let mut sets = Sets::new(index.len());
+    let mut join_nodes = |nodes: &[String]| {
+        let mut first = None;
+        for n in nodes.iter().filter(|n| *n != GROUND) {
+            let id = index[n];
+            match first {
+                None => first = Some(id),
+                Some(f) => {
+                    sets.join(f, id);
+                }
+            }
+        }
+    };
+    for c in &model.components {
+        match decoupled_line_ends(c) {
+            Some(ends) => ends.iter().for_each(|end| join_nodes(end)),
+            None => join_nodes(&c.node_names()),
+        }
+    }
+    for i in artificial {
+        let c = &model.components[i];
+        let Some([from, to]) = decoupled_line_ends(c) else {
+            continue;
+        };
+        let root_of = |end: &[String], sets: &mut Sets| {
+            end.iter()
+                .find(|n| *n != GROUND)
+                .and_then(|n| index.get(n))
+                .map(|&id| sets.find(id))
+        };
+        if let (Some(a), Some(b)) = (root_of(&from, &mut sets), root_of(&to, &mut sets)) {
+            if a == b {
+                let name = c.name();
+                d.push(
+                    Diagnostic::warning(
+                        "W351",
+                        format!("components[{i}].artificial_line"),
+                        format!(
+                            "\"{name}\" has \"artificial_line\": true, but both ends stay in the \
+                             same part through another non-decoupled path, so the approximation \
+                             is applied without dividing the circuit"
+                        ),
+                        "Remove \"artificial_line\" from this component, or also decouple the \
+                         parallel path between its ends.",
+                    )
+                    .about_components([name.to_string()]),
+                );
+            }
+        }
     }
 }
 
@@ -2626,13 +2769,13 @@ mod tests {
         for version in SUPPORTED_VERSIONS {
             assert!(validate(&model(version)).is_empty(), "version {version}");
         }
-        let d = validate(&model("0.24"));
+        let d = validate(&model("0.25"));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, "E101");
-        assert!(d[0].hint.contains("\"version\": \"0.23\""), "{}", d[0].hint);
+        assert!(d[0].hint.contains("\"version\": \"0.24\""), "{}", d[0].hint);
         assert!(
             d[0].hint.contains(
-                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20, 0.21, 0.22, 0.23"
+                "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.20, 0.21, 0.22, 0.23, 0.24"
             ),
             "{}",
             d[0].hint

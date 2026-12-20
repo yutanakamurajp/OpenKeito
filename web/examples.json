@@ -88,6 +88,13 @@
       "columns": ["V(b1.a)", "V(b1.b)", "V(b1.c)", "I(F1.a)", "I(F1.b)", "I(F1.c)"]
     },
     {
+      "file": "artificial_line_two_area.json",
+      "group": "network",
+      "title": "Two areas decoupled by an artificial one-step line",
+      "description": "Two 66 kV areas joined by a three-phase coupled_rl branch marked \"artificial_line\": true (format 0.24): the one-step travelling-wave approximation splits the circuit into two parts with warning W350 and keeps steady-state error below 1e-4 and fault voltage error below 1 %.",
+      "columns": ["V(a2.a)", "V(b2.a)", "V(b1.a)", "I(TIE_RL.a)", "I(F1.a)"]
+    },
+    {
       "file": "three_winding_transformer.json",
       "group": "network",
       "title": "Three-winding transformer with a negative star branch",

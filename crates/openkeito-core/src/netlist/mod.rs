@@ -157,6 +157,8 @@ pub(crate) struct Netlist {
     /// the nodes its expansion asked for (gnd too), in the order it asked.
     /// Empty unless the circuit was built for that.
     pub asked: Vec<(String, Vec<String>)>,
+    /// Series branches expanded as artificial one-step travelling-wave lines.
+    pub artificial_lines: Vec<crate::sim::ArtificialLineReport>,
 }
 
 /// An internal quantity of an element offered as a signal.
@@ -591,7 +593,30 @@ impl Division {
         for i in 0..names.len() {
             size[root(&mut parent, i)] += 1;
         }
+        // Explicitly specified artificial lines must never be merged back
+        // together under `partitioning: "auto"`, even across a parallel
+        // physical travelling-wave line.
+        let mut explicit_cuts: Vec<(usize, usize)> = Vec::new();
+        if limit > 0 {
+            for c in &m.components {
+                if !is_artificial_line(c) {
+                    continue;
+                }
+                let Some(ends) = ends(c) else { continue };
+                let mut reps = ends
+                    .iter()
+                    .map(|end| end.iter().find(|n| *n != GROUND).map(|n| index[n]));
+                if let (Some(Some(u)), Some(Some(v))) = (reps.next(), reps.next()) {
+                    if root(&mut parent, u) != root(&mut parent, v) {
+                        explicit_cuts.push((u, v));
+                    }
+                }
+            }
+        }
         for c in &m.components {
+            if is_artificial_line(c) {
+                continue;
+            }
             let Some(ends) = ends(c) else { continue };
             let mut roots = ends.iter().map(|end| {
                 end.iter()
@@ -600,8 +625,15 @@ impl Division {
             });
             if let (Some(Some(a)), Some(Some(b))) = (roots.next(), roots.next()) {
                 if a != b && size[a] + size[b] <= limit {
-                    parent[b] = a;
-                    size[a] += size[b];
+                    let blocked = explicit_cuts.iter().any(|&(u, v)| {
+                        let ru = root(&mut parent, u);
+                        let rv = root(&mut parent, v);
+                        (ru == a && rv == b) || (ru == b && rv == a)
+                    });
+                    if !blocked {
+                        parent[b] = a;
+                        size[a] += size[b];
+                    }
                 }
             }
         }
@@ -634,13 +666,22 @@ impl Division {
     }
 }
 
+fn is_artificial_line(c: &Component) -> bool {
+    matches!(c, Component::Inductor(l) if l.artificial_line)
+        || matches!(c, Component::CoupledRl(r) if r.artificial_line)
+}
+
 /// The nodes of each end of a component with decoupled ends (a
-/// travelling-wave line).
+/// travelling-wave line or an explicitly decoupled artificial one-step line).
 fn line_ends(c: &Component) -> Option<[Vec<String>; 2]> {
     match c {
         Component::BergeronLine(l) => Some(l.ends().node_lists()),
         Component::FrequencyDependentLine(l) => Some(l.ends().node_lists()),
         Component::PhaseDomainLine(l) => Some(l.ends().node_lists()),
+        Component::Inductor(l) if l.artificial_line => {
+            Some([vec![l.nodes[0].clone()], vec![l.nodes[1].clone()]])
+        }
+        Component::CoupledRl(r) if r.artificial_line => Some(r.ends().node_lists()),
         _ => None,
     }
 }
@@ -815,6 +856,8 @@ fn build_parts(
 
     let mut raw_currents: Raw = Vec::new();
     let mut raw_voltages: Raw = Vec::new();
+    let mut artificial_lines = Vec::new();
+    let h = m.simulation.time_step_s;
     for (index, c) in m.components.iter().enumerate() {
         b.current = division.component_part[index];
         let own = zoning.component_part[index];
@@ -827,11 +870,34 @@ fn build_parts(
         b.component_dc = dc.component[index];
         b.current_dc = b.component_dc && !model::is_converter(c);
         *b.ports.borrow_mut() = division.joins[index].then(Vec::new);
+        if is_artificial_line(c) {
+            let modes = validated.line_modes(index);
+            let added_capacitance_f: Vec<f64> = modes
+                .modes
+                .iter()
+                .map(|mode| mode.travel_time_s / mode.surge_impedance_ohm)
+                .collect();
+            artificial_lines.push(crate::sim::ArtificialLineReport {
+                component: c.name().to_string(),
+                delay_steps: 1,
+                delay_s: h,
+                added_capacitance_f,
+                self_resonance_hz: 1.0 / (2.0 * std::f64::consts::PI * h),
+                quarter_wave_hz: 1.0 / (4.0 * h),
+                decouples_parts: division.joins[index],
+            });
+        }
         // One line per component type.
         let x = match c {
             Component::Resistor(c) => passive::resistor(&mut b, c),
             Component::ControlledResistor(c) => passive::controlled_resistor(&mut b, c),
-            Component::Inductor(c) => passive::inductor(&mut b, c),
+            Component::Inductor(c) => {
+                if c.artificial_line {
+                    passive::inductor_artificial_line(&mut b, c, validated.line_modes(index))
+                } else {
+                    passive::inductor(&mut b, c)
+                }
+            }
             Component::Capacitor(c) => passive::capacitor(&mut b, c),
             Component::ControlledInductor(c) => passive::controlled_inductor(&mut b, c),
             Component::ControlledCapacitor(c) => passive::controlled_capacitor(&mut b, c),
@@ -844,7 +910,13 @@ fn build_parts(
             Component::ThreePhaseSwitch(c) => switches::three_phase_switch(&mut b, c),
             Component::Thyristor(c) => switches::thyristor(&mut b, c),
             Component::ThreePhaseSource(c) => sources::three_phase_source(&mut b, c),
-            Component::CoupledRl(c) => passive::coupled_rl(&mut b, c),
+            Component::CoupledRl(c) => {
+                if c.artificial_line {
+                    passive::coupled_rl_artificial_line(&mut b, c, validated.line_modes(index))
+                } else {
+                    passive::coupled_rl(&mut b, c)
+                }
+            }
             Component::PiLine(c) => lines::pi_line(&mut b, c),
             Component::Transformer(c) => transformers::transformer(&mut b, c),
             Component::ThreePhaseTransformer(c) => {
@@ -1023,6 +1095,7 @@ fn build_parts(
         order: moved,
         signal_index,
         asked,
+        artificial_lines,
     }
 }
 

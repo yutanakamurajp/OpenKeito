@@ -2251,6 +2251,100 @@ rounding (2e-14 in the test); otherwise it departs by the error of the reading a
 of the first readings, which reach t = 0) and the error of the method in the rest of the
 circuit.
 
+### Artificial one-step lines
+
+Format `"0.24"` ([ADR 0010](adr/0010-artificial-one-step-line-for-explicit-decoupling.md)) lets a
+model mark a series `inductor` or `coupled_rl` with `"artificial_line": true` so that it
+decouples the two ends across a time step without requiring a physical travelling-wave line
+[Dommel 1969; Dommel, EMTP Theory Book, chapter 4; Falcão et al. 1993; Marti and Linares 1994].
+The solver never inserts artificial lines automatically.
+
+**Single-phase formulation and frequency error.** Replacing a lossless series inductance L > 0
+by a travelling-wave line of fixed one-step travel time τ = h (`time_step_s`) gives
+characteristic impedance and added total shunt capacitance
+
+```
+τ = h,     Z_c = L / h,     C = τ / Z_c = h² / L
+```
+
+For angular frequency ω = 2πf, the exact two-port ABCD matrix has series equivalent-π impedance
+Z_series(ω) = j Z_c sin(ωh) ≈ jωL (1 − (ωh)²/6), shunt admittance at each end
+Y_shunt(ω) = j (1/Z_c) tan(ωh/2) ≈ jω(C/2) = jω h²/(2L), and short-circuit input impedance
+(far end grounded)
+
+```
+Z_sc(ω) = j Z_c tan(ωh) = jωL · tan(ωh) / (ωh)
+ε_sc(ω) = (Z_sc(ω) − jωL) / (jωL) = tan(ωh) / (ωh) − 1 = (ωh)²/3 + 2(ωh)⁴/15 + O((ωh)⁶)
+```
+
+- For f ≤ 1 / (50h) (ωh ≤ π/25), the short-circuit impedance relative error stays at most
+  0.530 % (≤ 1 %); at 50 Hz it is 3.29e-6 for h = 10 µs and 1.32e-5 for h = 20 µs. Doubling the
+  delay to τ = 2h would quadruple both C and ε_sc (2.16 % at f = 1/(50h)), so the delay is
+  fixed at one step.
+- The added shunt capacitance introduces a branch LC self-resonance at
+  f_self = 1 / (2π√(LC)) = 1 / (2πh) and a first quarter-wave pole of Z_sc at
+  f_{λ/4} = 1 / (4h) (for h = 10 µs: 15.92 kHz and 25.0 kHz). When the half-end capacitance
+  C/2 = h²/(2L) faces a larger neighbouring network inductance L_ext ≫ L, their parallel
+  resonance drops to approximately f_res ≈ (1/(2πh))√(2L/L_ext).
+
+**Multiphase congruence simultaneous diagonalization.** For an N-conductor `coupled_rl` with
+symmetric positive-definite L ≻ 0 and symmetric positive-semidefinite R ⪰ 0, choosing the
+artificial phase capacitance matrix C_phase = h² L⁻¹ makes L·C_phase = h² I_N, so every mode
+shares the exact degenerate travel time τ = h. Using that degeneracy to diagonalize L and R
+simultaneously by congruence [Golub, Van Loan]:
+
+```
+L = S·Sᵀ  (Cholesky),     A = S⁻¹·R·S⁻ᵀ = Q·Λ·Qᵀ  (Jacobi),     W̃ = Qᵀ·S⁻¹
+W_k = W̃_k / ‖W̃_k‖₂,     L_k = 1 / ‖W̃_k‖₂²,     R_k = λ_k L_k,     Z_{c,k} = L_k / h,     C_k = h² / L_k
+```
+
+This satisfies W·L·Wᵀ = diag(L_k), W·R·Wᵀ = diag(R_k), and Wᵀ·diag(C_k)·W = h² L⁻¹ = C_phase
+to rounding (off-diagonal residuals ~ 2e-16 in tests), so modal resistance coupling is
+identically zero and neither W231 nor E231 occurs. Sequence parameters (`"type": "sequence"`)
+reduce directly to the Clarke transformation [Clarke] with mode 0 = (R0, L0) and modes 1, 2 =
+(R1, L1). Tiny negative Jacobi eigenvalues within the matrix tolerance of positive
+semidefiniteness are clamped to zero; genuinely indefinite R matrices are rejected.
+
+**Loss placement and energy boundedness.** Each mode is expanded directly into the existing
+`BergeronLine<M>` element with R/4 − R/2 − R/4 lumped series resistance [Dommel, EMTP Theory
+Book, chapter 4], adding no internal nodes and keeping the branch output columns (`I(<name>)`
+or `I(<name>.a)` at the sending end; the receiving-end current differs by the charging current
+O((h²/L)·dv/dt)). Compared with splitting resistance equally at the two ends (R/2 − 0 − R/2),
+the Bergeron placement reduces the low-frequency equivalent-π series error by 25 %
+(+(3/16)(R/Z_c)² vs +(1/4)(R/Z_c)² in effective inductance) and inherits the 2S-DIRK discrete
+energy-boundedness proof of [ADR 0007](adr/0007-line-reads-delayed-waves-by-cell-remap-after-lock.md)
+for all R ≥ 0 between linear passive terminations with switches. When R_k > Z_{c,k} = L_k / h
+(time constant L_k / R_k < h), validation emits W230.
+
+**Relation to `plain_step` and `step_parts`, and limits of use.** Because every mode has
+τ = h (`Delay::Whole(1)`), the second stage of a step reads the start of the same step where
+the opposite end may hold a post-action sample. The line therefore cannot be solved apart during
+switching steps: `solver.switching_by_parts` is `false` with
+`solver.switching_whole_reason` `"a travel time of one step"`, disabling per-part switching
+(`step_parts`) and windowed multi-step chunks (`step_chunk`). Quiet steps with no scheduled
+actions and no active zero-crossing watch (`locate == false`) still execute in parallel across
+parts through `plain_step`, which accelerates synchronous-machine and fault-dominated AC
+networks where >95 % of steps are quiet. Conversely, artificial lines are unsuitable in the
+following cases:
+
+- **Continuous-switching circuits (PWM converters, diodes, thyristors):** every step watches
+  zero crossings or gate edges, so disabling `switching_by_parts` and windowed chunks forces the
+  entire circuit onto serial whole-circuit stepping and makes multi-thread runs much slower
+  ([performance.md](performance.md#artificial-one-step-lines-and-explicit-decoupling)).
+- **Large time steps h or small branch inductances L:** C = h² / L grows quadratically with h
+  and inversely with L, lowering f_self, f_{λ/4}, and the resonance with neighbouring
+  inductances.
+- **Direct cut at a bolted (zero-resistance) fault bus:** placing an artificial line terminal
+  directly on a zero-resistance fault introduces high-frequency reflections and current-zero
+  timing shifts during the fault.
+- **Short physical lines with significant shunt capacitance (`pi_line`):** adding C = h² / L on
+  top of physical shunt capacitance double-counts capacitance; `artificial_line` is therefore
+  restricted to series `inductor` and `coupled_rl` branches (not `pi_line`).
+- **Unsupported combinations:** shunt branches (one end all `"gnd"`), `coupled_rl` with
+  `impedance_changes`, `inductor` with non-zero `initial_current_a`, and
+  `"initialization": "zero_state"` are rejected (E350); artificial lines on the dc part of
+  `"initialization": "steady_state"` are rejected (E184).
+
 ### Frequency-dependent lines
 
 `frequency_dependent_line` (format `"0.15"`) is the line of [J. Marti 1982] in the form of
@@ -4597,15 +4691,20 @@ blocks can be factorized and solved one by one, in any order or at the same time
 this.
 
 **Division.** The nodes of the model are joined by every component except, for a
-`bergeron_line`, across its two ends (the three phases of an end stay together: its
+`bergeron_line`, `frequency_dependent_line`, `phase_domain_line`, or an `inductor`/`coupled_rl`
+with [`"artificial_line": true`](#artificial-one-step-lines), across its two ends (the
+conductors of an end stay together: its
 conductance matrix couples them). The connected sets are the parts. A line whose two ends
 lie in one part, because a pi line, a transformer or any other component also joins them,
-is an ordinary element of that part; the others are the links between parts. Islands
-that nothing joins are parts as well. With `auto` (the default), two parts that a line
+is an ordinary element of that part (for an artificial line, validation emits W351); the others
+are the links between parts. Islands
+that nothing joins are parts as well. With `auto` (the default), two parts that a physical line
 joins are put together again while they have no more than 48 named nodes between them (16
 three-phase buses): every part and every link costs 10 to 50 ns in each step (the port
 buffers below), which is 3 to 30 % of the step when a part is a single bus with a load.
-`every_line` divides at every line, `off` not at all.
+Parts separated by an explicit `artificial_line` are never merged back under `auto`.
+`every_line` divides at every line, `off` not at all (an artificial line under `off` also
+emits W351).
 
 **What a part owns.** Each part has its unknowns, numbered from 0 (node voltages, then
 the inner nodes and branch currents of its components in the order of the model), its

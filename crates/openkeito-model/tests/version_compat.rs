@@ -24,9 +24,22 @@ fn fixture(v: FormatVersion) -> String {
     std::fs::read_to_string(compat_dir().join(file_name(v))).unwrap()
 }
 
+fn assert_expected_warnings(v: FormatVersion, warnings: &[openkeito_model::Diagnostic]) {
+    if v == FormatVersion::V0_24 {
+        let codes: Vec<&str> = warnings.iter().map(|w| w.code).collect();
+        assert_eq!(
+            codes,
+            ["W350"],
+            "{v} adds artificial_line, which emits mandatory W350: {warnings:#?}"
+        );
+    } else {
+        assert!(warnings.is_empty(), "{v}: {warnings:#?}");
+    }
+}
+
 fn load(v: FormatVersion) -> Model {
     let loaded = load_str(&fixture(v)).unwrap_or_else(|d| panic!("{v}: {d:#?}"));
-    assert!(loaded.warnings.is_empty(), "{v}: {:#?}", loaded.warnings);
+    assert_expected_warnings(v, &loaded.warnings);
     loaded.model.into_model()
 }
 
@@ -99,7 +112,7 @@ fn every_fixture_is_refused_at_the_version_before_its_own() {
 
 #[test]
 fn a_version_that_is_not_supported_is_refused_with_e101() {
-    for text in ["0.24", "0.010", "1.0", "latest"] {
+    for text in ["0.25", "0.010", "1.0", "latest"] {
         let errors = load_str(&declared_as(FormatVersion::V0_1, text)).unwrap_err();
         assert_eq!(errors.len(), 1, "{text}: {errors:#?}");
         assert_eq!(errors[0].code, "E101");
@@ -171,7 +184,7 @@ fn every_fixture_migrates_to_the_current_version_with_the_same_meaning() {
         // current version.
         let text = serde_json::to_string_pretty(&m.model).unwrap();
         let again = load_str(&text).unwrap_or_else(|d| panic!("{v}: {d:#?}"));
-        assert!(again.warnings.is_empty(), "{v}: {:#?}", again.warnings);
+        assert_expected_warnings(v, &again.warnings);
         assert_eq!(
             serde_json::to_value(&again.model).unwrap(),
             serde_json::to_value(&m.model).unwrap(),

@@ -52,3 +52,4 @@ none.
 | [0007](0007-line-reads-delayed-waves-by-cell-remap-after-lock.md) | After many actions, a line reads its delayed waves by a remap of the solved cells | Accepted |
 | [0008](0008-instant-timer-reads-input-changes-by-preview.md) | A timer that counts from instants takes the instant at which its input changes, found by preview | Accepted |
 | [0009](0009-per-part-diode-peaks-and-condition-number.md) | Each part of a divided circuit keeps its own diode-threshold peaks and regular condition estimate | Accepted |
+| [0010](0010-artificial-one-step-line-for-explicit-decoupling.md) | Explicit artificial one-step travelling-wave lines for circuit decoupling | Accepted |
