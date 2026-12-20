@@ -418,15 +418,21 @@ fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
     // actions: 0.97e-2 (grid) and 1.2e-2 (interpolated; 1.84e-2 with the
     // cubic through the same place of four steps before the lock, whose
     // front overshoots by 1/16). With the remap of the cells after the lock
-    // (docs/adr/0007) 7.06e-2 and 8.77e-2: the diodes act far more than 8
-    // times in the part of the line ends, and the remap, of first order
-    // across cells of unequal lengths, follows how each run splits its
-    // steps. These bounds are of the accuracy of the parts on their own; the
-    // divided runs still agree with each other to the bit (threads and
-    // orders, `check`) and with the undivided run to 6.8e-11 (grid) and
-    // 3.8e-7 (interpolated; 3.1e-6 measured on Linux) when the whole
-    // circuit takes the actions.
-    for (switching, by_parts) in [("grid", 8e-2), ("interpolated", 1e-1)] {
+    // (docs/adr/0007) 1.80e-1 (grid) and 8.77e-2 (interpolated): the diodes
+    // act far more than 8 times in the part of the line ends, and the remap,
+    // of first order across cells of unequal lengths, follows how each run
+    // splits its steps. Under `grid`, once each end of a line solved apart
+    // reads its own history independently (not leaking end 0's grid-point
+    // action into a quiet end 1), end 1 of LINE2 enters the post-lock cell
+    // remap one step after the undivided run (at step 643 instead of 642),
+    // giving a single-step 1.80e-1 difference on the arriving front at V(b3.c)
+    // (7.06e-2 before, when end 0's action leaked to end 1; V(b2.c) is
+    // 5.90e-2). These bounds are of the accuracy of the parts on their own;
+    // the divided runs still agree with each other to the bit (threads and
+    // orders, `check`) and with the undivided run to 7.6e-11 (grid) and
+    // 3.8e-7 (interpolated; 3.1e-6 measured on Linux) when the whole circuit
+    // takes the actions.
+    for (switching, by_parts) in [("grid", 2e-1), ("interpolated", 1e-1)] {
         // Solved over the whole circuit at every action, the divided run
         // takes the diode states on the solution as the undivided one, with
         // thresholds far above rounding (1e-6 of the largest values): both

@@ -86,6 +86,10 @@ impl Element for StackResistor {
     fn reads_signals(&self) -> bool {
         true
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.temperature.signal);
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         let (t, below, above) = self.temperature.read(signals);
         self.limited.below += u64::from(below);
@@ -166,6 +170,10 @@ impl Element for StackSource {
     fn reads_signals(&self) -> bool {
         true
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.temperature.signal);
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         let (t, _, _) = self.temperature.read(signals);
         let e = self.temperature.stack.at(t).0;
@@ -225,6 +233,10 @@ impl Element for StackActivation {
         self.activation.update_dc(x, tol)
     }
     fn reads_signals(&self) -> bool {
+        true
+    }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.temperature.signal);
         true
     }
     /// A new (a, b) moves the right-hand side only: the line through the

@@ -63,6 +63,7 @@ pub(super) fn initial_value(start: bool, held: &mut f64, input: f64) -> f64 {
     *held
 }
 
+#[derive(Clone)]
 pub(super) struct Limiter {
     input: usize,
     min: Option<Bound>,
@@ -95,6 +96,9 @@ impl Block for Limiter {
     }
     fn has_preview(&self) -> bool {
         true
+    }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
     }
 }
 
@@ -140,6 +144,7 @@ impl Block for RateLimiter {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct DeadBand {
     input: usize,
     lower: f64,
@@ -173,8 +178,12 @@ impl Block for DeadBand {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) enum Product {
     Inline { inputs: [usize; 4], len: u8 },
     Many(Vec<usize>),
@@ -220,8 +229,12 @@ impl Block for Product {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct Quotient {
     numerator: usize,
     denominator: usize,
@@ -260,8 +273,12 @@ impl Block for Quotient {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct Function {
     kind: model::FunctionKind,
     inputs: Vec<usize>,
@@ -321,8 +338,12 @@ impl Block for Function {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct Selector {
     condition: usize,
     when_true: usize,
@@ -360,8 +381,12 @@ impl Block for Selector {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct PiecewiseLinear {
     input: usize,
     x: Vec<f64>,
@@ -404,6 +429,9 @@ impl Block for PiecewiseLinear {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 /// The segment of a strictly ascending grid that holds `u` and the fraction
@@ -424,6 +452,7 @@ fn segment(grid: &[f64], u: f64) -> Result<(usize, f64), usize> {
 /// Two-dimensional lookup table: bilinear between the grid points, the edge
 /// of the grid outside it. Along x as `PiecewiseLinear` along its input, so
 /// that a table with one y gives the same numbers.
+#[derive(Clone)]
 pub(super) struct Table2d {
     input_x: usize,
     input_y: usize,
@@ -480,6 +509,9 @@ impl Block for Table2d {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 /// The value the input had at t = 0.
@@ -504,6 +536,7 @@ impl Block for InitialValue {
 }
 
 /// Compiled scalar mathematical expression of input signals.
+#[derive(Clone)]
 pub(super) struct Expression {
     compiled: model::CompiledExpression,
     inputs: Vec<usize>,
@@ -546,5 +579,8 @@ impl Block for Expression {
     }
     fn has_preview(&self) -> bool {
         true
+    }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
     }
 }

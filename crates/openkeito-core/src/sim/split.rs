@@ -80,6 +80,12 @@ pub(super) struct Crossings {
     /// `start` holds the values at the end of the part solved last, which
     /// are those at the start of the next part unless an action follows.
     pub start_valid: bool,
+    /// True when at least one owner watches for zero crossings
+    /// unconditionally throughout the run (`Element::always_watching_events`).
+    always_watching: bool,
+    /// True when at least one owner watches for zero crossings conditionally
+    /// (`!Element::always_watching_events`).
+    has_conditional: bool,
 }
 
 /// The rounding of a time `t` within a run with step `h`.
@@ -138,6 +144,11 @@ impl Crossings {
             let e = &elements[i];
             let n = e.event_count();
             if n > 0 {
+                if e.always_watching_events() {
+                    c.always_watching = true;
+                } else {
+                    c.has_conditional = true;
+                }
                 c.owners.push((i, c.functions.len(), n));
                 c.functions.extend((0..n).map(|k| (i, k)));
             }
@@ -151,6 +162,80 @@ impl Crossings {
 
     pub fn is_empty(&self) -> bool {
         self.functions.is_empty()
+    }
+
+    /// True when at least one owner watches for zero crossings unconditionally
+    /// throughout the run.
+    pub fn always_watching(&self) -> bool {
+        self.always_watching
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_always_watching(&mut self) {
+        self.always_watching = !self.functions.is_empty();
+    }
+
+    /// True when at least one owner currently watches for a zero crossing.
+    pub fn any_watching(&self, elements: &[Box<dyn Element>]) -> bool {
+        self.always_watching
+            || self
+                .owners
+                .iter()
+                .any(|&(i, _, _)| elements[i].watching_events())
+    }
+
+    /// `any_watching` on the element slice of a part starting at `first`.
+    pub fn any_watching_part(&self, elements: &[Box<dyn Element>], first: usize) -> bool {
+        self.always_watching
+            || self
+                .owners
+                .iter()
+                .any(|&(i, _, _)| elements[i - first].watching_events())
+    }
+
+    /// Invalidates `start_valid` if any conditionally watching owner became
+    /// active while its cached `start` values are still infinity (for example,
+    /// when a switch or fault is armed without changing the circuit state).
+    pub fn invalidate_if_newly_watching(&mut self, elements: &[Box<dyn Element>]) {
+        if !self.start_valid || !self.has_conditional {
+            return;
+        }
+        for &(i, first, n) in &self.owners {
+            let e = &elements[i];
+            if !e.always_watching_events()
+                && e.watching_events()
+                && self.start[first..first + n]
+                    .iter()
+                    .all(|g| !g[0].is_finite())
+            {
+                self.start_valid = false;
+                return;
+            }
+        }
+    }
+
+    /// `invalidate_if_newly_watching` on the element slice of a part starting
+    /// at `first_el`.
+    pub fn invalidate_if_newly_watching_part(
+        &mut self,
+        elements: &[Box<dyn Element>],
+        first_el: usize,
+    ) {
+        if !self.start_valid || !self.has_conditional {
+            return;
+        }
+        for &(i, first, n) in &self.owners {
+            let e = &elements[i - first_el];
+            if !e.always_watching_events()
+                && e.watching_events()
+                && self.start[first..first + n]
+                    .iter()
+                    .all(|g| !g[0].is_finite())
+            {
+                self.start_valid = false;
+                return;
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -612,6 +697,8 @@ impl Simulator {
             if let Some(s) = steady.as_mut() {
                 s.active = false;
             }
+        } else {
+            self.crossings.invalidate_if_newly_watching(&self.elements);
         }
         if changed && !self.diodes.is_empty() {
             self.use_alpha(probe.alpha, stages)?;
@@ -739,7 +826,7 @@ impl Simulator {
             }
             self.set_matrix(matrix, part.alpha(), dirty, ta, stages, stats)?;
             dirty = false;
-            let locate = placing && !self.crossings.is_empty();
+            let locate = placing && self.crossings.any_watching(&self.elements);
             let stages_now = part.stages();
             // A stage before the last one that commits changes what the
             // part starts from.

@@ -37,6 +37,7 @@ pub(super) fn carrier(min: f64, max: f64, f: f64, phase: f64, t: f64) -> f64 {
     min + (max - min) * triangle(f * t + phase)
 }
 
+#[derive(Clone)]
 pub(super) struct Constant(f64);
 
 impl Constant {
@@ -49,8 +50,12 @@ impl Block for Constant {
     fn evaluate(&mut self, _ctx: &Context, _signals: &[f64], out: &mut [f64]) {
         out[0] = self.0;
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct Gain {
     input: usize,
     gain: f64,
@@ -75,9 +80,13 @@ impl Block for Gain {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 /// Sum of sign * input.
+#[derive(Clone)]
 pub(super) enum Sum {
     Inline { terms: [(usize, f64); 4], len: u8 },
     Many(Vec<(usize, f64)>),
@@ -124,6 +133,9 @@ impl Block for Sum {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 /// Value of a symmetric triangular carrier between 0 and 1 at `cycles`
@@ -137,6 +149,7 @@ pub(crate) fn triangle(cycles: f64) -> f64 {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Triangle {
     frequency_hz: f64,
     minimum: f64,
@@ -188,9 +201,13 @@ impl Block for Triangle {
             }
         }
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 /// 1 when the first input is above the second, otherwise 0.
+#[derive(Clone)]
 pub(super) struct Comparator(usize, usize);
 
 impl Comparator {
@@ -208,6 +225,9 @@ impl Block for Comparator {
     }
     fn has_preview(&self) -> bool {
         true
+    }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
     }
 }
 

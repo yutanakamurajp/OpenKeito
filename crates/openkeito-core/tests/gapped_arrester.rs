@@ -779,6 +779,10 @@ fn decay(c: f64, characteristic: Value, h: f64, end: f64, method: &str) -> Value
          "initial_voltage_v": 100.0},
     ]);
     let mut m = model("0.15", h, end, "interpolated", method, components);
+    // Keep both subcircuits in one undivided circuit so the gap's post-sparkover
+    // backward-Euler steps actually act on the LC beside it (testing that damping
+    // ends) and diode-threshold peaks are shared as before ADR 0009.
+    m["simulation"]["partitioning"] = json!("off");
     m["outputs"] = json!([
         {"type": "node_voltage", "node": "n1"},
         {"type": "node_voltage", "node": "n2"},

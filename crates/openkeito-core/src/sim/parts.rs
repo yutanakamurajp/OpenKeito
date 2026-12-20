@@ -396,6 +396,10 @@ pub(super) struct PartLu {
     /// sound circuit reaches 7e16; the second solution (`start.rs`), whose
     /// matrix is examined, settles what the rounding leaves.
     pub nodal_start: bool,
+    /// Largest condition estimate of the regular-stage factorizations of this
+    /// part so far (zero until the first regular factorization; callers clamp
+    /// against `1.0`).
+    pub regular_condition: f64,
 }
 
 impl PartLu {
@@ -689,6 +693,10 @@ impl PartRun<'_> {
             counts.factorizations += 1;
             if let Ok((f, doubt)) = &factors {
                 counts.factorized(f, !other);
+                if !other {
+                    self.lu.regular_condition =
+                        self.lu.regular_condition.max(f.condition_estimate());
+                }
                 if let Some(found) = doubt {
                     counts.doubted(Doubt {
                         time_s: t,
@@ -1039,6 +1047,9 @@ pub(super) struct PartGroup<'a> {
     pub x_first: &'a mut [f64],
     pub x: &'a mut [f64],
     pub staged: &'a mut [f64],
+    /// Per-part end-of-step `(voltage, current)` peaks when tracked per part
+    /// (divided runs with diodes); empty otherwise.
+    pub part_peaks: &'a mut [(f64, f64)],
     pub counts: Counts,
     /// The part that failed, why, and the time of the stage.
     pub error: Option<(usize, PartError, f64)>,
@@ -1054,15 +1065,15 @@ impl PartGroup<'_> {
         let (first_element, first_unknown) = (first.elements.start, first.unknowns.start);
         let first_staged = s.outputs.staged_of_parts[self.first_part].start;
         let count = s.stages.len();
-        for (i, part) in self.parts.iter().enumerate() {
-            let p = self.first_part + i;
+        for (idx, part) in self.parts.iter().enumerate() {
+            let p = self.first_part + idx;
             let unknowns = part.unknowns.start - first_unknown..part.unknowns.end - first_unknown;
             let mut run = PartRun {
                 part,
                 elements: &mut self.elements
                     [part.elements.start - first_element..part.elements.end - first_element],
-                lu: &mut self.lu[i],
-                version: &mut self.versions[i].0,
+                lu: &mut self.lu[idx],
+                version: &mut self.versions[idx].0,
                 boundary: &s.boundary[p],
                 alpha_regular: s.alpha_regular,
                 ports: &part.ports,
@@ -1098,6 +1109,9 @@ impl PartGroup<'_> {
                             });
                         let peaks = &mut self.counts.peaks;
                         *peaks = (peaks.0.max(v), peaks.1.max(i));
+                        if let Some(slot) = self.part_peaks.get_mut(idx) {
+                            *slot = (v, i);
+                        }
                     }
                 }
                 run.advance(stage, x);

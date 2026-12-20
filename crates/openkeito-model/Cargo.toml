@@ -16,5 +16,8 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 schemars.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

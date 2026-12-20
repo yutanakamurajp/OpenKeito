@@ -348,7 +348,9 @@ Thresholds: `ε_v` and `ε_i` are 1e-6 of the largest node voltage and the large
 `t = 0+` solution, whose negligible interval ε turns inconsistent initial conditions into
 artificial impulse spikes), or 1e-14 times the condition estimate of
 the LU (the reciprocal of its smallest scaled pivot) if that is larger, and never less than
-1e-12 V and 1e-12 A (a circuit that is still at rest has no peaks yet). Peaks of the run
+1e-12 V and 1e-12 A (a circuit that is still at rest has no peaks yet). In a divided
+circuit whose parts take their own switching actions, each part tracks its own running peaks
+and uses its own factors' condition estimate (ADR 0009). Peaks of the run
 rather than the present solution, because at a commutation every current of the circuit
 can be near zero at once; the condition estimate covers rounding in the weakly fixed
 potential of a floating part of the circuit. At the slopes of switching circuits these
@@ -2017,7 +2019,11 @@ steps, never a value of another stage.
   fitted line of three conductors between 0.1122 mH and 2.463 nF at 2.887 µs stopped with
   E201 (issue #161); all three stay bounded now under both methods
   (`line_stability.rs`). For a `frequency_dependent_line` whose Yc and P are rational
-  functions no proof is known: it is checked by numbers only (below).
+  functions no proof is known: it is checked by numbers only (below). After the lock under
+  2S-DIRK, a `bergeron_line` (lossless or lossy, whole or divided) and a passive pole-free
+  `frequency_dependent_line` between linear passive terminations with switches have an algebraic
+  energy bound (next items); the pre-lock reading, nonlinear terminations, lines with poles,
+  `phase_domain_line`, and the trapezoidal rule after the lock remain checked by numbers only.
 - Before t = 0 the history is not stored: it is zero, or the sine of the steady state
   (below), evaluated at the time asked for. The solution at t = 0+ is the sample of t = 0.
   The two are kept apart, so a wave that starts at t = 0 arrives whole in the row of the
@@ -2083,16 +2089,62 @@ steps, never a value of another stage.
   one value from a cell of one, and (1 − γ)·x_γ + γ·x_1, the weights b of the method, from
   a cell of two stages for a cell of one. The weights are not negative, the same for every
   stage, add up to 1, and weighted by the lengths of the cells that read add up to at most
-  the length of the cell read. Two facts found by numbers make this a reading that cannot
-  make a lossless line between passive terminations grow, whatever the actions: the two
-  stage values of a 2S-DIRK step have the inner product P = [[1, γ(1−γ)], [γ(1−γ), γ]] in
-  which every passive termination tried reflects with a norm of at most 1 (one- and
-  two-ports of L, C and R, 310 000 frequency points, at most 1 + 3e-12), and a step of any
-  length L satisfies V₁ − V₀ ≤ (L/4)(‖E‖²_P′ − ‖a‖²_P′), P′ = P/ΣP, with the physical
-  energy V of the termination (200 000 random steps, to 8e-16); a half step of backward
-  Euler satisfies it with the plain norm. P′ has the row sums b, and b is the only map from
-  two stages to one that keeps a constant and does not expand P′. The algebraic proof of the
-  two facts is open. The reading of 0.24.1 mixes the stages (the first stage reads the
+  the length of the cell read.
+
+  *Energy bound (2S-DIRK, linear passive terminations).* With γ = 1 − 1/√2 (so γ² = 2γ − ½),
+  the 2S-DIRK tableau A = [[γ, 0], [1 − γ, γ]], b = (1 − γ, γ)ᵀ and the symmetric matrix
+  P = [[1, γ(1 − γ)], [γ(1 − γ), γ]] satisfy det P = ¼ > 0 and ΣP = 2 − γ = 1 + 1/√2 = 1/(2γ).
+  The normalized inner product M = P / ΣP = 2γ P = [[2γ, 1 − 3γ], [1 − 3γ, 4γ − 1]] is
+  positive definite (det M = γ² > 0) with M·1 = b, 1ᵀ M 1 = 1, bᵀ M⁻¹ b = 1, and
+  G = Aᵀ M + M A − b bᵀ = ((17 − 12√2)/2)·[[1, −1], [−1, 1]] = 2γ⁴·[[1, −1], [−1, 1]] ⪰ 0
+  (unlike the standard diagonal B = diag(b), whose (1, 1) entry is −γ² < 0). For any linear
+  passive termination whose parameters and switch states stay constant within a cell of
+  length L, with physical stored energy V(x) = ½ xᵀ Q x (Q = Qᵀ ⪰ 0), substituting
+  x₁ − x₀ = L Σ_i b_i k_i, b_j = Σ_i M_ij and x₀ = X_i − L Σ_r A_ir k_r gives the identity
+
+  ```
+  V(x₁) − V(x₀) = L Σ_{i,j} M_ij X_iᵀ Q k_j − (L²/2) Σ_{i,j} G_ij k_iᵀ Q k_j
+                 = L Σ_{i,j} M_ij X_iᵀ Q k_j − L² γ⁴ (k₁ − k₂)ᵀ Q (k₁ − k₂).
+  ```
+
+  Decomposing M = Σ_r w_r u_r u_rᵀ (w_r > 0), linearity within the cell means that each
+  combined stage vector (X̃_r, k̃_r, ṽ_r, ĩ_r) = Σ_i u_{r,i} (X_i, k_i, v_i, i_i) satisfies
+  the same circuit equations, so Tellegen's theorem gives X̃_rᵀ Q k̃_r ≤ −Σ ṽ_rᵀ ĩ_r.
+  Because the modal transform preserves power (v_phaseᵀ i_phase = v_modeᵀ i_mode) and every
+  mode of a `bergeron_line` (lossless or lossy: z = Z_c + R/4, ρ = (Z_c − R/4)/z) satisfies
+  −v i = (E² − a²)/(4 Z_c) − (R/4) i² ≤ (E² − a²)/(4 Z_c), summing over r yields
+
+  ```
+  V(x₁) − V(x₀) ≤ (L/4) Σ_{e,k} (‖E_{e,k}‖²_M − ‖a_{e,k}‖²_M) / Z_{c,k}
+  ```
+
+  for every step length L (and hence ‖Γ(e^{jθ})‖_P = ‖Γ(e^{jθ})‖_M ≤ 1 for every linear
+  passive multi-port at every frequency, by setting x₁ = e^{jθ} x₀ on real and imaginary
+  parts; originally verified on 310 000 frequency points to 1 + 3e-12 and 200 000 random
+  steps to 8e-16). A backward-Euler half step satisfies the same inequality with the scalar
+  norm (M = 1, G = 1) and the same V(x). Between cells, the stage-rank maps are
+  non-expansive: identity on equal ranks, y ↦ (y, y)ᵀ is an isometry (1ᵀ M 1 = 1), and its
+  adjoint x ↦ bᵀ x = (1ᵀ M) x satisfies (bᵀ x)² ≤ ‖x‖²_M by Cauchy–Schwarz (with exact
+  defect γ² (x₁ − x₂)²; bᵀ is the unique constant-preserving contraction from two stages to
+  one, as (b + α(1, −1)ᵀ)ᵀ M⁻¹ (b + α(1, −1)ᵀ) = 1 + (6 + 4√2) α²). By Jensen's inequality
+  on the convex weights w_nj, the column-sum bound Σ_n L_n w_nj ≤ L_j, and convexity of the
+  lossy middle weights (1 ± ρ)/2 ≥ 0 (which sum to 1 for every R ≥ 0, even when the two ends
+  of a divided run split their steps differently), the discrete energy
+
+  ```
+  E(t) = V(x(t)) + Σ_{lines, k} (1 / (4 Z_{c,k})) Σ_{e=0,1} Σ_j |C_j^{(e)} ∩ [t − τ_k, t]| · ‖a_{e,k,j}‖²
+  ```
+
+  (taking ‖·‖²_M on two-stage cells and the scalar square on one-stage cells) satisfies
+  E(T) ≤ E(t_lock) for every T ≥ t_lock once every line is locked (including the initial
+  wave history on [t_lock − τ_k, t_lock], or [−τ_k, 0] if locked from the start), and
+  likewise for a passive pole-free `frequency_dependent_line` (constant Y_c > 0, |P| ≤ 1).
+  Because M₁₂ = 1 − 3γ > 0 is off-diagonal, the proof requires linearity within each cell
+  (switches, diodes, thyristors and controlled resistors that stay constant within a cell
+  are included; nonlinear passive elements, active elements, pre-lock steps, lines with
+  poles, `phase_domain_line` and the trapezoidal rule are not).
+
+  The reading of 0.24.1 mixes the stages (the first stage reads the
   samples of the second) and is not a contraction in P, which is the growth of #161; a
   remap that read the half steps as part of a cell of two stages, or passed the first-stage
   value to a cell of one, grew in a network of lines with diodes (1.2e5 and 3.6e9 in 1e5
@@ -2174,12 +2226,16 @@ steps, never a value of another stage.
   `phase_domain_line` read as in 0.24.1, so such a line whose end switches within every
   step can grow as it did in 0.24.1 (1 of the 19 820 runs above still grows when run four
   times longer: a fitted line, switched every step, that grows in 0.24.1 too), and W223 does
-  not always report it. The bound of the remap rests on facts checked by numbers, not on a
-  proof, and the straight line of the trapezoidal rule has none. A `bergeron_line` that
-  switches often is less accurate than up to 0.36.0 (above). Where a line end switches
-  within every step (PWM at a line end, a switch in series with a line), run the model
-  again with another `time_step_s` and with the other `method` and compare, and check that
-  the largest values of the output do not keep rising towards the end of the run.
+  not always report it. The algebraic energy bound of the remap under 2S-DIRK covers linear
+  passive terminations (with switches constant within each cell) joined by `bergeron_line`s
+  or passive pole-free `frequency_dependent_line`s after every line is locked; nonlinear
+  terminations, the pre-lock interval, lines with poles, `phase_domain_line`, and the
+  straight-line reading of the trapezoidal rule after the lock have no proof. A
+  `bergeron_line` that switches often is less accurate than up to 0.36.0 (above). Where a
+  line end switches within every step (PWM at a line end, a switch in series with a line),
+  run the model again with another `time_step_s` and with the other `method` and compare,
+  and check that the largest values of the output do not keep rising towards the end of the
+  run.
 
 **Phasors.** With a(t − τ) → e^{−jωτ}·A the same equations give, per mode with
 p = e^{−jωτ}, the admittance (1 − p)/((1 + pρ)·z) to equal voltages at both ends and
@@ -4196,9 +4252,10 @@ Limits:
   resistances), so the condition estimate of its matrix grows as 1/f at most. The solver
   keeps the estimate for a part below 1e11 (the smallest scaled pivot 100 times above the
   threshold of a singular matrix, the diode thresholds at 1e-3): with the largest estimate
-  c of the regular matrices so far, the shortest part is c·1e-11 of a step, and never more
-  than 5 %. A buck converter (c below 1e6) keeps 1e-6; a diode bridge with a capacitor on a
-  floating DC side (c = 3e9 at h = 1 µs) has 3 %.
+  c of the regular matrices so far (of that part alone in a divided circuit whose parts take
+  their own switching actions; ADR 0009), the shortest part is c·1e-11 of a step, and never
+  more than 5 %. A buck converter (c below 1e6) keeps 1e-6; a diode bridge with a capacitor
+  on a floating DC side (c = 3e9 at h = 1 µs) has 3 %.
 - At most 20 + 2·(two-state elements + zero-crossing functions) instants are placed within
   one step. Beyond that the states stay until the grid point and the run continues there
   as with `"switching": "grid"`; warning W270 counts such steps.
@@ -4617,9 +4674,11 @@ the diode bridge of `tests/partition.rs` is as far as the undivided run (each co
 lines at 10 µs are up to 1.6 times as far (the undivided run splits every part at the
 instants of all eight, about 4.6 parts per step, and so takes finer steps), 1.05 to 1.2
 times at 2 µs, and the two agree to 9e-5 at 1 µs ([performance.md](performance.md)).
-The thresholds of the diode states of a part take
-the largest values of every part up to the start of the step, as over the whole
-circuit, and the condition estimate of the part's own factors.
+The thresholds of the diode states of a part take the largest values of that part up to the
+start of the step and the condition estimate of the part's own factors, and its shortest
+split part takes the largest regular-matrix condition estimate of that part so far
+([ADR 0009](adr/0009-per-part-diode-peaks-and-condition-number.md)); neither depends on
+other parts.
 
 The steps are solved over the whole circuit, as before, when a link cannot be solved
 apart: a travel time of one step (the second stage of the step reads the start of the same

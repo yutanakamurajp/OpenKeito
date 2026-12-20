@@ -1832,3 +1832,69 @@ with the build before the watch) the run takes 1.034 to 1.037 times as long (0.6
 0.672 s with it; `elapsed_s` 0.616 s and 0.638 s). Taking every step cost about 1.3 times on the
 same model; the remaining overhead is the burst steps
 and the scan of the unknowns at the start of each burst.
+
+## Windowed multi-step parallel execution of divided circuits
+
+When every travelling-wave link between parts of a divided circuit has a minimum travel time of
+several time steps and both ends have locked past `LOCK_ACTIONS`, each part can advance up to
+`L` consecutive steps inside a single thread-pool hand-over without reading any wave computed by
+another part during that window (`L <= min(floor(tau / h) - 1, 16)` under 2S-DIRK cell remap,
+`L <= min(floor(tau / h) - 2, 16)` under the trapezoidal rule; active whenever `L >= 2`,
+multiple threads are used, controls are absent or partitioned into per-part `PartControls`,
+and no external controller hook is attached). Each part runs its own grid-point checks, split or
+whole steps, per-part `PartControls::evaluate` / `preview_part`, diode peaks, regular-stage
+condition numbers, alternation derivatives, signal probes, and grid-forming limit timestamps,
+and publishes its link ends once at the end of the chunk. Events, per-step `solves` maxima,
+`PartBalance` windows, errors, and output rows are committed in exact chronological and model
+order, so multi-threaded chunked runs match single-thread (`L = 1`) execution bit for bit.
+Automatic thread selection (`threads: "auto"`) measures multi-thread candidates in `L`-step
+chunks during its search segments so circuits that gain primarily from chunking (such as busy
+`grid` PWM models) select parallel execution reliably.
+
+Release build (`cargo build --release --locked`), Intel Core Ultra 9 285K pinned to P cores
+(1T: mask `0x400`, 2T: `0xC00`, 4T: `0x3C00`, 8T and `auto`: `0xC03C03`), binary output
+(`--result-format binary`), median of 5 interleaved rounds of `(timing.run_s - timing.output_s) / steps`
+in microseconds per step (Date: 2026-12-20). "Before" is the build with per-part control
+previews, group-level locking, adaptive `grid` single hand-over, per-part diode peaks and
+condition numbers, and `PartControls`, solving one step per hand-over (`L = 1`); "After" adds
+windowed multi-step chunks (`L <= 16`) and chunk-level `auto` search. The 8-, 16-, and
+32-inverter rings join two-level three-phase PWM inverters by 50 km `bergeron_line` links
+(`tau_1 = 169.3 µs`, `partitioning: "every_line"`, 0.06 s simulated; `L = 15` at 10 µs and
+`L = 7` at 20 µs). All runs match bit for bit across 1T, 2T, 4T, 8T, `auto`, and Before.
+
+| Model | 1T before / after (µs) | 2T after (µs) | 4T after (µs) | 8T before / after (µs) | 8T change | 8T / 1T | `auto` before / after (µs) | `auto` / 1T |
+|---|---|---|---|---|---|---|---|---|
+| 8 inverters, `interpolated`, 10 µs | 18.808 / 18.896 | 12.200 | 8.074 | 11.835 / **5.627** | −52.5 % | **0.298×** (3.36×) | 12.327 / **5.875** | **0.311×** (3.22×) |
+| 8 inverters, `interpolated`, 20 µs | 29.957 / 29.944 | 19.387 | 13.144 | 15.811 / **10.326** | −34.7 % | **0.345×** (2.90×) | 16.327 / **10.251** | **0.342×** (2.92×) |
+| 8 inverters, `grid`, 10 µs | 11.482 / 11.532 | 8.146 | 5.245 | 7.874 / **3.954** | −49.8 % | **0.343×** (2.92×) | 8.187 / **4.008** | **0.348×** (2.88×) |
+| 8 inverters, `grid`, 20 µs | 16.162 / 16.307 | 11.418 | 7.903 | 9.706 / **6.006** | −38.1 % | **0.368×** (2.72×) | 10.086 / **6.558** | **0.402×** (2.49×) |
+| 16 inverters, `interpolated`, 10 µs | 35.794 / 35.693 | 22.519 | 14.179 | 17.813 / **9.248** | −48.1 % | **0.259×** (3.86×) | 18.042 / **9.353** | **0.262×** (3.82×) |
+| 16 inverters, `interpolated`, 20 µs | 55.805 / 56.433 | — | — | 23.151 / **15.224** | −34.2 % | **0.270×** (3.71×) | 23.710 / **15.439** | **0.274×** (3.66×) |
+| 16 inverters, `grid`, 10 µs | 21.606 / 21.750 | — | — | 12.847 / **6.559** | −49.0 % | **0.302×** (3.32×) | 13.062 / **6.699** | **0.308×** (3.25×) |
+| 32 inverters, `interpolated`, 10 µs | 69.238 / 69.335 | 43.563 | 26.114 | 33.854 / **16.374** | −51.6 % | **0.236×** (4.23×) | 33.163 / **17.120** | **0.247×** (4.05×) |
+| 32 inverters, `interpolated`, 20 µs | 107.364 / 107.482 | — | — | 44.594 / **27.142** | −39.1 % | **0.253×** (3.96×) | 45.529 / **27.555** | **0.256×** (3.90×) |
+| ring of 200 buses, `grid`, `every_line` | 51.311 / 51.245 | — | — | 19.261 / 18.970 | −1.5 % | 0.370× (2.70×) | 19.327 / 19.087 | 0.372× (2.68×) |
+| ring of 1000 buses, `interpolated`, `auto` | 291.018 / 290.954 | 142.601 | 91.705 | 61.829 / 61.919 | +0.1 % | 0.213× (4.70×) | 62.120 / 62.174 | 0.214× (4.68×) |
+| `ring_100_pi` (1 part, undivided) | 20.716 / 20.783 | — | — | — | — | — | — | — |
+
+- **Amortization and load balancing.** Chunking averages step-to-step switching load across `L`
+  steps and amortizes pool synchronization, link publishing, and cross-core cache traffic by
+  `1 / L`, reducing 8-thread step time by 34 to 52 % across all 8-, 16-, and 32-inverter cases
+  (both `interpolated` and `grid`). Automatic thread selection (`auto`) chooses 8 threads on
+  every model (in 5 of 5 rounds except 1 of 5 on 8 inverters `grid` 20 µs, which chose 6) and
+  stays within 1 to 4 % of fixed 8 threads on all `interpolated` cases and 10 µs `grid`.
+- **Single-thread and quiet-network parity.** Single-thread runs stay on `L = 1` (−0.3 to
+  +1.1 % across all models, +0.3 % on undivided `ring_100_pi`). Quiet `grid` networks (200-bus
+  ring with 4 switching actions in 10 000 steps) remain on `plain_step` (−1.5 % on 8T), and
+  circuits whose shortest link has fewer than 3 travel steps (`ring` of 1000 buses) stay on
+  single-step hand-overs (+0.1 % on 8T).
+- **Part 0 sparse-LU asymmetry in 8 inverters at 20 µs.** Under `"linear_solver": "auto"`, Part 0
+  of the 8-inverter benchmark holds the grid source `G0` and series impedance `ZG` in addition
+  to inverter 0, giving it 16 unknowns—exactly at the sparse-LU threshold (`>= 16`)—while Parts 1
+  to 7 have 10 unknowns and use dense LU. Because Part 0 takes roughly twice as long per step as
+  each of the other 7 parts, 8T/1T at 20 µs levels off at `0.345×` (2.90×) under `"auto"` even
+  though 10 µs reaches `0.298×` (3.36×). Running the same 8-inverter models with
+  `"linear_solver": "dense"` removes that asymmetry: 10 µs reaches 4.750 µs on 8T against
+  17.315 µs on 1T (`0.274×`, 3.65×), and 20 µs reaches 7.333 µs on 8T against 27.476 µs on 1T
+  (`0.267×`, 3.75×). The default `"auto"` threshold is left unchanged here to preserve bit-exact
+  compatibility across existing models.

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -200,6 +201,24 @@ def test_run_threads_argument_and_schedule_validate_hint():
     assert "validate_schedule" in report["errors"][0]["hint"]
 
 
+def _available_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    if os.name == "nt":
+        import ctypes
+
+        proc_mask = ctypes.c_size_t()
+        sys_mask = ctypes.c_size_t()
+        k32 = ctypes.windll.kernel32
+        if k32.GetProcessAffinityMask(
+            k32.GetCurrentProcess(), ctypes.byref(proc_mask), ctypes.byref(sys_mask)
+        ):
+            count = bin(proc_mask.value).count("1")
+            if count > 0:
+                return count
+    return os.cpu_count() or 1
+
+
 def test_the_summary_tells_how_the_threads_of_a_divided_run_were_chosen():
     model = json.loads((EXAMPLES / "line_areas.json").read_text(encoding="utf-8"))
     model["version"] = "0.21"
@@ -211,16 +230,20 @@ def test_the_summary_tells_how_the_threads_of_a_divided_run_were_chosen():
     assert "thread_choice" not in one.summary["timing"]
     for col in one.columns:
         assert np.array_equal(one[col], auto[col])
-    if auto.summary["solver"]["threads"] > 1:
+    if _available_cpus() >= 2:
         # The threads of the run were measured (a machine with one core has
         # no pool, and no key).
         choice = auto.summary["timing"]["thread_choice"]
+        assert len(choice["candidates"]) >= 2 and choice["candidates"][0] == 1
         assert choice["threads"] in choice["candidates"]
         assert choice["guess"] in choice["candidates"]
         assert choice["searches"] >= 1
         assert 1 <= len(choice["decisions"]) <= 8
         assert choice["measured_steps"] <= auto.summary["solver"]["steps"]
         assert choice["decisions_truncated"] is (choice["searches"] > 8)
+        assert 1 <= auto.summary["solver"]["threads"] <= choice["candidates"][-1]
+    else:
+        assert "thread_choice" not in auto.summary["timing"]
 
 
 def test_a_package_without_the_feature_dll_refuses_a_dll_block(tmp_path):

@@ -369,6 +369,12 @@ impl Element for Switch {
     fn reads_signals(&self) -> bool {
         self.command.is_some()
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        if let Some(c) = self.command {
+            out.push(c);
+        }
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         let Some(command) = self.command else {
             return SignalResponse::Unchanged;
@@ -383,6 +389,12 @@ impl Element for Switch {
         self.command
             .is_some_and(|c| (signals[c] >= 0.5) != self.signal_closed)
     }
+    fn preview_signals(&self, out: &mut Vec<usize>) -> bool {
+        if let Some(c) = self.command {
+            out.push(c);
+        }
+        true
+    }
     fn action_times(&self) -> Vec<f64> {
         if self.command.is_some() {
             return Vec::new();
@@ -391,6 +403,15 @@ impl Element for Switch {
     }
     fn event_count(&self) -> usize {
         usize::from(self.open_at_current_zero) + usize::from(self.close_at_voltage_zero)
+    }
+    fn watching_events(&self) -> bool {
+        (self.open_at_current_zero && self.breaker.closed && self.breaker.pending_sign.is_some())
+            || (self.close_at_voltage_zero
+                && !self.breaker.closed
+                && self.breaker.pending_close_sign.is_some())
+    }
+    fn always_watching_events(&self) -> bool {
+        false
     }
     fn event_functions(&self, x: &[f64], _tol: &Tolerance, g: &mut [[f64; 2]]) {
         let mut k = 0;
@@ -522,6 +543,17 @@ impl Element for Fault {
         } else {
             0
         }
+    }
+    fn watching_events(&self) -> bool {
+        self.clear_at_current_zero
+            && self.clear.is_some()
+            && self
+                .breakers
+                .iter()
+                .any(|b| b.closed && b.pending_sign.is_some())
+    }
+    fn always_watching_events(&self) -> bool {
+        false
     }
     fn event_functions(&self, x: &[f64], _tol: &Tolerance, g: &mut [[f64; 2]]) {
         for (i, (b, g)) in self.breakers.iter().zip(g.iter_mut()).enumerate() {
@@ -698,6 +730,12 @@ impl Element for TwoState {
     fn reads_signals(&self) -> bool {
         self.gate.is_some()
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        if let Some(g) = self.gate {
+            out.push(g);
+        }
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         let Some(gate) = self.gate else {
             return SignalResponse::Unchanged;
@@ -795,6 +833,12 @@ impl Element for TwoState {
                 on != self.on
             }
         })
+    }
+    fn preview_signals(&self, out: &mut Vec<usize>) -> bool {
+        if let Some(g) = self.gate {
+            out.push(g);
+        }
+        true
     }
     fn event_count(&self) -> usize {
         usize::from(self.gate.is_none() || self.latching)
@@ -896,5 +940,163 @@ mod tests {
         t.set_time(3.5e-3);
         t.take_event(0, &mut Vec::new());
         assert!(!t.on);
+    }
+
+    #[test]
+    fn switch_watching_events_transitions_with_zero_crossing_commands() {
+        let mut sw = Switch {
+            name: "SW1".to_string(),
+            a: Some(0),
+            b: Some(1),
+            k: 2,
+            initially_closed: false,
+            close_time: Some(0.005),
+            open_time: Some(0.020),
+            open_at_current_zero: true,
+            command: None,
+            close_at_voltage_zero: true,
+            signal_closed: false,
+            g_on: None,
+            g_off: None,
+            breaker: Breaker::new(false),
+        };
+        assert_eq!(sw.event_count(), 2);
+        assert!(!sw.always_watching_events());
+        assert!(!sw.watching_events());
+
+        let mut g = [[0.0; 2]; 2];
+        let x_open = [100.0, 0.0, 0.0];
+        sw.event_functions(&x_open, &TOL, &mut g);
+        assert!(g.iter().all(|v| v[0] == f64::INFINITY));
+
+        // Commit a non-zero voltage while open, then command closing at t = 5 ms.
+        let stage = Stage {
+            alpha: 1.0,
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: true,
+        };
+        sw.advance(&stage, &x_open);
+        let mut actions = Vec::new();
+        sw.pre_step(0.004, 1e-9, &mut actions);
+        assert!(actions.is_empty());
+        assert!(!sw.watching_events());
+
+        sw.pre_step(0.005, 1e-9, &mut actions);
+        assert!(actions.is_empty());
+        assert!(sw.watching_events());
+        sw.event_functions(&x_open, &TOL, &mut g);
+        assert_eq!(g[0][0], f64::INFINITY);
+        assert!(g[1][0].is_finite() && g[1][0] > 0.0);
+
+        // Voltage zero closes the switch and stops watching.
+        sw.take_event(1, &mut actions);
+        assert_eq!(actions.len(), 1);
+        assert!(sw.breaker.closed);
+        assert!(!sw.watching_events());
+
+        // Commit a non-zero current while closed, then command opening at t = 20 ms.
+        let x_closed = [0.0, 0.0, 15.0];
+        sw.advance(&stage, &x_closed);
+        actions.clear();
+        sw.pre_step(0.019, 1e-9, &mut actions);
+        assert!(!sw.watching_events());
+
+        sw.pre_step(0.020, 1e-9, &mut actions);
+        assert!(actions.is_empty());
+        assert!(sw.watching_events());
+        sw.event_functions(&x_closed, &TOL, &mut g);
+        assert!(g[0][0].is_finite() && g[0][0] > 0.0);
+        assert_eq!(g[1][0], f64::INFINITY);
+
+        // Current zero opens the switch and stops watching.
+        sw.take_event(0, &mut actions);
+        assert_eq!(actions.len(), 1);
+        assert!(!sw.breaker.closed);
+        assert!(!sw.watching_events());
+        sw.event_functions(&x_open, &TOL, &mut g);
+        assert!(g.iter().all(|v| v[0] == f64::INFINITY));
+    }
+
+    #[test]
+    fn fault_watching_events_transitions_until_last_phase_clears() {
+        let mut fault = Fault {
+            name: "F1".to_string(),
+            phases: vec![("F1.a".to_string(), Some(0)), ("F1.b".to_string(), Some(1))],
+            point: None,
+            r_f: 0.01,
+            g_ground: None,
+            grounded: true,
+            k: 2,
+            start: 0.010,
+            clear: Some(0.020),
+            clear_at_current_zero: true,
+            breakers: vec![Breaker::new(false), Breaker::new(false)],
+        };
+        assert_eq!(fault.event_count(), 2);
+        assert!(!fault.always_watching_events());
+        assert!(!fault.watching_events());
+
+        let mut actions = Vec::new();
+        // Fault starts at t = 10 ms: closed, not yet commanded to clear.
+        fault.pre_step(0.010, 1e-9, &mut actions);
+        assert_eq!(actions.len(), 2);
+        assert!(!fault.watching_events());
+
+        let stage = Stage {
+            alpha: 1.0,
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: true,
+        };
+        let x = [0.0, 0.0, 50.0, -40.0];
+        fault.advance(&stage, &x);
+
+        // Clear commanded at t = 20 ms: both phases wait for current zero.
+        actions.clear();
+        fault.pre_step(0.020, 1e-9, &mut actions);
+        assert!(actions.is_empty());
+        assert!(fault.watching_events());
+
+        // Clearing phase a leaves phase b watching.
+        fault.take_event(0, &mut actions);
+        assert_eq!(actions.len(), 1);
+        assert!(fault.watching_events());
+
+        // Clearing phase b ends watching.
+        fault.take_event(1, &mut actions);
+        assert_eq!(actions.len(), 2);
+        assert!(!fault.watching_events());
+        let mut g = [[0.0; 2]; 2];
+        fault.event_functions(&x, &TOL, &mut g);
+        assert!(g.iter().all(|v| v[0] == f64::INFINITY));
+    }
+
+    #[test]
+    fn two_state_always_watching_matches_event_count() {
+        let th = thyristor();
+        assert_eq!(th.event_count(), 1);
+        assert!(th.always_watching_events());
+        assert!(th.watching_events());
+
+        let diode = TwoState {
+            gate: None,
+            latching: false,
+            recovery: None,
+            ..thyristor()
+        };
+        assert_eq!(diode.event_count(), 1);
+        assert!(diode.always_watching_events());
+        assert!(diode.watching_events());
+
+        let controlled = TwoState {
+            gate: Some(0),
+            latching: false,
+            recovery: None,
+            ..thyristor()
+        };
+        assert_eq!(controlled.event_count(), 0);
+        assert!(!controlled.always_watching_events());
+        assert!(!controlled.watching_events());
     }
 }

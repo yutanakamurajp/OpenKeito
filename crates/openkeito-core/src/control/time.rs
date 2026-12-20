@@ -38,6 +38,7 @@ pub(super) fn sine_at(offset: f64, amplitude: f64, omega: f64, phase_rad: f64, t
     offset + amplitude * (omega * t + phase_rad).sin()
 }
 
+#[derive(Clone)]
 pub(super) struct Step {
     time_s: f64,
     before: f64,
@@ -64,8 +65,12 @@ impl Block for Step {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct Ramp {
     start_time_s: f64,
     slope_per_s: f64,
@@ -99,8 +104,12 @@ impl Block for Ramp {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct SineWave {
     amplitude: f64,
     /// 2 pi f.
@@ -137,8 +146,12 @@ impl Block for SineWave {
     fn has_preview(&self) -> bool {
         true
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct TimeSeries {
     times: Vec<f64>,
     values: Vec<f64>,
@@ -191,5 +204,8 @@ impl Block for TimeSeries {
     }
     fn has_preview(&self) -> bool {
         true
+    }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
     }
 }

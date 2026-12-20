@@ -807,3 +807,164 @@ fn the_compiled_preview_is_taken_for_a_plan_that_reads_forward_only() {
     ]);
     assert!(controls_of(&lag, h, &[0, 0]).ir.pv_ok);
 }
+
+#[test]
+fn part_preview_matches_full_preview_bit_for_bit_across_block_types() {
+    // Two independent part control chains plus a shared measurement/PLL/PI/
+    // Expression/Lookup/Limiter/Dq0ToAbc/Timer mix. Each part's `PartPreview`
+    // must match `preview_with_overrides` bit-for-bit on every target signal
+    // at every intra-step time (even when `out` starts filled with NaNs), while
+    // excluding unrelated blocks from the other part.
+    let h = 2e-5;
+    let blocks = json!([
+        {"type": "measurement", "name": "v_a", "quantity": {"type": "node_voltage", "node": "a"}},
+        {"type": "measurement", "name": "v_b", "quantity": {"type": "node_voltage", "node": "b"}},
+        {"type": "measurement", "name": "v_c", "quantity": {"type": "node_voltage", "node": "c"}},
+        {"type": "constant", "name": "k_one", "value": 1.0},
+        {"type": "constant", "name": "k_lim", "value": 0.9},
+        {"type": "pll", "name": "pll_a", "inputs": ["v_a", "v_b", "v_c"], "nominal_frequency_hz": 50.0, "rated_amplitude": 1.0, "proportional_gain": 50.0, "integral_gain_per_s": 500.0},
+        {"type": "pi", "name": "pi_a", "input": "v_a", "proportional_gain": 0.4, "integral_gain_per_s": 10.0},
+        {"type": "dq0_to_abc", "name": "ref_abc", "d": "pi_a", "q": "k_one", "angle": "pll_a.theta"},
+        {"type": "piecewise_linear", "name": "lut_a", "input": "ref_abc.a", "x": [-2.0, 0.0, 2.0], "y": [-0.8, 0.1, 0.8]},
+        {"type": "limiter", "name": "lim_a", "input": "lut_a", "minimum": -0.95, "maximum": "k_lim"},
+        {"type": "expression", "name": "expr_a", "inputs": ["lim_a", "pll_a.d"], "expression": "0.5 * lim_a + 0.1 * u1"},
+        {"type": "triangle_wave", "name": "tri_a", "frequency_hz": 2000.0, "minimum": -1.0, "maximum": 1.0, "phase_deg": 15.0},
+        {"type": "comparator", "name": "gate_a", "inputs": ["expr_a", "tri_a"]},
+        // Part B chain: separate carrier, sine wave, sum, gain, comparator, timer.
+        {"type": "sine_wave", "name": "ref_b", "amplitude": 0.7, "frequency_hz": 50.0, "phase_deg": 40.0},
+        {"type": "gain", "name": "gain_b", "input": "ref_b", "gain": 0.8},
+        {"type": "sum", "name": "sum_b", "inputs": ["gain_b", "v_b"], "signs": [1.0, -1.0]},
+        {"type": "triangle_wave", "name": "tri_b", "frequency_hz": 3700.0, "minimum": -1.0, "maximum": 1.0, "phase_deg": 60.0},
+        {"type": "comparator", "name": "raw_b", "inputs": ["sum_b", "tri_b"]},
+        {"type": "timer", "name": "gate_b", "input": "raw_b", "delay_s": 5e-6},
+        // Non-previewed target signal directly (PI output).
+        {"type": "pi", "name": "pi_only", "input": "v_c", "proportional_gain": 1.0, "integral_gain_per_s": 20.0},
+    ]);
+    let parsed: Vec<model::Control> = serde_json::from_value(blocks.clone()).unwrap();
+    let (slots, n_meas) = slots_of(&parsed);
+    let mut c = controls_of(&blocks, h, &slots);
+    let idx = |name: &str| c.names.iter().position(|n| n == name).expect(name);
+
+    let gate_a = idx("gate_a");
+    let gate_b = idx("gate_b");
+    let pi_only = idx("pi_only");
+    let lim_a = idx("lim_a");
+    let sum_b = idx("sum_b");
+    let plan_a = c.part_preview(&[gate_a]).expect("plan A");
+    let plan_b = c.part_preview(&[gate_b]).expect("plan B");
+    let plan_pi = c.part_preview(&[pi_only]).expect("plan PI");
+    let plan_empty = c.part_preview(&[]).expect("empty plan");
+
+    assert!(plan_a.pv.len() < c.ir.pv.len());
+    assert!(plan_b.pv.len() < c.ir.pv.len());
+    assert!(plan_pi.pv.is_empty());
+    assert_eq!(plan_pi.copy_sigs, [pi_only as u32]);
+    assert!(plan_empty.pv.is_empty() && plan_empty.copy_sigs.is_empty());
+    assert!(!plan_pi.has_vertices());
+    assert!(!plan_empty.has_vertices());
+
+    let mut rng = Lcg(0x51a1_cafe_1234_5678);
+    let n_sig = c.values.len();
+    let mut full = vec![0.0; n_sig];
+    let mut part = vec![0.0; n_sig];
+
+    for step in 0..12 {
+        let t = step as f64 * h;
+        let measured: Vec<f64> = (0..n_meas)
+            .map(|s| measured_value(&mut rng, s, t, 0.0))
+            .collect();
+        c.evaluate(t, &measured).expect("evaluate succeeds");
+        for frac in [0.0, 0.25, 0.5, 0.73, 1.0] {
+            let tp = t + frac * h;
+            full.fill(f64::NAN);
+            c.preview_with_overrides(tp, &mut full, &[]);
+
+            for &(sig, plan, label) in &[
+                (gate_a, &plan_a, "A"),
+                (gate_b, &plan_b, "B"),
+                (pi_only, &plan_pi, "PI"),
+            ] {
+                part.fill(f64::NAN);
+                c.preview_part_with_overrides(tp, &mut part, &[], plan);
+                assert_eq!(
+                    part[sig].to_bits(),
+                    full[sig].to_bits(),
+                    "step {step} frac {frac} part {label}: {} vs {}",
+                    part[sig],
+                    full[sig]
+                );
+            }
+
+            // With non-empty external overrides, `preview_part_with_overrides`
+            // falls back to full preview and matches bit-for-bit on all signals.
+            let ov = [(lim_a, 0.25), (sum_b, -0.35)];
+            full.fill(f64::NAN);
+            part.fill(f64::NAN);
+            c.preview_with_overrides(tp, &mut full, &ov);
+            c.preview_part_with_overrides(tp, &mut part, &ov, &plan_a);
+            for k in 0..n_sig {
+                assert_eq!(
+                    part[k].to_bits(),
+                    full[k].to_bits(),
+                    "override step {step} frac {frac} sig {k}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vertices_part_returns_only_turning_blocks_feeding_the_part() {
+    let h = 1e-4;
+    let blocks = json!([
+        {"type": "constant", "name": "ref_a", "value": 0.2},
+        {"type": "constant", "name": "ref_b", "value": -0.3},
+        {"type": "triangle_wave", "name": "tri_a", "frequency_hz": 2000.0, "minimum": -1.0, "maximum": 1.0, "phase_deg": 0.0},
+        {"type": "triangle_wave", "name": "tri_b", "frequency_hz": 3700.0, "minimum": -1.0, "maximum": 1.0, "phase_deg": 45.0},
+        {"type": "comparator", "name": "gate_a", "inputs": ["ref_a", "tri_a"]},
+        {"type": "comparator", "name": "gate_b", "inputs": ["ref_b", "tri_b"]},
+        {"type": "comparator", "name": "gate_const", "inputs": ["ref_a", "ref_b"]},
+    ]);
+    let mut c = controls_of(&blocks, h, &[0; 7]);
+    c.evaluate(0.0, &[]).expect("eval");
+    let idx = |name: &str| c.names.iter().position(|n| n == name).expect(name);
+
+    let plan_a = c.part_preview(&[idx("gate_a")]).expect("plan A");
+    let plan_b = c.part_preview(&[idx("gate_b")]).expect("plan B");
+    let plan_both = c
+        .part_preview(&[idx("gate_a"), idx("gate_b")])
+        .expect("plan both");
+    let plan_const = c.part_preview(&[idx("gate_const")]).expect("plan const");
+
+    assert_eq!(plan_a.turning.len(), 1);
+    assert_eq!(plan_b.turning.len(), 1);
+    assert_ne!(plan_a.turning[0], plan_b.turning[0]);
+    assert_eq!(plan_both.turning.len(), 2);
+    assert!(plan_const.turning.is_empty());
+    assert!(!plan_const.has_vertices());
+
+    // Over [0, 1 ms], tri_a (2 kHz -> half-period 0.25 ms) has vertices at
+    // 0.25, 0.50, 0.75 ms; tri_b (3.7 kHz) has distinct vertices.
+    let (ta, tb) = (0.0, 1e-3);
+    let mut va = Vec::new();
+    let mut vb = Vec::new();
+    let mut vboth = Vec::new();
+    let mut vall = Vec::new();
+    let mut vconst = Vec::new();
+    c.vertices_part(ta, tb, &mut va, &plan_a);
+    c.vertices_part(ta, tb, &mut vb, &plan_b);
+    c.vertices_part(ta, tb, &mut vboth, &plan_both);
+    c.vertices(ta, tb, &mut vall);
+    c.vertices_part(ta, tb, &mut vconst, &plan_const);
+
+    assert_eq!(va.len(), 3, "tri_a vertices in (0, 1ms): {va:?}");
+    assert!(!vb.is_empty());
+    for &t in &vb {
+        assert!(
+            va.iter().all(|&x| (x - t).abs() > 1e-9),
+            "plan A must exclude tri_b vertex {t}: {va:?}"
+        );
+    }
+    assert_eq!(vboth, vall);
+    assert!(vconst.is_empty());
+}

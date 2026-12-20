@@ -159,6 +159,56 @@ impl Alternation {
         }
     }
 
+    /// Whether step `step` (equal to `self.seen`) will sample element
+    /// derivatives.
+    #[inline]
+    pub(in crate::sim) fn will_sample(&self, step: u64) -> bool {
+        !self.owners.is_empty() && self.steps > 0 && (step % self.stride) < BURST
+    }
+
+    /// Whether step `step` also updates `unknown_scale`.
+    #[inline]
+    pub(in crate::sim) fn needs_scale(&self, step: u64) -> bool {
+        self.will_sample(step)
+            && ((self.stride > 1 && step % self.stride == 0)
+                || (self.stride == 1 && step % SCALE_EVERY == 0))
+    }
+
+    /// Advances past a step that is not sampled (`!will_sample`).
+    #[inline]
+    pub(in crate::sim) fn skip_step(&mut self) {
+        if !self.owners.is_empty() && self.steps > 0 {
+            self.seen += 1;
+        }
+    }
+
+    /// Starts a sampled step whose derivatives were collected per part in a
+    /// chunk: resets `run` at the start of a burst, updates `unknown_scale`
+    /// when `scales` is `Some`, and returns the mutable slice of `ring` for
+    /// this step.
+    pub(in crate::sim) fn begin_chunk_sample(&mut self, scales: Option<[f64; 2]>) -> &mut [f64] {
+        let pos = self.seen % self.stride;
+        if self.stride > 1 && pos == 0 {
+            self.run = 0;
+        }
+        if let Some(s) = scales {
+            if s[0] > self.unknown_scale[0] {
+                self.unknown_scale[0] = s[0];
+            }
+            if s[1] > self.unknown_scale[1] {
+                self.unknown_scale[1] = s[1];
+            }
+        }
+        let n = self.owners.len();
+        let first = (self.run % 5) as usize * n;
+        &mut self.ring[first..first + n]
+    }
+
+    /// Finishes a sampled step begun with `begin_chunk_sample`.
+    pub(in crate::sim) fn finish_chunk_sample(&mut self) {
+        self.note();
+    }
+
     /// Takes the values of the elements after a step, whose solution is `x`
     /// (`voltage` and `current` are the places of the voltages and the
     /// currents of the unknowns in it).

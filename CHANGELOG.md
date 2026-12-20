@@ -5,6 +5,31 @@ OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもと�
 
 ## Unreleased
 
+## 0.38.0 (2026-12-20)
+
+モデル形式は `"0.23"` のまま。既存 53 モデル（`examples/` 50 件と `benchmarks/models/` 3 件）のうち 52 件は出力・`events.csv` とも前の版とバイトまで同じ。`benchmarks/models/pwm_inverters_8_divided.json`（10 µs）のみ部分ごとのピーク・条件数保持（ADR 0009）に伴う微小差があり、`benchmarks/work_counts.json` は同モデルと `capacitor_bank_sync`（`steps_with_actions` のみ 6000 → 967）を更新した。
+
+### Performance Improvements
+
+* **core:** 分割回路で部分ごとに開閉を解くとき、ダイオードや制御信号の読出しを持たない回路では `bergeron_line` の両端分離履歴を初期生成せず単一履歴で保持し、動作刻みで必要になったときだけ遅延生成して `keep + 2` 刻み連続で同期したあとに再統合するようにした。全例題・ベンチマークモデルの出力と `benchmarks/work_counts.json` は変更前とバイトまで同じ。
+* **core:** 分割回路で部分ごとに開閉を解くとき、格子点で動作しうる要素（ダイオード・時刻動作要素・制御信号読出し・減衰監視中のギャップ）を持たない受動部分の `grid_point` 走査と並列ディスパッチを省略し、静かな刻みの判定および定期刻み係数の復帰も能動部分リストで処理するようにした。全例題・ベンチマークモデルの出力と `benchmarks/work_counts.json` は変更前とバイトまで同じ。
+* **core:** `Element::watching_events` と `Element::always_watching_events` を導入し、電流零点遮断・電圧零点投入の `switch` や電流零点除去の `fault` が実際に零点を待ち受けている刻みだけゼロ交差探索を行うようにした（ダイオード・サイリスタ・ギャップ付き避雷器は常時監視のまま O(1) で判定）。待ち状態でない静かな刻みでは `interpolated` でも部分ごと・全体とも `plain_step` を通る。全例題・ベンチマークモデルの出力は変更前とバイトまで同じで、`benchmarks/work_counts.json` は `capacitor_bank_sync` の `steps_with_actions` のみ 6000 → 967（実際に電圧零点待ちの刻み数）に更新した。
+* **core:** 分割回路で部分ごとに開閉瞬時を探索するとき、各部分の開閉要素が参照する制御信号の後方依存閉包だけから部分プレビュー計画（`PartPreview`）と搬送波頂点集合を組み立て、二分法での制御先読みおよび頂点列挙を自部分に必要なブロックだけに絞るようにした（外部コントローラの信号上書き等がある場合は自動で全制御ブロックの先読みへフォールバックする）。全例題・ベンチマークモデルの出力と `benchmarks/work_counts.json` は変更前とバイトまで同じ。
+* **core:** 分割回路で部分ごとに開閉を解くとき、並列実行時の `Mutex` を部分単位からスレッド群単位（単一部分の群はインライン保持）へ集約してロックと割り当てを減らし、さらに `switching: "grid"` かつ複数スレッドでは直近 64 刻みの動作率が 50% 以上のときに限り格子点処理と刻みの残りを 1 回の受け渡しへ統合するようにした（動作の稀な `grid` 系統では従来どおり `plain_step` に留まる）。全例題・ベンチマークモデルの出力と `benchmarks/work_counts.json` は変更前とバイトまで同じ。
+* **core:** 分割回路で部分ごとに開閉を解くとき、ダイオード整合判定の閾値に使うピーク電圧・電流（`PartState::run_peaks`）と最小分割幅 `min_part`・動作時刻許容に使う定期刻み行列の条件数（`PartState::regular_condition`）を回路全体共有から部分ごとの独立保持へ改めた（静かな刻みの `plain_step` でも部分ごとに更新し、サマリ用の回路全体集約値と `t = 0+` の全体初期化・非分割実行は従来どおり維持）。他部分の電圧・電流スケールや条件数の影響を受けなくなり、スレッド数（1/2/4/8）・部分順序によらず完全ビット一致を保つ。既存 53 モデルのうち 52 件は出力・`events.csv` とも変更前とバイトまで同じで、`benchmarks/models/pwm_inverters_8_divided.json`（10 µs）のみ微小差（`V(b4.b)` 最大 1.81 V、列最大比 4.41e-3・全電圧最大比 3.66e-3、事象数 7,303 → 7,309）となり、`benchmarks/work_counts.json` の同モデルのみ更新した（20 µs 版はバイト一致）。設計判断は ADR 0009。
+* **core:** 分割回路で部分ごとに開閉を解くとき、すべての制御ブロックが部分ごとに独立して評価できる回路（単一部分の計測・素子信号のみを参照する状態ありブロック `pi`・`pll`・`integrator`・`positive_sequence`・`delay`・`timer`・`initial_value`・`lag`・`lead_lag` 等と、複数部分から共有される無状態ソース `constant`・`sine_wave`・`triangle_wave`・`step`・`ramp` 等）を部分単位の独立サブグラフ（`PartControls`）へ分割して評価できるようにした。格子点では正規の `evaluate`（状態更新・`step_on_grid` 判定・ループ収束を含む）を実行し、刻み内では自部分の `PartPreview` と搬送波頂点を使う。静かな刻み（`plain_step`）と動作刻み（`step_parts`）の双方で一貫して評価し、刻み末に出力値とループ反復回数・エラー優先順を全体 `Controls` へ同期する（部分跨ぎ計測・線路電流計測・外部コントローラフック・刻み内状態更新ブロック・DLL ブロックを含む場合は自動で全体 `Controls` 評価へフォールバックする）。全例題・ベンチマークモデル（53/53 件）の出力・`events.csv` および `benchmarks/work_counts.json` は変更前とバイトまで同じ。
+* **core:** 分割回路で部分ごとに開閉を解くとき、複数スレッドかつすべての線路の伝搬時間が十分長く両端が `LOCK_ACTIONS` を越えて固定され、制御がないか `PartControls` に独立分割できている回路（外部コントローラフックなし）では、1 回のスレッドプール受け渡しの中で各部分が伝搬遅れの範囲の最大 L 刻み（2S-DIRK のセル再配置では `min(floor(τ/h) - 1, 16)`、台形則では `min(floor(τ/h) - 2, 16)`、L ≥ 2 で有効）をまとめて並列に解く窓チャンク実行を導入した。`BergeronLine` に `min_travel_steps`・`max_chunk_steps`・`extend_keep`・`both_ends_locked` とステップ比較による公開スロット選択を足し、チャンク内の刻み別 `solves` 最大値集約・`PartBalance` 窓境界の整合・出力行（間引き含む）と信号プローブ・`grid_forming_limits`・台形則の交互振動監視（W225）・決定論的エラー順序（刻み・段階・部品／制御評価順）をすべて単一スレッド（L = 1）と一致させた。さらに `threads: "auto"` の探索期間も L 刻みチャンク単位で計測するようにし、頻繁に開閉する `grid` 系統を含めて並列実行を確実に選択できるようにした。既存全 53 モデル（例題 50・ベンチマーク 3）の出力・`events.csv`・`benchmarks/work_counts.json` は変更前とバイトまで同じで、1/2/4/8 スレッド・`auto` 間で完全ビット一致を保つ（実測は `docs/performance.md`）。
+
+### Tests
+
+* **model:** `proptest`（`1.11.x`、`default-features = false`・`std`・`handle-panics`、MSRV 1.85 対応）をワークスペースの `[dev-dependencies]` に導入して `THIRD-PARTY-LICENSES` を更新し（リリースバイナリおよび WASM の依存は不変）、`openkeito-model` の構造的プロパティテスト（`proptest_roundtrip.rs`、5 プロパティ）を追加した。対応する全モデル形式バージョン（`"0.1"`〜`"0.23"`）の妥当モデル・制御・スイッチ・周波数スキャン・`VersionRule` 境界について、JSON ラウンドトリップ（浮動小数相対誤差 1e-12 以内・警告コード一致）・`normalize` 冪等性・`parse_str`/`topology` 整合・`migrate` 意味保存と固定点・`FormatVersion` の `Display`/`parse` ラウンドトリップを検証する（既定 64 ケース、`PROPTEST_CASES` で変更可、`proptest-regressions/` は生成しない）。
+* **core:** `openkeito-core` に `proptest` による 3 つの物理性質・表現不変性テスト群（11 プロパティ、ワークスペース計 16 プロパティ）を追加した（既定 64 ケース、`PROPTEST_CASES`／`PROPTEST_RNG_SEED` で変更可、`proptest-regressions/` は生成しない）。(1) 受動性・非発散（`proptest_passivity.rs`、5 プロパティ）：2S-DIRK・台形則の両法で、ランダム受動 RLC 回路・結合 RL＋2 巻線変圧器・無損失 LC 回路・受動スイッチ投入（`grid`／`interpolated`）・3 巻線変圧器の全出力有限性と毎刻みの蓄積エネルギー非増加（不整合初期条件での `t = 0+` 落差を `E_spec` で基準化）。(2) 線形性（`proptest_linearity.rs`、2 プロパティ）：RLC＋電圧源／電流源＋任意 `vcvs` の斉次性（`none`／`steady_state`）および RLC＋2 巻線変圧器＋2 電源（Sine／Step・Ramp）の重ね合わせ（電流列の許容床に理論式由来の `t = 0+` 丸め項 `100 * (C_max * V_max / (1e-6 * h)) * eps` を適用）。(3) 表現・ソルバ不変性（`proptest_invariance.rs`、4 プロパティ）：非 `gnd` ノード・部品の全単射リネームでのビット一致、並列 R/L/C 枝を含む部品順列・端子極性反転での解の保存、4〜20 段 RLC ラダー（`AUTO_SPARSE_UNKNOWNS` 跨ぎ）での `dense`/`sparse` 一致、`bergeron_line` 分割 3 相回路の `threads`・`part_order` に対するビット一致。
+
+### Documentation
+
+* **docs:** 設計判断 ADR 0009「分割回路の各部分はダイオード閾値のピークと定期刻みの条件数を自部分だけで持つ」を足し、`docs/adr/README.md` と `docs/numerical-method.md` の分割実行・ダイオード閾値・最小分割幅の記述を合わせた。
+* **docs:** 2S-DIRK の線路セル再配置（ADR 0007）について、段の内積 M = P / ΣP = 2γ P（γ = 1 − 1/√2）に対する散逸行列 G = Aᵀ M + M A − b bᵀ = ((17 − 12√2)/2)[[1, −1], [−1, 1]] = 2γ⁴[[1, −1], [−1, 1]] ⪰ 0 から、刻み長に依らない散逸不等式・周波数領域反射ノルム ≤ 1・段数間写像（1 段→2 段の等長、2 段→1 段の唯一な縮小 bᵀ）・重なり重みによる大域エネルギー収支（無損失・有損失の `bergeron_line` と極なし受動 `frequency_dependent_line`、分割実行を含む、セル内で線形受動な終端とスイッチ）の代数証明を `docs/adr/0007-line-reads-delayed-waves-by-cell-remap-after-lock.md` と `docs/numerical-method.md` に追記し、`docs/capabilities.md` と `lines.rs` の注釈をそろえた。証明の対象外（非線形終端・固定前・極のある `frequency_dependent_line`・`phase_domain_line`・台形則）を明記した。コードの動作と結果は変わらない。
+
 ## 0.37.1 (2026-12-19)
 
 モデル形式は `"0.23"` のまま。`examples/` 50 件と `benchmarks/models/` 3 件の出力・`benchmarks/work_counts.json` は前の版と変わらない。

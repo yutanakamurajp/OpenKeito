@@ -30,6 +30,7 @@ mod blocks;
 mod dll;
 mod dynamic;
 mod ir;
+pub(crate) use ir::{ControlsPartitionPlan, PartControlError, PartControls, PartPreview};
 #[cfg(test)]
 mod ir_tests;
 mod logic;
@@ -171,6 +172,48 @@ pub(crate) trait Block: Sync {
     fn finish(&mut self) -> Option<crate::dll::DllReport> {
         None
     }
+
+    /// Returns a fresh clone of this block when it is stateless (or a pure
+    /// function of time) and can safely be replicated into independent
+    /// per-part control subgraphs (`PartControls`). Blocks with circuit-
+    /// dependent state return `None`.
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        None
+    }
+}
+
+/// Ownership wrapper for a control block inside `Controls`: built-in blocks
+/// are `Send + Sync` and can be moved into per-part `PartControls` on worker
+/// threads without `unsafe`; external DLL blocks stay on the main thread.
+pub(super) enum StoredBlock {
+    BuiltIn(Box<dyn Block + Send>),
+    External(Box<dyn Block>),
+}
+
+impl StoredBlock {
+    #[inline]
+    pub(super) fn as_ref(&self) -> &dyn Block {
+        match self {
+            StoredBlock::BuiltIn(b) => &**b,
+            StoredBlock::External(b) => &**b,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_mut(&mut self) -> &mut dyn Block {
+        match self {
+            StoredBlock::BuiltIn(b) => &mut **b,
+            StoredBlock::External(b) => &mut **b,
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_built_in(self) -> Box<dyn Block + Send> {
+        match self {
+            StoredBlock::BuiltIn(b) => b,
+            StoredBlock::External(_) => unreachable!("DLL blocks are not partitioned into parts"),
+        }
+    }
 }
 
 /// Largest number of outputs of a block, except a dll block (whose outputs
@@ -212,6 +255,7 @@ impl Build<'_> {
 }
 
 /// A limit of a control block: a constant number or a signal index.
+#[derive(Clone, Copy)]
 pub(super) enum Bound {
     Value(f64),
     Signal(usize),
@@ -253,7 +297,7 @@ pub(super) fn apply_limits(mut y: f64, min: Option<f64>, max: Option<f64>) -> f6
 }
 
 /// Builds the block of a validated control.
-fn build(c: &model::Control, b: &Build) -> Box<dyn Block> {
+fn build(c: &model::Control, b: &Build) -> Box<dyn Block + Send> {
     // One line per block type.
     match c {
         model::Control::Constant(c) => Box::new(blocks::Constant::new(c)),
@@ -327,7 +371,7 @@ pub(crate) enum ControlError {
 }
 
 pub(crate) struct Controls {
-    blocks: Vec<Box<dyn Block>>,
+    blocks: Vec<Option<StoredBlock>>,
     /// Name and type of every block, for error messages.
     labels: Vec<(String, &'static str)>,
     /// First signal and number of signals of every block.
@@ -439,7 +483,7 @@ impl Controls {
             ranges.push((first, count));
             first += count;
         }
-        let blocks: Vec<Box<dyn Block>> = controls
+        let blocks: Vec<Option<StoredBlock>> = controls
             .iter()
             .enumerate()
             .map(|(i, c)| {
@@ -451,22 +495,34 @@ impl Controls {
                     expression,
                 };
                 match (c, dlls.get_mut(i).and_then(Option::take)) {
-                    (model::Control::Dll(d), Some(opened)) => {
-                        Box::new(dll::Dll::new(d, &b, opened.instance(d))) as Box<dyn Block>
-                    }
-                    _ => build(c, &b),
+                    (model::Control::Dll(d), Some(opened)) => Some(StoredBlock::External(
+                        Box::new(dll::Dll::new(d, &b, opened.instance(d))),
+                    )),
+                    _ => Some(StoredBlock::BuiltIn(build(c, &b))),
                 }
             })
             .collect();
         let stateful = (0..blocks.len())
-            .filter(|&i| blocks[i].has_state())
+            .filter(|&i| {
+                blocks[i]
+                    .as_ref()
+                    .expect("block present")
+                    .as_ref()
+                    .has_state()
+            })
             .collect();
         let turning = (0..blocks.len())
-            .filter(|&i| blocks[i].has_vertices())
+            .filter(|&i| {
+                blocks[i]
+                    .as_ref()
+                    .expect("block present")
+                    .as_ref()
+                    .has_vertices()
+            })
             .collect();
         let instant_timers = (0..blocks.len())
             .filter(|&i| {
-                let b = &blocks[i];
+                let b = blocks[i].as_ref().expect("block present").as_ref();
                 b.has_state() && b.accepts() && b.accepts_only_at_instants()
             })
             .collect();
@@ -507,6 +563,29 @@ impl Controls {
             started: false,
             scratch: vec![0.0; widest],
             loop_iterations: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn block(&self, i: usize) -> &dyn Block {
+        self.blocks[i].as_ref().expect("block present").as_ref()
+    }
+
+    /// Resolves a lightweight per-part control error into a `ControlError`
+    /// with the signal or block names from `self`.
+    pub(crate) fn resolve_part_error(&self, err: PartControlError) -> ControlError {
+        match err {
+            PartControlError::LoopNotConverged { plan_group } => ControlError::LoopNotConverged {
+                blocks: self.plan[plan_group]
+                    .blocks
+                    .iter()
+                    .map(|&i| self.labels[i].0.clone())
+                    .collect(),
+            },
+            PartControlError::NotFinite { signal, block_type } => ControlError::NotFinite {
+                signal: self.names[signal].clone(),
+                block_type,
+            },
         }
     }
 
@@ -580,7 +659,11 @@ impl Controls {
             if !group.iterate {
                 let i = group.blocks[0];
                 let (first, n) = self.ranges[i];
-                self.blocks[i].evaluate(&ctx, &self.values, &mut self.scratch[..n]);
+                self.blocks[i]
+                    .as_mut()
+                    .expect("block present")
+                    .as_mut()
+                    .evaluate(&ctx, &self.values, &mut self.scratch[..n]);
                 self.values[first..first + n].copy_from_slice(&self.scratch[..n]);
                 if !overrides.is_empty() {
                     for &(sig_idx, val) in overrides {
@@ -597,7 +680,11 @@ impl Controls {
                 let mut non_finite = false;
                 for &i in &group.blocks {
                     let (first, n) = self.ranges[i];
-                    self.blocks[i].evaluate(&ctx, &self.values, &mut self.scratch[..n]);
+                    self.blocks[i]
+                        .as_mut()
+                        .expect("block present")
+                        .as_mut()
+                        .evaluate(&ctx, &self.values, &mut self.scratch[..n]);
                     if !overrides.is_empty() {
                         for &(sig_idx, val) in overrides {
                             if (first..first + n).contains(&sig_idx) {
@@ -636,7 +723,12 @@ impl Controls {
             }
         }
         for &i in &self.external {
-            if let Some((function, message)) = self.blocks[i].failure() {
+            if let Some((function, message)) = self.blocks[i]
+                .as_mut()
+                .expect("block present")
+                .as_mut()
+                .failure()
+            {
                 return Err(ControlError::Dll {
                     block: self.labels[i].0.clone(),
                     function,
@@ -657,7 +749,11 @@ impl Controls {
         }
         if commit {
             for &i in &self.stateful {
-                self.blocks[i].commit(&ctx, &self.values);
+                self.blocks[i]
+                    .as_mut()
+                    .expect("block present")
+                    .as_mut()
+                    .commit(&ctx, &self.values);
             }
             self.started = true;
         }
@@ -678,7 +774,7 @@ impl Controls {
     pub fn finish_dlls(&mut self) -> Vec<crate::dll::DllReport> {
         self.external
             .iter()
-            .filter_map(|&i| self.blocks[i].finish())
+            .filter_map(|&i| self.blocks[i].as_mut().and_then(|b| b.as_mut().finish()))
             .collect()
     }
 
@@ -687,7 +783,11 @@ impl Controls {
     /// (see `Block::accept`).
     pub fn accept(&mut self, t: f64, signals: &[f64]) {
         for &i in &self.stateful {
-            self.blocks[i].accept(t, signals);
+            self.blocks[i]
+                .as_mut()
+                .expect("block present")
+                .as_mut()
+                .accept(t, signals);
         }
     }
 
@@ -696,7 +796,7 @@ impl Controls {
     /// that counts from an instant.
     pub fn accepts_within_step(&self, interpolated: bool) -> bool {
         self.stateful.iter().any(|&i| {
-            let b = &self.blocks[i];
+            let b = self.block(i);
             b.accepts() && (interpolated || !b.accepts_only_at_instants())
         })
     }
@@ -712,7 +812,7 @@ impl Controls {
     pub fn instant_pending(&self, signals: &[f64]) -> bool {
         self.instant_timers
             .iter()
-            .any(|&i| self.blocks[i].instant_pending(signals))
+            .any(|&i| self.block(i).instant_pending(signals))
     }
 
     /// The input of a timer that counts from instants changed at `t` within
@@ -721,7 +821,11 @@ impl Controls {
     /// `Block::take_instant`).
     pub fn take_instant(&mut self, t: f64, signals: &[f64]) {
         for &i in &self.instant_timers {
-            self.blocks[i].take_instant(t, signals);
+            self.blocks[i]
+                .as_mut()
+                .expect("block present")
+                .as_mut()
+                .take_instant(t, signals);
         }
     }
 
@@ -730,7 +834,11 @@ impl Controls {
     /// `Block::rewind`).
     pub fn rewind(&mut self, t: f64) {
         for &i in &self.instant_timers {
-            self.blocks[i].rewind(t);
+            self.blocks[i]
+                .as_mut()
+                .expect("block present")
+                .as_mut()
+                .rewind(t);
         }
     }
 
@@ -744,32 +852,71 @@ impl Controls {
     pub fn vertices(&self, ta: f64, tb: f64, out: &mut Vec<f64>) {
         out.clear();
         for &i in &self.turning {
-            self.blocks[i].vertices(ta, tb, out);
+            self.block(i).vertices(ta, tb, out);
         }
         if self.turning.len() > 1 {
             out.sort_by(f64::total_cmp);
         }
     }
 
-    /// Like `preview`, keeping any `overrides` held over the step.
-    pub fn preview_with_overrides(&self, t: f64, out: &mut [f64], overrides: &[(usize, f64)]) {
+    /// Writes to `out` the times strictly between `ta` and `tb` at which the
+    /// output of a turning block feeding `plan` turns (see `Block::vertices`),
+    /// in increasing order.
+    pub(crate) fn vertices_part(&self, ta: f64, tb: f64, out: &mut Vec<f64>, plan: &PartPreview) {
+        out.clear();
+        for &i in &plan.turning {
+            self.block(i).vertices(ta, tb, out);
+        }
+        if plan.turning.len() > 1 {
+            out.sort_by(f64::total_cmp);
+        }
+    }
+
+    /// Runs `run`, recording preview call counts and sampled timing when
+    /// `detail_timing` is enabled.
+    #[inline]
+    fn time_preview(&self, run: impl FnOnce()) {
         // The workers of the pool call this in parallel, so without the detail
         // timing nothing shared is written (a counter would lose counts and
         // bounce its cache line between the cores): only `detail_timing`, which
         // is not changed during a run, is read.
         if !self.detail_timing {
-            self.preview_untimed(t, out, overrides);
+            run();
             return;
         }
         let calls = self.preview_calls.fetch_add(1, Ordering::Relaxed) + 1;
         if calls % PREVIEW_SAMPLE == 0 {
             let started = crate::clock::Stopwatch::start();
-            self.preview_untimed(t, out, overrides);
+            run();
             let ns = (started.elapsed_s() * 1e9) as u64 * PREVIEW_SAMPLE;
             self.preview_ns.fetch_add(ns, Ordering::Relaxed);
         } else {
-            self.preview_untimed(t, out, overrides);
+            run();
         }
+    }
+
+    /// Like `preview_with_overrides`, evaluating only the dependency closure
+    /// of one circuit part when `overrides` is empty and the compiled preview
+    /// program is available.
+    pub(crate) fn preview_part_with_overrides(
+        &self,
+        t: f64,
+        out: &mut [f64],
+        overrides: &[(usize, f64)],
+        plan: &PartPreview,
+    ) {
+        if overrides.is_empty() && self.ir.pv_ok {
+            self.time_preview(|| {
+                self.preview_ir_part(t, out, plan);
+            });
+            return;
+        }
+        self.preview_with_overrides(t, out, overrides);
+    }
+
+    /// Like `preview`, keeping any `overrides` held over the step.
+    pub fn preview_with_overrides(&self, t: f64, out: &mut [f64], overrides: &[(usize, f64)]) {
+        self.time_preview(|| self.preview_untimed(t, out, overrides));
     }
 
     /// Measures the time of the previews from now on (`preview_seconds`).
@@ -811,7 +958,7 @@ impl Controls {
                     out[first..first + n].copy_from_slice(&self.values[first..first + n]);
                 } else {
                     outputs[..n].copy_from_slice(&self.values[first..first + n]);
-                    self.blocks[i].preview(t, out, &mut outputs[..n]);
+                    self.block(i).preview(t, out, &mut outputs[..n]);
                     out[first..first + n].copy_from_slice(&outputs[..n]);
                 }
                 if !overrides.is_empty() {

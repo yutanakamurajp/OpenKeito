@@ -2088,6 +2088,14 @@ impl Element for SynchronousMachine {
         matches!(self.field_voltage, Input::Signal(_))
             || matches!(self.mechanical_torque, Input::Signal(_))
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        for input in [&self.field_voltage, &self.mechanical_torque] {
+            if let Input::Signal(f) = input {
+                out.push(f.signal);
+            }
+        }
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         let mut changed = false;
         for input in [&mut self.field_voltage, &mut self.mechanical_torque] {

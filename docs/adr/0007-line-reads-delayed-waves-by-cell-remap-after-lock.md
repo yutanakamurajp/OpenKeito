@@ -13,17 +13,25 @@ grew where 0.24.1 grew: of 19 820 runs of passive circuits of lines with switche
 0.24.1 and 53 before this decision, 39 of them still growing when run four times longer, under 2S-DIRK and
 under the trapezoidal rule.
 
-The two stage values of a 2S-DIRK step have an inner product, P = [[1, γ(1−γ)], [γ(1−γ), γ]]
-with γ = 1 − 1/√2, in which every passive termination tried (310 000 frequency points of one-
-and two-ports) reflects with a norm of at most 1, and one step of any length L satisfies
-V₁ − V₀ ≤ (L/4)(|E|²_P′ − |a|²_P′), P′ = P/ΣP, with the physical energy V (200 000 random
-steps, to rounding); a backward-Euler half step satisfies the same with the plain norm. A
-reading that gives every cell (a step of the method: a regular step, a part of a split step or a
-half step) the same non-negative weights for all its stages, with rows summing to 1 and columns
-weighted by length summing to at most the length of the cell read, and that maps between cells
-of two stages and of one by the weights b = (1−γ, γ) of the method, then cannot make a lossless
-line between passive terminations grow, whatever the actions do. These facts are established by
-numbers; an algebraic proof is open.
+The two stage values of a 2S-DIRK step (`A = [[γ, 0], [1−γ, γ]]`, `b = (1−γ, γ)ᵀ` with
+`γ = 1 − 1/√2`) have a symmetric positive-definite inner product `P = [[1, γ(1−γ)], [γ(1−γ), γ]]`
+(`det P = 1/4`, `ΣP = 2 − γ = 1 + 1/√2`), normalized as `M = P / ΣP = 2γ P` (`M 1 = b`,
+`1ᵀ M 1 = 1`). Its algebraic dissipation matrix satisfies
+`G = Aᵀ M + M A − b bᵀ = ((17 − 12√2)/2) [[1, −1], [−1, 1]] = 2γ⁴ [[1, −1], [−1, 1]] ⪰ 0`.
+Because `M ≻ 0` decomposes into positive outer products, every linear passive termination
+(whose parameters and switch states are constant within the step) satisfies the step-length-
+independent dissipation inequality `V(x₁) − V(x₀) ≤ (L/4) Σ_{e,k} (‖E_{e,k}‖²_M − ‖a_{e,k}‖²_M) / Z_{c,k}`
+with its physical stored energy `V(x) = ½ xᵀ Q x`, and therefore reflects every frequency with
+`‖Γ(e^{jθ})‖_P ≤ 1`; a backward-Euler half step satisfies the same inequality with the scalar
+norm (`G = 1`). For any reading that gives every cell (a step of the method: a regular step, a
+part of a split step, or a half step) the same non-negative weights for all its stages, with rows
+summing to 1 and columns weighted by cell length summing to at most the length of the cell read,
+and that maps between cells of two stages and of one by `bᵀ` (the unique constant-preserving
+contraction, since `bᵀ M⁻¹ b = 1`) and `(y, y)ᵀ` (an isometry, since `1ᵀ M 1 = 1`), the total
+discrete energy of linear passive terminations and `bergeron_line`s (lossless or lossy, whole or
+divided) or passive pole-free `frequency_dependent_line`s cannot grow after the lock, whatever
+the switching sequence does. (Originally established by numbers—310 000 frequency points and
+200 000 random steps—and proved algebraically in [numerical-method.md](../numerical-method.md#travelling-wave-lines).)
 
 ## Decision
 
@@ -64,13 +72,20 @@ the lock read as before, to the bit.
   other to the bit for every number and order of threads. The bounds of that test were widened
   for these values only: 8e-2 and 1e-1 for the parts on their own, 3.5 times for that one
   column (1.02 for the others), and 1e-9 s for the instants.
-- Open: lines with poles in P or Yc keep the reading of 0.24.1 after the lock (the remap grew on
-  fitted lines, where P is convolved per stage); the trapezoidal rule has no bound of this kind;
-  the inner product P lacks an algebraic proof. A non-negative reading of higher order on unequal
-  cells, or a convolution of P that fits the cells, would reopen this decision.
+- Open: the algebraic proof above covers linear passive terminations (including switches, diodes,
+  thyristors and controlled resistors that stay constant within each cell) connected by
+  `bergeron_line`s or passive pole-free `frequency_dependent_line`s once every line is locked
+  under 2S-DIRK. It does not cover nonlinear passive terminations (where the off-diagonal entry
+  `M₁₂ > 0` does not preserve passivity in general), active elements, the pre-lock interval
+  (at most 8 actions), lines with poles in `P` or `Yc` (which keep the reading of 0.24.1 after
+  the lock, as the remap grew on fitted lines where `P` is convolved per stage),
+  `phase_domain_line`, or the trapezoidal rule (which has no bound of this kind; its straight-line
+  reading after the lock rests on scans only). A non-negative reading of higher order on unequal
+  cells, or a convolution of `P` that fits the cells, would reopen this decision.
 
 ## Decided by and use of AI
 
 Decided by the maintainer on 2026-12-18, after a study of the cause, of fifteen alternatives and
 of their counts on the runs above. AI carried out the study and the prototype, implemented the
-decision and drafted this page; the maintainer reviewed it.
+decision and drafted this page; the maintainer reviewed it. Updated on 2026-12-19 to record the
+algebraic proof of the 2S-DIRK dissipation inequality and remap bound.

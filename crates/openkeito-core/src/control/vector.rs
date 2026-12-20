@@ -35,6 +35,7 @@ pub(super) fn limited(d: f64, q: f64, max: f64, priority: model::DqPriority) -> 
     }
 }
 
+#[derive(Clone)]
 pub(super) struct DqLimiter {
     d: usize,
     q: usize,
@@ -89,6 +90,9 @@ impl Block for DqLimiter {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
     }
 }
 

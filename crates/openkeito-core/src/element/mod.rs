@@ -336,6 +336,12 @@ pub trait Element: Send {
     fn read_signals(&mut self, _signals: &[f64]) -> SignalResponse {
         SignalResponse::Unchanged
     }
+    /// Appends every control signal index read by `read_signals` to `out`.
+    /// Returns `false` when the element reads signals whose indices are not
+    /// reported, causing per-part control partitioning to fall back safely.
+    fn signal_indices(&self, _out: &mut Vec<usize>) -> bool {
+        !self.reads_signals()
+    }
     /// Names of the internal quantities the element offers as signals (a
     /// speed, an angle, a flux). Their full names are
     /// `<element name>.<signal name>`. Fixed for the run.
@@ -438,9 +444,18 @@ pub trait Element: Send {
     }
     /// True when `read_signals` with these signals would switch the element.
     /// The solver looks for the instant within a step from which this holds,
-    /// with the signals previewed at times within the step.
+    /// with the signals previewed at times within the step. Any element that
+    /// overrides this method must also override `preview_signals`.
     fn would_switch(&self, _signals: &[f64]) -> bool {
         false
+    }
+    /// Appends the control signal indices read by `would_switch` (and by
+    /// `read_signals` when `would_switch` returns `true`) to `out`. Returns
+    /// `false` if the element cannot enumerate every signal index it may read
+    /// during within-step preview, in which case the solver falls back to
+    /// previewing all control blocks.
+    fn preview_signals(&self, _out: &mut Vec<usize>) -> bool {
+        true
     }
     /// Number of zero-crossing functions of the element: quantities whose
     /// change of sign changes its state (the current of a conducting diode,
@@ -449,6 +464,19 @@ pub trait Element: Send {
     /// `take_event` are only called when it is not 0.
     fn event_count(&self) -> usize {
         0
+    }
+    /// True when at least one zero-crossing function of the element can
+    /// currently cross zero (a diode, a gap, or a contact actively waiting
+    /// for a current or voltage zero). When false, every entry of
+    /// `event_functions` is infinity until an action or state change.
+    fn watching_events(&self) -> bool {
+        self.event_count() > 0
+    }
+    /// True when `watching_events` remains true unconditionally throughout
+    /// the run without waiting for a specific command (such as a diode,
+    /// thyristor, or spark gap). Fixed for the run.
+    fn always_watching_events(&self) -> bool {
+        self.event_count() > 0
     }
     /// Writes for every zero-crossing function its value in the solution `x`
     /// and its threshold: `g[k] = [value, threshold]`. The value is positive
@@ -726,6 +754,25 @@ pub trait LinkEnds {
     /// True when the ends can be solved apart (every travel time longer
     /// than one step). Asked after `prepare`.
     fn apart(&self) -> bool;
+    /// Minimum travel time across all modes, in whole time steps.
+    fn min_travel_steps(&self) -> u64 {
+        1
+    }
+    /// Maximum number of consecutive steps (`>= 1`) that the two ends can
+    /// solve independently from their snapshots at the start of a chunk once
+    /// `both_ends_locked` is true.
+    fn max_chunk_steps(&self) -> u64 {
+        1
+    }
+    /// Extends the retained history length by `extra` steps so multi-step
+    /// chunks keep all samples needed for delayed reads and incremental
+    /// publishing.
+    fn extend_keep(&mut self, _extra: u64) {}
+    /// True once both ends are locked past `LOCK_ACTIONS` so neither end can
+    /// change its interpolation mode within a chunk.
+    fn both_ends_locked(&self) -> bool {
+        false
+    }
     /// From now on the ends may be solved apart: called after `prepare` and
     /// before the solution at t = 0+. The operations of `Element` still act
     /// on both ends at once, at the same places.

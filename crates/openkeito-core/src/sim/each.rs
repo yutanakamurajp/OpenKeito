@@ -64,8 +64,75 @@ use super::{
     Stages, Steady, Work, DAMPING_FLOOR, MAX_DAMPING_EXTENSIONS,
 };
 use crate::clock::Stopwatch;
-use crate::control::Controls;
+use crate::control::{
+    Controls, ControlsPartitionPlan, PartControlError, PartControls, PartPreview,
+};
 use crate::element::{Element, EndView, SignalResponse, Stage, SwitchAction, Tolerance};
+
+/// Maximum number of consecutive steps solved per part inside a single
+/// windowed multi-step hand-over.
+const MAX_CHUNK: usize = 16;
+
+/// Earliest error raised by one part during a windowed multi-step chunk.
+/// Ordered strictly by `(chunk_step, phase, tie_breaker)` across parts so
+/// multi-threaded chunks always match single-step execution deterministically.
+enum ChunkError {
+    GridPoint(u64, SimError),
+    Step(u64, SimError),
+    Control(u64, PartControlError),
+}
+
+impl ChunkError {
+    fn step(&self) -> u64 {
+        match self {
+            ChunkError::GridPoint(j, _) | ChunkError::Step(j, _) | ChunkError::Control(j, _) => *j,
+        }
+    }
+
+    fn phase(&self) -> u8 {
+        match self {
+            ChunkError::GridPoint(_, _) => 0,
+            ChunkError::Step(_, _) => 1,
+            ChunkError::Control(_, _) => 2,
+        }
+    }
+
+    /// True when `(self, p_self)` precedes `(other, p_other)` in the exact
+    /// single-step execution order.
+    fn precedes(&self, p_self: usize, other: &ChunkError, p_other: usize) -> bool {
+        let key_self = (self.step(), self.phase());
+        let key_other = (other.step(), other.phase());
+        if key_self != key_other {
+            return key_self < key_other;
+        }
+        match (self, other) {
+            (ChunkError::Control(_, a), ChunkError::Control(_, b)) => a.precedes(b),
+            _ => p_self < p_other,
+        }
+    }
+}
+
+/// Parameters for one windowed multi-step hand-over (`Simulator::step_chunk`).
+#[derive(Clone, Copy)]
+pub(super) struct ChunkPlan {
+    /// Number of consecutive steps (`>= 2`, `<= MAX_CHUNK`) to run.
+    pub(super) count: u64,
+    /// Number of threads to use for this chunk.
+    threads: usize,
+    /// `Some(counted)` when `ThreadChoice` is actively searching; `None` when
+    /// holding or using exact thread counts.
+    search_counted: Option<bool>,
+}
+
+/// Where one local control measurement of a part reads its value at `t1`.
+#[derive(Clone, Copy)]
+enum PartMeasSource {
+    /// Index into part `p`'s `staged` slice (written by `record` or `PartGroup::run`).
+    Staged(usize),
+    /// `(local_element_index, signal_index)` within part `p`'s `elements` slice
+    /// (read after `advance`).
+    ElementSignal(usize, usize),
+}
 
 /// What a part keeps from step to step when it takes its own switching
 /// instants, and what it works in during a step. Elements are numbered
@@ -102,9 +169,14 @@ pub(super) struct PartState {
     /// other than that of the regular stages.
     boundary_other: (f64, Vec<Entry>),
     /// Largest voltage and current of its solutions in the present step,
-    /// and of its solution at the end of the step.
+    /// of its solution at the end of the step, and over the run up to the
+    /// start of the present step.
     peaks: (f64, f64),
     end_peaks: (f64, f64),
+    run_peaks: (f64, f64),
+    /// Largest condition estimate of this part's regular-stage factorizations
+    /// up to the start of the present step (for `shortest_part`).
+    regular_condition: f64,
     /// The gaps of the part that sparked over and are watched
     /// (`Simulator::damp_watch`), and the gaps whose damping reached its
     /// limit in the present step.
@@ -121,6 +193,44 @@ pub(super) struct PartState {
     /// The control signals previewed at `preview_time` (NaN when none).
     preview: Vec<f64>,
     preview_time: f64,
+    /// Minimal preview sub-program for the signals read by this part's
+    /// switching elements (`None` falls back to previewing all blocks).
+    preview_plan: Option<PartPreview>,
+    /// Independent per-part control subgraph (`Some` when controls are
+    /// partitioned across parts after `t = 0+`).
+    controls: Option<Box<PartControls>>,
+    /// Local measurement sources and staging buffer for `controls`.
+    meas_sources: Vec<PartMeasSource>,
+    meas_buf: Vec<f64>,
+    /// Control evaluation error and timing for the current step (staged in
+    /// `rest_*` during `one_call` until every part's grid point succeeds).
+    control_error: Option<PartControlError>,
+    rest_control_error: Option<PartControlError>,
+    control_s: f64,
+    rest_control_s: f64,
+    /// `(output_row_col, control_signal_index)` for signal probes canonically
+    /// owned by this part's `PartControls`.
+    signal_probe_slots: Vec<(usize, usize)>,
+    /// `(grid_forming_limit_slot, control_signal_index)` for grid-forming limit
+    /// flags canonically owned by this part's `PartControls`.
+    gfl_signals: Vec<(usize, usize)>,
+    /// Per-part staging buffers and per-step bitmasks for windowed multi-step
+    /// chunks (`step_chunk`).
+    chunk_staged: Vec<f64>,
+    chunk_signal_values: Vec<f64>,
+    chunk_gfl_last: Vec<f64>,
+    /// Per-part trapezoidal alternation watch metadata (empty under 2S-DIRK):
+    /// `(local_element_index, global_derivative_offset, count)`.
+    alt_holders: Vec<(usize, usize, usize)>,
+    alt_volt_unknowns: Vec<usize>,
+    alt_curr_unknowns: Vec<usize>,
+    chunk_alt_derivs: Vec<f64>,
+    chunk_alt_scales: Vec<[f64; 2]>,
+    chunk_solves: [u64; MAX_CHUNK],
+    chunk_split_mask: u64,
+    chunk_limit_mask: u64,
+    chunk_active_mask: u64,
+    chunk_err: Option<ChunkError>,
     /// The vertices of the carriers within a part of the step.
     vertices: Vec<f64>,
     /// The ports of its link ends: the unknown within the part and the
@@ -175,6 +285,16 @@ struct StatsMark {
 }
 
 impl PartState {
+    /// True when the part has any element that can act at a grid point
+    /// (diodes, steppers, signal readers, or gaps watched for damping).
+    #[inline]
+    fn can_grid_point(&self) -> bool {
+        !self.diodes.is_empty()
+            || !self.steppers.is_empty()
+            || !self.signal_readers.is_empty()
+            || !self.damp_watch.is_empty()
+    }
+
     /// Marks what the part counted so far (`grid_mark`).
     fn mark(&mut self) {
         let ps = &self.stats;
@@ -201,6 +321,8 @@ impl PartState {
         self.capped.truncate(m.capped);
         self.rest_steady_off = false;
         self.rest_error = None;
+        self.rest_control_error = None;
+        self.rest_control_s = 0.0;
     }
 }
 
@@ -313,20 +435,137 @@ pub(super) struct Each {
     acc: StepAcc,
     /// Whether the present step uses the threads of the pool, and the
     /// groups of parts of the threads (one per thread, made when first
-    /// used).
+    /// used), together with the group index of each part.
     choice: ThreadChoice,
     groups: Vec<Vec<usize>>,
+    part_group: Vec<usize>,
     /// The tally of every part, when they are not solved in the order of
     /// the model.
     tallies: Vec<Tally>,
     /// The weights the groups are made from, learned from the switching
     /// events of the parts.
     balance: PartBalance,
-    /// Some part looks for zero crossings or reads control signals in every
-    /// step, so that no step is one without actions over the whole circuit
-    /// (`Simulator::nothing_scheduled`): with `interpolated` switching such
-    /// a step on the threads is one hand-over (`Simulator::one_call`).
-    never_quiet: bool,
+    /// True when at least one part has an element that watches for zero
+    /// crossings unconditionally throughout the run (such as a diode,
+    /// thyristor, or spark gap). When true, `has_active_crossings` returns
+    /// true in O(1) without scanning `crossing_parts`, and link histories
+    /// are split upfront in `prepare_each`.
+    always_watching: bool,
+    /// Parts that can act at a grid point (`PartState::can_grid_point`),
+    /// kept sorted without duplicates.
+    grid_parts: Vec<usize>,
+    /// Parts that can schedule an instant within a step (`crossings`,
+    /// `signal_readers`, or `action_times`).
+    scheduled_parts: Vec<usize>,
+    /// Parts with zero-crossing functions (`!crossings.is_empty()`).
+    crossing_parts: Vec<usize>,
+    /// Largest `PartState::damp_until` across all parts.
+    damp_until_max: f64,
+    /// True when every part's `PartState::alpha` already equals the regular
+    /// stage coefficient.
+    all_regular_alpha: bool,
+    /// True when at least one part reads control signals.
+    has_signal_readers: bool,
+    /// True when every part reads control signals.
+    all_signal_readers: bool,
+    /// Sliding 64-step bitmask of `grid` steps that were not quiet (bit 0 is
+    /// the most recent step). When at least half of the last 64 steps had
+    /// actions on multiple threads, `one_call` fuses `grid_point` and `whole`
+    /// into a single hand-over.
+    grid_act_recent: u64,
+    /// Scratch buffer for per-part end-of-step `(voltage, current)` peaks
+    /// during `plain_step` when the circuit has diodes; empty otherwise.
+    pub(super) plain_peaks: Vec<(f64, f64)>,
+    /// Verified control partition plan built in `prepare_each` and consumed by
+    /// `activate_part_controls` on the first `step_each` when no external
+    /// controller hook is active.
+    controls_plan: Option<ControlsPartitionPlan>,
+    /// True once `PartState::controls` owns the partitioned control blocks.
+    part_controls_active: bool,
+    /// Maximum consecutive steps (`>= 2`, `<= MAX_CHUNK`) that every link's
+    /// travel time permits per windowed hand-over (0 when disabled).
+    chunk_max: u64,
+    /// True once every link has both ends locked past `LOCK_ACTIONS`.
+    links_locked: bool,
+    /// Active chunk alternation-watch bitmasks (non-zero only during
+    /// `step_chunk` under the trapezoidal rule).
+    alt_sample_mask: u64,
+    alt_scale_mask: u64,
+    /// Total steps executed through `step_chunk` (used by unit tests to verify
+    /// that windowed chunk execution actually ran).
+    #[cfg(test)]
+    chunk_steps_run: u64,
+}
+
+impl Each {
+    /// Minimum active steps in the last 64 `grid` steps for multi-threaded
+    /// runs to fuse `grid_point` and `whole` into one hand-over.
+    const GRID_ONE_CALL_MIN_ACTIVE: u32 = 32;
+
+    /// Updates each part's `regular_condition` from its own regular-stage
+    /// factorization history in `lu`.
+    pub(super) fn sync_regular_condition(&mut self, lu: &super::parts::Lu) {
+        for (p, s) in self.parts.iter_mut().enumerate() {
+            s.regular_condition = s.regular_condition.max(lu.parts[p].regular_condition);
+        }
+    }
+
+    /// Merges the per-part peaks recorded by `plain_step` into each part's
+    /// running `run_peaks`.
+    pub(super) fn absorb_plain_peaks(&mut self) {
+        for (s, &(v, i)) in self.parts.iter_mut().zip(&self.plain_peaks) {
+            s.run_peaks = (s.run_peaks.0.max(v), s.run_peaks.1.max(i));
+        }
+    }
+
+    /// Records part `p` in `grid_parts` in ascending order without duplicates.
+    fn add_grid_part(&mut self, p: usize) {
+        if let Err(pos) = self.grid_parts.binary_search(&p) {
+            self.grid_parts.insert(pos, p);
+        }
+    }
+
+    /// Records whether the most recent `grid` step was active (`!quiet`).
+    #[inline]
+    fn record_grid_step(&mut self, active: bool) {
+        self.grid_act_recent = (self.grid_act_recent << 1) | u64::from(active);
+    }
+
+    /// True when recent `grid` steps were active often enough for one
+    /// multi-threaded hand-over to pay.
+    #[inline]
+    fn grid_mostly_active(&self) -> bool {
+        self.grid_act_recent.count_ones() >= Self::GRID_ONE_CALL_MIN_ACTIVE
+    }
+
+    /// Sums per-part control preview calls and estimated seconds (when detail
+    /// timing is enabled).
+    pub(super) fn preview_timing(&self) -> (u64, f64) {
+        let mut calls = 0u64;
+        let mut secs = 0.0;
+        for s in &self.parts {
+            if let Some(pc) = s.controls.as_ref() {
+                calls += pc.preview_calls();
+                secs += pc.preview_seconds();
+            }
+        }
+        (calls, secs)
+    }
+}
+
+/// Records each part's thread group index across `groups` so `for_each_part`
+/// can place each part directly into its group's lock without a scratch table.
+fn sync_part_groups(groups: &[Vec<usize>], part_group: &mut Vec<usize>) {
+    let parts: usize = groups.iter().map(Vec::len).sum();
+    part_group.resize(parts, 0);
+    let mut seen = 0usize;
+    for (k, g) in groups.iter().enumerate() {
+        for &p in g {
+            part_group[p] = k;
+            seen += 1;
+        }
+    }
+    debug_assert_eq!(seen, parts);
 }
 
 /// The weights of the parts for their groups on the threads (issue #24).
@@ -489,6 +728,21 @@ impl PartBalance {
         weights
     }
 
+    /// Steps remaining before the current balance window ends for `threads`,
+    /// or `None` when event-weighted balancing does not apply to `threads`.
+    fn remaining_in_window(&self, threads: usize) -> Option<u64> {
+        if !self.applies(threads) {
+            return None;
+        }
+        let window = self.window();
+        let cur = if self.threads == threads {
+            self.steps
+        } else {
+            0
+        };
+        Some(window.saturating_sub(cur).max(1) as u64)
+    }
+
     /// After a step of the parts: `threads` the threads that solved it when
     /// its events were counted (`counting`), else none, and `groups` the
     /// groups in use. At the end of a window, new groups when they pay;
@@ -496,6 +750,18 @@ impl PartBalance {
     fn end_step(
         &mut self,
         step: u64,
+        threads: Option<usize>,
+        groups: &mut Vec<Vec<usize>>,
+    ) -> bool {
+        self.end_steps(step, 1, threads, groups)
+    }
+
+    /// Like `end_step`, advancing the balance window by `steps` consecutive
+    /// steps (clamped so a chunk never straddles a window boundary).
+    fn end_steps(
+        &mut self,
+        step: u64,
+        steps: u32,
         threads: Option<usize>,
         groups: &mut Vec<Vec<usize>>,
     ) -> bool {
@@ -520,7 +786,7 @@ impl PartBalance {
                 .map(|l| l as f64)
                 .collect();
         }
-        self.steps += 1;
+        self.steps += steps;
         let window = self.window();
         if self.steps < window {
             return false;
@@ -661,10 +927,11 @@ pub(super) struct ThreadChoice {
     at: usize,
     /// Steps left before the next search.
     hold: u32,
-    /// The steps of the segment so far, the time they counted, their times
-    /// and the fastest of them.
+    /// The steps of the segment so far, the time and steps they counted, their
+    /// per-step times and the fastest of them.
     step: u32,
     counted_s: f64,
+    counted_steps: usize,
     times: Vec<f64>,
     fastest: f64,
     /// The mean time per step of each candidate in this search, the second
@@ -908,6 +1175,41 @@ impl ThreadChoice {
         self.ladder = ladder;
     }
 
+    /// The threads of the candidate currently being measured (when `hold == 0`).
+    pub fn candidate_threads(&self) -> usize {
+        self.ladder[self.at]
+    }
+
+    /// Steps left in the current warmup or hold period (0 when searching).
+    pub fn holding_steps(&self) -> u64 {
+        self.hold as u64
+    }
+
+    /// Advances the warmup or hold counter by `n` steps solved in one chunk.
+    pub fn advance_hold(&mut self, n: u64) {
+        self.hold = self.hold.saturating_sub(n as u32);
+        self.seen += n;
+    }
+
+    /// Maximum chunk length for a search segment when `hold == 0`: full
+    /// `chunk_max` in normal runs (`seg_max >= 2 * chunk_max`), clamped to the
+    /// remaining segment steps only for tiny test schedules (`FORCED_SCHEDULE`).
+    pub fn search_chunk_cap(&self, chunk_max: u64) -> u64 {
+        if (self.schedule.seg_max as u64) < 2 * chunk_max {
+            self.schedule.seg_max.saturating_sub(self.step).max(1) as u64
+        } else {
+            chunk_max
+        }
+    }
+
+    /// Prepares a chunk measurement step during an active search (`hold == 0`)
+    /// and returns whether the chunk counts toward the segment statistics.
+    pub fn begin_chunk_search(&mut self) -> bool {
+        debug_assert_eq!(self.hold, 0);
+        self.threads = self.ladder[self.at];
+        self.step >= self.schedule.settle
+    }
+
     /// Decides how many threads solve the next step: `None` while the
     /// choice holds, else whether the time of the step counts.
     pub fn begin(&mut self) -> Option<bool> {
@@ -979,23 +1281,37 @@ impl ThreadChoice {
 
     /// Takes the time `seconds` of a step that `begin` measures.
     pub fn end(&mut self, counted: bool, seconds: f64) {
+        self.record_measured(counted, 1, seconds);
+    }
+
+    /// Takes the total time `seconds` of a chunk of `steps` steps during an
+    /// active search (`begin_chunk_search`).
+    pub fn end_chunk(&mut self, counted: bool, steps: u64, seconds: f64) {
+        self.seen += steps;
+        self.record_measured(counted, steps, seconds);
+    }
+
+    fn record_measured(&mut self, counted: bool, steps: u64, seconds: f64) {
         if counted {
-            self.times.push(seconds);
+            let per_step = seconds / steps as f64;
+            self.times.push(per_step);
             self.counted_s += seconds;
-            self.fastest = self.fastest.min(seconds);
+            self.counted_steps += steps as usize;
+            self.fastest = self.fastest.min(per_step);
         }
-        self.step += 1;
-        self.measured_steps += 1;
+        self.step = self.step.saturating_add(steps as u32);
+        self.measured_steps += steps;
         let best = self.best();
-        let n = self.times.len();
+        let n = self.counted_steps;
         let hopeless = self.phase < Phase::ChoiceAgain
             && best.is_finite()
+            && !self.times.is_empty()
             && ((n >= Self::MIN_STEPS && self.fastest > Self::GIVE_UP * best)
                 || (n >= Self::MEAN_STEPS
                     && self.counted_s / n as f64 > Self::GIVE_UP_MEAN * best));
         let s = self.schedule;
-        let full =
-            self.step >= s.seg_max || (self.step >= s.seg_min && self.counted_s >= s.seg_time);
+        let full = !self.times.is_empty()
+            && (self.step >= s.seg_max || (self.step >= s.seg_min && self.counted_s >= s.seg_time));
         if !full && !hopeless {
             return;
         }
@@ -1011,13 +1327,14 @@ impl ThreadChoice {
                 mean * 1e6,
                 v[v.len() / 2] * 1e6,
                 v[0] * 1e6,
-                v.len(),
+                self.counted_steps,
                 if hopeless { " (stopped)" } else { "" }
             ));
         }
         v.clear();
         self.step = 0;
         self.counted_s = 0.0;
+        self.counted_steps = 0;
         self.fastest = f64::INFINITY;
         let at = self.at;
         if self.phase >= Phase::ChoiceAgain {
@@ -1202,7 +1519,8 @@ struct Shared<'a> {
     /// The currents of the links at their ports for the regular stages of
     /// the step, for the parts in which nothing happens.
     ahead: &'a [Vec<f64>; 2],
-    /// The largest values of the run up to the start of the step.
+    /// The largest values of the run up to the start of the step (fallback
+    /// only when `peaks_by_part` is false).
     peaks: (f64, f64),
     zones: &'a [[u32; 2]],
     line_zones: &'a [Option<[u32; 2]>],
@@ -1213,9 +1531,15 @@ struct Shared<'a> {
     stages: &'a Stages,
     method: Method,
     h: f64,
-    regular_condition: f64,
     interpolated: bool,
+    plain: bool,
     has_diodes: bool,
+    peaks_by_part: bool,
+    detail_timing: bool,
+    /// Bitmasks over `0..count` in `step_chunk` indicating which steps sample
+    /// trapezoidal alternation derivatives and unknown scales (0 under 2S-DIRK).
+    alt_sample_mask: u64,
+    alt_scale_mask: u64,
 }
 
 impl Shared<'_> {
@@ -1229,20 +1553,6 @@ impl Shared<'_> {
             self.zone_place[z as usize] as usize
         } else {
             places - 1
-        }
-    }
-
-    /// `Simulator::min_part`.
-    fn min_part(&self, t: f64) -> f64 {
-        shortest_part(self.regular_condition, self.h, t)
-    }
-
-    /// `Simulator::action_tolerance`.
-    fn action_tolerance(&self, t: f64) -> f64 {
-        if self.interpolated {
-            self.min_part(t)
-        } else {
-            time_tolerance(self.h, t)
         }
     }
 }
@@ -1468,7 +1778,10 @@ fn part_order(parts: usize, order: u64) -> Vec<usize> {
 impl Simulator {
     /// Sets up the solution of switching steps part by part when the
     /// circuit allows it (`reason_for_whole`), after the elements were
-    /// prepared: the links keep a history per end from now on.
+    /// prepared. Links split their histories upfront when any part has
+    /// diodes or signal readers that may act on every step; otherwise they
+    /// keep a single history until a step is solved apart and re-merge once
+    /// synchronized again.
     pub(super) fn prepare_each(&mut self, stats: &mut RunStats) {
         self.each = None;
         if std::env::var_os("OPENKEITO_WHOLE_SWITCHING").is_some() {
@@ -1496,7 +1809,6 @@ impl Simulator {
                     ends[self.layout.part_of_unknown(link.ports[k])].push((l, end));
                 }
             }
-            e.link_ends().expect("a link").split();
             end_ports.push(nodes);
             widest = widest.max(link.ports.len());
         }
@@ -1508,6 +1820,36 @@ impl Simulator {
             &self.layout.links,
         );
         let mut state = Vec::with_capacity(parts);
+        let mut part_alt_holders: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); parts];
+        let mut part_alt_volt: Vec<Vec<usize>> = vec![Vec::new(); parts];
+        let mut part_alt_curr: Vec<Vec<usize>> = vec![Vec::new(); parts];
+        if self.method == Method::Trapezoidal {
+            let mut offset = 0usize;
+            for (e, element) in self.elements.iter().enumerate() {
+                let count = element.derivative_count();
+                if count > 0 {
+                    if let Some(p) = self.layout.part_of(e) {
+                        let local_e = e - self.layout.parts[p].elements.start;
+                        part_alt_holders[p].push((local_e, offset, count));
+                    }
+                    offset += count;
+                }
+            }
+            for &u in &self.voltage_unknowns {
+                let p = self.layout.part_of_unknown(u);
+                part_alt_volt[p].push(u - self.layout.parts[p].unknowns.start);
+            }
+            for &u in &self.current_unknowns {
+                let p = self.layout.part_of_unknown(u);
+                part_alt_curr[p].push(u - self.layout.parts[p].unknowns.start);
+            }
+        }
+        let mut part_read_signals = Vec::with_capacity(parts);
+        let mut part_preview_signals = Vec::with_capacity(parts);
+        let mut all_signals_known = self
+            .signal_readers
+            .iter()
+            .all(|&e| self.layout.part_of(e).is_some());
         for (p, ends) in ends.into_iter().enumerate() {
             let part = &self.layout.parts[p];
             let range = part.elements.clone();
@@ -1538,6 +1880,33 @@ impl Simulator {
                 .iter()
                 .map(|&(unknown, port)| (unknown, place_of[&port]))
                 .collect();
+            let signal_readers: Vec<usize> =
+                self.signal_readers.iter().copied().filter(inside).collect();
+            let mut read_sigs = Vec::new();
+            for &i in &signal_readers {
+                if !self.elements[i].signal_indices(&mut read_sigs) {
+                    all_signals_known = false;
+                }
+            }
+            part_read_signals.push(read_sigs);
+            let mut preview_sigs = Vec::new();
+            let mut preview_known = true;
+            for &i in &signal_readers {
+                if !self.elements[i].preview_signals(&mut preview_sigs) {
+                    preview_known = false;
+                    break;
+                }
+            }
+            let preview_plan = if !signal_readers.is_empty() && !self.controls.is_empty() {
+                if preview_known {
+                    self.controls.part_preview(&preview_sigs)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            part_preview_signals.push(preview_known.then_some(preview_sigs));
             state.push(PartState {
                 instant_limit: 20 + 2 * (two_state + crossings.len()) as u64,
                 ends,
@@ -1545,7 +1914,7 @@ impl Simulator {
                 instant_states: Vec::with_capacity(diodes.len()),
                 diodes,
                 timed: self.timed.iter().copied().filter(inside).collect(),
-                signal_readers: self.signal_readers.iter().copied().filter(inside).collect(),
+                signal_readers,
                 crossings,
                 action_times,
                 next_action: 0,
@@ -1555,6 +1924,9 @@ impl Simulator {
                 alpha: f64::NAN,
                 boundary_other: (f64::NAN, Vec::new()),
                 peaks: (0.0, 0.0),
+                end_peaks: (0.0, 0.0),
+                run_peaks: (0.0, 0.0),
+                regular_condition: 1.0,
                 damp_watch: Vec::new(),
                 capped: Vec::new(),
                 acted: vec![false; zone_counts[p] + 1],
@@ -1562,6 +1934,29 @@ impl Simulator {
                 actions: Vec::new(),
                 preview: vec![0.0; self.controls.values.len()],
                 preview_time: f64::NAN,
+                preview_plan,
+                controls: None,
+                meas_sources: Vec::new(),
+                meas_buf: Vec::new(),
+                control_error: None,
+                rest_control_error: None,
+                control_s: 0.0,
+                rest_control_s: 0.0,
+                signal_probe_slots: Vec::new(),
+                gfl_signals: Vec::new(),
+                chunk_staged: Vec::new(),
+                chunk_signal_values: Vec::new(),
+                chunk_gfl_last: Vec::new(),
+                alt_holders: std::mem::take(&mut part_alt_holders[p]),
+                alt_volt_unknowns: std::mem::take(&mut part_alt_volt[p]),
+                alt_curr_unknowns: std::mem::take(&mut part_alt_curr[p]),
+                chunk_alt_derivs: Vec::new(),
+                chunk_alt_scales: Vec::new(),
+                chunk_solves: [0; MAX_CHUNK],
+                chunk_split_mask: 0,
+                chunk_limit_mask: 0,
+                chunk_active_mask: 0,
+                chunk_err: None,
                 vertices: Vec::new(),
                 ports,
                 port_b: vec![0.0; slots],
@@ -1575,7 +1970,6 @@ impl Simulator {
                 grid_mark: StatsMark::default(),
                 rest_steady_off: false,
                 rest_error: None,
-                end_peaks: (0.0, 0.0),
                 spare_states: Vec::new(),
                 spare_currents: Vec::new(),
                 spare_indices: Vec::new(),
@@ -1620,10 +2014,128 @@ impl Simulator {
             .two_state
             .iter()
             .all(|&e| self.layout.part_of(e).is_some());
-        // Both are fixed for the run (`nothing_scheduled_in`).
-        let never_quiet = state
+        let has_signal_readers = state.iter().any(|s| !s.signal_readers.is_empty());
+        let all_signal_readers = state.iter().all(|s| !s.signal_readers.is_empty());
+        let always_watching = state.iter().any(|s| s.crossings.always_watching());
+        let grid_parts: Vec<usize> = state
             .iter()
-            .any(|s| !s.crossings.is_empty() || !s.signal_readers.is_empty());
+            .enumerate()
+            .filter_map(|(p, s)| s.can_grid_point().then_some(p))
+            .collect();
+        let scheduled_parts: Vec<usize> = state
+            .iter()
+            .enumerate()
+            .filter_map(|(p, s)| {
+                (!s.crossings.is_empty()
+                    || !s.signal_readers.is_empty()
+                    || !s.action_times.is_empty())
+                .then_some(p)
+            })
+            .collect();
+        let crossing_parts: Vec<usize> = state
+            .iter()
+            .enumerate()
+            .filter_map(|(p, s)| (!s.crossings.is_empty()).then_some(p))
+            .collect();
+        #[cfg(test)]
+        let allow_part_controls = !self.disable_part_controls;
+        #[cfg(not(test))]
+        let allow_part_controls = true;
+        let controls_plan = if allow_part_controls && all_signals_known && !self.controls.is_empty()
+        {
+            let outputs = self.outputs.as_ref().expect("a divided circuit");
+            let rows = self.probes.len();
+            let mut meas_sources_global: Vec<Option<(usize, PartMeasSource)>> =
+                vec![None; self.measurements.len()];
+            for (p, owned) in outputs.of_parts.iter().enumerate() {
+                let base = outputs.staged_of_parts[p].start;
+                for o in owned {
+                    let dest = outputs.destinations[base + o.staged];
+                    if dest >= rows {
+                        meas_sources_global[dest - rows] =
+                            Some((p, PartMeasSource::Staged(o.staged)));
+                    }
+                }
+            }
+            for &(slot, k) in &self.measured_signals {
+                let es = &self.element_signals[k];
+                if let Some(p) = self.layout.part_of(es.element) {
+                    let local_el = es.element - self.layout.parts[p].elements.start;
+                    meas_sources_global[slot] =
+                        Some((p, PartMeasSource::ElementSignal(local_el, es.index)));
+                }
+            }
+            let measurement_owner: Vec<Option<usize>> = meas_sources_global
+                .iter()
+                .map(|src| src.map(|(p, _)| p))
+                .collect();
+            let interpolated = self.places_instants();
+            let plan = self.controls.plan_partition(
+                parts,
+                interpolated,
+                &measurement_owner,
+                &part_read_signals,
+                &part_preview_signals,
+            );
+            if let Some(plan) = &plan {
+                for (p, s) in state.iter_mut().enumerate() {
+                    let slots = plan.part_meas_slots(p);
+                    s.meas_sources = slots
+                        .iter()
+                        .map(|&m| meas_sources_global[m].expect("part-owned measurement").1)
+                        .collect();
+                    s.meas_buf = vec![0.0; slots.len()];
+                }
+            }
+            plan
+        } else {
+            None
+        };
+        debug_assert!(self.timed.iter().all(|&e| self.layout.part_of(e).is_some()));
+        let chunk_outputs_ok = self
+            .outputs
+            .as_ref()
+            .is_some_and(|o| o.of_circuit.is_empty() && o.of_links.iter().all(Vec::is_empty));
+        let controls_chunk_ok = self.controls.is_empty() || controls_plan.is_some();
+        let raw_chunk = self
+            .layout
+            .links
+            .iter()
+            .map(|l| {
+                self.elements[l.element]
+                    .link_ends_ref()
+                    .expect("a link")
+                    .max_chunk_steps()
+            })
+            .min()
+            .unwrap_or(MAX_CHUNK as u64);
+        let chunk_max = if chunk_outputs_ok && controls_chunk_ok && peaks_by_part && raw_chunk >= 2
+        {
+            raw_chunk.min(MAX_CHUNK as u64)
+        } else {
+            0
+        };
+        if chunk_max >= 2 {
+            for link in &self.layout.links {
+                self.elements[link.element]
+                    .link_ends()
+                    .expect("a link")
+                    .extend_keep(chunk_max);
+            }
+        }
+        // Circuits with elements that always watch for zero crossings or read
+        // control signals can act on every step: keep separate per-end
+        // histories upfront to avoid lazy allocation and repeated re-merge
+        // churn (after `extend_keep`, so `init_apart` inherits the extended
+        // ring length directly).
+        if always_watching || has_signal_readers {
+            for link in &self.layout.links {
+                self.elements[link.element]
+                    .link_ends()
+                    .expect("a link")
+                    .split();
+            }
+        }
         self.each = Some(Each {
             peaks_by_part,
             parts: state,
@@ -1639,12 +2151,194 @@ impl Simulator {
             tallies: (0..parts).map(|_| Tally::default()).collect(),
             choice: ThreadChoice::default(),
             groups: Vec::new(),
+            part_group: Vec::new(),
             balance: PartBalance::new(
                 self.layout.parts.iter().map(super::parts::work).collect(),
                 ThreadChoice::log_asked(),
             ),
-            never_quiet,
+            always_watching,
+            grid_parts,
+            scheduled_parts,
+            crossing_parts,
+            damp_until_max: f64::NEG_INFINITY,
+            all_regular_alpha: false,
+            has_signal_readers,
+            all_signal_readers,
+            grid_act_recent: 0,
+            plain_peaks: if self.diodes.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0.0, 0.0); parts]
+            },
+            controls_plan,
+            part_controls_active: false,
+            chunk_max,
+            links_locked: false,
+            alt_sample_mask: 0,
+            alt_scale_mask: 0,
+            #[cfg(test)]
+            chunk_steps_run: 0,
         });
+    }
+
+    /// Materializes per-part `PartControls` on the first `step_each` (after
+    /// `t = 0+` in `start`) when all control blocks are part-independent and
+    /// no external controller hook is active.
+    pub(super) fn activate_part_controls(
+        &mut self,
+        controller_enabled: bool,
+        stats: &mut RunStats,
+    ) {
+        stats.controls_by_parts = false;
+        let has_controls = !self.controls.is_empty();
+        let Some(each) = self.each.as_mut() else {
+            return;
+        };
+        if controller_enabled {
+            each.controls_plan = None;
+            each.part_controls_active = false;
+            each.chunk_max = 0;
+            return;
+        }
+        let Some(plan) = each.controls_plan.take() else {
+            if has_controls {
+                each.chunk_max = 0;
+            }
+            return;
+        };
+        let parts_ctrl = self.controls.split_into_parts(&plan);
+        for (s, pc) in each.parts.iter_mut().zip(parts_ctrl) {
+            s.controls = Some(Box::new(pc));
+            s.signal_probe_slots.clear();
+            s.gfl_signals.clear();
+            s.chunk_gfl_last.clear();
+        }
+        let mut all_chunk_signals_owned = true;
+        for (col, probe) in self.probes.iter().enumerate() {
+            if let super::Probe::Signal(sig) = *probe {
+                if let Some(s) = each
+                    .parts
+                    .iter_mut()
+                    .find(|s| s.controls.as_ref().is_some_and(|pc| pc.owns_signal(sig)))
+                {
+                    s.signal_probe_slots.push((col, sig));
+                } else {
+                    all_chunk_signals_owned = false;
+                }
+            }
+        }
+        for (slot, &(_, sig)) in self.grid_forming_limits.iter().enumerate() {
+            if let Some(s) = each
+                .parts
+                .iter_mut()
+                .find(|s| s.controls.as_ref().is_some_and(|pc| pc.owns_signal(sig)))
+            {
+                s.gfl_signals.push((slot, sig));
+                s.chunk_gfl_last.push(f64::NAN);
+            } else {
+                all_chunk_signals_owned = false;
+            }
+        }
+        if !all_chunk_signals_owned {
+            each.chunk_max = 0;
+        }
+        each.part_controls_active = true;
+        stats.controls_by_parts = true;
+    }
+
+    /// Synchronizes per-part `PartControls` outputs, loop iterations, detail
+    /// timings and errors back into `self.controls` and `stats` after a step
+    /// whose parts evaluated their controls on their own.
+    fn sync_part_controls(&mut self, t1: f64, stats: &mut RunStats) -> Result<(), SimError> {
+        let detail = self.detail_timing;
+        let mut earliest_err: Option<PartControlError> = None;
+        let mut extra_control_s = 0.0;
+        let mut extra_loops = 0u64;
+        for s in &mut self.each.as_mut().expect("each").parts {
+            if let Some(err) = s.control_error.take() {
+                if earliest_err.as_ref().is_none_or(|prev| err.precedes(prev)) {
+                    earliest_err = Some(err);
+                }
+            }
+            if detail {
+                extra_control_s += std::mem::take(&mut s.control_s);
+            }
+            if let Some(pc) = s.controls.as_mut() {
+                if !pc.is_empty() {
+                    pc.sync_outputs_to(&mut self.controls.values);
+                    extra_loops += pc.take_loop_iterations();
+                }
+            }
+        }
+        self.controls.loop_iterations += extra_loops;
+        stats.control_loop_iterations = self.controls.loop_iterations;
+        if detail {
+            stats.timing.control_s += extra_control_s;
+        }
+        if let Some(err) = earliest_err {
+            return Err(Self::map_control_error(
+                t1,
+                self.controls.resolve_part_error(err),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluates every part's `PartControls` after a quiet `plain_step`,
+    /// reading each part's staged outputs and advanced element signals, and
+    /// synchronizes outputs back into `self.controls.values`.
+    fn evaluate_part_controls_plain(
+        &mut self,
+        t1: f64,
+        w: &Work,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        let started = self.detail_timing.then(Stopwatch::start);
+        let outputs = self.outputs.as_ref().expect("a divided circuit");
+        let layout = &self.layout;
+        let elements = &self.elements;
+        let each = self.each.as_mut().expect("each");
+        let mut earliest_err: Option<PartControlError> = None;
+        let mut extra_loops = 0u64;
+        for (p, s) in each.parts.iter_mut().enumerate() {
+            let Some(pc) = s.controls.as_mut() else {
+                continue;
+            };
+            if pc.is_empty() {
+                continue;
+            }
+            let staged = &w.staged[outputs.staged_of_parts[p].clone()];
+            let part_els = &elements[layout.parts[p].elements.clone()];
+            for (dst, src) in s.meas_buf.iter_mut().zip(&s.meas_sources) {
+                *dst = match *src {
+                    PartMeasSource::Staged(idx) => staged[idx],
+                    PartMeasSource::ElementSignal(el, sig) => part_els[el].signal(sig),
+                };
+            }
+            match pc.evaluate(t1, &s.meas_buf) {
+                Ok(()) => {
+                    pc.sync_outputs_to(&mut self.controls.values);
+                    extra_loops += pc.take_loop_iterations();
+                }
+                Err(err) => {
+                    if earliest_err.as_ref().is_none_or(|prev| err.precedes(prev)) {
+                        earliest_err = Some(err);
+                    }
+                }
+            }
+        }
+        self.controls.loop_iterations += extra_loops;
+        stats.control_loop_iterations = self.controls.loop_iterations;
+        if let Some(started) = started {
+            stats.timing.control_s += started.elapsed_s();
+        }
+        if let Some(err) = earliest_err {
+            return Err(Self::map_control_error(
+                t1,
+                self.controls.resolve_part_error(err),
+            ));
+        }
+        Ok(())
     }
 
     /// Makes part `p` take its steps with backward Euler up to `until`
@@ -1654,6 +2348,7 @@ impl Simulator {
         if let Some(each) = self.each.as_mut() {
             let state = &mut each.parts[p];
             state.damp_until = state.damp_until.max(until);
+            each.damp_until_max = each.damp_until_max.max(until);
         }
     }
 
@@ -1701,7 +2396,6 @@ impl Simulator {
         all_links: bool,
         task: impl Fn(&mut PartCtx, &Shared, &mut Ends) + Sync,
     ) {
-        let regular_condition = self.regular_condition.get();
         let interpolated = self.places_instants();
         let Simulator {
             elements,
@@ -1720,8 +2414,10 @@ impl Simulator {
             alpha_regular,
             method,
             h,
+            plain,
             peaks,
             diodes,
+            detail_timing,
             ..
         } = self;
         let Each {
@@ -1734,19 +2430,28 @@ impl Simulator {
             zone_place,
             end_place,
             grid_links,
+            peaks_by_part,
             choice,
             groups,
+            part_group,
             balance,
+            alt_sample_mask,
+            alt_scale_mask,
             ..
         } = each.as_mut().expect("switching steps part by part");
         let pool = pool.as_mut().filter(|_| choice.threads > 1);
+        let n_parts = states.len();
         if let Some(pool) = &pool {
-            let threads = choice.threads.min(pool.threads());
-            if groups.len() != threads {
-                *groups = balance.groups(threads);
+            let threads = choice.threads.min(pool.threads()).min(n_parts);
+            if groups.len() != threads || part_group.len() != n_parts {
+                if groups.len() != threads {
+                    *groups = balance.groups(threads);
+                }
+                sync_part_groups(groups, part_group);
             }
         }
         let groups = &*groups;
+        let part_group = &*part_group;
         let counting = balance.counting;
         let slots = &balance.events;
         let in_order = *in_order && pool.is_none();
@@ -1783,9 +2488,13 @@ impl Simulator {
             stages,
             method: *method,
             h: *h,
-            regular_condition,
             interpolated,
+            plain: *plain,
             has_diodes: !diodes.is_empty(),
+            peaks_by_part: *peaks_by_part,
+            detail_timing: *detail_timing,
+            alt_sample_mask: *alt_sample_mask,
+            alt_scale_mask: *alt_scale_mask,
         };
         /// Takes the first `n` of `slice`.
         fn take<'a, T>(slice: &mut &'a mut [T], n: usize) -> &'a mut [T] {
@@ -1861,16 +2570,52 @@ impl Simulator {
                 acc.absorb(p, s);
             }
         } else if let Some(pool) = pool {
-            /// A task's lock on a cache line of its own.
+            /// One thread group's lock on a cache line of its own.
             #[repr(align(128))]
             struct Unit<T>(std::sync::Mutex<T>);
-            let units: Vec<Unit<(PartCtx, Ends)>> = ctxs
-                .map(|(ctx, ends)| Unit(std::sync::Mutex::new((ctx, ends.expect("views")))))
+            /// Items owned by one thread group: inline for single-part groups
+            /// so no inner `Vec` is allocated and each part stays on its own
+            /// cache line.
+            enum GroupItems<T> {
+                Empty,
+                One(T),
+                Many(Vec<T>),
+            }
+            impl<T> GroupItems<T> {
+                fn as_mut_slice(&mut self) -> &mut [T] {
+                    match self {
+                        GroupItems::Empty => &mut [],
+                        GroupItems::One(item) => std::slice::from_mut(item),
+                        GroupItems::Many(items) => items.as_mut_slice(),
+                    }
+                }
+            }
+            type TaskPair<'a, 'v> = (PartCtx<'a>, Ends<'a, 'v>);
+            let mut g_units: Vec<Unit<GroupItems<TaskPair<'_, '_>>>> = groups
+                .iter()
+                .map(|g| {
+                    let items = if g.len() <= 1 {
+                        GroupItems::Empty
+                    } else {
+                        GroupItems::Many(Vec::with_capacity(g.len()))
+                    };
+                    Unit(std::sync::Mutex::new(items))
+                })
                 .collect();
+            for (ctx, ends) in ctxs {
+                let k = part_group[ctx.p];
+                let slot = g_units[k].0.get_mut().expect("no other thread");
+                let pair = (ctx, ends.expect("views"));
+                match slot {
+                    GroupItems::Empty => *slot = GroupItems::One(pair),
+                    GroupItems::Many(items) => items.push(pair),
+                    GroupItems::One(_) => unreachable!("group capacity matches groups"),
+                }
+            }
             let run = |k: usize| {
-                for &p in &groups[k] {
-                    let mut unit = units[p].0.lock().expect("no other thread");
-                    let (ctx, ends) = &mut *unit;
+                let mut items = g_units[k].0.lock().expect("no other thread");
+                for (ctx, ends) in items.as_mut_slice() {
+                    let p = ctx.p;
                     // The events of the part (`PartBalance`): only this
                     // thread writes its slot in this call. One call of
                     // `task`, so that it is not inlined twice.
@@ -1890,10 +2635,10 @@ impl Simulator {
             // in the caches of one core).
             threads_used.set(threads_used.get().max(groups.len()));
             pool.run_fixed(groups.len(), &run);
-            for unit in units {
-                let (ctx, _) = unit.0.into_inner().expect("no other thread");
-                acc.tally.add(&std::mem::take(ctx.tally));
-                acc.absorb(ctx.p, ctx.s);
+            drop(g_units);
+            for (p, (s, tally)) in states.iter_mut().zip(tallies.iter_mut()).enumerate() {
+                acc.tally.add(&std::mem::take(tally));
+                acc.absorb(p, s);
             }
         } else {
             let mut ctxs: Vec<(PartCtx, Ends)> = ctxs
@@ -1972,6 +2717,9 @@ impl Simulator {
         controller: &mut C,
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
+        if self.each().controls_plan.is_some() {
+            self.activate_part_controls(C::ENABLED, stats);
+        }
         let all = self.pool.as_ref().map_or(1, |p| p.threads());
         if self.each().choice.pool() != all {
             let guess = self.plain_pool_threads;
@@ -2052,19 +2800,589 @@ impl Simulator {
     /// when they pay, and then, when the run `searches` for its threads,
     /// the candidates of the next search by the new weights.
     fn balance_end(&mut self, step: u64, threads: Option<usize>, searches: bool) {
+        self.balance_end_steps(step, 1, threads, searches);
+    }
+
+    /// Like `balance_end`, advancing the balance window by `steps` consecutive
+    /// steps ending at `last_step`.
+    fn balance_end_steps(
+        &mut self,
+        last_step: u64,
+        steps: u32,
+        threads: Option<usize>,
+        searches: bool,
+    ) {
         let Each {
             balance,
             groups,
+            part_group,
             choice,
             ..
         } = self.each_mut();
-        if balance.end_step(step, threads, groups) && searches {
+        let before_len = groups.len();
+        let changed = balance.end_steps(last_step, steps, threads, groups);
+        if changed || groups.len() != before_len {
+            sync_part_groups(groups, part_group);
+        }
+        if changed && searches {
             let cost = balance.learned.clone().expect("weights of the change");
             let ladder = ThreadChoice::ladder_by(choice.pool(), &cost, |n| {
                 groups_of(balance.weights_for(n), n)
             });
             choice.reladder(ladder);
         }
+    }
+
+    /// Returns a windowed multi-step chunk plan starting at `step` when
+    /// multiple threads, locked links, and part-independent controls allow
+    /// solving `count >= 2` consecutive steps per part in a single hand-over.
+    pub(super) fn chunk_plan(
+        &mut self,
+        step: u64,
+        controller_enabled: bool,
+        steady: &Option<Steady>,
+        _w: &Work,
+        stats: &mut RunStats,
+    ) -> Option<ChunkPlan> {
+        if step == 0 || controller_enabled {
+            return None;
+        }
+        if steady.as_ref().is_some_and(|s| s.active) {
+            return None;
+        }
+        if self.each().controls_plan.is_some() {
+            self.activate_part_controls(controller_enabled, stats);
+        }
+        let chunk_max = self.each().chunk_max;
+        if chunk_max < 2 {
+            return None;
+        }
+        if !self.controls.is_empty() && !self.each().part_controls_active {
+            return None;
+        }
+        let all = self.pool.as_ref().map_or(1, |p| p.threads());
+        let parts = self.layout.parts.len();
+        if all <= 1 || parts <= 1 {
+            // Keep single-thread runs on the single-step path so 1T vs 2/4/8T
+            // directly verifies L = 1 against L > 1 bit-identity without
+            // EndView copy or chunk staging overhead on 1 thread.
+            return None;
+        }
+        let interpolated = self.places_instants();
+        let active_regime = !self.plain
+            || if interpolated {
+                let each = self.each();
+                each.has_signal_readers || self.has_active_crossings()
+            } else {
+                self.each().grid_mostly_active()
+            };
+        if !active_regime {
+            return None;
+        }
+        if self.each().choice.pool() != all {
+            let guess = self.plain_pool_threads;
+            let work: Vec<usize> = self.layout.parts.iter().map(super::parts::work).collect();
+            let steps = self.steps;
+            self.each_mut().choice = ThreadChoice::for_pool(all, guess, &work, steps);
+        }
+        if !self.each().links_locked {
+            let locked = self.layout.links.iter().all(|l| {
+                self.elements[l.element]
+                    .link_ends_ref()
+                    .expect("a link")
+                    .both_ends_locked()
+            });
+            if !locked {
+                return None;
+            }
+            self.each_mut().links_locked = true;
+        }
+        let remaining = self.steps.saturating_sub(step);
+        if remaining < 2 {
+            return None;
+        }
+        if self.exact_threads {
+            let threads = all.min(parts);
+            if threads <= 1 {
+                return None;
+            }
+            self.each_mut().choice.threads = all;
+            let mut count = chunk_max.min(remaining);
+            if let Some(rem) = self.each().balance.remaining_in_window(threads) {
+                count = count.min(rem);
+            }
+            if count < 2 {
+                return None;
+            }
+            Some(ChunkPlan {
+                count,
+                threads,
+                search_counted: None,
+            })
+        } else {
+            let hold = self.each().choice.holding_steps();
+            if hold > 0 {
+                let threads = self.each().choice.threads.min(all).min(parts);
+                if threads <= 1 || hold < 2 {
+                    return None;
+                }
+                let mut count = chunk_max.min(hold).min(remaining);
+                if let Some(rem) = self.each().balance.remaining_in_window(threads) {
+                    count = count.min(rem);
+                }
+                if count < 2 {
+                    return None;
+                }
+                Some(ChunkPlan {
+                    count,
+                    threads,
+                    search_counted: None,
+                })
+            } else {
+                let cand = self.each().choice.candidate_threads();
+                let threads = cand.min(all).min(parts);
+                if threads <= 1 {
+                    return None;
+                }
+                let cap = self.each().choice.search_chunk_cap(chunk_max);
+                let count = cap.min(remaining);
+                if count < 2 {
+                    return None;
+                }
+                let counted = self.each_mut().choice.begin_chunk_search();
+                Some(ChunkPlan {
+                    count,
+                    threads,
+                    search_counted: Some(counted),
+                })
+            }
+        }
+    }
+
+    /// Windowed multi-step execution: solves `plan.count` consecutive steps
+    /// (`step .. step + plan.count`) per part in a single `for_each_part`
+    /// hand-over, reading every link's other end from its pre-chunk snapshot
+    /// and committing events, counts, controls, limits, and output rows in
+    /// exact chronological and model order.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_chunk<F>(
+        &mut self,
+        step: u64,
+        plan: ChunkPlan,
+        stages: &Stages,
+        matrix: &mut Matrix,
+        w: &mut Work,
+        sink: &mut F,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError>
+    where
+        F: FnMut(f64, &[f64]) -> std::io::Result<()>,
+    {
+        let count = plan.count;
+        debug_assert!((2..=MAX_CHUNK as u64).contains(&count));
+        let search_start = plan.search_counted.map(|_| std::time::Instant::now());
+        let started = Stopwatch::start();
+        let h = self.h;
+        let interval = self.interval;
+        let interpolated = self.places_instants();
+        if !self.exact_threads {
+            if let Some(pool) = &self.pool {
+                pool.keep(plan.threads);
+            }
+        }
+        let balanced = if plan.search_counted.is_some() {
+            self.balance_begin(None)
+        } else {
+            self.balance_begin(Some(plan.threads))
+        };
+        let events_before = stats.events.len();
+        let mut tally = Tally::default();
+        let mut acc = std::mem::take(&mut self.each_mut().acc);
+        w.preview_time = f64::NAN;
+        if !self.damp_watch.is_empty() {
+            for watch in std::mem::take(&mut self.damp_watch) {
+                let p = self.layout.part_of(watch.element).expect("a gap in a part");
+                let each = self.each_mut();
+                each.parts[p].damp_watch.push(watch);
+                each.add_grid_part(p);
+            }
+        }
+        let mut alt_sample_mask = 0u64;
+        let mut alt_scale_mask = 0u64;
+        if let Some(alt) = w.alternation.as_ref() {
+            for j in 0..count {
+                let s_cur = step + j;
+                if alt.will_sample(s_cur) {
+                    alt_sample_mask |= 1u64 << j;
+                    if alt.needs_scale(s_cur) {
+                        alt_scale_mask |= 1u64 << j;
+                    }
+                }
+            }
+        }
+        {
+            let each = self.each_mut();
+            each.alt_sample_mask = alt_sample_mask;
+            each.alt_scale_mask = alt_scale_mask;
+        }
+        acc.collect = true;
+        acc.pending = false;
+        acc.points.clear();
+        self.for_each_part(matrix, w, stages, &mut acc, true, |ctx, sh, links| {
+            ctx.s.chunk_staged.clear();
+            ctx.s.chunk_signal_values.clear();
+            ctx.s.chunk_gfl_last.fill(f64::NAN);
+            ctx.s.chunk_alt_derivs.clear();
+            ctx.s.chunk_alt_scales.clear();
+            ctx.s.chunk_solves[..count as usize].fill(0);
+            ctx.s.chunk_split_mask = 0;
+            ctx.s.chunk_limit_mask = 0;
+            ctx.s.chunk_active_mask = 0;
+            ctx.s.chunk_err = None;
+            for j in 0..count {
+                let s_cur = step + j;
+                let t0 = s_cur as f64 * h;
+                let t1 = (s_cur + 1) as f64 * h;
+                if !ctx.s.timed.is_empty() {
+                    let timed = std::mem::take(&mut ctx.s.timed);
+                    for &i in &timed {
+                        ctx.el_mut(i).set_time(t0);
+                    }
+                    ctx.s.timed = timed;
+                }
+                let point = if ctx.s.can_grid_point() {
+                    match ctx.grid_point(sh, links, t0) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            ctx.s.chunk_err = Some(ChunkError::GridPoint(j, e));
+                            ctx.tally.part_solves = 0;
+                            break;
+                        }
+                    }
+                } else {
+                    GridPoint::default()
+                };
+                let gp_solves = std::mem::take(&mut ctx.tally.part_solves);
+                let active = !sh.plain
+                    || point.changed
+                    || ctx.damping(sh, t0)
+                    || (interpolated && !ctx.nothing_scheduled_self(sh, t0, t1));
+                if active {
+                    ctx.s.chunk_active_mask |= 1u64 << j;
+                }
+                ctx.s.preview_time = f64::NAN;
+                ctx.tell_deferred(links);
+                let result = if interpolated {
+                    ctx.split(sh, links, s_cur, point)
+                } else {
+                    ctx.whole(sh, links, t0, t1, point)
+                };
+                if let Err(e) = result {
+                    ctx.s.chunk_err = Some(ChunkError::Step(j, e));
+                    ctx.tally.part_solves = 0;
+                    break;
+                }
+                let rest_solves = std::mem::take(&mut ctx.tally.part_solves);
+                ctx.s.chunk_solves[j as usize] = gp_solves.max(rest_solves);
+                ctx.end_peaks(sh);
+                ctx.s.regular_condition = ctx.s.regular_condition.max(ctx.lu.regular_condition);
+                if sh.has_diodes {
+                    let sp = std::mem::take(&mut ctx.s.peaks);
+                    let ep = std::mem::take(&mut ctx.s.end_peaks);
+                    ctx.s.run_peaks.0 = ctx.s.run_peaks.0.max(sp.0).max(ep.0);
+                    ctx.s.run_peaks.1 = ctx.s.run_peaks.1.max(sp.1).max(ep.1);
+                }
+                if std::mem::take(&mut ctx.tally.split) {
+                    ctx.s.chunk_split_mask |= 1u64 << j;
+                }
+                if std::mem::take(&mut ctx.tally.limit) {
+                    ctx.s.chunk_limit_mask |= 1u64 << j;
+                }
+                ctx.evaluate_part_controls(sh, t1, false);
+                if let Some(err) = ctx.s.control_error.take() {
+                    ctx.s.chunk_err = Some(ChunkError::Control(j, err));
+                    break;
+                }
+                if !ctx.s.gfl_signals.is_empty() {
+                    if let Some(pc) = ctx.s.controls.as_ref() {
+                        let vals = pc.values();
+                        for (slot, &(_, sig)) in ctx.s.gfl_signals.iter().enumerate() {
+                            if vals[sig] > 0.5 {
+                                ctx.s.chunk_gfl_last[slot] = t1;
+                            }
+                        }
+                    }
+                }
+                if (s_cur + 1) % interval == 0 {
+                    ctx.s.chunk_staged.extend_from_slice(ctx.staged);
+                    if !ctx.s.signal_probe_slots.is_empty() {
+                        if let Some(pc) = ctx.s.controls.as_ref() {
+                            let vals = pc.values();
+                            for &(_, sig) in &ctx.s.signal_probe_slots {
+                                ctx.s.chunk_signal_values.push(vals[sig]);
+                            }
+                        }
+                    }
+                }
+                if (sh.alt_sample_mask & (1u64 << j)) != 0 {
+                    for &(local_e, _, n_d) in &ctx.s.alt_holders {
+                        let start = ctx.s.chunk_alt_derivs.len();
+                        ctx.s.chunk_alt_derivs.resize(start + n_d, 0.0);
+                        ctx.elements[local_e]
+                            .derivatives(&mut ctx.s.chunk_alt_derivs[start..start + n_d]);
+                    }
+                    if (sh.alt_scale_mask & (1u64 << j)) != 0 {
+                        let mut max_v = 0.0_f64;
+                        for &u in &ctx.s.alt_volt_unknowns {
+                            let v = ctx.x[u].abs();
+                            if v > max_v {
+                                max_v = v;
+                            }
+                        }
+                        let mut max_i = 0.0_f64;
+                        for &u in &ctx.s.alt_curr_unknowns {
+                            let v = ctx.x[u].abs();
+                            if v > max_i {
+                                max_i = v;
+                            }
+                        }
+                        ctx.s.chunk_alt_scales.push([max_v, max_i]);
+                    }
+                }
+            }
+            if ctx.s.chunk_err.is_none() {
+                links.publish();
+            }
+        });
+        {
+            let each = self.each_mut();
+            each.alt_sample_mask = 0;
+            each.alt_scale_mask = 0;
+        }
+        let mut earliest_err: Option<(usize, ChunkError)> = None;
+        for (p, s) in self.each_mut().parts.iter_mut().enumerate() {
+            if let Some(err) = s.chunk_err.take() {
+                if earliest_err
+                    .as_ref()
+                    .is_none_or(|(prev_p, prev_err)| err.precedes(p, prev_err, *prev_p))
+                {
+                    earliest_err = Some((p, err));
+                }
+            }
+        }
+        let mut no_steady = None;
+        self.apply(&mut acc, &mut tally, &mut no_steady, stats);
+        self.each_mut().acc = acc;
+        if let Some((_, err)) = earliest_err {
+            return Err(match err {
+                ChunkError::GridPoint(_, e) | ChunkError::Step(_, e) => e,
+                ChunkError::Control(j, cerr) => {
+                    let t1 = (step + j + 1) as f64 * h;
+                    Self::map_control_error(t1, self.controls.resolve_part_error(cerr))
+                }
+            });
+        }
+        let mut split_mask = 0u64;
+        let mut limit_mask = 0u64;
+        let mut active_mask = 0u64;
+        let mut chunk_solves = 0u64;
+        {
+            let each = self.each_mut();
+            let mut dmax = each.damp_until_max;
+            for s in &each.parts {
+                split_mask |= s.chunk_split_mask;
+                limit_mask |= s.chunk_limit_mask;
+                active_mask |= s.chunk_active_mask;
+                dmax = dmax.max(s.damp_until);
+            }
+            each.damp_until_max = dmax;
+            for j in 0..count as usize {
+                let mut max_j = 0u64;
+                for s in &each.parts {
+                    max_j = max_j.max(s.chunk_solves[j]);
+                }
+                chunk_solves += max_j;
+            }
+            if !interpolated {
+                for j in 0..count {
+                    each.record_grid_step((active_mask & (1u64 << j)) != 0);
+                }
+            }
+            debug_assert!(each
+                .parts
+                .iter()
+                .enumerate()
+                .all(|(p, s)| !s.can_grid_point() || each.grid_parts.binary_search(&p).is_ok()));
+        }
+        if stats.events.len() > events_before + 1 {
+            let order = &self.each().event_order;
+            let place = |name: &str| {
+                let mut name = name;
+                loop {
+                    if let Some(&place) = order.get(name) {
+                        return place;
+                    }
+                    match name.rfind('.') {
+                        Some(dot) => name = &name[..dot],
+                        None => return (3, usize::MAX),
+                    }
+                }
+            };
+            stats.events[events_before..].sort_by(|a, b| {
+                a.time_s
+                    .total_cmp(&b.time_s)
+                    .then_with(|| place(&a.component).cmp(&place(&b.component)))
+            });
+        }
+        let active_steps = u64::from(active_mask.count_ones());
+        let quiet_steps = count - active_steps;
+        stats.split_steps += u64::from(split_mask.count_ones());
+        stats.instant_limit_steps += u64::from(limit_mask.count_ones());
+        stats.steps += count;
+        stats.steps_solved_by_parts += quiet_steps;
+        stats.steps_with_actions += active_steps;
+        let last_quiet = (active_mask & (1u64 << (count - 1))) == 0 && self.plain;
+        if last_quiet {
+            let alpha = stages.alpha();
+            self.each_mut().all_regular_alpha = true;
+            matrix.alpha = alpha;
+        } else {
+            self.each_mut().all_regular_alpha = false;
+            matrix.alpha = f64::NAN;
+        }
+        w.ahead_ready = false;
+        self.crossings.start_valid = false;
+        self.finish_tally(&tally, stats);
+        stats.solves += chunk_solves;
+        if !self.diodes.is_empty() {
+            let mut peaks = self.peaks;
+            peaks = (
+                peaks.0.max(tally.counts.peaks.0),
+                peaks.1.max(tally.counts.peaks.1),
+            );
+            for s in &self.each().parts {
+                peaks.0 = peaks.0.max(s.run_peaks.0);
+                peaks.1 = peaks.1.max(s.run_peaks.1);
+            }
+            self.peaks = peaks;
+        }
+        if let Some(alt) = w.alternation.as_mut() {
+            let each = self.each.as_ref().expect("each");
+            let mut sample_idx = 0usize;
+            let mut scale_idx = 0usize;
+            for j in 0..count {
+                if (alt_sample_mask & (1u64 << j)) == 0 {
+                    alt.skip_step();
+                    continue;
+                }
+                let scales = if (alt_scale_mask & (1u64 << j)) != 0 {
+                    let mut combined = [0.0_f64; 2];
+                    for s in &each.parts {
+                        let ps = s.chunk_alt_scales[scale_idx];
+                        if ps[0] > combined[0] {
+                            combined[0] = ps[0];
+                        }
+                        if ps[1] > combined[1] {
+                            combined[1] = ps[1];
+                        }
+                    }
+                    scale_idx += 1;
+                    Some(combined)
+                } else {
+                    None
+                };
+                let ring = alt.begin_chunk_sample(scales);
+                for s in &each.parts {
+                    let per_step: usize = s.alt_holders.iter().map(|&(_, _, c)| c).sum();
+                    if per_step == 0 {
+                        continue;
+                    }
+                    let mut src = sample_idx * per_step;
+                    for &(_, at, n_d) in &s.alt_holders {
+                        ring[at..at + n_d].copy_from_slice(&s.chunk_alt_derivs[src..src + n_d]);
+                        src += n_d;
+                    }
+                }
+                alt.finish_chunk_sample();
+                sample_idx += 1;
+            }
+        }
+        if !self.grid_forming_limits.is_empty() {
+            let each = self.each.as_ref().expect("each");
+            for s in &each.parts {
+                for (&(gfl_slot, _), &last) in s.gfl_signals.iter().zip(&s.chunk_gfl_last) {
+                    if last.is_finite() {
+                        self.grid_forming_last_limited[gfl_slot] = last;
+                    }
+                }
+            }
+        }
+        if !self.measured_signals.is_empty() {
+            self.measure_signals(w);
+        }
+        if self.each().part_controls_active {
+            self.sync_part_controls((step + count) as f64 * h, stats)?;
+        }
+        if let Some(counted) = plan.search_counted {
+            let seconds = search_start.expect("search timer").elapsed().as_secs_f64();
+            let each = self.each_mut();
+            each.choice.end_chunk(counted, count, seconds);
+            each.balance
+                .end_step(step + count - 1, None, &mut each.groups);
+        } else {
+            if !self.exact_threads {
+                self.each_mut().choice.advance_hold(count);
+            }
+            self.balance_end_steps(
+                step + count - 1,
+                count as u32,
+                balanced,
+                !self.exact_threads,
+            );
+        }
+        let elapsed = started.elapsed_s();
+        if active_steps == count {
+            stats.timing.action_steps_s += elapsed;
+        } else if active_steps > 0 {
+            stats.timing.action_steps_s += elapsed * (active_steps as f64 / count as f64);
+        }
+        #[cfg(test)]
+        {
+            self.each_mut().chunk_steps_run += count;
+        }
+        // Emit output rows recorded inside the chunk in exact chronological order.
+        let mut emit_idx = 0usize;
+        for j in 0..count {
+            let s_next = step + j + 1;
+            if s_next % interval == 0 {
+                let outputs = self.outputs.as_ref().expect("a divided circuit");
+                let rows = self.probes.len();
+                let each = self.each();
+                for (p, range) in outputs.staged_of_parts.iter().enumerate() {
+                    let len = range.len();
+                    if len > 0 {
+                        let slice =
+                            &each.parts[p].chunk_staged[emit_idx * len..(emit_idx + 1) * len];
+                        for (&v, &dest) in slice.iter().zip(&outputs.destinations[range.clone()]) {
+                            if dest < rows {
+                                w.row[dest] = v;
+                            }
+                        }
+                    }
+                    let n_sig = each.parts[p].signal_probe_slots.len();
+                    if n_sig > 0 {
+                        let sigs = &each.parts[p].chunk_signal_values
+                            [emit_idx * n_sig..(emit_idx + 1) * n_sig];
+                        for (&(col, _), &v) in each.parts[p].signal_probe_slots.iter().zip(sigs) {
+                            w.row[col] = v;
+                        }
+                    }
+                }
+                self.emit_row(s_next as f64 * h, w, sink, stats)?;
+                emit_idx += 1;
+            }
+        }
+        Ok(())
     }
 
     /// `step_each` with the threads or without, as `Each::choice` says.
@@ -2086,27 +3404,172 @@ impl Simulator {
         let events = stats.events.len();
         let parts = self.layout.parts.len();
         let interpolated = self.places_instants();
-        let mut tally = Tally::default();
-        let mut acc = std::mem::take(&mut self.each_mut().acc);
         w.preview_time = f64::NAN;
         // The gaps watched over the whole circuit (since the start) are
         // watched by their parts.
         if !self.damp_watch.is_empty() {
             for watch in std::mem::take(&mut self.damp_watch) {
                 let p = self.layout.part_of(watch.element).expect("a gap in a part");
-                self.each_mut().parts[p].damp_watch.push(watch);
+                let each = self.each_mut();
+                each.parts[p].damp_watch.push(watch);
+                each.add_grid_part(p);
             }
         }
-        // The grid point of every part.
+        // Fast path for quiet steps when no part has diodes, signal readers,
+        // or active damping: check steppers in `grid_parts` directly without
+        // moving `StepAcc`/`Work::points` or building `Shared`.
+        let any_damping_before = self.any_damping(t0);
+        if self.plain
+            && !self.one_call(step, interpolated)
+            && self.diodes.is_empty()
+            && !self.each().has_signal_readers
+            && !any_damping_before
+            && (!interpolated || self.nothing_scheduled(t0, t1))
+            && self
+                .each()
+                .grid_parts
+                .iter()
+                .all(|&p| self.each().parts[p].damp_watch.is_empty())
+        {
+            debug_assert!(self.timed.is_empty());
+            debug_assert_eq!(
+                self.each().damp_until_max.to_bits(),
+                self.each()
+                    .parts
+                    .iter()
+                    .map(|s| s.damp_until)
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .to_bits()
+            );
+            if step == 0 {
+                if !interpolated {
+                    self.each_mut().record_grid_step(false);
+                }
+                return self.quiet_plain_step(
+                    step,
+                    t0,
+                    t1,
+                    stages,
+                    matrix,
+                    call_controller,
+                    w,
+                    steady,
+                    controller,
+                    stats,
+                );
+            }
+            if let Some(points) = self.grid_point_steppers_only(w, t0) {
+                if !interpolated {
+                    self.each_mut().record_grid_step(true);
+                }
+                let tally = Tally::default();
+                let mut acc = std::mem::take(&mut self.each_mut().acc);
+                acc.collect = false;
+                let Each {
+                    grid_parts,
+                    parts: states,
+                    ..
+                } = self.each_mut();
+                for &p in grid_parts.iter() {
+                    if points[p].changed {
+                        acc.absorb(p, &mut states[p]);
+                    }
+                }
+                return self.step_non_quiet(
+                    step,
+                    t0,
+                    t1,
+                    events,
+                    interpolated,
+                    points,
+                    acc,
+                    tally,
+                    stages,
+                    matrix,
+                    call_controller,
+                    w,
+                    steady,
+                    controller,
+                    stats,
+                );
+            }
+            // A stepper at `t0` (such as a switch or fault commanded to open
+            // at current zero or close at voltage zero) can arm a zero-crossing
+            // watch without changing the circuit state immediately.
+            if interpolated && !self.each().grid_parts.is_empty() && self.has_active_crossings() {
+                debug_assert!(self
+                    .each()
+                    .crossing_parts
+                    .iter()
+                    .all(|&p| !self.each().parts[p].crossings.start_valid));
+                let mut points = std::mem::take(&mut w.points);
+                points.clear();
+                points.resize(parts, GridPoint::default());
+                let tally = Tally::default();
+                let mut acc = std::mem::take(&mut self.each_mut().acc);
+                acc.collect = false;
+                return self.step_non_quiet(
+                    step,
+                    t0,
+                    t1,
+                    events,
+                    interpolated,
+                    points,
+                    acc,
+                    tally,
+                    stages,
+                    matrix,
+                    call_controller,
+                    w,
+                    steady,
+                    controller,
+                    stats,
+                );
+            }
+            if !interpolated {
+                self.each_mut().record_grid_step(false);
+            }
+            return self.quiet_plain_step(
+                step,
+                t0,
+                t1,
+                stages,
+                matrix,
+                call_controller,
+                w,
+                steady,
+                controller,
+                stats,
+            );
+        }
+        let mut tally = Tally::default();
+        let mut acc = std::mem::take(&mut self.each_mut().acc);
+        // The grid point of every part (passive parts stay default).
         let mut points = std::mem::take(&mut w.points);
-        points.clear();
-        points.resize(parts, GridPoint::default());
-        let reads_signals = |e: &Each| e.parts.iter().any(|s| !s.signal_readers.is_empty());
+        if points.len() != parts {
+            points.clear();
+            points.resize(parts, GridPoint::default());
+        } else {
+            for &p in &self.each().grid_parts {
+                points[p] = GridPoint::default();
+            }
+        }
         if self.one_call(step, interpolated) {
             self.set_time(t0);
             // As below: the parts read only the controls, so the preview
             // is the same before their grid points as after.
-            if interpolated && !self.controls.is_empty() && reads_signals(self.each()) {
+            let need_shared_preview = !self.each().part_controls_active
+                && (!w.overrides.is_empty()
+                    || self
+                        .each()
+                        .parts
+                        .iter()
+                        .any(|s| !s.signal_readers.is_empty() && s.preview_plan.is_none()));
+            if interpolated
+                && !self.controls.is_empty()
+                && self.each().has_signal_readers
+                && need_shared_preview
+            {
                 self.controls
                     .preview_with_overrides(t1, &mut w.preview, &w.overrides);
                 w.preview_time = t1;
@@ -2114,13 +3577,17 @@ impl Simulator {
             acc.collect = false;
             std::mem::swap(&mut acc.points, &mut points);
             self.for_each_part(matrix, w, stages, &mut acc, true, |ctx, sh, links| {
-                let point = match ctx.grid_point(sh, links, t0) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        ctx.s.error = Some(e);
-                        ctx.tally.part_done();
-                        return;
+                let point = if ctx.s.can_grid_point() {
+                    match ctx.grid_point(sh, links, t0) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            ctx.s.error = Some(e);
+                            ctx.tally.part_done();
+                            return;
+                        }
                     }
+                } else {
+                    GridPoint::default()
                 };
                 ctx.s.point = point;
                 ctx.tally.part_done();
@@ -2137,6 +3604,7 @@ impl Simulator {
                     Ok(()) => {
                         ctx.end_peaks(sh);
                         links.publish();
+                        ctx.evaluate_part_controls(sh, t1, true);
                     }
                     Err(e) => ctx.s.rest_error = Some(e),
                 }
@@ -2151,6 +3619,8 @@ impl Simulator {
                 } else {
                     s.steady_off |= std::mem::take(&mut s.rest_steady_off);
                     s.error = s.rest_error.take();
+                    s.control_error = s.rest_control_error.take();
+                    s.control_s += std::mem::take(&mut s.rest_control_s);
                 }
             }
             if grid_failed {
@@ -2163,13 +3633,32 @@ impl Simulator {
                 return Err(e);
             }
             self.collect_parts(&mut acc);
+            let was_quiet = if !interpolated {
+                let tol = time_tolerance(self.h, t0);
+                let plain = self.plain;
+                let each = self.each_mut();
+                let mut dmax = each.damp_until_max;
+                for &p in &each.grid_parts {
+                    dmax = dmax.max(each.parts[p].damp_until);
+                }
+                each.damp_until_max = dmax;
+                let any_changed = each.grid_parts.iter().any(|&p| points[p].changed);
+                let any_damping = t0 < dmax - tol;
+                let quiet = plain && !any_changed && !any_damping;
+                each.record_grid_step(!quiet);
+                quiet
+            } else {
+                false
+            };
             return self.finish_step(
                 step,
                 events,
                 points,
                 acc,
                 tally,
+                stages,
                 matrix,
+                was_quiet,
                 call_controller,
                 w,
                 steady,
@@ -2178,49 +3667,288 @@ impl Simulator {
             );
         }
         if step > 0 {
-            self.set_time(t0);
-            acc.collect = false;
-            std::mem::swap(&mut acc.points, &mut points);
-            self.for_each_part(matrix, w, stages, &mut acc, false, |ctx, sh, links| {
-                match ctx.grid_point(sh, links, t0) {
-                    Ok(g) => ctx.s.point = g,
-                    Err(e) => ctx.s.error = Some(e),
+            if !self.each().grid_parts.is_empty() {
+                self.set_time(t0);
+                acc.collect = false;
+                self.grid_point_active(matrix, w, stages, &mut acc, &mut points, t0);
+                if acc.failed.is_some() {
+                    self.collect_parts(&mut acc);
+                    self.apply(&mut acc, &mut tally, steady, stats);
+                    let (_, e) = acc.failed.take().expect("a part failed");
+                    self.each_mut().acc = acc;
+                    return Err(e);
                 }
-                ctx.tally.part_done();
-            });
-            std::mem::swap(&mut acc.points, &mut points);
-            if acc.failed.is_some() {
-                self.collect_parts(&mut acc);
-                self.apply(&mut acc, &mut tally, steady, stats);
-                let (_, e) = acc.failed.take().expect("a part failed");
-                self.each_mut().acc = acc;
-                return Err(e);
+            } else {
+                debug_assert!(self.timed.is_empty());
             }
         }
         // Nothing happens anywhere: the parts on their own as in a step
         // without actions, side by side.
+        debug_assert_eq!(
+            self.each().damp_until_max.to_bits(),
+            self.each()
+                .parts
+                .iter()
+                .map(|s| s.damp_until)
+                .fold(f64::NEG_INFINITY, f64::max)
+                .to_bits()
+        );
+        let any_changed = self.each().grid_parts.iter().any(|&p| points[p].changed);
+        let any_damping = self.any_damping(t0);
         let quiet = self.plain
-            && points.iter().all(|g| !g.changed)
-            && (0..parts).all(|p| !self.damping_of(p, t0))
+            && !any_changed
+            && !any_damping
             && (!interpolated || self.nothing_scheduled(t0, t1));
+        if !interpolated {
+            self.each_mut().record_grid_step(!quiet);
+        }
         if quiet {
             w.points = points;
             self.collect_parts(&mut acc);
             self.apply(&mut acc, &mut tally, steady, stats);
             self.each_mut().acc = acc;
             self.finish_tally(&tally, stats);
-            if matrix.alpha != stages.alpha() {
-                self.refresh(&mut matrix.lu, stages.alpha(), t0, stats)?;
-                matrix.alpha = stages.alpha();
-            }
-            for s in &mut self.each_mut().parts {
-                s.crossings.start_valid = false;
-                s.alpha = stages.alpha();
-            }
-            let t2 = (step + 2) as f64 * h;
-            self.plain_step(&mut matrix.lu, &stages.regular, t0, t1, t2, w, stats)?;
-            return self.end_of_step(t1, false, call_controller, w, steady, controller, stats);
+            return self.quiet_plain_step(
+                step,
+                t0,
+                t1,
+                stages,
+                matrix,
+                call_controller,
+                w,
+                steady,
+                controller,
+                stats,
+            );
         }
+        self.step_non_quiet(
+            step,
+            t0,
+            t1,
+            events,
+            interpolated,
+            points,
+            acc,
+            tally,
+            stages,
+            matrix,
+            call_controller,
+            w,
+            steady,
+            controller,
+            stats,
+        )
+    }
+
+    /// Executes a quiet step through `plain_step`, keeping `Each::all_regular_alpha`
+    /// and `Crossings::start_valid` synchronized.
+    #[allow(clippy::too_many_arguments)]
+    fn quiet_plain_step<C: ControllerHook>(
+        &mut self,
+        step: u64,
+        t0: f64,
+        t1: f64,
+        stages: &Stages,
+        matrix: &mut Matrix,
+        call_controller: bool,
+        w: &mut Work,
+        steady: &mut Option<Steady>,
+        controller: &mut C,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        if matrix.alpha != stages.alpha() {
+            self.refresh(&mut matrix.lu, stages.alpha(), t0, stats)?;
+            matrix.alpha = stages.alpha();
+        }
+        let alpha = stages.alpha();
+        let each = self.each_mut();
+        if !each.all_regular_alpha {
+            for s in &mut each.parts {
+                s.alpha = alpha;
+            }
+            each.all_regular_alpha = true;
+        }
+        for &p in &each.crossing_parts {
+            each.parts[p].crossings.start_valid = false;
+        }
+        debug_assert!(each.parts.iter().all(|s| s.alpha == alpha));
+        debug_assert!(each
+            .parts
+            .iter()
+            .all(|s| s.crossings.is_empty() || !s.crossings.start_valid));
+        let t2 = (step + 2) as f64 * self.h;
+        self.plain_step(&mut matrix.lu, &stages.regular, t0, t1, t2, w, stats)?;
+        self.each_mut().sync_regular_condition(&matrix.lu);
+        let controls_done = if self.each().part_controls_active {
+            self.evaluate_part_controls_plain(t1, w, stats)?;
+            true
+        } else {
+            false
+        };
+        self.end_of_step_inner(
+            t1,
+            false,
+            controls_done,
+            call_controller,
+            w,
+            steady,
+            controller,
+            stats,
+        )
+    }
+
+    /// Checks steppers in `Each::grid_parts` when no diodes, signal readers,
+    /// or watched gaps are active. Returns `None` when nothing changed; when
+    /// any stepper acts, applies its grid-point side effects and returns the
+    /// populated `points` vector for `step_non_quiet`.
+    fn grid_point_steppers_only(&mut self, w: &mut Work, t0: f64) -> Option<Vec<GridPoint>> {
+        let interpolated = self.places_instants();
+        let h = self.h;
+        let Simulator {
+            elements,
+            layout,
+            versions,
+            each,
+            zones,
+            line_zones,
+            ..
+        } = self;
+        let Each {
+            parts: states,
+            zone_part,
+            zone_place,
+            grid_parts,
+            balance,
+            ..
+        } = each.as_mut().expect("switching steps part by part");
+        let (part_elements, link_elements) = elements.split_at_mut(layout.links_from);
+        let counting = balance.counting;
+        let slots = &balance.events;
+        let mut points: Option<Vec<GridPoint>> = None;
+        for &p in grid_parts.iter() {
+            let part = &layout.parts[p];
+            let s = &mut states[p];
+            let tol = if interpolated {
+                shortest_part(s.regular_condition, h, t0)
+            } else {
+                time_tolerance(h, t0)
+            };
+            #[cfg(debug_assertions)]
+            super::check_quiet_at_steps(&mut part_elements[part.elements.clone()], t0, tol);
+            let mut changed = false;
+            let mut actions = std::mem::take(&mut s.actions);
+            for &e in &s.steppers {
+                if part_elements[e].pre_step_changed(t0, tol, &mut actions) {
+                    if !changed {
+                        s.acted.fill(false);
+                        changed = true;
+                    }
+                    versions[p].0 += 1;
+                    let places = s.acted.len();
+                    for z in zones[e] {
+                        let place = if zone_part[z as usize] == p as u32
+                            || zone_part[z as usize] == ALL_PARTS
+                        {
+                            zone_place[z as usize] as usize
+                        } else {
+                            places - 1
+                        };
+                        s.acted[place] = true;
+                    }
+                }
+            }
+            if !changed && actions.is_empty() {
+                s.actions = actions;
+                continue;
+            }
+            if !changed {
+                s.acted.fill(false);
+                changed = true;
+            }
+            let before = counting.then_some(s.stats.events.len());
+            for (name, action) in actions.drain(..) {
+                push_event(&mut s.stats, t0, &name, action);
+            }
+            s.actions = actions;
+            s.crossings.start_valid = false;
+            // Notify elements and link ends in the acted zones (`PartCtx::after_action`).
+            let any_zone = s.acted.iter().any(|&a| a);
+            let told = |z: u32, acted: &[bool]| {
+                if !any_zone {
+                    return true;
+                }
+                let place =
+                    if zone_part[z as usize] == p as u32 || zone_part[z as usize] == ALL_PARTS {
+                        zone_place[z as usize] as usize
+                    } else {
+                        acted.len() - 1
+                    };
+                acted[place]
+            };
+            let first = part.elements.start;
+            for (k, e) in part_elements[part.elements.clone()].iter_mut().enumerate() {
+                match line_zones[first + k] {
+                    Some([a, b]) => e.after_action_at_ends([told(a, &s.acted), told(b, &s.acted)]),
+                    None => e.after_action(),
+                }
+            }
+            for &(l, end) in &s.ends {
+                let element = layout.links[l].element;
+                if told(zones[element][end], &s.acted) {
+                    link_elements[l]
+                        .link_ends()
+                        .expect("a link")
+                        .after_action_end(end);
+                }
+            }
+            s.acted.fill(false);
+            s.steady_off = true;
+            if let Some(before) = before {
+                let events = s.stats.events.len().saturating_sub(before) as u64;
+                if events > 0 {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let slot = &slots[p].0;
+                    slot.store(slot.load(Relaxed) + events, Relaxed);
+                }
+            }
+            let point = GridPoint {
+                changed,
+                opened_at_zero: false,
+                fresh: false,
+            };
+            s.point = point;
+            let pts = points.get_or_insert_with(|| {
+                let mut v = std::mem::take(&mut w.points);
+                v.clear();
+                v.resize(layout.parts.len(), GridPoint::default());
+                v
+            });
+            pts[p] = point;
+        }
+        points
+    }
+
+    /// Second half of `step_parts` when at least one part is not quiet.
+    #[allow(clippy::too_many_arguments)]
+    fn step_non_quiet<C: ControllerHook>(
+        &mut self,
+        step: u64,
+        t0: f64,
+        t1: f64,
+        events: usize,
+        interpolated: bool,
+        points: Vec<GridPoint>,
+        mut acc: StepAcc,
+        tally: Tally,
+        stages: &Stages,
+        matrix: &mut Matrix,
+        call_controller: bool,
+        w: &mut Work,
+        steady: &mut Option<Steady>,
+        controller: &mut C,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        let parts = self.layout.parts.len();
         // A part in which nothing happens solves the regular stages as in a
         // step without actions, with the currents of the links computed for
         // the whole step at its start: the same arithmetic as below, with
@@ -2250,7 +3978,13 @@ impl Simulator {
         // the end of the step: they are previewed once for all.
         if interpolated
             && !self.controls.is_empty()
-            && (0..parts).any(|p| !quiet[p] && !self.each().parts[p].signal_readers.is_empty())
+            && !self.each().part_controls_active
+            && (0..parts).any(|p| {
+                let s = &self.each().parts[p];
+                !quiet[p]
+                    && !s.signal_readers.is_empty()
+                    && (!w.overrides.is_empty() || s.preview_plan.is_none())
+            })
         {
             self.controls
                 .preview_with_overrides(t1, &mut w.preview, &w.overrides);
@@ -2263,7 +3997,7 @@ impl Simulator {
             ctx.s.preview_time = f64::NAN;
             ctx.tell_deferred(links);
             let result = if quiet[p] {
-                ctx.quiet(sh, links, times)
+                ctx.quiet(sh, links, t0, times)
             } else if interpolated {
                 ctx.split(sh, links, step, points[p])
             } else {
@@ -2274,6 +4008,7 @@ impl Simulator {
                 Ok(()) => {
                     ctx.end_peaks(sh);
                     links.publish();
+                    ctx.evaluate_part_controls(sh, t1, false);
                 }
                 Err(e) => ctx.s.error = Some(e),
             }
@@ -2285,13 +4020,181 @@ impl Simulator {
             points,
             acc,
             tally,
+            stages,
             matrix,
+            false,
             call_controller,
             w,
             steady,
             controller,
             stats,
         )
+    }
+
+    /// Runs `grid_point` only on parts in `Each::grid_parts`. When the active
+    /// set has one part, runs in model order without the pool, or has no
+    /// diodes, executes directly on the calling thread without allocating
+    /// link views or waking the thread pool.
+    fn grid_point_active(
+        &mut self,
+        matrix: &mut Matrix,
+        w: &mut Work,
+        stages: &Stages,
+        acc: &mut StepAcc,
+        points: &mut Vec<GridPoint>,
+        t0: f64,
+    ) {
+        let each = self.each();
+        let use_pool = self.pool.is_some() && each.choice.threads > 1;
+        let can_direct = each.grid_parts.len() == 1
+            || (!use_pool && each.in_order)
+            || each
+                .grid_parts
+                .iter()
+                .all(|&p| each.parts[p].diodes.is_empty());
+        if !can_direct {
+            std::mem::swap(&mut acc.points, points);
+            self.for_each_part(matrix, w, stages, acc, false, |ctx, sh, links| {
+                if ctx.s.can_grid_point() {
+                    match ctx.grid_point(sh, links, t0) {
+                        Ok(g) => ctx.s.point = g,
+                        Err(e) => ctx.s.error = Some(e),
+                    }
+                } else {
+                    ctx.s.point = GridPoint::default();
+                }
+                ctx.tally.part_done();
+            });
+            std::mem::swap(&mut acc.points, points);
+            let each = self.each_mut();
+            let mut dmax = each.damp_until_max;
+            for &p in &each.grid_parts {
+                dmax = dmax.max(each.parts[p].damp_until);
+            }
+            each.damp_until_max = dmax;
+            return;
+        }
+        let interpolated = self.places_instants();
+        let Simulator {
+            elements,
+            layout,
+            controls,
+            versions,
+            each,
+            magnitudes,
+            outputs,
+            boundary_regular,
+            zones,
+            line_zones,
+            labels,
+            alpha_regular,
+            method,
+            h,
+            plain,
+            peaks,
+            diodes,
+            detail_timing,
+            ..
+        } = self;
+        let Each {
+            parts: states,
+            end_ports,
+            zone_part,
+            zone_place,
+            peaks_by_part,
+            grid_parts,
+            damp_until_max,
+            balance,
+            alt_sample_mask,
+            alt_scale_mask,
+            ..
+        } = each.as_mut().expect("switching steps part by part");
+        let outputs = outputs.as_ref().expect("a divided circuit");
+        let Work {
+            x,
+            b,
+            x_first,
+            staged,
+            preview,
+            preview_time,
+            overrides,
+            ahead,
+            ..
+        } = w;
+        let shared = Shared {
+            layout,
+            controls,
+            overrides,
+            preview,
+            preview_time: *preview_time,
+            boundary_regular,
+            alpha_regular: *alpha_regular,
+            magnitudes,
+            outputs,
+            ahead,
+            peaks: *peaks,
+            zones,
+            line_zones,
+            zone_part,
+            zone_place,
+            end_ports,
+            labels,
+            stages,
+            method: *method,
+            h: *h,
+            interpolated,
+            plain: *plain,
+            has_diodes: !diodes.is_empty(),
+            peaks_by_part: *peaks_by_part,
+            detail_timing: *detail_timing,
+            alt_sample_mask: *alt_sample_mask,
+            alt_scale_mask: *alt_scale_mask,
+        };
+        let counting = balance.counting;
+        let slots = &balance.events;
+        let (part_elements, link_elements) = elements.split_at_mut(layout.links_from);
+        let mut links = Ends::Links(link_elements);
+        for &p in grid_parts.iter() {
+            let part = &layout.parts[p];
+            let s = &mut states[p];
+            if !s.can_grid_point() {
+                continue;
+            }
+            let before = counting.then_some(s.stats.events.len());
+            {
+                let mut ctx = PartCtx {
+                    p,
+                    part,
+                    elements: &mut part_elements[part.elements.clone()],
+                    lu: &mut matrix.lu.parts[p],
+                    version: &mut versions[p],
+                    x: &mut x[part.unknowns.clone()],
+                    x_first: &mut x_first[part.unknowns.clone()],
+                    b: &mut b[part.unknowns.clone()],
+                    staged: &mut staged[outputs.staged_of_parts[p].clone()],
+                    s: &mut *s,
+                    tally: &mut acc.tally,
+                };
+                match ctx.grid_point(&shared, &mut links, t0) {
+                    Ok(g) => {
+                        ctx.s.point = g;
+                        points[p] = g;
+                    }
+                    Err(e) => ctx.s.error = Some(e),
+                }
+                ctx.tally.part_done();
+            }
+            *damp_until_max = (*damp_until_max).max(s.damp_until);
+            if let Some(before) = before {
+                let events = s.stats.events.len().saturating_sub(before) as u64;
+                if events > 0 {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let slot = &slots[p].0;
+                    slot.store(slot.load(Relaxed) + events, Relaxed);
+                }
+            }
+            acc.absorb(p, s);
+        }
     }
 
     /// The end of `step_each` after the parts solved the step: what they
@@ -2306,7 +4209,9 @@ impl Simulator {
         points: Vec<GridPoint>,
         mut acc: StepAcc,
         mut tally: Tally,
+        stages: &Stages,
         matrix: &mut Matrix,
+        was_quiet: bool,
         call_controller: bool,
         w: &mut Work,
         steady: &mut Option<Steady>,
@@ -2316,7 +4221,19 @@ impl Simulator {
         let t1 = (step + 1) as f64 * self.h;
         self.apply(&mut acc, &mut tally, steady, stats);
         let failed = acc.failed.take();
-        self.each_mut().acc = acc;
+        let each = self.each_mut();
+        each.acc = acc;
+        each.all_regular_alpha = false;
+        let mut dmax = each.damp_until_max;
+        for &p in &each.grid_parts {
+            dmax = dmax.max(each.parts[p].damp_until);
+        }
+        each.damp_until_max = dmax;
+        debug_assert!(each
+            .parts
+            .iter()
+            .enumerate()
+            .all(|(p, s)| !s.can_grid_point() || each.grid_parts.binary_search(&p).is_ok()));
         if let Some((_, e)) = failed {
             return Err(e);
         }
@@ -2349,14 +4266,28 @@ impl Simulator {
         if tally.limit {
             stats.instant_limit_steps += 1;
         }
-        matrix.alpha = f64::NAN;
+        if was_quiet {
+            let alpha = stages.alpha();
+            let each = self.each_mut();
+            debug_assert!(each.parts.iter().all(|s| s.alpha == alpha));
+            debug_assert!(each
+                .parts
+                .iter()
+                .all(|s| s.crossings.is_empty() || !s.crossings.start_valid));
+            each.all_regular_alpha = true;
+            matrix.alpha = alpha;
+            stats.steps_solved_by_parts += 1;
+        } else {
+            matrix.alpha = f64::NAN;
+        }
         w.ahead_ready = false;
         self.crossings.start_valid = false;
         self.finish_tally(&tally, stats);
+        self.each_mut().sync_regular_condition(&matrix.lu);
         if !self.diodes.is_empty() {
-            // The thresholds of the diode states look at the largest values
-            // of every part, as over the whole circuit: those of the parts
-            // within the step, and those of every part at its end.
+            // Each part keeps its own running peaks (`PartState::run_peaks`)
+            // for its diode thresholds; `Simulator::peaks` keeps the circuit
+            // aggregate.
             let mut peaks = self.peaks;
             peaks = (
                 peaks.0.max(tally.counts.peaks.0),
@@ -2364,11 +4295,13 @@ impl Simulator {
             );
             let by_part = self.each().peaks_by_part;
             for s in &mut self.each_mut().parts {
-                peaks = (peaks.0.max(s.peaks.0), peaks.1.max(s.peaks.1));
-                s.peaks = (0.0, 0.0);
+                let sp = std::mem::take(&mut s.peaks);
+                peaks = (peaks.0.max(sp.0), peaks.1.max(sp.1));
+                s.run_peaks = (s.run_peaks.0.max(sp.0), s.run_peaks.1.max(sp.1));
                 if by_part {
                     let (v, i) = std::mem::take(&mut s.end_peaks);
                     peaks = (peaks.0.max(v), peaks.1.max(i));
+                    s.run_peaks = (s.run_peaks.0.max(v), s.run_peaks.1.max(i));
                 }
             }
             let (v, i) = if by_part {
@@ -2380,15 +4313,34 @@ impl Simulator {
         }
         self.place_outputs(w, true);
         self.measure_signals(w);
-        self.end_of_step(
+        let controls_done = if self.each().part_controls_active {
+            self.sync_part_controls(t1, stats)?;
+            true
+        } else {
+            false
+        };
+        self.end_of_step_inner(
             t1,
             tally.split,
+            controls_done,
             call_controller,
             w,
             steady,
             controller,
             stats,
         )
+    }
+
+    /// True when at least one part currently has a zero-crossing function
+    /// actively watching for a crossing. Short-circuits in O(1) when
+    /// `Each::always_watching` is true.
+    fn has_active_crossings(&self) -> bool {
+        let each = self.each();
+        each.always_watching
+            || each
+                .crossing_parts
+                .iter()
+                .any(|&p| each.parts[p].crossings.any_watching(&self.elements))
     }
 
     /// Whether `step_parts` hands the parts of step `step` over once, each
@@ -2399,15 +4351,18 @@ impl Simulator {
     /// once (`PartCtx::quiet`).
     ///
     /// Once: when no part can be solved as a quiet part, whatever its grid
-    /// point (something iterates, or every part reads control signals); and
-    /// on the threads (issue #19), when the switching is `interpolated` and
-    /// no step can be one without actions over the whole circuit
-    /// (`Each::never_quiet`). A part in which nothing happens then takes the
-    /// step as the others do (`PartCtx::split`) and reads the currents of
-    /// its own link ends itself, in the same samples at the same places, so
-    /// the rows are the same bits either way. On one thread nothing is
-    /// handed over, and the currents of the links computed once for both
-    /// ends cost less than each end reading its own (docs/performance.md).
+    /// point (something iterates, or every part reads control signals); on
+    /// multiple threads with `grid` switching when at least half of the last
+    /// 64 steps had actions (`Each::grid_mostly_active`); and on multiple
+    /// threads, when the switching is `interpolated` and at least one part
+    /// reads control signals or is actively watching for zero crossings
+    /// (`has_active_crossings`). A part in which nothing happens then takes
+    /// the step as the others do (`PartCtx::split` or `PartCtx::whole`) and
+    /// reads the currents of its own link ends itself, in the same samples at
+    /// the same places, so the rows are the same bits either way. On one
+    /// thread nothing is handed over, and the currents of the links computed
+    /// once for both ends cost less than each end reading its own
+    /// (docs/performance.md).
     fn one_call(&self, step: u64, interpolated: bool) -> bool {
         if step == 0 {
             return false;
@@ -2415,28 +4370,33 @@ impl Simulator {
         if !self.plain {
             return true;
         }
-        if !interpolated {
-            // A step with no action anywhere is solved as one without
-            // actions (`plain_step`).
-            return false;
-        }
         let each = self.each();
-        each.parts.iter().all(|s| !s.signal_readers.is_empty())
-            || (each.never_quiet && self.steps_on_threads() > 1)
+        if !interpolated {
+            return self.steps_on_threads() > 1 && each.grid_mostly_active();
+        }
+        each.all_signal_readers
+            || ((each.has_signal_readers || self.has_active_crossings())
+                && self.steps_on_threads() > 1)
     }
 
     /// True when no part has zero crossings to look for, elements that read
     /// control signals, or times of actions within the step from `t0` to
     /// `t1`: a step that is split nowhere.
     fn nothing_scheduled(&self, t0: f64, t1: f64) -> bool {
-        (0..self.layout.parts.len()).all(|p| self.nothing_scheduled_in(p, t0, t1))
+        let each = self.each();
+        if each.always_watching || each.has_signal_readers {
+            return false;
+        }
+        each.scheduled_parts
+            .iter()
+            .all(|&p| self.nothing_scheduled_in(p, t0, t1))
     }
 
     /// `nothing_scheduled` for part `p`.
     fn nothing_scheduled_in(&self, p: usize, t0: f64, t1: f64) -> bool {
-        let min_part = self.min_part(t1);
+        let min_part = self.min_part_of(p, t1);
         let s = &self.each().parts[p];
-        s.crossings.is_empty()
+        !s.crossings.any_watching(&self.elements)
             && s.signal_readers.is_empty()
             && !s.action_times[s.next_action..]
                 .iter()
@@ -2453,10 +4413,31 @@ impl Simulator {
         stats.solves += tally.solves;
     }
 
+    /// Shortest split part for part `p`, using only that part's own
+    /// regular-stage condition estimate.
+    fn min_part_of(&self, p: usize, t: f64) -> f64 {
+        shortest_part(self.each().parts[p].regular_condition, self.h, t)
+    }
+
+    /// `Simulator::action_tolerance` for part `p`.
+    fn action_tolerance_of(&self, p: usize, t: f64) -> f64 {
+        if self.places_instants() {
+            self.min_part_of(p, t)
+        } else {
+            time_tolerance(self.h, t)
+        }
+    }
+
+    /// True when any part is in post-sparkover or startup damping at time `t`.
+    fn any_damping(&self, t: f64) -> bool {
+        let each = self.each();
+        each.damp_until_max.is_finite() && (0..each.parts.len()).any(|p| self.damping_of(p, t))
+    }
+
     /// True when the step of part `p` from `t` follows a gap of the part
     /// that sparked over (`Simulator::damping`).
     fn damping_of(&self, p: usize, t: f64) -> bool {
-        t < self.each().parts[p].damp_until - self.action_tolerance(t)
+        t < self.each().parts[p].damp_until - self.action_tolerance_of(p, t)
     }
 }
 
@@ -2500,10 +4481,39 @@ impl PartCtx<'_> {
         }
     }
 
+    /// Shortest split part for this part, using only its own regular-stage
+    /// condition estimate.
+    fn min_part(&self, sh: &Shared, t: f64) -> f64 {
+        shortest_part(self.s.regular_condition, sh.h, t)
+    }
+
+    /// `Simulator::action_tolerance` for this part.
+    fn action_tolerance(&self, sh: &Shared, t: f64) -> f64 {
+        if sh.interpolated {
+            self.min_part(sh, t)
+        } else {
+            time_tolerance(sh.h, t)
+        }
+    }
+
     /// True when the step of the part from `t` follows a gap of the part
     /// that sparked over (`Simulator::damping`).
     fn damping(&self, sh: &Shared, t: f64) -> bool {
-        t < self.s.damp_until - sh.action_tolerance(t)
+        t < self.s.damp_until - self.action_tolerance(sh, t)
+    }
+
+    /// True when this part has no active zero crossings, signal readers, or
+    /// scheduled action times within `(t0, t1)`.
+    fn nothing_scheduled_self(&self, sh: &Shared, t0: f64, t1: f64) -> bool {
+        let min_part = self.min_part(sh, t1);
+        let s = &*self.s;
+        !s.crossings
+            .any_watching_part(self.elements, self.part.elements.start)
+            && s.signal_readers.is_empty()
+            && !s.action_times[s.next_action..]
+                .iter()
+                .take_while(|&&t| t < t1 - min_part)
+                .any(|&t| t > t0 + min_part)
     }
 
     /// The stages of the part from `t` (`kind_after`).
@@ -2667,10 +4677,16 @@ impl PartCtx<'_> {
     /// The regular stages of the part, in which nothing happens, solved as
     /// in a step without actions (`PartGroup::run`) with the currents of
     /// the links in `Shared::ahead`; then its link ends are advanced.
-    fn quiet(&mut self, sh: &Shared, links: &mut Ends, times: [f64; 2]) -> Result<(), SimError> {
+    fn quiet(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        t0: f64,
+        times: [f64; 2],
+    ) -> Result<(), SimError> {
         let stages = sh.stages;
         let alpha = stages.alpha();
-        self.matrix(sh, links, alpha, false, times[0])?;
+        self.matrix(sh, links, alpha, false, t0)?;
         let plain = Plain {
             stages: &stages.regular,
             times,
@@ -2691,6 +4707,7 @@ impl PartCtx<'_> {
             x_first: self.x_first,
             x: self.x,
             staged: self.staged,
+            part_peaks: &mut [],
             counts: Counts::default(),
             error: None,
         };
@@ -2784,8 +4801,8 @@ impl PartCtx<'_> {
     }
 
     /// Thresholds of the diode states of the part (`tolerance`): its own
-    /// solution and factors, and the peaks of the run up to the start of
-    /// the step and of the part within it.
+    /// solution and factors, and the peaks of this part up to the start of
+    /// the step and within it.
     fn tolerance(&self, sh: &Shared) -> Tolerance {
         let x: &[f64] = self.x;
         let m = &sh.magnitudes[self.p];
@@ -2794,11 +4811,16 @@ impl PartCtx<'_> {
             elements[e].conduction_current(x)
         });
         let own = self.s.peaks;
+        let base = if sh.peaks_by_part {
+            self.s.run_peaks
+        } else {
+            sh.peaks
+        };
         let condition = self.lu.active().condition_estimate();
         let relative = 1e-6_f64.max(1e-14 * condition);
         Tolerance {
-            voltage: (relative * v.max(sh.peaks.0).max(own.0)).max(1e-12),
-            current: (relative * i.max(sh.peaks.1).max(own.1)).max(1e-12),
+            voltage: (relative * v.max(base.0).max(own.0)).max(1e-12),
+            current: (relative * i.max(base.1).max(own.1)).max(1e-12),
         }
     }
 
@@ -2875,7 +4897,7 @@ impl PartCtx<'_> {
         stop_before: Option<f64>,
     ) -> Result<Option<f64>, SimError> {
         let first = self.part.elements.start;
-        let locate = locate && !self.s.crossings.is_empty();
+        let locate = locate && self.s.crossings.any_watching_part(self.elements, first);
         let mut found = None;
         let mut stage_fraction = None;
         if locate {
@@ -3003,7 +5025,7 @@ impl PartCtx<'_> {
                 }
             }
         }
-        let tol = sh.action_tolerance(t0);
+        let tol = self.action_tolerance(sh, t0);
         let mut actions = std::mem::take(&mut self.s.actions);
         changed |= self.pre_step(sh, t0, tol, &mut actions);
         for (name, action) in actions.drain(..) {
@@ -3015,6 +5037,10 @@ impl PartCtx<'_> {
         changed |= switched || restamped;
         if changed || value_changed {
             self.s.crossings.start_valid = false;
+        } else {
+            self.s
+                .crossings
+                .invalidate_if_newly_watching_part(self.elements, self.part.elements.start);
         }
         if changed {
             self.after_action(sh, links);
@@ -3062,13 +5088,53 @@ impl PartCtx<'_> {
         any
     }
 
+    /// Evaluates this part's independent `PartControls` at grid point `t1`
+    /// using only this part's staged outputs and advanced element signals.
+    fn evaluate_part_controls(&mut self, sh: &Shared, t1: f64, in_one_call: bool) {
+        let s = &mut *self.s;
+        let Some(pc) = s.controls.as_mut() else {
+            return;
+        };
+        if pc.is_empty() {
+            return;
+        }
+        for (dst, src) in s.meas_buf.iter_mut().zip(&s.meas_sources) {
+            *dst = match *src {
+                PartMeasSource::Staged(idx) => self.staged[idx],
+                PartMeasSource::ElementSignal(el, sig) => self.elements[el].signal(sig),
+            };
+        }
+        let started = sh.detail_timing.then(Stopwatch::start);
+        let res = pc.evaluate(t1, &s.meas_buf);
+        if let Some(started) = started {
+            let elapsed = started.elapsed_s();
+            if in_one_call {
+                s.rest_control_s += elapsed;
+            } else {
+                s.control_s += elapsed;
+            }
+        }
+        if let Err(err) = res {
+            if in_one_call {
+                s.rest_control_error = Some(err);
+            } else {
+                s.control_error = Some(err);
+            }
+        }
+    }
+
     /// `read_signals` for the elements of the part.
     fn read_signals(&mut self, sh: &Shared, t: f64) -> (bool, bool, bool) {
         let (mut switched, mut value_changed, mut restamped) = (false, false, false);
         let readers = std::mem::take(&mut self.s.signal_readers);
+        let controls = self.s.controls.take();
+        let signals: &[f64] = match controls.as_ref() {
+            Some(pc) => pc.values(),
+            None => &sh.controls.values,
+        };
         for &i in &readers {
             let e = self.el_mut(i);
-            match e.read_signals(&sh.controls.values) {
+            match e.read_signals(signals) {
                 SignalResponse::Unchanged => {}
                 SignalResponse::ValueChanged => value_changed = true,
                 SignalResponse::Restamped => {
@@ -3088,6 +5154,7 @@ impl PartCtx<'_> {
                 }
             }
         }
+        self.s.controls = controls;
         self.s.signal_readers = readers;
         (switched, value_changed, restamped)
     }
@@ -3301,7 +5368,12 @@ impl PartCtx<'_> {
     fn ensure_preview(&mut self, sh: &Shared, t: f64) {
         let s = &mut *self.s;
         if s.preview_time.to_bits() != t.to_bits() {
-            if sh.preview_time.to_bits() == t.to_bits() {
+            if let Some(pc) = s.controls.as_mut() {
+                pc.preview_part(t, &mut s.preview);
+            } else if let Some(plan) = s.preview_plan.as_ref().filter(|_| sh.overrides.is_empty()) {
+                sh.controls
+                    .preview_part_with_overrides(t, &mut s.preview, sh.overrides, plan);
+            } else if sh.preview_time.to_bits() == t.to_bits() {
                 s.preview.copy_from_slice(sh.preview);
             } else {
                 sh.controls
@@ -3343,20 +5415,39 @@ impl PartCtx<'_> {
             .copied()
             .filter(|&t| t < t1 - min_part);
         let mut gate = None;
-        if !self.s.signal_readers.is_empty() && !sh.controls.is_empty() {
+        let has_controls = self.s.controls.is_some() || !sh.controls.is_empty();
+        if !self.s.signal_readers.is_empty() && has_controls {
             let mut end = at.unwrap_or(t1);
             let mut switches = self.would_switch(sh, end);
-            if !switches && sh.controls.has_vertices() {
-                let mut vertices = std::mem::take(&mut self.s.vertices);
-                sh.controls.vertices(ta, end, &mut vertices);
-                for &v in &vertices {
-                    if self.would_switch(sh, v) {
-                        end = v;
-                        switches = true;
-                        break;
+            if !switches {
+                let has_part_vertices = if let Some(pc) = self.s.controls.as_ref() {
+                    pc.has_preview_vertices()
+                } else {
+                    sh.controls.has_vertices()
+                        && self
+                            .s
+                            .preview_plan
+                            .as_ref()
+                            .is_none_or(PartPreview::has_vertices)
+                };
+                if has_part_vertices {
+                    let mut vertices = std::mem::take(&mut self.s.vertices);
+                    if let Some(pc) = self.s.controls.as_ref() {
+                        pc.vertices_part(ta, end, &mut vertices);
+                    } else if let Some(plan) = self.s.preview_plan.as_ref() {
+                        sh.controls.vertices_part(ta, end, &mut vertices, plan);
+                    } else {
+                        sh.controls.vertices(ta, end, &mut vertices);
                     }
+                    for &v in &vertices {
+                        if self.would_switch(sh, v) {
+                            end = v;
+                            switches = true;
+                            break;
+                        }
+                    }
+                    self.s.vertices = vertices;
                 }
-                self.s.vertices = vertices;
             }
             if switches {
                 let (mut lo, mut hi) = (ta, end);
@@ -3430,7 +5521,7 @@ impl PartCtx<'_> {
             self.s.located = located;
         }
         self.s.located.clear();
-        let tol = sh.min_part(t);
+        let tol = self.min_part(sh, t);
         changed |= self.pre_step(sh, t, tol, &mut actions);
         for (name, action) in actions.drain(..) {
             changed = true;
@@ -3477,6 +5568,10 @@ impl PartCtx<'_> {
             self.s.stats.instants_within_steps += 1;
             self.after_action(sh, links);
             self.s.steady_off = true;
+        } else {
+            self.s
+                .crossings
+                .invalidate_if_newly_watching_part(self.elements, self.part.elements.start);
         }
         if changed && !start.is_empty() {
             self.use_alpha(sh, probe.alpha)?;
@@ -3521,7 +5616,7 @@ impl PartCtx<'_> {
         let stages = sh.stages;
         let t0 = step as f64 * h;
         let t1 = (step + 1) as f64 * h;
-        let min_part = sh.min_part(t1);
+        let min_part = self.min_part(sh, t1);
         let probe_at = |t: f64| {
             if t == t0 {
                 stages.probe
@@ -3534,7 +5629,6 @@ impl PartCtx<'_> {
         let mut dirty = point.changed && !point.fresh;
         let limit = self.s.instant_limit;
         let stage_history = self.s.stage_history;
-        let has_crossings = !self.s.crossings.is_empty();
         let mut instants = 0;
         let mut ta = t0;
         loop {
@@ -3574,7 +5668,11 @@ impl PartCtx<'_> {
             }
             self.matrix(sh, links, part.alpha(), dirty, ta)?;
             dirty = false;
-            let locate = placing && has_crossings;
+            let locate = placing
+                && self
+                    .s
+                    .crossings
+                    .any_watching_part(self.elements, self.part.elements.start);
             let stages_now = part.stages();
             let save = locate
                 && (stage_history || stages_now[..stages_now.len() - 1].iter().any(|s| s.commit));
@@ -4593,18 +6691,25 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_never_quiet_gives_the_bits_of_one_thread_on_any_threads_in_any_order() {
-        // Issue #19: the fault looks for its zero crossings in every step,
-        // so on two threads and more every step is one hand-over, and the
-        // parts in which nothing happens read the currents of their own
-        // line ends; on one thread a step is two hand-overs, those parts
-        // solved from the currents of the links computed for all at once.
+    fn a_ring_with_dynamic_crossings_gives_the_bits_of_one_thread_on_any_threads_in_any_order() {
+        // The fault watches for zero crossings only while waiting to clear:
+        // quiet steps before and after take `plain_step`, while waiting steps
+        // on two threads and more take one hand-over (`one_call`) and on one
+        // thread take two hand-overs. The output bits are identical across
+        // thread counts and part orders.
         for method in ["2s-dirk", "trapezoidal"] {
             let model = ring_with(12, method, "interpolated", true);
             let (one, stats, sim) = run_kept(&model, Way::exact(1));
-            assert!(sim.each().never_quiet);
+            assert!(!sim.each().always_watching);
+            assert!(!sim.each().crossing_parts.is_empty());
             assert_eq!(stats.parts, 12);
             assert!(stats.instants_within_steps > 0, "{method}");
+            assert!(
+                stats.steps_with_actions < stats.steps,
+                "{method}: quiet steps should use plain_step (got {} / {})",
+                stats.steps_with_actions,
+                stats.steps
+            );
             for threads in [1, 2, 3, 8] {
                 for order in [0, 1, 7] {
                     let way = Way {
@@ -4620,7 +6725,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_is_one_hand_over_on_the_threads_only_when_never_quiet_and_interpolated() {
+    fn a_step_is_one_hand_over_on_the_threads_only_when_watching_and_interpolated() {
         // The simulator after a run on `threads` threads, with the pool of
         // such a run again (a run drops its threads at its end).
         let kept = |model: &Value, threads: usize| {
@@ -4629,34 +6734,3805 @@ mod tests {
             sim.each_mut().choice.threads = threads;
             sim
         };
-        let ring = ring_with(12, "2s-dirk", "interpolated", true);
-        // One thread: two hand-overs, as before.
-        let sim = kept(&ring, 1);
+        // Stop shortly after `clear_time_s = 6 ms` while fault phases are
+        // actively waiting for current zero.
+        let mut ring_waiting = ring_with(12, "2s-dirk", "interpolated", true);
+        ring_waiting["simulation"]["end_time_s"] = json!(0.0062);
+        // One thread: two hand-overs, even while actively watching.
+        let sim = kept(&ring_waiting, 1);
         assert!(sim.pool.is_none());
-        assert!(sim.each().never_quiet);
+        assert!(!sim.each().always_watching);
+        assert!(sim.has_active_crossings());
         assert!(!sim.one_call(5, true));
-        // Two threads: one, from the second step on.
-        let mut sim = kept(&ring, 2);
+        // Two threads while actively watching: one hand-over from step 1 on.
+        let mut sim = kept(&ring_waiting, 2);
         assert_eq!(sim.steps_on_threads(), 2);
+        assert!(sim.has_active_crossings());
         assert!(sim.one_call(5, true));
         assert!(!sim.one_call(0, true));
         // A step that the search for the threads measures on one thread of
         // the pool: two.
         sim.each_mut().choice.threads = 1;
         assert!(!sim.one_call(5, true));
+        // After all fault phases have cleared, watching stops and two threads
+        // return to two hand-overs (which enter `plain_step`).
+        let mut ring_cleared = ring_with(12, "2s-dirk", "interpolated", true);
+        ring_cleared["simulation"]["end_time_s"] = json!(0.020);
+        let sim = kept(&ring_cleared, 2);
+        assert!(!sim.each().always_watching);
+        assert!(!sim.has_active_crossings());
+        assert!(!sim.one_call(5, true));
         // Without the fault a step can be one without actions over the
         // whole circuit: two hand-overs on the threads too.
         let sim = kept(&ring_with(12, "2s-dirk", "interpolated", false), 2);
-        assert!(!sim.each().never_quiet);
+        assert!(!sim.each().always_watching);
+        assert!(!sim.has_active_crossings());
         assert!(!sim.one_call(5, true));
-        // `grid` switching: two.
-        let sim = kept(&ring_with(12, "2s-dirk", "grid", true), 2);
-        assert!(sim.each().never_quiet);
+        // `grid` switching: two hand-overs even while waiting.
+        let mut ring_grid_waiting = ring_with(12, "2s-dirk", "grid", true);
+        ring_grid_waiting["simulation"]["end_time_s"] = json!(0.0062);
+        let sim = kept(&ring_grid_waiting, 2);
         assert!(!sim.places_instants());
         assert!(!sim.one_call(5, false));
-        // Every part reads control signals: one, on one thread too.
+        // Always-watching elements (diodes) and signal readers in every part:
+        // one hand-over, on one thread too.
         let sim = kept(&inverters(&[]), 1);
         assert!(sim.pool.is_none());
+        assert!(sim.each().always_watching);
+        assert!(sim.has_active_crossings());
         assert!(sim.one_call(5, true));
+    }
+
+    type BitRows = Vec<(u64, Vec<u64>)>;
+    type BitEvents = Vec<(u64, String, &'static str)>;
+
+    /// Runs `model` with whole-circuit switching (`whole_switching = true`),
+    /// returning `(rows, events)` serialized by bit pattern.
+    fn run_whole_bits(model: &Value) -> (BitRows, BitEvents) {
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut sim = Simulator::from_model(&loaded.model).expect("circuit builds");
+        sim.whole_switching = true;
+        sim.use_threads(1);
+        let mut rows = Vec::new();
+        let mut sink = |t: f64, row: &[f64]| {
+            rows.push((
+                t.to_bits(),
+                row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        };
+        let mut stats = RunStats::default();
+        sim.run_loop_with_controller(&mut sink, 1, &mut super::super::NoController, &mut stats)
+            .expect("whole run completes");
+        assert!(!stats.switching_by_parts);
+        let events = stats
+            .events
+            .iter()
+            .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+            .collect();
+        (rows, events)
+    }
+
+    /// Runs `model` part by part in `way`, returning bit-exact `(rows, events)`,
+    /// stats, and the simulator after the run.
+    fn run_parts_bits(model: &Value, way: Way) -> (BitRows, BitEvents, RunStats, Simulator) {
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut sim = Simulator::from_model(&loaded.model)
+            .expect("circuit builds")
+            .with_part_order(way.order);
+        if way.exact {
+            sim.use_threads(way.threads);
+        } else {
+            sim.set_threads(way.threads);
+        }
+        let mut rows = Vec::new();
+        let mut sink = |t: f64, row: &[f64]| {
+            rows.push((
+                t.to_bits(),
+                row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        };
+        let mut stats = RunStats::default();
+        sim.run_loop_with_controller(&mut sink, 1, &mut super::super::NoController, &mut stats)
+            .expect("part run completes");
+        let events = stats
+            .events
+            .iter()
+            .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+            .collect();
+        (rows, events, stats, sim)
+    }
+
+    /// Prepares a single-threaded `Simulator` ready to step manually via
+    /// `step_each`, matching `run_loop_with_controller`.
+    fn setup_step_by_step(
+        model: &Value,
+    ) -> (Simulator, Stages, Matrix, Work, Option<Steady>, RunStats) {
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut sim = Simulator::from_model(&loaded.model).expect("circuit builds");
+        sim.use_threads(1);
+        let mut stats = RunStats::default();
+        let n = sim.labels.len();
+        let stages = Stages::new(sim.method, sim.h);
+        for k in 0..sim.elements.len() {
+            let made = sim.made(k);
+            sim.elements[made]
+                .prepare(&stages)
+                .expect("element prepares");
+        }
+        sim.boundary_regular = sim.layout.boundary(&sim.elements, stages.alpha());
+        sim.prepare_each(&mut stats);
+        sim.part_groups = super::super::parts::balanced(
+            sim.layout.parts.iter().map(super::super::parts::work),
+            1,
+        );
+        sim.link_groups = super::super::parts::balanced(sim.layout.links.iter().map(|_| 1), 1);
+        let mut w = Work {
+            b: vec![0.0; n],
+            x: vec![0.0; n],
+            row: vec![0.0; sim.probes.len()],
+            measured: vec![0.0; sim.measurements.len()],
+            out_times: Vec::new(),
+            out_values: Vec::new(),
+            growth: super::super::growth::Growth::new(
+                1 + sim.steps / sim.interval.max(1),
+                sim.probes.len(),
+            ),
+            alternation: None,
+            actions: Vec::new(),
+            preview: vec![0.0; sim.controls.values.len()],
+            vertices: Vec::new(),
+            port_b: vec![0.0; sim.layout.port_count],
+            port_x: vec![0.0; sim.layout.port_count],
+            x_first: vec![0.0; if !sim.layout.is_whole() { n } else { 0 }],
+            ahead: [
+                vec![0.0; sim.layout.port_count],
+                vec![0.0; sim.layout.port_count],
+            ],
+            ahead_ready: false,
+            staged: vec![0.0; sim.outputs.as_ref().map_or(0, |o| o.destinations.len())],
+            diode_states: Vec::with_capacity(sim.diodes.len()),
+            diode_currents: Vec::with_capacity(sim.diodes.len()),
+            instant_time: f64::NAN,
+            instant_states: Vec::with_capacity(sim.diodes.len()),
+            overrides: Vec::new(),
+            controller_updates: Vec::new(),
+            points: Vec::new(),
+            preview_time: f64::NAN,
+        };
+        let has_dc_part = sim.dc_part.iter().any(|&d| d);
+        let mut steady = if sim.init_frequency.is_some() || has_dc_part {
+            Some(
+                sim.steady_state(sim.init_frequency, &mut stats)
+                    .expect("steady state succeeds"),
+            )
+        } else {
+            None
+        };
+        sim.start(
+            &stages,
+            &mut w,
+            &mut steady,
+            &mut super::super::NoController,
+            &mut stats,
+        )
+        .expect("start succeeds");
+        let mut matrix = Matrix {
+            lu: super::super::parts::Lu::new(sim.layout.parts.len()),
+            alpha: stages.alpha(),
+        };
+        sim.refresh(&mut matrix.lu, stages.alpha(), 0.0, &mut stats)
+            .expect("refresh succeeds");
+        (sim, stages, matrix, w, steady, stats)
+    }
+
+    /// Three-part divided circuit: a gapped arrester with a surge source in
+    /// the middle part, flanked by two passive resistive terminations through
+    /// Bergeron lines whose travel time exceeds the damping window.
+    fn divided_gapped_arrester(method: &str, switching: &str, step_start_s: f64) -> Value {
+        json!({
+            "format": "openkeito-model",
+            "version": "0.15",
+            "simulation": {
+                "time_step_s": 1e-7,
+                "end_time_s": 6e-6,
+                "method": method,
+                "switching": switching,
+                "initialization": "none",
+                "partitioning": "every_line"
+            },
+            "components": [
+                {"type": "resistor", "name": "R0", "nodes": ["b0", "gnd"], "resistance_ohm": 380.0},
+                {
+                    "type": "bergeron_line",
+                    "name": "LINE1",
+                    "nodes": [["b0"], ["sub"]],
+                    "length_km": 1.0,
+                    "per_km": {
+                        "type": "matrix",
+                        "resistance_ohm_per_km": [[0.2]],
+                        "inductance_h_per_km": [[1.3e-3]],
+                        "capacitance_f_per_km": [[9e-9]]
+                    }
+                },
+                {
+                    "type": "voltage_source",
+                    "name": "VS",
+                    "nodes": ["src", "gnd"],
+                    "waveform": {
+                        "type": "step",
+                        "before": 0.0,
+                        "after": 60000.0,
+                        "time_s": step_start_s
+                    }
+                },
+                {"type": "resistor", "name": "RS", "nodes": ["src", "sub"], "resistance_ohm": 200.0},
+                {"type": "capacitor", "name": "CT", "nodes": ["sub", "gnd"], "capacitance_f": 2e-9},
+                {
+                    "type": "nonlinear_resistor",
+                    "name": "A1",
+                    "nodes": ["sub", "gnd"],
+                    "sparkover_voltage_v": 25000.0,
+                    "characteristic": {
+                        "type": "power_law",
+                        "reference_voltage_v": 20000.0,
+                        "max_current_a": 20000.0,
+                        "segments": [{"coefficient_a": 5000.0, "exponent": 4.0, "from_voltage_pu": 0.05}]
+                    }
+                },
+                {
+                    "type": "bergeron_line",
+                    "name": "LINE2",
+                    "nodes": [["sub"], ["b2"]],
+                    "length_km": 1.0,
+                    "per_km": {
+                        "type": "matrix",
+                        "resistance_ohm_per_km": [[0.2]],
+                        "inductance_h_per_km": [[1.3e-3]],
+                        "capacitance_f_per_km": [[9e-9]]
+                    }
+                },
+                {"type": "resistor", "name": "R2", "nodes": ["b2", "gnd"], "resistance_ohm": 380.0}
+            ],
+            "outputs": [
+                {"type": "node_voltage", "node": "b0"},
+                {"type": "node_voltage", "node": "sub"},
+                {"type": "node_voltage", "node": "b2"},
+                {"type": "branch_current", "component": "A1"}
+            ]
+        })
+    }
+
+    #[test]
+    fn dynamic_damp_watch_promotes_grid_part_and_matches_whole_switching() {
+        // 1) A gapped arrester sparking over mid-run (and at t = 0+) adds
+        // `damp_watch` and updates `damp_until_max`, while passive flanking
+        // parts stay excluded from `grid_parts`, matching whole switching bit
+        // for bit.
+        for (method, switching, step_start_s) in [
+            ("2s-dirk", "grid", 5e-7),
+            ("trapezoidal", "grid", 5e-7),
+            ("2s-dirk", "interpolated", 5e-7),
+            ("2s-dirk", "grid", 0.0),
+        ] {
+            let model = divided_gapped_arrester(method, switching, step_start_s);
+            let whole = run_whole_bits(&model);
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, sim) = run_parts_bits(&model, Way::exact(threads));
+                assert!(stats.switching_by_parts, "{method}/{switching}");
+                assert_eq!(stats.parts, 3, "{method}/{switching}");
+                assert_eq!(sim.each().grid_parts.len(), 1, "{method}/{switching}");
+                assert!(
+                    events
+                        .iter()
+                        .any(|(_, name, act)| name == "A1" && *act == "close"),
+                    "{method}/{switching}: gap must spark over"
+                );
+                assert!(
+                    sim.each().damp_until_max > 0.0,
+                    "{method}/{switching}: damp_until_max updated"
+                );
+                assert_eq!(
+                    (rows, events),
+                    whole,
+                    "{method}/{switching} on {threads} threads must match whole switching"
+                );
+            }
+        }
+
+        // 2) Dynamically adding a `damp_watch` to a passive part mid-run
+        // promotes that part into `grid_parts` in sorted order without
+        // duplicates and updates `damp_until_max`, staying bit-exact with
+        // whole-circuit switching.
+        let model = divided_gapped_arrester("2s-dirk", "grid", 5e-7);
+        let whole = run_whole_bits(&model);
+        let (mut sim, stages, mut matrix, mut w, mut steady, mut stats) =
+            setup_step_by_step(&model);
+
+        let passive_part = (0..sim.layout.parts.len())
+            .find(|&p| !sim.each().parts[p].can_grid_point())
+            .expect("at least one passive part");
+        assert!(
+            sim.each().grid_parts.binary_search(&passive_part).is_err(),
+            "passive part must not start in grid_parts"
+        );
+        let passive_element = sim.layout.parts[passive_part].elements.start;
+
+        let mut rows = Vec::new();
+        let mut emit_row = |t: f64, sim: &mut Simulator, w: &mut Work, stats: &mut RunStats| {
+            let mut sink = |ts: f64, row: &[f64]| {
+                rows.push((
+                    ts.to_bits(),
+                    row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ));
+                Ok(())
+            };
+            sim.emit(t, w, &mut sink, stats).expect("emit succeeds");
+            Simulator::flush_output(w, &mut sink, stats).expect("flush succeeds");
+        };
+        emit_row(0.0, &mut sim, &mut w, &mut stats);
+
+        let mut promoted = false;
+        for step in 0..sim.steps {
+            if step == 3 {
+                // Inject duplicate watches on the passive part mid-run.
+                for _ in 0..2 {
+                    sim.damp_watch.push(DampWatch {
+                        element: passive_element,
+                        last: 0.0,
+                        extensions: 0,
+                    });
+                }
+            }
+            sim.step_each(
+                step,
+                false,
+                &stages,
+                &mut matrix,
+                &mut w,
+                &mut steady,
+                &mut super::super::NoController,
+                &mut stats,
+            )
+            .expect("step_each succeeds");
+            if step == 3 {
+                let gp = &sim.each().grid_parts;
+                assert!(gp.contains(&passive_part), "passive part promoted");
+                assert!(
+                    gp.windows(2).all(|pair| pair[0] < pair[1]),
+                    "grid_parts must remain strictly sorted without duplicates: {gp:?}"
+                );
+                promoted = true;
+            }
+            emit_row((step + 1) as f64 * sim.h, &mut sim, &mut w, &mut stats);
+        }
+        assert!(promoted);
+        let events: Vec<_> = stats
+            .events
+            .iter()
+            .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+            .collect();
+        assert_eq!((rows, events), whole);
+    }
+
+    #[test]
+    fn sparse_grid_parts_matches_across_threads() {
+        for method in ["2s-dirk", "trapezoidal"] {
+            let model = ring_with(24, method, "grid", true);
+            let (one, stats, sim) = run_kept(&model, Way::exact(1));
+            assert!(stats.switching_by_parts, "{method}");
+            assert_eq!(stats.parts, 24, "{method}");
+            assert_eq!(sim.each().grid_parts.len(), 1, "{method}");
+            assert!(stats.steps_solved_by_parts > 0, "{method}");
+            assert!(!stats.events.is_empty(), "{method}");
+            for threads in [1, 2, 4, 8] {
+                for order in [0, 1] {
+                    let way = Way {
+                        order,
+                        ..Way::exact(threads)
+                    };
+                    let (rows, stats, _) = run_kept(&model, way);
+                    assert!(rows == one, "{method}: {threads} threads, order {order}");
+                    assert_eq!(stats.threads, threads, "{method}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn returning_to_quiet_after_irregular_step_keeps_alpha_consistent() {
+        for method in ["2s-dirk", "trapezoidal"] {
+            let mut model = ring_with(8, method, "grid", true);
+            model["simulation"]["end_time_s"] = json!(0.012);
+            let (mut sim, stages, mut matrix, mut w, mut steady, mut stats) =
+                setup_step_by_step(&model);
+
+            let mut saw_irregular = false;
+            let mut saw_return_to_quiet = false;
+            let mut prev_irregular = false;
+            for step in 0..sim.steps {
+                let plain_before = stats.steps_solved_by_parts;
+                sim.step_each(
+                    step,
+                    false,
+                    &stages,
+                    &mut matrix,
+                    &mut w,
+                    &mut steady,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect("step_each succeeds");
+                let was_quiet = stats.steps_solved_by_parts > plain_before;
+                if !was_quiet {
+                    assert!(
+                        !sim.each().all_regular_alpha,
+                        "{method} step {step}: irregular step must clear all_regular_alpha"
+                    );
+                    saw_irregular = true;
+                    prev_irregular = true;
+                } else {
+                    assert!(
+                        sim.each().all_regular_alpha,
+                        "{method} step {step}: quiet step must mark all_regular_alpha"
+                    );
+                    assert!(
+                        sim.each().parts.iter().all(|s| s.alpha == stages.alpha()),
+                        "{method} step {step}: every part (including passive) must match regular alpha"
+                    );
+                    assert!(
+                        sim.each()
+                            .parts
+                            .iter()
+                            .all(|s| s.crossings.is_empty() || !s.crossings.start_valid),
+                        "{method} step {step}: crossings.start_valid must be cleared"
+                    );
+                    if prev_irregular {
+                        saw_return_to_quiet = true;
+                        prev_irregular = false;
+                    }
+                }
+            }
+            assert!(
+                saw_irregular,
+                "{method}: expected at least one irregular step"
+            );
+            assert!(
+                saw_return_to_quiet,
+                "{method}: expected return to quiet step after an irregular step"
+            );
+
+            // Multi-thread and part-order bit-exactness on the same model.
+            let (one, _, _) = run_kept(&model, Way::exact(1));
+            for threads in [2, 4] {
+                for order in [0, 1] {
+                    let way = Way {
+                        order,
+                        ..Way::exact(threads)
+                    };
+                    let (rows, _, _) = run_kept(&model, way);
+                    assert!(rows == one, "{method}: {threads} threads, order {order}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn off_grid_action_times_only_part_splits_via_scheduled_parts_and_matches_whole() {
+        // Part 0 has only a `table` voltage source with off-grid corners
+        // (no diodes, steppers, signal readers, or crossings), so `grid_parts`
+        // and `crossing_parts` are empty while `scheduled_parts` contains only
+        // that part. Part 1 is purely resistive behind a Bergeron line whose
+        // travel time exceeds the split step, so both parts stay bit-exact
+        // against whole-circuit switching.
+        for method in ["2s-dirk", "trapezoidal"] {
+            let model = json!({
+                "format": "openkeito-model",
+                "version": "0.17",
+                "simulation": {
+                    "time_step_s": 1e-5,
+                    "end_time_s": 2e-4,
+                    "method": method,
+                    "switching": "interpolated",
+                    "initialization": "none",
+                    "partitioning": "every_line"
+                },
+                "components": [
+                    {
+                        "type": "voltage_source",
+                        "name": "VT",
+                        "nodes": ["src", "gnd"],
+                        "waveform": {
+                            "type": "table",
+                            "times_s": [0.0, 5.3e-5, 5.7e-5, 2e-4],
+                            "values": [0.0, 0.0, 1000.0, 1000.0]
+                        }
+                    },
+                    {"type": "resistor", "name": "R0", "nodes": ["src", "b0"], "resistance_ohm": 100.0},
+                    {"type": "inductor", "name": "L0", "nodes": ["b0", "gnd"], "inductance_h": 1e-3},
+                    {
+                        "type": "bergeron_line",
+                        "name": "LINE1",
+                        "nodes": [["b0"], ["b1"]],
+                        "length_km": 10.0,
+                        "per_km": {
+                            "type": "matrix",
+                            "resistance_ohm_per_km": [[0.2]],
+                            "inductance_h_per_km": [[1.3e-3]],
+                            "capacitance_f_per_km": [[9e-9]]
+                        }
+                    },
+                    {"type": "resistor", "name": "R1", "nodes": ["b1", "gnd"], "resistance_ohm": 380.0}
+                ],
+                "outputs": [
+                    {"type": "node_voltage", "node": "b0"},
+                    {"type": "node_voltage", "node": "b1"},
+                    {"type": "branch_current", "component": "L0"}
+                ]
+            });
+            let whole = run_whole_bits(&model);
+            for threads in [1, 2] {
+                let (rows, events, stats, sim) = run_parts_bits(&model, Way::exact(threads));
+                assert!(stats.switching_by_parts, "{method}");
+                assert_eq!(stats.parts, 2, "{method}");
+                assert!(
+                    stats.split_steps > 0,
+                    "{method}: off-grid corners must trigger step splitting"
+                );
+                assert_eq!(
+                    (rows, events),
+                    whole,
+                    "{method} on {threads} threads must match whole switching bit-for-bit"
+                );
+                let each = sim.each();
+                assert!(
+                    each.grid_parts.is_empty(),
+                    "{method}: grid_parts must be empty"
+                );
+                assert!(
+                    each.crossing_parts.is_empty(),
+                    "{method}: crossing_parts must be empty"
+                );
+                assert_eq!(
+                    each.scheduled_parts.len(),
+                    1,
+                    "{method}: exactly one scheduled part"
+                );
+                let sp = each.scheduled_parts[0];
+                let ps = &each.parts[sp];
+                assert!(
+                    ps.diodes.is_empty()
+                        && ps.steppers.is_empty()
+                        && ps.signal_readers.is_empty()
+                        && ps.crossings.is_empty()
+                        && !ps.action_times.is_empty(),
+                    "{method}: scheduled part must have action_times only"
+                );
+            }
+        }
+    }
+
+    /// Runs `model` step by step through either `step_split` (`whole = true`)
+    /// or `step_each` (`whole = false`), optionally forcing static
+    /// always-watching behavior as a bit-exact reference. Also checks that
+    /// `start_valid` is cleared whenever a step finishes without watching.
+    fn run_watching_step_by_step(
+        model: &Value,
+        whole: bool,
+        force_always_watching: bool,
+    ) -> (BitRows, BitEvents, RunStats, Simulator) {
+        let (mut sim, stages, mut matrix, mut w, mut steady, mut stats) = setup_step_by_step(model);
+        if whole {
+            sim.whole_switching = true;
+            sim.each = None;
+            stats.switching_by_parts = false;
+            if force_always_watching {
+                sim.crossings.force_always_watching();
+            }
+        } else if force_always_watching {
+            let each = sim.each_mut();
+            each.always_watching = !each.crossing_parts.is_empty();
+            for s in &mut each.parts {
+                s.crossings.force_always_watching();
+            }
+        }
+        let mut rows = Vec::new();
+        let mut emit_row = |t: f64, sim: &mut Simulator, w: &mut Work, stats: &mut RunStats| {
+            let mut sink = |ts: f64, row: &[f64]| {
+                rows.push((
+                    ts.to_bits(),
+                    row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ));
+                Ok(())
+            };
+            sim.emit(t, w, &mut sink, stats).expect("emit succeeds");
+            Simulator::flush_output(w, &mut sink, stats).expect("flush succeeds");
+        };
+        emit_row(0.0, &mut sim, &mut w, &mut stats);
+        let mut saw_watching = false;
+        let mut saw_quiet_after_watching = false;
+        for step in 0..sim.steps {
+            let plain_before = stats.steps_solved_by_parts;
+            if whole {
+                sim.step_split(
+                    step,
+                    false,
+                    &stages,
+                    &mut matrix,
+                    &mut w,
+                    &mut steady,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect("step_split succeeds");
+            } else {
+                sim.step_each(
+                    step,
+                    false,
+                    &stages,
+                    &mut matrix,
+                    &mut w,
+                    &mut steady,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect("step_each succeeds");
+            }
+            if stats.steps_solved_by_parts == plain_before {
+                stats.steps_with_actions += 1;
+            }
+            if !force_always_watching {
+                let watching_now = if whole {
+                    sim.crossings.any_watching(&sim.elements)
+                } else {
+                    sim.has_active_crossings()
+                };
+                if watching_now {
+                    saw_watching = true;
+                } else {
+                    if saw_watching {
+                        saw_quiet_after_watching = true;
+                    }
+                    if whole {
+                        assert!(
+                            !sim.crossings.start_valid,
+                            "step {step}: whole crossings.start_valid must be false when not watching"
+                        );
+                    } else {
+                        assert!(
+                            sim.each()
+                                .parts
+                                .iter()
+                                .all(|s| s.crossings.is_empty() || !s.crossings.start_valid),
+                            "step {step}: part crossings.start_valid must be false when not watching"
+                        );
+                    }
+                }
+            }
+            emit_row((step + 1) as f64 * sim.h, &mut sim, &mut w, &mut stats);
+        }
+        stats.steps = sim.steps;
+        if !force_always_watching {
+            assert!(
+                saw_watching || stats.instants_within_steps > 0,
+                "expected at least one watching step or within-step crossing"
+            );
+            let has_always = if whole {
+                sim.crossings.always_watching()
+            } else {
+                sim.each().always_watching
+            };
+            if !has_always {
+                assert!(
+                    saw_quiet_after_watching || stats.instants_within_steps > 0,
+                    "expected quiet steps after watching completed"
+                );
+            }
+        }
+        let events = stats
+            .events
+            .iter()
+            .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+            .collect();
+        (rows, events, stats, sim)
+    }
+
+    /// Builds a 2-part Bergeron-line circuit with a configurable switch on
+    /// part 1 for verifying dynamic `watching_events` transitions.
+    fn divided_switch_model(method: &str, switch: Value, end_time_s: f64) -> Value {
+        json!({
+            "format": "openkeito-model",
+            "version": "0.21",
+            "simulation": {
+                "time_step_s": 50e-6,
+                "end_time_s": end_time_s,
+                "method": method,
+                "switching": "interpolated",
+                "initialization": "none",
+                "partitioning": "every_line"
+            },
+            "components": [
+                {
+                    "type": "voltage_source",
+                    "name": "VS",
+                    "nodes": ["s0", "gnd"],
+                    "waveform": {
+                        "type": "sine",
+                        "amplitude": 1000.0,
+                        "frequency_hz": 50.0,
+                        "phase_deg": 0.0
+                    }
+                },
+                {"type": "resistor", "name": "RS", "nodes": ["s0", "b0"], "resistance_ohm": 2.0},
+                {
+                    "type": "bergeron_line",
+                    "name": "LINE1",
+                    "nodes": [["b0"], ["b1"]],
+                    "length_km": 30.0,
+                    "per_km": {
+                        "type": "matrix",
+                        "resistance_ohm_per_km": [[0.1]],
+                        "inductance_h_per_km": [[1.0e-3]],
+                        "capacitance_f_per_km": [[10.0e-9]]
+                    }
+                },
+                switch,
+                {"type": "resistor", "name": "RL", "nodes": ["b2", "gnd"], "resistance_ohm": 20.0},
+                {"type": "inductor", "name": "LL", "nodes": ["b2", "gnd"], "inductance_h": 0.05},
+                {"type": "resistor", "name": "RB1", "nodes": ["b1", "gnd"], "resistance_ohm": 1e5}
+            ],
+            "outputs": [
+                {"type": "node_voltage", "node": "b0"},
+                {"type": "node_voltage", "node": "b1"},
+                {"type": "node_voltage", "node": "b2"},
+                {"type": "branch_current", "component": "SW1"}
+            ]
+        })
+    }
+
+    #[test]
+    fn switch_and_fault_dynamic_watching_reduces_action_steps_and_matches_static_bits() {
+        for method in ["2s-dirk", "trapezoidal"] {
+            // (1) Switch opening at current zero.
+            let open_model = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": true,
+                    "open_time_s": 0.008,
+                    "open_at_current_zero": true
+                }),
+                0.04,
+            );
+            // Whole (`step_split`): dynamic watching matches static watching bit-for-bit
+            // while reducing `steps_with_actions`.
+            let (w_dyn_rows, w_dyn_events, w_dyn_stats, _) =
+                run_watching_step_by_step(&open_model, true, false);
+            let (w_ref_rows, w_ref_events, w_ref_stats, _) =
+                run_watching_step_by_step(&open_model, true, true);
+            assert_eq!((w_dyn_rows, w_dyn_events), (w_ref_rows, w_ref_events));
+            assert_eq!(w_ref_stats.steps_with_actions, w_ref_stats.steps);
+            assert!(w_dyn_stats.steps_with_actions < w_dyn_stats.steps / 2);
+
+            // By parts (`step_each`): dynamic watching matches static watching bit-for-bit
+            // and agrees across thread counts.
+            let (p_dyn_rows, p_dyn_events, p_dyn_stats, p_sim) =
+                run_watching_step_by_step(&open_model, false, false);
+            let (p_ref_rows, p_ref_events, p_ref_stats, _) =
+                run_watching_step_by_step(&open_model, false, true);
+            assert!(!p_sim.each().always_watching);
+            assert_eq!(p_ref_stats.steps_with_actions, p_ref_stats.steps);
+            assert!(p_dyn_stats.steps_with_actions < p_dyn_stats.steps / 2);
+            assert_eq!(
+                (p_dyn_rows.clone(), p_dyn_events.clone()),
+                (p_ref_rows, p_ref_events)
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, _) = run_parts_bits(&open_model, Way::exact(threads));
+                assert!(stats.steps_with_actions < stats.steps / 2);
+                assert_eq!((rows, events), (p_dyn_rows.clone(), p_dyn_events.clone()));
+            }
+
+            // (2) Switch closing at voltage zero.
+            let close_model = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": false,
+                    "close_time_s": 0.006,
+                    "close_at_voltage_zero": true
+                }),
+                0.04,
+            );
+            let (w_dyn_rows, w_dyn_events, w_dyn_stats, _) =
+                run_watching_step_by_step(&close_model, true, false);
+            let (w_ref_rows, w_ref_events, w_ref_stats, _) =
+                run_watching_step_by_step(&close_model, true, true);
+            assert_eq!((w_dyn_rows, w_dyn_events), (w_ref_rows, w_ref_events));
+            assert_eq!(w_ref_stats.steps_with_actions, w_ref_stats.steps);
+            assert!(w_dyn_stats.steps_with_actions < w_dyn_stats.steps / 2);
+
+            let (p_dyn_rows, p_dyn_events, p_dyn_stats, p_sim) =
+                run_watching_step_by_step(&close_model, false, false);
+            let (p_ref_rows, p_ref_events, p_ref_stats, _) =
+                run_watching_step_by_step(&close_model, false, true);
+            assert!(!p_sim.each().always_watching);
+            assert_eq!(p_ref_stats.steps_with_actions, p_ref_stats.steps);
+            assert!(p_dyn_stats.steps_with_actions < p_dyn_stats.steps / 2);
+            assert_eq!(
+                (p_dyn_rows.clone(), p_dyn_events.clone()),
+                (p_ref_rows, p_ref_events)
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, _) = run_parts_bits(&close_model, Way::exact(threads));
+                assert!(stats.steps_with_actions < stats.steps / 2);
+                assert_eq!((rows, events), (p_dyn_rows.clone(), p_dyn_events.clone()));
+            }
+
+            // First-step-after-command transition: issue the close command on
+            // the grid point immediately preceding the voltage zero so
+            // `grid_point_steppers_only` arms `watching_events` and the zero
+            // crossing occurs within that very first step `[t0, t0 + h]`.
+            let t_zero = f64::from_bits(
+                p_dyn_events
+                    .iter()
+                    .find(|e| e.2 == "close")
+                    .expect("close event")
+                    .0,
+            );
+            let h = 50e-6;
+            let cmd_before_zero = ((t_zero / h).floor() * h).max(h);
+            let immediate_model = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": false,
+                    "close_time_s": cmd_before_zero,
+                    "close_at_voltage_zero": true
+                }),
+                0.04,
+            );
+            let (one_rows, one_events, one_stats, _) =
+                run_parts_bits(&immediate_model, Way::exact(1));
+            let (w_imm_rows, w_imm_events, w_imm_stats, _) =
+                run_watching_step_by_step(&immediate_model, true, false);
+            let (p_imm_ref_rows, p_imm_ref_events, _, _) =
+                run_watching_step_by_step(&immediate_model, false, true);
+            let t_imm = f64::from_bits(
+                one_events
+                    .iter()
+                    .find(|e| e.2 == "close")
+                    .expect("immediate close event")
+                    .0,
+            );
+            let w_t_imm = f64::from_bits(
+                w_imm_events
+                    .iter()
+                    .find(|e| e.2 == "close")
+                    .expect("whole immediate close event")
+                    .0,
+            );
+            assert!(
+                one_stats.instants_within_steps >= 1 && w_imm_stats.instants_within_steps >= 1,
+                "{method}: crossing must be located within the arming step"
+            );
+            assert!(
+                t_imm > cmd_before_zero + 1e-9 && t_imm < cmd_before_zero + h - 1e-9,
+                "{method}: crossing at {t_imm} must lie strictly inside ({cmd_before_zero}, {})",
+                cmd_before_zero + h
+            );
+            assert_eq!(
+                t_imm.to_bits(),
+                w_t_imm.to_bits(),
+                "{method}: arming-step crossing instant must match whole bit-for-bit"
+            );
+            assert_eq!(
+                (one_rows.clone(), one_events.clone()),
+                (p_imm_ref_rows, p_imm_ref_events),
+                "{method}: arming-step run must match static always-watching bit-for-bit"
+            );
+            let _ = w_imm_rows;
+            assert!(one_stats.steps_with_actions < one_stats.steps / 4);
+            for threads in [2, 4] {
+                let (rows, events, _, _) = run_parts_bits(&immediate_model, Way::exact(threads));
+                assert_eq!((rows, events), (one_rows.clone(), one_events.clone()));
+            }
+
+            // (3) Fault clearing at current zero on a divided ring.
+            let mut fault_model = ring_with(6, method, "interpolated", true);
+            fault_model["simulation"]["end_time_s"] = json!(0.030);
+            let (w_dyn_rows, w_dyn_events, w_dyn_stats, _) =
+                run_watching_step_by_step(&fault_model, true, false);
+            let (w_ref_rows, w_ref_events, w_ref_stats, _) =
+                run_watching_step_by_step(&fault_model, true, true);
+            assert_eq!((w_dyn_rows, w_dyn_events), (w_ref_rows, w_ref_events));
+            assert_eq!(w_ref_stats.steps_with_actions, w_ref_stats.steps);
+            assert!(w_dyn_stats.steps_with_actions < w_dyn_stats.steps / 2);
+
+            let (p_dyn_rows, p_dyn_events, p_dyn_stats, p_sim) =
+                run_watching_step_by_step(&fault_model, false, false);
+            let (p_ref_rows, p_ref_events, p_ref_stats, _) =
+                run_watching_step_by_step(&fault_model, false, true);
+            assert!(!p_sim.each().always_watching);
+            assert_eq!(p_ref_stats.steps_with_actions, p_ref_stats.steps);
+            assert!(p_dyn_stats.steps_with_actions < p_dyn_stats.steps / 2);
+            assert_eq!(
+                (p_dyn_rows.clone(), p_dyn_events.clone()),
+                (p_ref_rows, p_ref_events)
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, _) = run_parts_bits(&fault_model, Way::exact(threads));
+                assert!(stats.steps_with_actions < stats.steps / 2);
+                assert_eq!((rows, events), (p_dyn_rows.clone(), p_dyn_events.clone()));
+            }
+
+            // First-step-after-command transition for Fault: place
+            // `clear_time_s` on the grid point right before the first phase
+            // current zero so `grid_point_steppers_only` arms `Fault` and the
+            // first phase clears strictly inside that arming step.
+            let first_clear = f64::from_bits(
+                p_dyn_events
+                    .iter()
+                    .find(|e| e.2 == "open")
+                    .expect("fault clear event")
+                    .0,
+            );
+            let fh = 10e-6;
+            let clear_before_zero = ((first_clear / fh).floor() * fh).max(2.1e-3);
+            let mut imm_fault = fault_model.clone();
+            for comp in imm_fault["components"].as_array_mut().unwrap() {
+                if comp["type"] == "fault" {
+                    comp["clear_time_s"] = json!(clear_before_zero);
+                }
+            }
+            let (f_one_rows, f_one_events, f_one_stats, _) =
+                run_parts_bits(&imm_fault, Way::exact(1));
+            let (f_ref_rows, f_ref_events, _, _) =
+                run_watching_step_by_step(&imm_fault, false, true);
+            let f_t_imm = f64::from_bits(
+                f_one_events
+                    .iter()
+                    .find(|e| e.2 == "open")
+                    .expect("immediate fault clear event")
+                    .0,
+            );
+            assert!(
+                f_one_stats.instants_within_steps >= 1,
+                "{method}: fault arming-step crossing must occur within step"
+            );
+            assert!(
+                f_t_imm > clear_before_zero + 1e-9 && f_t_imm < clear_before_zero + fh - 1e-9,
+                "{method}: fault clear {f_t_imm} must lie strictly inside ({clear_before_zero}, {})",
+                clear_before_zero + fh
+            );
+            assert_eq!(
+                (f_one_rows.clone(), f_one_events.clone()),
+                (f_ref_rows, f_ref_events),
+                "{method}: immediate fault clear must match static watching bit-for-bit"
+            );
+            for threads in [2, 4] {
+                let (rows, events, _, _) = run_parts_bits(&imm_fault, Way::exact(threads));
+                assert_eq!((rows, events), (f_one_rows.clone(), f_one_events.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn crossings_start_valid_survives_wait_act_quiet_rewait_in_whole_and_by_parts() {
+        for method in ["2s-dirk", "trapezoidal"] {
+            // (1) Time-scheduled close-at-voltage-zero followed by quiet steps
+            // and then open-at-current-zero: quiet -> wait -> close -> quiet
+            // -> wait -> open -> quiet.
+            let model = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": false,
+                    "close_time_s": 0.004,
+                    "open_time_s": 0.024,
+                    "close_at_voltage_zero": true,
+                    "open_at_current_zero": true
+                }),
+                0.05,
+            );
+            let (w_dyn_rows, w_dyn_events, w_dyn_stats, _) =
+                run_watching_step_by_step(&model, true, false);
+            let (w_ref_rows, w_ref_events, w_ref_stats, _) =
+                run_watching_step_by_step(&model, true, true);
+            assert!(w_dyn_events.iter().any(|e| e.2 == "close"), "{method}");
+            assert!(w_dyn_events.iter().any(|e| e.2 == "open"), "{method}");
+            assert!(w_dyn_stats.instants_within_steps >= 2, "{method}");
+            assert_eq!(w_ref_stats.steps_with_actions, w_ref_stats.steps);
+            assert!(w_dyn_stats.steps_with_actions < w_dyn_stats.steps / 2);
+            assert_eq!(
+                (w_dyn_rows, w_dyn_events),
+                (w_ref_rows, w_ref_events),
+                "{method} whole must match static watching bit-for-bit across re-wait"
+            );
+
+            let (p_dyn_rows, p_dyn_events, p_dyn_stats, p_sim) =
+                run_watching_step_by_step(&model, false, false);
+            let (p_ref_rows, p_ref_events, p_ref_stats, _) =
+                run_watching_step_by_step(&model, false, true);
+            assert!(!p_sim.each().always_watching);
+            assert_eq!(p_ref_stats.steps_with_actions, p_ref_stats.steps);
+            assert!(p_dyn_stats.steps_with_actions < p_dyn_stats.steps / 2);
+            assert_eq!(
+                (p_dyn_rows.clone(), p_dyn_events.clone()),
+                (p_ref_rows, p_ref_events),
+                "{method} by_parts must match static watching bit-for-bit across re-wait"
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, _) = run_parts_bits(&model, Way::exact(threads));
+                assert!(stats.steps_with_actions < stats.steps / 2);
+                assert_eq!((rows, events), (p_dyn_rows.clone(), p_dyn_events.clone()));
+            }
+
+            // (2) Signal-commanded switch cycling twice through wait -> close
+            // -> quiet -> wait -> open -> quiet -> wait -> close -> quiet.
+            let mut cycled = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": false,
+                    "command": "CMD",
+                    "close_at_voltage_zero": true,
+                    "open_at_current_zero": true
+                }),
+                0.07,
+            );
+            cycled["controls"] = json!([
+                {
+                    "type": "time_series",
+                    "name": "CMD",
+                    "times_s": [0.0, 0.004, 0.022, 0.042, 0.058],
+                    "values": [0.0, 1.0, 0.0, 1.0, 0.0],
+                    "interpolation": "step"
+                }
+            ]);
+            let (w_dyn_rows, w_dyn_events, w_dyn_stats, _) =
+                run_watching_step_by_step(&cycled, true, false);
+            let (w_ref_rows, w_ref_events, _, _) = run_watching_step_by_step(&cycled, true, true);
+            assert_eq!(w_dyn_events.iter().filter(|e| e.2 == "close").count(), 2);
+            assert_eq!(w_dyn_events.iter().filter(|e| e.2 == "open").count(), 2);
+            assert!(w_dyn_stats.instants_within_steps >= 4, "{method}");
+            assert_eq!(
+                (w_dyn_rows, w_dyn_events),
+                (w_ref_rows, w_ref_events),
+                "{method} cycled whole must match static watching bit-for-bit"
+            );
+
+            let (p_dyn_rows, p_dyn_events, _, p_sim) =
+                run_watching_step_by_step(&cycled, false, false);
+            let (p_ref_rows, p_ref_events, _, _) = run_watching_step_by_step(&cycled, false, true);
+            assert!(!p_sim.each().always_watching);
+            assert_eq!(
+                (p_dyn_rows.clone(), p_dyn_events.clone()),
+                (p_ref_rows, p_ref_events),
+                "{method} cycled by_parts must match static watching bit-for-bit"
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, _, _) = run_parts_bits(&cycled, Way::exact(threads));
+                assert_eq!((rows, events), (p_dyn_rows.clone(), p_dyn_events.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_always_watching_part_and_conditional_arming_matches_whole_and_by_parts() {
+        // When another part has an always-watching element (a reverse-biased
+        // diode that never conducts), `whole` (`step_split`) enters the arming
+        // step with `start_valid == true` and cached `INFINITY` for the switch
+        // or fault. Arming at `t0` without changing circuit topology must
+        // invalidate `start_valid` so `whole` and `by_parts` both interpolate
+        // from a finite start value and agree bit-for-bit.
+        let h = 50e-6;
+        for method in ["2s-dirk", "trapezoidal"] {
+            // (1) Two independent parts (`links == 0`, `switching_by_parts == true`):
+            // Part 0 has DC 100 kV reverse-biased diode D0, Part 1 has an AC
+            // circuit with Switch `close_at_voltage_zero` armed right before
+            // the voltage zero (`t = 10 ms` -> `cmd = 9.95 ms` or `10.00 ms`
+            // with slight phase shift so zero lies strictly inside the step).
+            let unlinked_switch = |switch: Value, end_time_s: f64| -> Value {
+                json!({
+                    "format": "openkeito-model",
+                    "version": "0.21",
+                    "simulation": {
+                        "time_step_s": h,
+                        "end_time_s": end_time_s,
+                        "method": method,
+                        "switching": "interpolated",
+                        "initialization": "none",
+                        "partitioning": "every_line"
+                    },
+                    "components": [
+                        // Part 0: DC reverse-biased diode (always watching, never conducts).
+                        {
+                            "type": "voltage_source",
+                            "name": "VDC",
+                            "nodes": ["dc0", "gnd"],
+                            "waveform": {"type": "dc", "value": 100_000.0}
+                        },
+                        {"type": "diode", "name": "D0", "nodes": ["gnd", "dc1"]},
+                        {"type": "resistor", "name": "RDC", "nodes": ["dc0", "dc1"], "resistance_ohm": 1000.0},
+                        // Part 1: AC source with conditional switch.
+                        {
+                            "type": "voltage_source",
+                            "name": "VS",
+                            "nodes": ["s0", "gnd"],
+                            "waveform": {
+                                "type": "sine",
+                                "amplitude": 1000.0,
+                                "frequency_hz": 50.0,
+                                "phase_deg": -0.5
+                            }
+                        },
+                        {"type": "resistor", "name": "RS", "nodes": ["s0", "b1"], "resistance_ohm": 2.0},
+                        switch,
+                        {"type": "resistor", "name": "RL", "nodes": ["b2", "gnd"], "resistance_ohm": 20.0},
+                        {"type": "inductor", "name": "LL", "nodes": ["b2", "gnd"], "inductance_h": 0.05},
+                        {"type": "resistor", "name": "RB1", "nodes": ["b1", "gnd"], "resistance_ohm": 1e5}
+                    ],
+                    "outputs": [
+                        {"type": "node_voltage", "node": "dc1"},
+                        {"type": "node_voltage", "node": "b1"},
+                        {"type": "node_voltage", "node": "b2"},
+                        {"type": "branch_current", "component": "SW1"}
+                    ]
+                })
+            };
+
+            // (1a) Switch `close_at_voltage_zero` armed right before voltage zero.
+            let close_cmd = 0.010;
+            let close_m = unlinked_switch(
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": false,
+                    "close_time_s": close_cmd,
+                    "close_at_voltage_zero": true
+                }),
+                0.02,
+            );
+            let (w_rows, w_events, w_stats, _) = run_watching_step_by_step(&close_m, true, false);
+            assert!(
+                w_stats.instants_within_steps >= 1,
+                "{method}: whole close must interpolate within the arming step"
+            );
+            let w_t = f64::from_bits(
+                w_events
+                    .iter()
+                    .find(|e| e.2 == "close")
+                    .expect("whole close")
+                    .0,
+            );
+            assert!(
+                w_t > close_cmd + 1e-9 && w_t < close_cmd + h - 1e-9,
+                "{method}: whole close {w_t} must lie strictly inside ({close_cmd}, {})",
+                close_cmd + h
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, sim) = run_parts_bits(&close_m, Way::exact(threads));
+                assert!(stats.switching_by_parts);
+                assert!(sim.each().always_watching);
+                assert_eq!(
+                    (rows, events),
+                    (w_rows.clone(), w_events.clone()),
+                    "{method} close {threads}T must match whole bit-for-bit"
+                );
+            }
+
+            // (1b) Switch `open_at_current_zero` armed right before current zero.
+            let open_probe = unlinked_switch(
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": true,
+                    "open_time_s": 0.008,
+                    "open_at_current_zero": true
+                }),
+                0.03,
+            );
+            let (_, probe_ev, _, _) = run_watching_step_by_step(&open_probe, true, false);
+            let t_open_zero = f64::from_bits(
+                probe_ev
+                    .iter()
+                    .find(|e| e.2 == "open")
+                    .expect("probe open")
+                    .0,
+            );
+            let open_cmd = ((t_open_zero / h).floor() * h).max(h);
+            let open_m = unlinked_switch(
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": true,
+                    "open_time_s": open_cmd,
+                    "open_at_current_zero": true
+                }),
+                0.03,
+            );
+            let (w_rows, w_events, w_stats, _) = run_watching_step_by_step(&open_m, true, false);
+            assert!(
+                w_stats.instants_within_steps >= 1,
+                "{method}: whole open must interpolate within the arming step"
+            );
+            let w_t = f64::from_bits(
+                w_events
+                    .iter()
+                    .find(|e| e.2 == "open")
+                    .expect("whole open")
+                    .0,
+            );
+            assert!(
+                w_t > open_cmd + 1e-9 && w_t < open_cmd + h - 1e-9,
+                "{method}: whole open {w_t} must lie strictly inside ({open_cmd}, {})",
+                open_cmd + h
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, _) = run_parts_bits(&open_m, Way::exact(threads));
+                assert!(stats.switching_by_parts);
+                assert_eq!(
+                    (rows, events),
+                    (w_rows.clone(), w_events.clone()),
+                    "{method} open {threads}T must match whole bit-for-bit"
+                );
+            }
+
+            // (2) Bergeron-line-linked parts: Part 0 carries a reverse-biased
+            // diode D0 alongside the source, Part 1 carries `SW1` armed at the
+            // grid point immediately before its voltage zero.
+            let mut linked = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": false,
+                    "close_time_s": 0.006,
+                    "close_at_voltage_zero": true
+                }),
+                0.02,
+            );
+            linked["components"].as_array_mut().unwrap().extend([
+                json!({
+                    "type": "voltage_source",
+                    "name": "VDC",
+                    "nodes": ["dc0", "gnd"],
+                    "waveform": {"type": "dc", "value": 100_000.0}
+                }),
+                json!({"type": "diode", "name": "D0", "nodes": ["gnd", "dc1"]}),
+                json!({"type": "resistor", "name": "RDC", "nodes": ["dc0", "dc1"], "resistance_ohm": 1000.0}),
+                json!({"type": "resistor", "name": "RTIE", "nodes": ["dc1", "b0"], "resistance_ohm": 1e9}),
+            ]);
+            let (_, linked_probe_ev, _, _) = run_watching_step_by_step(&linked, false, false);
+            let t_linked_zero = f64::from_bits(
+                linked_probe_ev
+                    .iter()
+                    .find(|e| e.2 == "close")
+                    .expect("linked probe close")
+                    .0,
+            );
+            let linked_cmd = ((t_linked_zero / h).floor() * h).max(h);
+            for comp in linked["components"].as_array_mut().unwrap() {
+                if comp["name"] == "SW1" {
+                    comp["close_time_s"] = json!(linked_cmd);
+                }
+            }
+            let (_, w_ev, w_st, _) = run_watching_step_by_step(&linked, true, false);
+            let (p_rows, p_ev, p_st, _) = run_parts_bits(&linked, Way::exact(1));
+            let w_t = f64::from_bits(w_ev.iter().find(|e| e.2 == "close").unwrap().0);
+            let p_t = f64::from_bits(p_ev.iter().find(|e| e.2 == "close").unwrap().0);
+            assert!(
+                w_st.instants_within_steps >= 1 && p_st.instants_within_steps >= 1,
+                "{method}: both whole and by_parts must interpolate inside arming step"
+            );
+            assert!(
+                w_t > linked_cmd + 1e-9 && w_t < linked_cmd + h - 1e-9,
+                "{method}: linked whole close {w_t} must lie strictly inside ({linked_cmd}, {})",
+                linked_cmd + h
+            );
+            assert_eq!(
+                w_t.to_bits(),
+                p_t.to_bits(),
+                "{method}: linked whole ({w_t}) and by_parts ({p_t}) must match bit-for-bit on crossing instant"
+            );
+            for threads in [2, 4] {
+                let (rows, events, _, _) = run_parts_bits(&linked, Way::exact(threads));
+                assert_eq!((rows, events), (p_rows.clone(), p_ev.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn split_plain_step_clears_start_valid_across_disarm_and_rewait() {
+        // Exercises the disarm-without-switching path:
+        // arm (start_valid becomes true with finite `start`) -> disarm via
+        // command reversal (`changed == false`) -> quiet `plain_step` steps in
+        // `step_split` -> re-arm right before a current zero.
+        // Without clearing `start_valid` on entering `plain_step` in
+        // `step_split`, the stale finite `start` from the first arming phase
+        // survives into the re-arming step and corrupts the zero-crossing time.
+        let h = 50e-6;
+        for method in ["2s-dirk", "trapezoidal"] {
+            // Find the exact current-zero time in the circuit when opening
+            // after 0.010 s.
+            let probe = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": true,
+                    "open_time_s": 0.010,
+                    "open_at_current_zero": true
+                }),
+                0.03,
+            );
+            let (_, probe_ev, _, _) = run_watching_step_by_step(&probe, true, false);
+            let t_zero = f64::from_bits(
+                probe_ev
+                    .iter()
+                    .find(|e| e.2 == "open")
+                    .expect("probe open")
+                    .0,
+            );
+            let rearm_cmd = ((t_zero / h).floor() * h).max(0.010);
+
+            let mut model = divided_switch_model(
+                method,
+                json!({
+                    "type": "switch",
+                    "name": "SW1",
+                    "nodes": ["b1", "b2"],
+                    "initially_closed": true,
+                    "command": "CMD",
+                    "open_at_current_zero": true
+                }),
+                0.03,
+            );
+            // Arm at 4 ms (current far from zero), disarm at 5 ms (before zero,
+            // so `changed == false` and `step_split` enters `plain_step`), then
+            // re-arm right before the current zero at `rearm_cmd`.
+            model["controls"] = json!([
+                {
+                    "type": "time_series",
+                    "name": "CMD",
+                    "times_s": [0.0, 0.004, 0.005, rearm_cmd],
+                    "values": [1.0, 0.0, 1.0, 0.0],
+                    "interpolation": "step"
+                }
+            ]);
+
+            // (1) Whole (`step_split`): dynamic watching must take `plain_step`
+            // during the disarmed gap, clear `start_valid`, and match static
+            // always-watching bit-for-bit on rows and events.
+            let (w_dyn_rows, w_dyn_events, w_dyn_stats, _) =
+                run_watching_step_by_step(&model, true, false);
+            let (w_ref_rows, w_ref_events, _, _) = run_watching_step_by_step(&model, true, true);
+            assert!(
+                w_dyn_stats.steps_solved_by_parts > 50,
+                "{method}: expected plain_step during disarmed gap (got {})",
+                w_dyn_stats.steps_solved_by_parts
+            );
+            assert!(w_dyn_stats.instants_within_steps >= 1, "{method}");
+            let t_open = f64::from_bits(
+                w_dyn_events
+                    .iter()
+                    .find(|e| e.2 == "open")
+                    .expect("rearm open event")
+                    .0,
+            );
+            assert!(
+                t_open > rearm_cmd + 1e-9 && t_open < rearm_cmd + h - 1e-9,
+                "{method}: rearm open {t_open} must lie strictly inside ({rearm_cmd}, {})",
+                rearm_cmd + h
+            );
+            assert_eq!(
+                (w_dyn_rows, w_dyn_events),
+                (w_ref_rows, w_ref_events),
+                "{method}: whole disarm-plain-rearm must match static watching bit-for-bit"
+            );
+
+            // (2) By parts (`step_each`): must also match static watching
+            // bit-for-bit across thread counts.
+            let (p_dyn_rows, p_dyn_events, _, _) = run_watching_step_by_step(&model, false, false);
+            let (p_ref_rows, p_ref_events, _, _) = run_watching_step_by_step(&model, false, true);
+            assert_eq!(
+                (p_dyn_rows.clone(), p_dyn_events.clone()),
+                (p_ref_rows, p_ref_events),
+                "{method}: by_parts disarm-plain-rearm must match static watching bit-for-bit"
+            );
+            for threads in [1, 2, 4] {
+                let (rows, events, _, _) = run_parts_bits(&model, Way::exact(threads));
+                assert_eq!((rows, events), (p_dyn_rows.clone(), p_dyn_events.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn part_preview_matches_full_preview_with_multiple_parts_and_controller_hook() {
+        // Two Bergeron-line-coupled parts, each with its own carrier,
+        // Expression/PI/Sum/Gain/Comparator chain, controlled switch, diode,
+        // and a controlled resistor (which reads a signal at grid points but
+        // never switches within a step). Verifies:
+        // 1. Each part gets a strictly pruned `PartPreview` with only its own
+        //    turning carrier block.
+        // 2. Results and events match full-circuit preview bit-for-bit across
+        //    threads (1, 2, 4) both without and with an external ControllerHook
+        //    producing signal overrides.
+        let model = json!({
+            "format": "openkeito-model",
+            "version": "0.14",
+            "simulation": {
+                "time_step_s": 2e-5,
+                "end_time_s": 4e-3,
+                "switching": "interpolated",
+                "partitioning": "every_line"
+            },
+            "components": [
+                {
+                    "type": "voltage_source",
+                    "name": "VS0",
+                    "nodes": ["src0", "gnd"],
+                    "waveform": {"type": "dc", "value": 100.0}
+                },
+                {
+                    "type": "controlled_switch",
+                    "name": "SW0",
+                    "nodes": ["src0", "n0"],
+                    "gate": "gate0"
+                },
+                {
+                    "type": "diode",
+                    "name": "D0",
+                    "nodes": ["gnd", "n0"]
+                },
+                {
+                    "type": "inductor",
+                    "name": "L0",
+                    "nodes": ["n0", "b0"],
+                    "inductance_h": 2e-3
+                },
+                {
+                    "type": "resistor",
+                    "name": "R0",
+                    "nodes": ["b0", "gnd"],
+                    "resistance_ohm": 20.0
+                },
+                {
+                    "type": "bergeron_line",
+                    "name": "TL",
+                    "nodes": [["b0"], ["b1"]],
+                    "length_km": 30.0,
+                    "per_km": {
+                        "type": "matrix",
+                        "resistance_ohm_per_km": [[0.2]],
+                        "inductance_h_per_km": [[1.3e-3]],
+                        "capacitance_f_per_km": [[9e-9]]
+                    }
+                },
+                {
+                    "type": "voltage_source",
+                    "name": "VS1",
+                    "nodes": ["src1", "gnd"],
+                    "waveform": {"type": "dc", "value": 80.0}
+                },
+                {
+                    "type": "controlled_switch",
+                    "name": "SW1",
+                    "nodes": ["src1", "n1"],
+                    "gate": "gate1"
+                },
+                {
+                    "type": "diode",
+                    "name": "D1",
+                    "nodes": ["gnd", "n1"]
+                },
+                {
+                    "type": "inductor",
+                    "name": "L1",
+                    "nodes": ["n1", "b1"],
+                    "inductance_h": 2e-3
+                },
+                {
+                    "type": "controlled_resistor",
+                    "name": "RC1",
+                    "nodes": ["b1", "gnd"],
+                    "signal": "r_cmd",
+                    "initial_resistance_ohm": 25.0,
+                    "minimum_resistance_ohm": 10.0,
+                    "maximum_resistance_ohm": 100.0
+                }
+            ],
+            "controls": [
+                {"type": "measurement", "name": "vb0", "quantity": {"type": "node_voltage", "node": "b0"}},
+                {"type": "pi", "name": "pi0", "input": "vb0", "proportional_gain": 0.002, "integral_gain_per_s": 1.0},
+                {"type": "constant", "name": "d0_base", "value": 0.45},
+                {"type": "expression", "name": "ref0", "inputs": ["d0_base", "pi0"], "expression": "d0_base - 0.05 * pi0"},
+                {"type": "triangle_wave", "name": "tri0", "frequency_hz": 2000.0, "minimum": 0.0, "maximum": 1.0, "phase_deg": 0.0},
+                {"type": "comparator", "name": "gate0", "inputs": ["ref0", "tri0"]},
+
+                {"type": "constant", "name": "d1_base", "value": 0.55},
+                {"type": "constant", "name": "d1_bias", "value": 0.05},
+                {"type": "gain", "name": "d1_scaled", "input": "d1_base", "gain": 0.9},
+                {"type": "sum", "name": "ref1", "inputs": ["d1_scaled", "d1_bias"], "signs": [1.0, -1.0]},
+                {"type": "triangle_wave", "name": "tri1", "frequency_hz": 3300.0, "minimum": 0.0, "maximum": 1.0, "phase_deg": 35.0},
+                {"type": "comparator", "name": "gate1", "inputs": ["ref1", "tri1"]},
+                {"type": "constant", "name": "r_cmd", "value": 25.0}
+            ],
+            "outputs": [
+                {"type": "node_voltage", "node": "b0"},
+                {"type": "node_voltage", "node": "b1"},
+                {"type": "branch_current", "component": "L0"},
+                {"type": "branch_current", "component": "L1"}
+            ]
+        });
+
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+
+        // Verify each part builds a strictly pruned `PartPreview` with only its
+        // own carrier in `turning`.
+        let (sim_check, _, _, _, _, _) = setup_step_by_step(&model);
+        let each = sim_check.each.as_ref().expect("divided into parts");
+        assert_eq!(each.parts.len(), 2);
+        let p0 = each.parts[0].preview_plan.as_ref().expect("part 0 plan");
+        let p1 = each.parts[1].preview_plan.as_ref().expect("part 1 plan");
+        assert_eq!(p0.turning().len(), 1);
+        assert_eq!(p1.turning().len(), 1);
+        assert_ne!(p0.turning()[0], p1.turning()[0]);
+
+        // Reference runner: runs `step_each` with `preview_plan` cleared on
+        // every part so every preview uses the full-graph path.
+        let run_full_preview_ref = |with_hook: bool| -> (BitRows, BitEvents) {
+            let mut sim = Simulator::from_model(&loaded.model).expect("builds");
+            let ref0_idx = sim
+                .signal_names()
+                .iter()
+                .position(|n| n == "d0_base")
+                .expect("d0_base");
+            let ref1_idx = sim
+                .signal_names()
+                .iter()
+                .position(|n| n == "d1_base")
+                .expect("d1_base");
+            let n = sim.unknowns();
+            let mut stats = RunStats::default();
+            let stages = Stages::new(sim.method, sim.h);
+            for k in 0..sim.elements.len() {
+                let made = sim.made(k);
+                sim.elements[made].prepare(&stages).expect("prepares");
+            }
+            sim.boundary_regular = sim.layout.boundary(&sim.elements, stages.alpha());
+            sim.prepare_each(&mut stats);
+            for s in &mut sim.each.as_mut().expect("parts").parts {
+                s.preview_plan = None;
+            }
+            sim.part_groups = super::super::parts::balanced(
+                sim.layout.parts.iter().map(super::super::parts::work),
+                1,
+            );
+            sim.link_groups = super::super::parts::balanced(sim.layout.links.iter().map(|_| 1), 1);
+            let mut w = Work {
+                b: vec![0.0; n],
+                x: vec![0.0; n],
+                row: vec![0.0; sim.probes.len()],
+                measured: vec![0.0; sim.measurements.len()],
+                out_times: Vec::new(),
+                out_values: Vec::new(),
+                growth: super::super::growth::Growth::new(
+                    1 + sim.steps / sim.interval.max(1),
+                    sim.probes.len(),
+                ),
+                alternation: None,
+                actions: Vec::new(),
+                preview: vec![0.0; sim.controls.values.len()],
+                vertices: Vec::new(),
+                port_b: vec![0.0; sim.layout.port_count],
+                port_x: vec![0.0; sim.layout.port_count],
+                x_first: vec![0.0; if !sim.layout.is_whole() { n } else { 0 }],
+                ahead: [
+                    vec![0.0; sim.layout.port_count],
+                    vec![0.0; sim.layout.port_count],
+                ],
+                ahead_ready: false,
+                staged: vec![0.0; sim.outputs.as_ref().map_or(0, |o| o.destinations.len())],
+                diode_states: Vec::with_capacity(sim.diodes.len()),
+                diode_currents: Vec::with_capacity(sim.diodes.len()),
+                instant_time: f64::NAN,
+                instant_states: Vec::with_capacity(sim.diodes.len()),
+                overrides: Vec::new(),
+                controller_updates: Vec::new(),
+                points: Vec::new(),
+                preview_time: f64::NAN,
+            };
+            let mut steady = None;
+            let mut hook = super::super::FnController(
+                |t: f64, _cols: &[f64], _signals: &[f64], updates: &mut Vec<(usize, f64)>| {
+                    updates.push((
+                        ref0_idx,
+                        0.35 + 0.25 * (2.0 * std::f64::consts::PI * 250.0 * t).sin(),
+                    ));
+                    updates.push((
+                        ref1_idx,
+                        0.60 - 0.15 * (2.0 * std::f64::consts::PI * 180.0 * t).cos(),
+                    ));
+                    Ok(())
+                },
+            );
+            if with_hook {
+                sim.start(&stages, &mut w, &mut steady, &mut hook, &mut stats)
+                    .expect("start");
+            } else {
+                sim.start(
+                    &stages,
+                    &mut w,
+                    &mut steady,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect("start");
+            }
+            let mut matrix = Matrix {
+                lu: super::super::parts::Lu::new(sim.layout.parts.len()),
+                alpha: stages.alpha(),
+            };
+            sim.refresh(&mut matrix.lu, stages.alpha(), 0.0, &mut stats)
+                .expect("refresh");
+            let mut rows = Vec::new();
+            let mut emit_row = |t: f64, sim: &mut Simulator, w: &mut Work, stats: &mut RunStats| {
+                let mut sink = |ts: f64, row: &[f64]| {
+                    rows.push((
+                        ts.to_bits(),
+                        row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ));
+                    Ok(())
+                };
+                sim.emit(t, w, &mut sink, stats).expect("emit");
+                Simulator::flush_output(w, &mut sink, stats).expect("flush");
+            };
+            emit_row(0.0, &mut sim, &mut w, &mut stats);
+            for step in 0..sim.steps {
+                let call_ctrl = with_hook && (step + 1) % 2 == 0;
+                if with_hook {
+                    sim.step_each(
+                        step,
+                        call_ctrl,
+                        &stages,
+                        &mut matrix,
+                        &mut w,
+                        &mut steady,
+                        &mut hook,
+                        &mut stats,
+                    )
+                    .expect("step");
+                } else {
+                    sim.step_each(
+                        step,
+                        false,
+                        &stages,
+                        &mut matrix,
+                        &mut w,
+                        &mut steady,
+                        &mut super::super::NoController,
+                        &mut stats,
+                    )
+                    .expect("step");
+                }
+                emit_row((step + 1) as f64 * sim.h, &mut sim, &mut w, &mut stats);
+            }
+            let events: BitEvents = stats
+                .events
+                .iter()
+                .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+                .collect();
+            assert!(stats.switching_by_parts);
+            assert!(stats.instants_within_steps > 20);
+            (rows, events)
+        };
+
+        let run_part_preview = |threads: usize, with_hook: bool| -> (BitRows, BitEvents) {
+            let mut sim = Simulator::from_model(&loaded.model).expect("builds");
+            sim.use_threads(threads);
+            let ref0_idx = sim
+                .signal_names()
+                .iter()
+                .position(|n| n == "d0_base")
+                .expect("d0_base");
+            let ref1_idx = sim
+                .signal_names()
+                .iter()
+                .position(|n| n == "d1_base")
+                .expect("d1_base");
+            let mut rows = Vec::new();
+            let mut sink = |t: f64, row: &[f64]| {
+                rows.push((
+                    t.to_bits(),
+                    row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ));
+                Ok(())
+            };
+            let mut stats = RunStats::default();
+            if with_hook {
+                let mut hook = super::super::FnController(
+                    |t: f64, _cols: &[f64], _signals: &[f64], updates: &mut Vec<(usize, f64)>| {
+                        updates.push((
+                            ref0_idx,
+                            0.35 + 0.25 * (2.0 * std::f64::consts::PI * 250.0 * t).sin(),
+                        ));
+                        updates.push((
+                            ref1_idx,
+                            0.60 - 0.15 * (2.0 * std::f64::consts::PI * 180.0 * t).cos(),
+                        ));
+                        Ok(())
+                    },
+                );
+                sim.run_loop_with_controller(&mut sink, 2, &mut hook, &mut stats)
+                    .expect("hook run completes");
+            } else {
+                sim.run_loop_with_controller(
+                    &mut sink,
+                    1,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect("run completes");
+            }
+            let events: BitEvents = stats
+                .events
+                .iter()
+                .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+                .collect();
+            assert!(stats.switching_by_parts);
+            assert!(stats.instants_within_steps > 20);
+            (rows, events)
+        };
+
+        for with_hook in [false, true] {
+            let reference = run_full_preview_ref(with_hook);
+            for threads in [1, 2, 4] {
+                let actual = run_part_preview(threads, with_hook);
+                assert_eq!(
+                    actual, reference,
+                    "PartPreview mismatch (with_hook={with_hook}, threads={threads})"
+                );
+            }
+        }
+    }
+
+    fn solver_counts(stats: &RunStats) -> [u64; 13] {
+        [
+            stats.steps,
+            stats.rows,
+            stats.factorizations,
+            stats.solves,
+            stats.resolves,
+            stats.max_resolves_per_step,
+            stats.cycle_fallbacks,
+            stats.instants_within_steps,
+            stats.split_steps,
+            stats.steps_solved_by_parts,
+            stats.steps_with_actions,
+            stats.max_condition_estimate.to_bits(),
+            stats.parts as u64,
+        ]
+    }
+
+    #[test]
+    fn adaptive_grid_one_call_fires_on_busy_circuit_and_matches_threads_and_whole() {
+        // (1) Eight-part Bergeron-coupled PWM inverter circuit in `grid` mode:
+        // verify that adaptive `one_call` activates on multi-threaded runs,
+        // handles quiet steps inside `one_call` with consistent `all_regular_alpha`,
+        // `matrix.alpha`, and `steps_solved_by_parts`, and matches 1/2/4/8 threads
+        // (and part orders) bit-for-bit on rows, events, and all solver counts.
+        for method in ["2s-dirk", "trapezoidal"] {
+            let mut model = inverters(&[]);
+            model["simulation"]["method"] = json!(method);
+            model["simulation"]["switching"] = json!("grid");
+            model["simulation"]["end_time_s"] = json!(0.004);
+
+            // Step-by-step on 4 threads to observe `one_call` firing on both
+            // active and quiet steps.
+            let (mut sim, stages, mut matrix, mut w, mut steady, mut stats) =
+                setup_step_by_step(&model);
+            sim.use_threads(4);
+            sim.pool = super::super::pool::Pool::new(4);
+            let mut one_call_active = 0u64;
+            let mut one_call_quiet = 0u64;
+            for step in 0..sim.steps {
+                let will_one_call = sim.one_call(step, false);
+                let plain_before = stats.steps_solved_by_parts;
+                sim.step_each(
+                    step,
+                    false,
+                    &stages,
+                    &mut matrix,
+                    &mut w,
+                    &mut steady,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect("step completes");
+                let was_quiet = stats.steps_solved_by_parts > plain_before;
+                if will_one_call {
+                    if was_quiet {
+                        one_call_quiet += 1;
+                        assert!(
+                            sim.each().all_regular_alpha,
+                            "{method} step {step}: quiet grid one_call must set all_regular_alpha"
+                        );
+                        assert_eq!(matrix.alpha, stages.alpha());
+                    } else {
+                        one_call_active += 1;
+                    }
+                }
+            }
+            sim.pool = None;
+            assert!(
+                one_call_active > 100,
+                "{method}: expected adaptive grid one_call to fire frequently (got {one_call_active})"
+            );
+            assert!(
+                one_call_quiet > 10,
+                "{method}: expected quiet steps inside grid one_call (got {one_call_quiet})"
+            );
+
+            // Bit-exact rows, events, and solver counts across 1/2/4/8 threads
+            // (1T keeps `one_call == false`, 2/4/8T fire `one_call == true`).
+            let (ref_rows, ref_events, ref_stats, ref_sim) = run_parts_bits(&model, Way::exact(1));
+            assert!(ref_stats.switching_by_parts);
+            assert!(ref_stats.steps_with_actions > ref_stats.steps / 2);
+            assert!(ref_stats.steps_solved_by_parts > 0);
+            assert_eq!(
+                ref_stats.steps_with_actions + ref_stats.steps_solved_by_parts,
+                ref_stats.steps
+            );
+            assert!(ref_sim.each().grid_mostly_active());
+            assert!(!ref_sim.one_call(ref_stats.steps, false));
+            let ref_counts = solver_counts(&ref_stats);
+            for threads in [2, 4, 8] {
+                for order in [0, 1, 7] {
+                    let way = Way {
+                        order,
+                        ..Way::exact(threads)
+                    };
+                    let (rows, events, stats, sim) = run_parts_bits(&model, way);
+                    assert!(sim.each().grid_mostly_active());
+                    assert_eq!(
+                        (rows, events, solver_counts(&stats)),
+                        (ref_rows.clone(), ref_events.clone(), ref_counts),
+                        "{method}: {threads}T order {order} mismatch"
+                    );
+                }
+            }
+        }
+
+        // (2) Four-part frequently switching `grid` circuit under 2S-DIRK:
+        // verify bit-exact match across `threads = 1/2/4/8` and
+        // `whole_switching = true` (`OPENKEITO_WHOLE_SWITCHING`) on rows,
+        // events, and solver counts.
+        let mut components = Vec::new();
+        let mut controls = Vec::new();
+        let mut outputs = Vec::new();
+        let freqs = [11200.0, 13100.0, 15300.0, 17400.0];
+        let phases = [0.0, 27.0, 61.0, 113.0];
+        for (k, (&freq, &phase)) in freqs.iter().zip(&phases).enumerate() {
+            components.extend([
+                json!({
+                    "type": "voltage_source",
+                    "name": format!("V{k}"),
+                    "nodes": [format!("src{k}"), "gnd"],
+                    "waveform": {"type": "dc", "value": 100.0 + 10.0 * k as f64}
+                }),
+                json!({
+                    "type": "controlled_switch",
+                    "name": format!("SW{k}"),
+                    "nodes": [format!("src{k}"), format!("n{k}")],
+                    "gate": format!("gate{k}")
+                }),
+                json!({
+                    "type": "resistor",
+                    "name": format!("R{k}"),
+                    "nodes": [format!("n{k}"), "gnd"],
+                    "resistance_ohm": 10.0 + k as f64
+                }),
+                json!({
+                    "type": "inductor",
+                    "name": format!("L{k}"),
+                    "nodes": [format!("n{k}"), "gnd"],
+                    "inductance_h": 5e-3
+                }),
+            ]);
+            controls.extend([
+                json!({"type": "constant", "name": format!("ref{k}"), "value": 0.45 + 0.03 * k as f64}),
+                json!({
+                    "type": "triangle_wave",
+                    "name": format!("tri{k}"),
+                    "frequency_hz": freq,
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "phase_deg": phase
+                }),
+                json!({
+                    "type": "comparator",
+                    "name": format!("gate{k}"),
+                    "inputs": [format!("ref{k}"), format!("tri{k}")]
+                }),
+            ]);
+            outputs.push(json!({"type": "node_voltage", "node": format!("n{k}")}));
+            outputs.push(json!({"type": "branch_current", "component": format!("L{k}")}));
+        }
+        let multi_sw = json!({
+            "format": "openkeito-model",
+            "version": "0.14",
+            "simulation": {
+                "time_step_s": 10e-6,
+                "end_time_s": 0.004,
+                "method": "2s-dirk",
+                "switching": "grid",
+                "partitioning": "every_line"
+            },
+            "components": components,
+            "controls": controls,
+            "outputs": outputs
+        });
+
+        let loaded = openkeito_model::load_str(&multi_sw.to_string()).expect("valid model");
+        let mut whole_sim = Simulator::from_model(&loaded.model).expect("builds");
+        whole_sim.whole_switching = true;
+        whole_sim.use_threads(1);
+        let mut whole_rows = Vec::new();
+        let mut whole_sink = |t: f64, row: &[f64]| {
+            whole_rows.push((
+                t.to_bits(),
+                row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        };
+        let mut whole_stats = RunStats::default();
+        whole_sim
+            .run_loop_with_controller(
+                &mut whole_sink,
+                1,
+                &mut super::super::NoController,
+                &mut whole_stats,
+            )
+            .expect("whole run completes");
+        assert!(!whole_stats.switching_by_parts);
+        let whole_events: BitEvents = whole_stats
+            .events
+            .iter()
+            .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+            .collect();
+        let whole_counts = solver_counts(&whole_stats);
+        assert!(whole_stats.steps_with_actions > whole_stats.steps / 2);
+        assert!(whole_stats.steps_solved_by_parts > 0);
+
+        for threads in [1, 2, 4, 8] {
+            let (rows, events, stats, sim) = run_parts_bits(&multi_sw, Way::exact(threads));
+            assert!(stats.switching_by_parts);
+            assert!(sim.each().grid_mostly_active());
+            assert_eq!(
+                (rows, events, solver_counts(&stats)),
+                (whole_rows.clone(), whole_events.clone(), whole_counts),
+                "busy 4-part grid {threads}T must match whole switching bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_grid_circuit_never_triggers_adaptive_one_call_and_uses_plain_step() {
+        // A divided `grid` ring with a brief fault acts on only a few steps out
+        // of 2000: adaptive `one_call` must never trigger, and quiet steps must
+        // stay on `plain_step`.
+        for method in ["2s-dirk", "trapezoidal"] {
+            let model = ring_with(12, method, "grid", true);
+            let (mut sim, stages, mut matrix, mut w, mut steady, mut stats) =
+                setup_step_by_step(&model);
+            sim.use_threads(4);
+            sim.pool = super::super::pool::Pool::new(4);
+            for step in 0..sim.steps {
+                assert!(
+                    !sim.one_call(step, false),
+                    "{method} step {step}: quiet grid ring must never enable one_call"
+                );
+                assert!(
+                    sim.each().grid_act_recent.count_ones() < Each::GRID_ONE_CALL_MIN_ACTIVE,
+                    "{method} step {step}: recent active count unexpectedly reached threshold"
+                );
+                sim.step_each(
+                    step,
+                    false,
+                    &stages,
+                    &mut matrix,
+                    &mut w,
+                    &mut steady,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect("step completes");
+            }
+            sim.pool = None;
+            assert!(
+                stats.steps_solved_by_parts > stats.steps - 20,
+                "{method}: expected nearly all steps on plain_step (got {} / {})",
+                stats.steps_solved_by_parts,
+                stats.steps
+            );
+
+            let (ref_rows, ref_events, ref_stats, _) = run_parts_bits(&model, Way::exact(1));
+            let ref_counts = solver_counts(&ref_stats);
+            for threads in [2, 4, 8] {
+                let (rows, events, stats, sim) = run_parts_bits(&model, Way::exact(threads));
+                assert!(!sim.each().grid_mostly_active());
+                assert_eq!(
+                    (rows, events, solver_counts(&stats)),
+                    (ref_rows.clone(), ref_events.clone(), ref_counts),
+                    "{method}: quiet grid ring {threads}T mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn group_mutex_with_fewer_groups_than_parts_is_bit_exact() {
+        // Eight parts dispatched across 2 and 4 thread groups (fewer groups
+        // than parts) as well as 1 and 8 threads, including mid-run regrouping
+        // via `PartBalance`, must match bit-for-bit across all thread counts.
+        for switching in ["interpolated", "grid"] {
+            let mut model = inverters(&[1, 2, 4, 6]);
+            model["simulation"]["switching"] = json!(switching);
+            model["simulation"]["end_time_s"] = json!(0.006);
+
+            let (ref_rows, ref_events, ref_stats, _) = run_parts_bits(&model, Way::exact(1));
+            let ref_counts = solver_counts(&ref_stats);
+            assert_eq!(ref_stats.parts, 8);
+
+            for threads in [2, 4, 8] {
+                let (rows, events, stats, sim) = run_parts_bits(&model, Way::exact(threads));
+                assert_eq!(sim.each().groups.len(), threads);
+                assert_eq!(sim.each().part_group.len(), 8);
+                assert_eq!(
+                    (rows, events, solver_counts(&stats)),
+                    (ref_rows.clone(), ref_events.clone(), ref_counts),
+                    "{switching}: {threads}T group-mutex mismatch"
+                );
+            }
+
+            // Also verify dynamic regrouping (`PartBalance`) with 2 groups < 8 parts.
+            let way_regroup = Way {
+                balance: Some(16),
+                ..Way::exact(2)
+            };
+            let (one_text, _, _) = run_way(&model, Way::exact(1));
+            let (regroup_text, regroup_stats, history) = run_way(&model, way_regroup);
+            assert!(
+                !history.is_empty(),
+                "{switching}: expected dynamic regrouping"
+            );
+            assert_eq!(
+                regroup_text, one_text,
+                "{switching}: dynamic regrouping mismatch"
+            );
+            assert_eq!(solver_counts(&regroup_stats), ref_counts);
+        }
+    }
+
+    #[test]
+    fn mixed_frequency_grid_one_call_matches_threads_across_lock_actions() {
+        // Mixed carrier frequencies (fast inverters alongside 400 Hz inverters)
+        // in `grid` mode: adaptive `one_call` activates on multi-threaded runs
+        // while a Bergeron line end crosses `LOCK_ACTIONS` on a step where its
+        // opposite end is quiet. Every thread count (1/2/4/8) and part order
+        // must match bit-for-bit on all rows, events, and solver counts.
+        for method in ["2s-dirk", "trapezoidal"] {
+            let mut model = inverters(&[0, 1, 2, 3]);
+            model["simulation"]["method"] = json!(method);
+            model["simulation"]["switching"] = json!("grid");
+            model["simulation"]["end_time_s"] = json!(0.004);
+            for k in 5..8 {
+                let carrier = model["controls"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|c| c["name"] == format!("carrier{k}"))
+                    .expect("a carrier");
+                carrier["frequency_hz"] = json!(400.0);
+            }
+
+            let (ref_rows, ref_events, ref_stats, ref_sim) = run_parts_bits(&model, Way::exact(1));
+            assert!(ref_stats.switching_by_parts);
+            assert!(ref_sim.each().grid_mostly_active());
+            assert!(!ref_sim.one_call(ref_stats.steps, false));
+            let ref_counts = solver_counts(&ref_stats);
+
+            for threads in [2, 4, 8] {
+                for order in [0, 1, 7] {
+                    let way = Way {
+                        order,
+                        ..Way::exact(threads)
+                    };
+                    let (rows, events, stats, sim) = run_parts_bits(&model, way);
+                    assert!(sim.each().grid_mostly_active());
+                    assert_eq!(
+                        (rows, events, solver_counts(&stats)),
+                        (ref_rows.clone(), ref_events.clone(), ref_counts),
+                        "{method}: mixed-frequency grid {threads}T order {order} mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn per_part_peaks_and_condition_isolate_diode_part_from_other_parts() {
+        // Four parts connected by Bergeron lines whose travel time exceeds the
+        // run duration, so no travelling wave crosses between parts. Changing
+        // the voltage/current scale (10 V -> 10 MV, 1 A -> 100 MA) and matrix
+        // condition number (10 -> >1e9) of the other parts must not move the
+        // diode part's `run_peaks`, `regular_condition`, `min_part`, events,
+        // or output rows by a single bit, while circuit-wide aggregates still
+        // reflect all parts and threads 1/2/4/8 + part orders match bit-for-bit.
+        let build = |method: &str,
+                     switching: &str,
+                     v_other: f64,
+                     r_load: f64,
+                     r_small: f64,
+                     l_float: f64,
+                     r_large: f64| {
+            let mut components = vec![
+                // Part 0: low-voltage diode rectifier + switch opening 100 ns after a grid point.
+                // Start V0 slightly negative so D0 is blocking at t = 0+ (which is solved
+                // over the whole circuit) and switches purely during the per-part steps.
+                json!({
+                    "type": "voltage_source",
+                    "name": "V0",
+                    "nodes": ["p0_src", "gnd"],
+                    "waveform": {
+                        "type": "sine",
+                        "amplitude": 5.0,
+                        "frequency_hz": 500.0,
+                        "phase_deg": -10.0
+                    }
+                }),
+                json!({
+                    "type": "resistor",
+                    "name": "R0_src",
+                    "nodes": ["p0_src", "p0_an"],
+                    "resistance_ohm": 1.0
+                }),
+                json!({
+                    "type": "diode",
+                    "name": "D0",
+                    "nodes": ["p0_an", "p0_out"]
+                }),
+                json!({
+                    "type": "resistor",
+                    "name": "R0_load",
+                    "nodes": ["p0_out", "gnd"],
+                    "resistance_ohm": 10.0
+                }),
+                json!({
+                    "type": "capacitor",
+                    "name": "C0_load",
+                    "nodes": ["p0_out", "gnd"],
+                    "capacitance_f": 50e-6
+                }),
+                json!({
+                    "type": "switch",
+                    "name": "SW0",
+                    "nodes": ["p0_out", "p0_sw"],
+                    "initially_closed": false,
+                    "close_time_s": 500.1e-6
+                }),
+                json!({
+                    "type": "resistor",
+                    "name": "R0_sw",
+                    "nodes": ["p0_sw", "gnd"],
+                    "resistance_ohm": 20.0
+                }),
+            ];
+            for k in 1..=3usize {
+                components.push(json!({
+                    "type": "bergeron_line",
+                    "name": format!("L{k}"),
+                    "nodes": [["p0_an"], [format!("p{k}_end")]],
+                    "length_km": 800.0,
+                    "per_km": {
+                        "type": "matrix",
+                        "resistance_ohm_per_km": [[0.0]],
+                        "inductance_h_per_km": [[1.0e-3]],
+                        "capacitance_f_per_km": [[1.0e-8]]
+                    }
+                }));
+                components.push(json!({
+                    "type": "voltage_source",
+                    "name": format!("V{k}"),
+                    "nodes": [format!("p{k}_src"), "gnd"],
+                    "waveform": {
+                        "type": "sine",
+                        "amplitude": v_other,
+                        "frequency_hz": 500.0,
+                        "phase_deg": 0.0
+                    }
+                }));
+                components.push(json!({
+                    "type": "resistor",
+                    "name": format!("R{k}_small"),
+                    "nodes": [format!("p{k}_src"), format!("p{k}_end")],
+                    "resistance_ohm": r_small
+                }));
+                components.push(json!({
+                    "type": "resistor",
+                    "name": format!("R{k}_load"),
+                    "nodes": [format!("p{k}_end"), "gnd"],
+                    "resistance_ohm": r_load
+                }));
+                components.push(json!({
+                    "type": "resistor",
+                    "name": format!("R{k}_large1"),
+                    "nodes": [format!("p{k}_end"), format!("p{k}_hi1")],
+                    "resistance_ohm": r_large
+                }));
+                components.push(json!({
+                    "type": "inductor",
+                    "name": format!("L{k}_float"),
+                    "nodes": [format!("p{k}_hi1"), format!("p{k}_hi2")],
+                    "inductance_h": l_float
+                }));
+                components.push(json!({
+                    "type": "resistor",
+                    "name": format!("R{k}_large2"),
+                    "nodes": [format!("p{k}_hi2"), "gnd"],
+                    "resistance_ohm": r_large
+                }));
+            }
+            json!({
+                "format": "openkeito-model",
+                "version": openkeito_model::VERSION,
+                "simulation": {
+                    "time_step_s": 10e-6,
+                    "end_time_s": 2.0e-3,
+                    "method": method,
+                    "switching": switching,
+                    "partitioning": "every_line"
+                },
+                "components": components,
+                "outputs": [
+                    { "type": "node_voltage", "node": "p0_out" },
+                    { "type": "branch_current", "component": "D0" },
+                    { "type": "node_voltage", "node": "p0_sw" },
+                    { "type": "node_voltage", "node": "p1_end" }
+                ]
+            })
+        };
+
+        for method in ["2s-dirk", "trapezoidal"] {
+            for switching in ["interpolated", "grid"] {
+                let low = build(method, switching, 10.0, 10.0, 1.0, 1.0e-3, 10.0);
+                let high = build(method, switching, 1.0e7, 0.1, 1.0e-4, 1.0e-9, 1.0e6);
+
+                let (low_rows, low_events, low_stats, low_sim) =
+                    run_parts_bits(&low, Way::exact(1));
+                let (high_rows, high_events, high_stats, high_sim) =
+                    run_parts_bits(&high, Way::exact(1));
+
+                assert!(low_stats.switching_by_parts && high_stats.switching_by_parts);
+                assert_eq!(low_stats.parts, 4);
+                assert_eq!(high_stats.parts, 4);
+
+                // Find the part that owns diode D0.
+                let p0 = low_sim
+                    .each()
+                    .parts
+                    .iter()
+                    .position(|s| !s.diodes.is_empty())
+                    .expect("diode part");
+                let p0_high = high_sim
+                    .each()
+                    .parts
+                    .iter()
+                    .position(|s| !s.diodes.is_empty())
+                    .expect("diode part");
+                assert_eq!(p0, p0_high);
+
+                // Circuit-wide aggregates still record the extreme parts.
+                assert!(
+                    high_sim.peaks.0 > 1.0e6 && high_sim.peaks.1 > 1.0e7,
+                    "{method}/{switching}: expected circuit-wide peaks > (1e6, 1e7), got {:?}",
+                    high_sim.peaks
+                );
+                assert!(
+                    high_sim.regular_condition.get() > 1.0e9,
+                    "{method}/{switching}: expected circuit-wide regular_condition > 1e9, got {}",
+                    high_sim.regular_condition.get()
+                );
+
+                // Part 0's own peaks, regular_condition, and min_part are untouched to the bit.
+                assert_eq!(
+                    high_sim.each().parts[p0].run_peaks.0.to_bits(),
+                    low_sim.each().parts[p0].run_peaks.0.to_bits(),
+                    "{method}/{switching}: diode part voltage peak drifted"
+                );
+                assert_eq!(
+                    high_sim.each().parts[p0].run_peaks.1.to_bits(),
+                    low_sim.each().parts[p0].run_peaks.1.to_bits(),
+                    "{method}/{switching}: diode part current peak drifted"
+                );
+                assert_eq!(
+                    high_sim.each().parts[p0].regular_condition.to_bits(),
+                    low_sim.each().parts[p0].regular_condition.to_bits(),
+                    "{method}/{switching}: diode part regular_condition drifted"
+                );
+                assert_eq!(
+                    high_sim.min_part_of(p0, 510e-6).to_bits(),
+                    low_sim.min_part_of(p0, 510e-6).to_bits(),
+                    "{method}/{switching}: diode part min_part drifted"
+                );
+                assert!(
+                    high_sim.min_part_of(p0, 510e-6) < 1.0e-10
+                        && high_sim.min_part(510e-6) > 1.0e-7,
+                    "{method}/{switching}: expected part min_part ({}) << circuit min_part ({})",
+                    high_sim.min_part_of(p0, 510e-6),
+                    high_sim.min_part(510e-6)
+                );
+
+                // Part 0 outputs (columns 0..3) and events (D0, SW0) are bit-for-bit identical.
+                let low_p0_rows: Vec<(u64, Vec<u64>)> = low_rows
+                    .iter()
+                    .map(|(t, cols)| (*t, cols[..3].to_vec()))
+                    .collect();
+                let high_p0_rows: Vec<(u64, Vec<u64>)> = high_rows
+                    .iter()
+                    .map(|(t, cols)| (*t, cols[..3].to_vec()))
+                    .collect();
+                assert_eq!(
+                    high_p0_rows, low_p0_rows,
+                    "{method}/{switching}: diode part rows changed when other parts changed"
+                );
+                assert_eq!(
+                    high_events, low_events,
+                    "{method}/{switching}: diode part events changed when other parts changed"
+                );
+                assert!(
+                    high_events.iter().any(|(_, c, _)| c == "D0"),
+                    "{method}/{switching}: expected diode events"
+                );
+                if switching == "interpolated" {
+                    let sw_time = high_events
+                        .iter()
+                        .find(|(_, c, _)| c == "SW0")
+                        .map(|(t, _, _)| f64::from_bits(*t))
+                        .expect("SW0 event");
+                    assert!(
+                        (sw_time - 500.1e-6).abs() < 1e-12,
+                        "{method}: expected SW0 split at 500.1 us (not snapped), got {sw_time}"
+                    );
+                }
+
+                // Multi-threaded runs (1/2/4/8T) and part orders match bit-for-bit.
+                let ref_counts = solver_counts(&high_stats);
+                for threads in [2, 4, 8] {
+                    for order in [0, 1, 3] {
+                        let way = Way {
+                            order,
+                            ..Way::exact(threads)
+                        };
+                        let (rows, events, stats, sim) = run_parts_bits(&high, way);
+                        assert_eq!(
+                            (rows, events, solver_counts(&stats)),
+                            (high_rows.clone(), high_events.clone(), ref_counts),
+                            "{method}/{switching}: {threads}T order {order} mismatch"
+                        );
+                        for p in 0..4 {
+                            assert_eq!(
+                                (
+                                    sim.each().parts[p].run_peaks.0.to_bits(),
+                                    sim.each().parts[p].run_peaks.1.to_bits(),
+                                    sim.each().parts[p].regular_condition.to_bits(),
+                                ),
+                                (
+                                    high_sim.each().parts[p].run_peaks.0.to_bits(),
+                                    high_sim.each().parts[p].run_peaks.1.to_bits(),
+                                    high_sim.each().parts[p].regular_condition.to_bits(),
+                                ),
+                                "{method}/{switching}: part {p} state mismatch on {threads}T order {order}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_step_updates_per_part_run_peaks_matching_one_call_across_threads() {
+        // In `grid` mode with diodes, quiet steps take `plain_step` on 1T while
+        // multi-threaded runs fuse `grid_point` + `whole` into `one_call` once
+        // `grid_mostly_active()` holds. Every part's `run_peaks`, output rows,
+        // events, and solver counts must match bit-for-bit across 1/2/4/8T.
+        for method in ["2s-dirk", "trapezoidal"] {
+            let mut model = inverters(&[0, 1, 2, 3]);
+            model["simulation"]["method"] = json!(method);
+            model["simulation"]["switching"] = json!("grid");
+            model["simulation"]["end_time_s"] = json!(0.004);
+            for k in 4..8 {
+                let carrier = model["controls"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|c| c["name"] == format!("carrier{k}"))
+                    .expect("a carrier");
+                carrier["frequency_hz"] = json!(400.0);
+            }
+
+            let (ref_rows, ref_events, ref_stats, ref_sim) = run_parts_bits(&model, Way::exact(1));
+            assert!(ref_stats.switching_by_parts);
+            assert!(
+                ref_stats.steps_solved_by_parts > 0,
+                "{method}: expected quiet plain_step steps on 1T"
+            );
+            assert!(ref_sim.each().grid_mostly_active());
+            let ref_counts = solver_counts(&ref_stats);
+
+            for threads in [2, 4, 8] {
+                for order in [0, 1, 5] {
+                    let way = Way {
+                        order,
+                        ..Way::exact(threads)
+                    };
+                    let (rows, events, stats, sim) = run_parts_bits(&model, way);
+                    assert_eq!(
+                        (rows, events, solver_counts(&stats)),
+                        (ref_rows.clone(), ref_events.clone(), ref_counts),
+                        "{method}: grid plain_step vs one_call mismatch on {threads}T order {order}"
+                    );
+                    for p in 0..ref_sim.each().parts.len() {
+                        assert_eq!(
+                            (
+                                sim.each().parts[p].run_peaks.0.to_bits(),
+                                sim.each().parts[p].run_peaks.1.to_bits(),
+                                sim.each().parts[p].regular_condition.to_bits(),
+                            ),
+                            (
+                                ref_sim.each().parts[p].run_peaks.0.to_bits(),
+                                ref_sim.each().parts[p].run_peaks.1.to_bits(),
+                                ref_sim.each().parts[p].regular_condition.to_bits(),
+                            ),
+                            "{method}: part {p} run_peaks/regular_condition mismatch on {threads}T order {order}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `model` with whole-circuit `Controls` (`without_part_controls`) or
+    /// whole-circuit switching (`with_whole_switching`) and returns exact bit
+    /// rows, events and stats.
+    fn run_control_reference(
+        model: &Value,
+        whole_switching: bool,
+    ) -> (BitRows, BitEvents, RunStats) {
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut sim = Simulator::from_model(&loaded.model)
+            .expect("circuit builds")
+            .without_part_controls()
+            .with_whole_switching(whole_switching);
+        sim.use_threads(1);
+        let mut rows = Vec::new();
+        let mut sink = |t: f64, row: &[f64]| {
+            rows.push((
+                t.to_bits(),
+                row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        };
+        let mut stats = RunStats::default();
+        sim.run_loop_with_controller(&mut sink, 1, &mut super::super::NoController, &mut stats)
+            .expect("reference run completes");
+        let events = stats
+            .events
+            .iter()
+            .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+            .collect();
+        (rows, events, stats)
+    }
+
+    #[test]
+    fn part_controls_open_loop_inverters_individual_and_shared_carrier_match_whole_controls() {
+        // Test (1): open-loop 8-inverter circuits with (a) individual carriers +
+        // shared sine modulation and (b) one shared stateless triangle carrier +
+        // shared sine modulation must both enable `PartControls` and match
+        // whole `Controls` bit-for-bit on all outputs, events, and solver counts.
+        for shared_carrier in [false, true] {
+            for switching in ["interpolated", "grid"] {
+                let mut model = inverters(&[0, 1, 2, 3]);
+                model["simulation"]["switching"] = json!(switching);
+                model["simulation"]["end_time_s"] = json!(0.004);
+                if shared_carrier {
+                    let controls = model["controls"].as_array_mut().unwrap();
+                    controls.retain(|c| {
+                        let name = c["name"].as_str().unwrap_or("");
+                        !name.starts_with("carrier") || name == "carrier0"
+                    });
+                    for c in controls.iter_mut() {
+                        if let Some(inputs) = c.get_mut("inputs").and_then(|v| v.as_array_mut()) {
+                            for inp in inputs.iter_mut() {
+                                if inp.as_str().is_some_and(|s| s.starts_with("carrier")) {
+                                    *inp = json!("carrier0");
+                                }
+                            }
+                        }
+                    }
+                }
+                // Include signal probes to verify `PartControls` -> `Controls::values` sync.
+                model["outputs"].as_array_mut().unwrap().extend([
+                    json!({"type": "signal", "signal": "m_a"}),
+                    json!({"type": "signal", "signal": "gp0a"}),
+                    json!({"type": "signal", "signal": "gp7c"}),
+                ]);
+
+                let (ref_rows, ref_events, ref_stats) = run_control_reference(&model, false);
+                assert!(ref_stats.switching_by_parts);
+                assert!(!ref_stats.controls_by_parts);
+                let ref_counts = solver_counts(&ref_stats);
+
+                for threads in [1, 2, 4, 8] {
+                    for order in [0, 1, 5] {
+                        let way = Way {
+                            order,
+                            ..Way::exact(threads)
+                        };
+                        let (rows, events, stats, sim) = run_parts_bits(&model, way);
+                        assert!(stats.switching_by_parts);
+                        assert!(
+                            stats.controls_by_parts,
+                            "shared_carrier={shared_carrier}/{switching}: expected PartControls active"
+                        );
+                        assert!(
+                            sim.each()
+                                .parts
+                                .iter()
+                                .all(|s| s.controls.as_ref().is_some_and(|pc| !pc.is_empty())),
+                            "shared_carrier={shared_carrier}/{switching}: every inverter part should own PartControls"
+                        );
+                        assert_eq!(
+                            (
+                                rows,
+                                events,
+                                solver_counts(&stats),
+                                stats.control_loop_iterations,
+                            ),
+                            (
+                                ref_rows.clone(),
+                                ref_events.clone(),
+                                ref_counts,
+                                ref_stats.control_loop_iterations,
+                            ),
+                            "shared_carrier={shared_carrier}/{switching} {threads}T order {order} mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn part_controls_closed_loop_stateful_blocks_and_step_boundary_match_whole_controls() {
+        // Test (2): closed-loop per-part stateful controls (Measurement,
+        // ThreePhaseMeasurement, PositiveSequence, Pll, Pi, Integrator in an
+        // algebraic loop, Delay, Timer(grid), InitialValue, Expression,
+        // PiecewiseLinear, Table2d, shared Step on an exact grid-point boundary
+        // plus mid-step Step, shared Ramp, shared Constant) across 4 parts.
+        // Verifies bit-exact agreement with whole `Controls`, with whole
+        // switching (`with_whole_switching(true)`), and across `2s-dirk` /
+        // `trapezoidal`, `grid` / `interpolated`, `threads = 1/2/4/8`, and
+        // mid-run `reclaim_from_parts`.
+        let h = 20e-6;
+        let build = |method: &str, switching: &str, with_substep_switch: bool| {
+            let mut components = vec![json!({
+                "type": "three_phase_source",
+                "name": "G0",
+                "bus": "b0",
+                "line_voltage_rms_v": 400.0,
+                "frequency_hz": 50.0,
+                "impedance": {
+                    "type": "sequence",
+                    "r1_ohm": 0.1,
+                    "l1_h": 1e-3,
+                    "r0_ohm": 0.2,
+                    "l0_h": 2e-3
+                }
+            })];
+            let mut controls = vec![
+                json!({"type": "constant", "name": "zero", "value": 0.0}),
+                json!({"type": "constant", "name": "vref_base", "value": 300.0}),
+                // Exact grid-point boundary (20 * h = 400 us) plus a sub-tolerance
+                // offset (+0.5e-9 * h) where `step_on_grid` returns `after` (1.0)
+                // while `step_at` (preview) returns `before` (0.0).
+                json!({"type": "step", "name": "step_grid", "time_s": 20.0 * h, "before": 0.0, "after": 1.0}),
+                json!({"type": "step", "name": "step_grid_tol", "time_s": 20.0 * h + 0.5e-9 * h, "before": 0.0, "after": 1.0}),
+                // Mid-step step (25.5 * h): exercises within-step preview.
+                json!({"type": "step", "name": "step_mid", "time_s": 25.5 * h, "before": 0.0, "after": 1.0}),
+                json!({"type": "ramp", "name": "ramp_shared", "start_time_s": 5.0 * h, "slope_per_s": 500.0, "initial": 0.1}),
+            ];
+            let mut outputs = Vec::new();
+            let n_parts = 4usize;
+            for p in 0..n_parts {
+                let next = (p + 1) % n_parts;
+                components.push(json!({
+                    "type": "bergeron_line",
+                    "name": format!("L{p}"),
+                    "buses": [format!("b{p}"), format!("b{next}")],
+                    "length_km": 40.0,
+                    "per_km": {
+                        "type": "sequence",
+                        "r1_ohm_per_km": 0.03,
+                        "l1_h_per_km": 0.9e-3,
+                        "c1_f_per_km": 12.7e-9,
+                        "r0_ohm_per_km": 0.2,
+                        "l0_h_per_km": 3e-3,
+                        "c0_f_per_km": 7e-9
+                    }
+                }));
+                components.push(json!({
+                    "type": "coupled_rl",
+                    "name": format!("LD{p}"),
+                    "buses": [format!("b{p}"), "gnd"],
+                    "impedance": {
+                        "type": "sequence",
+                        "r1_ohm": 20.0 + p as f64 * 2.0,
+                        "l1_h": 5e-3,
+                        "r0_ohm": 20.0,
+                        "l0_h": 5e-3
+                    }
+                }));
+                // Local controlled resistor driven by closed-loop expression + step.
+                components.push(json!({
+                    "type": "controlled_resistor",
+                    "name": format!("CR{p}"),
+                    "nodes": [format!("b{p}.a"), "gnd"],
+                    "signal": format!("r_cmd{p}"),
+                    "initial_resistance_ohm": 50.0,
+                    "minimum_resistance_ohm": 5.0,
+                    "maximum_resistance_ohm": 500.0
+                }));
+                // Local switch switched at exact grid-point step boundary (or mid-step in part 0).
+                if p == 0 && with_substep_switch {
+                    components.push(json!({
+                        "type": "controlled_switch",
+                        "name": "SW_SUB0",
+                        "nodes": ["b0.b", "sw0_load"],
+                        "gate": "gate_sub0"
+                    }));
+                    components.push(json!({
+                        "type": "resistor",
+                        "name": "R_SW_SUB0",
+                        "nodes": ["sw0_load", "gnd"],
+                        "resistance_ohm": 30.0
+                    }));
+                    controls.push(json!({
+                        "type": "triangle_wave",
+                        "name": "carr_sub0",
+                        "frequency_hz": 2000.0,
+                        "minimum": -1.0,
+                        "maximum": 1.0
+                    }));
+                    controls.push(json!({
+                        "type": "gain",
+                        "name": "pi0_scaled",
+                        "input": "pi0",
+                        "gain": 0.005
+                    }));
+                    controls.push(json!({
+                        "type": "sum",
+                        "name": "mod_sub0",
+                        "inputs": ["step_mid", "pi0_scaled"],
+                        "signs": [1.0, 1.0]
+                    }));
+                    controls.push(json!({
+                        "type": "comparator",
+                        "name": "gate_sub0",
+                        "inputs": ["mod_sub0", "carr_sub0"]
+                    }));
+                } else {
+                    components.push(json!({
+                        "type": "controlled_switch",
+                        "name": format!("SW_GRID{p}"),
+                        "nodes": [format!("b{p}.c"), format!("swg{p}")],
+                        "gate": format!("gate_grid{p}")
+                    }));
+                    components.push(json!({
+                        "type": "resistor",
+                        "name": format!("R_SWG{p}"),
+                        "nodes": [format!("swg{p}"), "gnd"],
+                        "resistance_ohm": 40.0
+                    }));
+                    controls.push(json!({
+                        "type": "comparator",
+                        "name": format!("gate_grid{p}"),
+                        "inputs": ["step_grid", "zero"]
+                    }));
+                }
+
+                // Per-part closed-loop control chain covering all block families.
+                controls.extend([
+                    json!({
+                        "type": "three_phase_measurement",
+                        "name": format!("vm{p}"),
+                        "quantity": {"type": "bus_voltage", "bus": format!("b{p}")}
+                    }),
+                    json!({
+                        "type": "measurement",
+                        "name": format!("ia{p}"),
+                        "quantity": {"type": "branch_current", "component": format!("LD{p}"), "phase": "a"}
+                    }),
+                    json!({
+                        "type": "positive_sequence",
+                        "name": format!("pos{p}"),
+                        "inputs": [format!("vm{p}.a"), format!("vm{p}.b"), format!("vm{p}.c")],
+                        "nominal_frequency_hz": 50.0
+                    }),
+                    json!({
+                        "type": "pll",
+                        "name": format!("pll{p}"),
+                        "inputs": [format!("vm{p}.a"), format!("vm{p}.b"), format!("vm{p}.c")],
+                        "nominal_frequency_hz": 50.0,
+                        "rated_amplitude": 326.6,
+                        "proportional_gain": 120.0,
+                        "integral_gain_per_s": 4000.0
+                    }),
+                    json!({
+                        "type": "sum",
+                        "name": format!("err{p}"),
+                        "inputs": ["vref_base", format!("pos{p}.magnitude")],
+                        "signs": [1.0, -1.0]
+                    }),
+                    json!({
+                        "type": "pi",
+                        "name": format!("pi{p}"),
+                        "input": format!("err{p}"),
+                        "proportional_gain": 0.05,
+                        "integral_gain_per_s": 20.0,
+                        "output_min": -50.0,
+                        "output_max": 50.0
+                    }),
+                    // Local feedback loop through Integrator (`iterate == true`).
+                    json!({
+                        "type": "sum",
+                        "name": format!("loop_in{p}"),
+                        "inputs": [format!("ia{p}"), format!("loop_x{p}")],
+                        "signs": [1.0, -1.0]
+                    }),
+                    json!({
+                        "type": "integrator",
+                        "name": format!("loop_x{p}"),
+                        "input": format!("loop_in{p}"),
+                        "gain_per_s": 50.0
+                    }),
+                    json!({
+                        "type": "delay",
+                        "name": format!("dly{p}"),
+                        "input": format!("pi{p}"),
+                        "delay_s": 3.0 * h
+                    }),
+                    json!({
+                        "type": "initial_value",
+                        "name": format!("iv{p}"),
+                        "input": format!("vm{p}.a")
+                    }),
+                    json!({
+                        "type": "timer",
+                        "name": format!("tmr{p}"),
+                        "input": "step_grid",
+                        "delay_s": 2.0 * h,
+                        "mode": "on_delay",
+                        "count_from": "grid"
+                    }),
+                    json!({
+                        "type": "piecewise_linear",
+                        "name": format!("lut{p}"),
+                        "input": format!("dly{p}"),
+                        "x": [-50.0, 0.0, 50.0],
+                        "y": [10.0, 40.0, 80.0]
+                    }),
+                    json!({
+                        "type": "table_2d",
+                        "name": format!("tbl{p}"),
+                        "input_x": "ramp_shared",
+                        "input_y": format!("loop_x{p}"),
+                        "x": [0.0, 1.0],
+                        "y": [-100.0, 100.0],
+                        "z": [[1.0, 2.0], [3.0, 4.0]]
+                    }),
+                    json!({
+                        "type": "gain",
+                        "name": format!("f_pll{p}"),
+                        "input": format!("pll{p}.frequency_hz"),
+                        "gain": 1.0
+                    }),
+                    json!({
+                        "type": "expression",
+                        "name": format!("r_cmd{p}"),
+                        "inputs": [format!("lut{p}"), format!("tbl{p}"), format!("tmr{p}"), format!("iv{p}"), format!("f_pll{p}"), "step_grid", "step_grid_tol"],
+                        "expression": format!("lut{p} + tbl{p} + 5.0 * tmr{p} + 10.0 * step_grid + 7.0 * step_grid_tol + 0.001 * abs(iv{p}) + 0.1 * f_pll{p}")
+                    }),
+                ]);
+
+                outputs.push(json!({"type": "node_voltage", "node": format!("b{p}.a")}));
+                outputs.push(json!({"type": "signal", "signal": format!("r_cmd{p}")}));
+                outputs.push(json!({"type": "signal", "signal": format!("loop_x{p}")}));
+                outputs.push(json!({"type": "signal", "signal": format!("pll{p}.theta")}));
+            }
+            outputs.push(json!({"type": "signal", "signal": "step_grid"}));
+            outputs.push(json!({"type": "signal", "signal": "step_grid_tol"}));
+
+            json!({
+                "format": "openkeito-model",
+                "version": openkeito_model::VERSION,
+                "simulation": {
+                    "time_step_s": h,
+                    "end_time_s": 60.0 * h,
+                    "method": method,
+                    "switching": switching,
+                    "partitioning": "every_line"
+                },
+                "components": components,
+                "controls": controls,
+                "outputs": outputs
+            })
+        };
+
+        for method in ["2s-dirk", "trapezoidal"] {
+            for switching in ["grid", "interpolated"] {
+                // (a) Grid-point switching + closed-loop controls: matches BOTH
+                // whole `Controls` AND `with_whole_switching(true)` bit-for-bit.
+                let model_sync = build(method, switching, false);
+                let (ref_rows, ref_events, ref_stats) = run_control_reference(&model_sync, false);
+                let (whole_rows, whole_events, whole_stats) =
+                    run_control_reference(&model_sync, true);
+                assert!(ref_stats.switching_by_parts && !ref_stats.controls_by_parts);
+                assert!(!whole_stats.switching_by_parts && !whole_stats.controls_by_parts);
+                assert!(
+                    ref_stats.control_loop_iterations > 0,
+                    "{method}/{switching}: expected non-zero control loop iterations"
+                );
+                // Confirm the exact grid-point `step_grid` closed SW_GRID0 at 20 * h,
+                // and `step_grid_tol` (20*h + 0.5e-9*h) evaluated to 1.0 at grid point 20.
+                let sw_time = ref_events
+                    .iter()
+                    .find(|(_, c, _)| c == "SW_GRID0")
+                    .map(|(t, _, _)| f64::from_bits(*t))
+                    .expect("SW_GRID0 event");
+                assert!(
+                    (sw_time - 20.0 * h).abs() < 1e-12,
+                    "{method}/{switching}: expected SW_GRID0 at 20*h, got {sw_time}"
+                );
+                let step_tol_col = ref_rows[20].1.len() - 1;
+                assert_eq!(
+                    f64::from_bits(ref_rows[20].1[step_tol_col]),
+                    1.0,
+                    "{method}/{switching}: step_grid_tol must be 1.0 at grid point 20 (step_on_grid)"
+                );
+                let ref_counts = solver_counts(&ref_stats);
+                for threads in [1, 2, 4, 8] {
+                    for order in [0, 1, 7] {
+                        let way = Way {
+                            order,
+                            ..Way::exact(threads)
+                        };
+                        let (rows, events, stats, _) = run_parts_bits(&model_sync, way);
+                        assert!(stats.switching_by_parts && stats.controls_by_parts);
+                        assert_eq!(
+                            (
+                                &rows,
+                                &events,
+                                solver_counts(&stats),
+                                stats.control_loop_iterations,
+                            ),
+                            (
+                                &ref_rows,
+                                &ref_events,
+                                ref_counts,
+                                ref_stats.control_loop_iterations,
+                            ),
+                            "{method}/{switching} sync {threads}T order {order} vs whole Controls mismatch"
+                        );
+                        assert_eq!(
+                            (&rows, &events, stats.control_loop_iterations),
+                            (
+                                &whole_rows,
+                                &whole_events,
+                                whole_stats.control_loop_iterations
+                            ),
+                            "{method}/{switching} sync {threads}T order {order} vs whole switching mismatch"
+                        );
+                    }
+                }
+
+                // (b) Sub-step PWM switching + closed-loop controls: matches
+                // whole `Controls` bit-for-bit across 1/2/4/8T and part orders.
+                let model_sub = build(method, switching, true);
+                let (sub_ref_rows, sub_ref_events, sub_ref_stats) =
+                    run_control_reference(&model_sub, false);
+                let sub_ref_counts = solver_counts(&sub_ref_stats);
+                for threads in [1, 2, 4, 8] {
+                    let (rows, events, stats, _) = run_parts_bits(&model_sub, Way::exact(threads));
+                    assert!(stats.switching_by_parts && stats.controls_by_parts);
+                    assert_eq!(
+                        (
+                            rows,
+                            events,
+                            solver_counts(&stats),
+                            stats.control_loop_iterations,
+                        ),
+                        (
+                            sub_ref_rows.clone(),
+                            sub_ref_events.clone(),
+                            sub_ref_counts,
+                            sub_ref_stats.control_loop_iterations,
+                        ),
+                        "{method}/{switching} substep {threads}T mismatch"
+                    );
+                }
+            }
+        }
+
+        // (c) Verify `reclaim_from_parts` mid-run preserves exact stateful block
+        // state (`Pi`, `Pll`, `Integrator`, `Delay`, `PositiveSequence`, `InitialValue`)
+        // when transitioning back from `PartControls` to whole `Controls`.
+        let model = build("2s-dirk", "interpolated", false);
+        let (ref_rows, _, ref_stats) = run_control_reference(&model, false);
+        let (mut sim, stages, mut matrix, mut w, mut steady, mut stats) =
+            setup_step_by_step(&model);
+        let mut rows = Vec::new();
+        let mut emit_row = |t: f64, sim: &mut Simulator, w: &mut Work, stats: &mut RunStats| {
+            let mut sink = |ts: f64, row: &[f64]| {
+                rows.push((
+                    ts.to_bits(),
+                    row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ));
+                Ok(())
+            };
+            sim.emit(t, w, &mut sink, stats).expect("emit");
+            Simulator::flush_output(w, &mut sink, stats).expect("flush");
+        };
+        emit_row(0.0, &mut sim, &mut w, &mut stats);
+        let mid = sim.steps / 2;
+        for step in 0..sim.steps {
+            if step == mid {
+                assert!(sim.each().part_controls_active);
+                let mut part_ctrls: Vec<Option<Box<PartControls>>> = sim
+                    .each_mut()
+                    .parts
+                    .iter_mut()
+                    .map(|s| s.controls.take())
+                    .collect();
+                sim.controls.reclaim_from_parts(&mut part_ctrls);
+                sim.each_mut().part_controls_active = false;
+            }
+            sim.step_each(
+                step,
+                false,
+                &stages,
+                &mut matrix,
+                &mut w,
+                &mut steady,
+                &mut super::super::NoController,
+                &mut stats,
+            )
+            .expect("step");
+            emit_row((step + 1) as f64 * sim.h, &mut sim, &mut w, &mut stats);
+        }
+        assert_eq!(rows, ref_rows, "reclaim_from_parts mid-run drifted");
+        assert_eq!(
+            stats.control_loop_iterations,
+            ref_stats.control_loop_iterations
+        );
+
+        // (d) Quiet `plain_step` <-> active `step_parts` <-> quiet `plain_step`
+        // transition with stateful per-part PI + Integrator (no controlled_resistor
+        // restamping, only a single timed switch event in part 0 at 20*h in `grid`
+        // mode): verifies stateful `PartControls` stays bit-exact across both paths.
+        let quiet_active_model = json!({
+            "format": "openkeito-model",
+            "version": openkeito_model::VERSION,
+            "simulation": {
+                "time_step_s": h,
+                "end_time_s": 50.0 * h,
+                "method": "2s-dirk",
+                "switching": "grid",
+                "partitioning": "every_line"
+            },
+            "components": [
+                {"type": "voltage_source", "name": "V0", "nodes": ["n0", "gnd"],
+                 "waveform": {"type": "sine", "amplitude": 100.0, "frequency_hz": 50.0}},
+                {"type": "resistor", "name": "R0", "nodes": ["n0", "b0"], "resistance_ohm": 2.0},
+                {"type": "switch", "name": "SW0", "nodes": ["b0", "s0"], "initially_closed": false, "close_time_s": 20.0 * h},
+                {"type": "resistor", "name": "RS0", "nodes": ["s0", "gnd"], "resistance_ohm": 15.0},
+                {"type": "bergeron_line", "name": "L0", "nodes": [["b0"], ["b1"]], "length_km": 30.0,
+                 "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.02]], "inductance_h_per_km": [[1.0e-3]], "capacitance_f_per_km": [[1.0e-8]]}},
+                {"type": "resistor", "name": "R1", "nodes": ["b1", "gnd"], "resistance_ohm": 25.0}
+            ],
+            "controls": [
+                {"type": "measurement", "name": "vb0", "quantity": {"type": "node_voltage", "node": "b0"}},
+                {"type": "measurement", "name": "vb1", "quantity": {"type": "node_voltage", "node": "b1"}},
+                {"type": "step", "name": "st", "time_s": 20.0 * h + 0.5e-9 * h, "before": 0.0, "after": 10.0},
+                {"type": "sum", "name": "e0", "inputs": ["vb0", "st"], "signs": [1.0, -1.0]},
+                {"type": "pi", "name": "pi0", "input": "e0", "proportional_gain": 0.5, "integral_gain_per_s": 100.0},
+                {"type": "integrator", "name": "int1", "input": "vb1", "gain_per_s": 50.0}
+            ],
+            "outputs": [
+                {"type": "node_voltage", "node": "b0"},
+                {"type": "node_voltage", "node": "b1"},
+                {"type": "signal", "signal": "pi0"},
+                {"type": "signal", "signal": "int1"},
+                {"type": "signal", "signal": "st"}
+            ]
+        });
+        let (qa_ref_rows, qa_ref_events, qa_ref_stats) =
+            run_control_reference(&quiet_active_model, false);
+        let (qa_rows, qa_events, qa_stats, _) = run_parts_bits(&quiet_active_model, Way::exact(2));
+        assert!(qa_stats.switching_by_parts && qa_stats.controls_by_parts);
+        assert!(qa_stats.steps_solved_by_parts > 30);
+        assert!(qa_stats.steps_with_actions >= 1);
+        assert_eq!(
+            (qa_rows, qa_events, solver_counts(&qa_stats)),
+            (qa_ref_rows, qa_ref_events, solver_counts(&qa_ref_stats)),
+            "quiet plain_step <-> active step_parts stateful PartControls drifted"
+        );
+    }
+
+    #[test]
+    fn part_controls_falls_back_on_cross_part_measurement_dependency() {
+        // Test (3): cross-part measurement dependencies (a) Part 0 switch reads
+        // Part 1's voltage, (b) a signal block sums Part 0 and Part 1 voltages,
+        // and (c) a measurement reads the linking Bergeron line current must all
+        // be detected as non-independent, fall back safely (`controls_by_parts ==
+        // false`), and match whole `Controls` bit-for-bit across threads.
+        let base_model = |controls: Value, outputs: Value, sw0_gate: bool| {
+            let mut components = vec![
+                json!({
+                    "type": "voltage_source",
+                    "name": "V0",
+                    "nodes": ["n0", "gnd"],
+                    "waveform": {"type": "sine", "amplitude": 100.0, "frequency_hz": 50.0}
+                }),
+                json!({
+                    "type": "resistor",
+                    "name": "R0",
+                    "nodes": ["n0", "b0"],
+                    "resistance_ohm": 2.0
+                }),
+                json!({
+                    "type": "bergeron_line",
+                    "name": "L0",
+                    "nodes": [["b0"], ["b1"]],
+                    "length_km": 30.0,
+                    "per_km": {
+                        "type": "matrix",
+                        "resistance_ohm_per_km": [[0.02]],
+                        "inductance_h_per_km": [[1.0e-3]],
+                        "capacitance_f_per_km": [[1.0e-8]]
+                    }
+                }),
+                json!({
+                    "type": "resistor",
+                    "name": "R1",
+                    "nodes": ["b1", "gnd"],
+                    "resistance_ohm": 25.0
+                }),
+            ];
+            if sw0_gate {
+                components.push(json!({
+                    "type": "controlled_switch",
+                    "name": "SW0",
+                    "nodes": ["b0", "s0"],
+                    "gate": "g0"
+                }));
+                components.push(json!({
+                    "type": "resistor",
+                    "name": "RS0",
+                    "nodes": ["s0", "gnd"],
+                    "resistance_ohm": 10.0
+                }));
+            }
+            json!({
+                "format": "openkeito-model",
+                "version": openkeito_model::VERSION,
+                "simulation": {
+                    "time_step_s": 20e-6,
+                    "end_time_s": 2e-3,
+                    "method": "2s-dirk",
+                    "switching": "interpolated",
+                    "partitioning": "every_line"
+                },
+                "components": components,
+                "controls": controls,
+                "outputs": outputs
+            })
+        };
+
+        let cases = [
+            (
+                "part0_switch_reads_part1_voltage",
+                base_model(
+                    json!([
+                        {"type": "measurement", "name": "vb1", "quantity": {"type": "node_voltage", "node": "b1"}},
+                        {"type": "constant", "name": "th", "value": 10.0},
+                        {"type": "comparator", "name": "g0", "inputs": ["vb1", "th"]}
+                    ]),
+                    json!([
+                        {"type": "node_voltage", "node": "b0"},
+                        {"type": "node_voltage", "node": "b1"},
+                        {"type": "signal", "signal": "g0"}
+                    ]),
+                    true,
+                ),
+            ),
+            (
+                "sum_combines_part0_and_part1_voltages",
+                base_model(
+                    json!([
+                        {"type": "measurement", "name": "vb0", "quantity": {"type": "node_voltage", "node": "b0"}},
+                        {"type": "measurement", "name": "vb1", "quantity": {"type": "node_voltage", "node": "b1"}},
+                        {"type": "sum", "name": "vdiff", "inputs": ["vb0", "vb1"], "signs": [1.0, -1.0]}
+                    ]),
+                    json!([
+                        {"type": "node_voltage", "node": "b0"},
+                        {"type": "signal", "signal": "vdiff"}
+                    ]),
+                    false,
+                ),
+            ),
+            (
+                "measurement_reads_link_current",
+                base_model(
+                    json!([
+                        {"type": "measurement", "name": "il0", "quantity": {"type": "branch_current", "component": "L0", "terminal": 0, "phase": "1"}},
+                        {"type": "gain", "name": "g_il0", "input": "il0", "gain": 2.0}
+                    ]),
+                    json!([
+                        {"type": "node_voltage", "node": "b0"},
+                        {"type": "signal", "signal": "g_il0"}
+                    ]),
+                    false,
+                ),
+            ),
+        ];
+
+        for (label, model) in cases {
+            let (ref_rows, ref_events, ref_stats) = run_control_reference(&model, false);
+            assert!(ref_stats.switching_by_parts, "{label}");
+            assert!(!ref_stats.controls_by_parts, "{label}");
+            let ref_counts = solver_counts(&ref_stats);
+
+            for threads in [1, 2, 4] {
+                let (rows, events, stats, sim) = run_parts_bits(&model, Way::exact(threads));
+                assert!(stats.switching_by_parts, "{label}");
+                assert!(
+                    !stats.controls_by_parts && !sim.each().part_controls_active,
+                    "{label}: cross-part dependency must fall back to whole Controls"
+                );
+                assert_eq!(
+                    (rows, events, solver_counts(&stats)),
+                    (ref_rows.clone(), ref_events.clone(), ref_counts),
+                    "{label} {threads}T mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn part_controls_falls_back_with_external_controller_hook() {
+        // Test (4): a divided inverter circuit that enables `PartControls`
+        // without an external controller hook must safely fall back to whole
+        // `Controls` (`controls_by_parts == false`) when run through
+        // `run_with_controller`, matching `without_part_controls` bit-for-bit
+        // across thread counts.
+        let mut model = inverters(&[0, 1]);
+        model["simulation"]["switching"] = json!("interpolated");
+        model["simulation"]["end_time_s"] = json!(0.002);
+        model["outputs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "signal", "signal": "m_a"}));
+
+        // First verify the model activates `PartControls` without a controller hook.
+        let (_, _, no_hook_stats, _) = run_parts_bits(&model, Way::exact(2));
+        assert!(no_hook_stats.switching_by_parts);
+        assert!(no_hook_stats.controls_by_parts);
+
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let run_hooked = |threads: usize, disable_part_controls: bool| {
+            let mut sim = Simulator::from_model(&loaded.model).expect("circuit builds");
+            if disable_part_controls {
+                sim = sim.without_part_controls();
+            }
+            sim.use_threads(threads);
+            let m_a_idx = sim
+                .signal_names()
+                .iter()
+                .position(|n| n == "m_a")
+                .expect("m_a signal");
+            let mut rows = Vec::new();
+            let stats = sim
+                .run_with_controller(
+                    |t, row| {
+                        rows.push((
+                            t.to_bits(),
+                            row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ));
+                        Ok(())
+                    },
+                    2,
+                    |t, _cols, _signals, updates| {
+                        updates.push((
+                            m_a_idx,
+                            0.5 * (2.0 * std::f64::consts::PI * 100.0 * t).sin(),
+                        ));
+                        Ok(())
+                    },
+                )
+                .expect("hooked run completes");
+            let events: BitEvents = stats
+                .events
+                .iter()
+                .map(|e| (e.time_s.to_bits(), e.component.clone(), e.action))
+                .collect();
+            (rows, events, stats)
+        };
+
+        let (ref_rows, ref_events, ref_stats) = run_hooked(1, true);
+        assert!(ref_stats.switching_by_parts);
+        assert!(!ref_stats.controls_by_parts);
+        let ref_counts = solver_counts(&ref_stats);
+
+        for threads in [1, 2, 4] {
+            let (rows, events, stats) = run_hooked(threads, false);
+            assert!(stats.switching_by_parts);
+            assert!(
+                !stats.controls_by_parts,
+                "threads={threads}: external ControllerHook must disable PartControls"
+            );
+            assert_eq!(
+                (rows, events, solver_counts(&stats)),
+                (ref_rows.clone(), ref_events.clone(), ref_counts),
+                "hooked run {threads}T mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_chunk_open_and_closed_loop_matches_single_thread_bit_exact() {
+        // Test (1): windowed Stage B chunk execution (L > 1 on 2/4/8T) must
+        // match single-thread execution (L = 1) bit-for-bit across all outputs,
+        // events, and solver counts (`solves`, `factorizations`,
+        // `steps_with_actions`, `steps_solved_by_parts`, etc.) for:
+        // (a) open-loop PWM inverters with signal probes and output_interval_steps > 1,
+        // (b) closed-loop stateful `PartControls` (`Pll`, `Pi`, `Step`, `Measurement`),
+        // across both `2s-dirk` and `trapezoidal` and both `grid` and `interpolated`.
+        let full_counts = |s: &RunStats| {
+            (
+                solver_counts(s),
+                s.steps_with_actions,
+                s.instant_limit_steps,
+                s.control_loop_iterations,
+                s.events.len(),
+            )
+        };
+
+        // (a) Open-loop 4-part PWM inverters with 50 km Bergeron lines (tau ~ 169 us),
+        // signal probes, and both interval = 1 and interval = 7.
+        for method in ["2s-dirk", "trapezoidal"] {
+            for switching in ["grid", "interpolated"] {
+                for interval in [1u64, 7u64] {
+                    let mut model = inverters(&[0, 1, 2, 3]);
+                    model["simulation"]["method"] = json!(method);
+                    model["simulation"]["switching"] = json!(switching);
+                    model["simulation"]["time_step_s"] = json!(1e-5);
+                    model["simulation"]["end_time_s"] = json!(0.004);
+                    model["simulation"]["output_interval_steps"] = json!(interval);
+                    model["outputs"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type": "signal", "signal": "gp0a"}));
+                    model["outputs"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type": "signal", "signal": "m_a"}));
+
+                    let (ref_rows, ref_events, ref_stats, ref_sim) =
+                        run_parts_bits(&model, Way::exact(1));
+                    assert!(ref_stats.switching_by_parts && ref_stats.controls_by_parts);
+                    assert_eq!(ref_sim.each().chunk_steps_run, 0);
+                    assert!(
+                        ref_sim.each().chunk_max >= 2,
+                        "{method}/{switching}: expected chunk_max >= 2, got {}",
+                        ref_sim.each().chunk_max
+                    );
+                    let ref_fc = full_counts(&ref_stats);
+
+                    for threads in [2usize, 4, 8] {
+                        let (rows, events, stats, sim) =
+                            run_parts_bits(&model, Way::exact(threads));
+                        assert!(stats.switching_by_parts && stats.controls_by_parts);
+                        assert!(
+                            sim.each().chunk_steps_run > 100,
+                            "{method}/{switching}/int={interval}/{threads}T: expected chunked execution, got {}",
+                            sim.each().chunk_steps_run
+                        );
+                        assert_eq!(
+                            (rows, events, full_counts(&stats)),
+                            (ref_rows.clone(), ref_events.clone(), ref_fc),
+                            "open-loop chunk mismatch: {method}/{switching}/int={interval}/{threads}T"
+                        );
+                    }
+                }
+            }
+        }
+
+        // (b) Closed-loop stateful `PartControls` (4-part 40 km Bergeron ring
+        // with per-part `Pll`, `Pi`, `Step` on exact grid boundary + sub-tol,
+        // `Measurement`, PWM carrier/switches + diodes so links lock early)
+        // with `output_interval_steps = 3` and signal probes.
+        let h = 1e-5_f64;
+        let build_closed_loop = |method: &str, switching: &str| {
+            let mut components = vec![json!({
+                "type": "three_phase_source",
+                "name": "G0",
+                "bus": "b0",
+                "line_voltage_rms_v": 400.0,
+                "frequency_hz": 50.0,
+                "impedance": {
+                    "type": "sequence",
+                    "r1_ohm": 0.1,
+                    "l1_h": 1e-3,
+                    "r0_ohm": 0.2,
+                    "l0_h": 2e-3
+                }
+            })];
+            let mut controls = vec![
+                json!({"type": "constant", "name": "vref_base", "value": 300.0}),
+                json!({"type": "step", "name": "step_grid", "time_s": 80.0 * h, "before": 0.0, "after": 0.2}),
+                json!({"type": "step", "name": "step_grid_tol", "time_s": 80.0 * h + 0.5e-9 * h, "before": 0.0, "after": 0.1}),
+            ];
+            let mut outputs = Vec::new();
+            let n_parts = 4usize;
+            for p in 0..n_parts {
+                let next = (p + 1) % n_parts;
+                components.push(json!({
+                    "type": "bergeron_line",
+                    "name": format!("L{p}"),
+                    "buses": [format!("b{p}"), format!("b{next}")],
+                    "length_km": 40.0,
+                    "per_km": {
+                        "type": "sequence",
+                        "r1_ohm_per_km": 0.03,
+                        "l1_h_per_km": 0.9e-3,
+                        "c1_f_per_km": 12.7e-9,
+                        "r0_ohm_per_km": 0.2,
+                        "l0_h_per_km": 3e-3,
+                        "c0_f_per_km": 7e-9
+                    }
+                }));
+                components.push(json!({
+                    "type": "coupled_rl",
+                    "name": format!("LD{p}"),
+                    "buses": [format!("b{p}"), "gnd"],
+                    "impedance": {
+                        "type": "sequence",
+                        "r1_ohm": 15.0 + p as f64 * 2.0,
+                        "l1_h": 4e-3,
+                        "r0_ohm": 15.0,
+                        "l0_h": 4e-3
+                    }
+                }));
+                // Active PWM switch + antiparallel diode in every part so every
+                // link locks past LOCK_ACTIONS quickly and chunks run.
+                components.push(json!({
+                    "type": "controlled_switch",
+                    "name": format!("SW{p}"),
+                    "nodes": [format!("b{p}.a"), format!("sw{p}")],
+                    "gate": format!("gate{p}")
+                }));
+                components.push(json!({
+                    "type": "diode",
+                    "name": format!("D{p}"),
+                    "nodes": [format!("sw{p}"), format!("b{p}.a")]
+                }));
+                components.push(json!({
+                    "type": "resistor",
+                    "name": format!("RS{p}"),
+                    "nodes": [format!("sw{p}"), "gnd"],
+                    "resistance_ohm": 25.0
+                }));
+                controls.extend([
+                    json!({
+                        "type": "three_phase_measurement",
+                        "name": format!("vm{p}"),
+                        "quantity": {"type": "bus_voltage", "bus": format!("b{p}")}
+                    }),
+                    json!({
+                        "type": "measurement",
+                        "name": format!("ia{p}"),
+                        "quantity": {"type": "branch_current", "component": format!("LD{p}"), "phase": "a"}
+                    }),
+                    json!({
+                        "type": "pll",
+                        "name": format!("pll{p}"),
+                        "inputs": [format!("vm{p}.a"), format!("vm{p}.b"), format!("vm{p}.c")],
+                        "nominal_frequency_hz": 50.0,
+                        "rated_amplitude": 326.6,
+                        "proportional_gain": 120.0,
+                        "integral_gain_per_s": 4000.0
+                    }),
+                    json!({
+                        "type": "sum",
+                        "name": format!("err{p}"),
+                        "inputs": ["vref_base", format!("ia{p}")],
+                        "signs": [1.0, -1.0]
+                    }),
+                    json!({
+                        "type": "pi",
+                        "name": format!("pi{p}"),
+                        "input": format!("err{p}"),
+                        "proportional_gain": 0.001,
+                        "integral_gain_per_s": 0.5,
+                        "output_min": -0.5,
+                        "output_max": 0.5
+                    }),
+                    json!({
+                        "type": "triangle_wave",
+                        "name": format!("carr{p}"),
+                        "frequency_hz": 9000.0 + p as f64 * 300.0,
+                        "minimum": -1.0,
+                        "maximum": 1.0
+                    }),
+                    json!({
+                        "type": "sum",
+                        "name": format!("mod{p}"),
+                        "inputs": [format!("pi{p}"), "step_grid", "step_grid_tol"],
+                        "signs": [1.0, 1.0, 1.0]
+                    }),
+                    json!({
+                        "type": "comparator",
+                        "name": format!("gate{p}"),
+                        "inputs": [format!("mod{p}"), format!("carr{p}")]
+                    }),
+                ]);
+                outputs.push(json!({"type": "node_voltage", "node": format!("b{p}.a")}));
+                outputs.push(json!({"type": "signal", "signal": format!("pi{p}")}));
+                outputs.push(json!({"type": "signal", "signal": format!("pll{p}.theta")}));
+            }
+            outputs.push(json!({"type": "signal", "signal": "step_grid_tol"}));
+            json!({
+                "format": "openkeito-model",
+                "version": openkeito_model::VERSION,
+                "simulation": {
+                    "time_step_s": h,
+                    "end_time_s": 250.0 * h,
+                    "output_interval_steps": 3,
+                    "method": method,
+                    "switching": switching,
+                    "partitioning": "every_line"
+                },
+                "components": components,
+                "controls": controls,
+                "outputs": outputs
+            })
+        };
+
+        for method in ["2s-dirk", "trapezoidal"] {
+            for switching in ["grid", "interpolated"] {
+                let model = build_closed_loop(method, switching);
+                let (ref_rows, ref_events, ref_stats, ref_sim) =
+                    run_parts_bits(&model, Way::exact(1));
+                assert!(ref_stats.switching_by_parts && ref_stats.controls_by_parts);
+                assert_eq!(ref_sim.each().chunk_steps_run, 0);
+                let ref_fc = full_counts(&ref_stats);
+
+                for threads in [2usize, 4, 8] {
+                    let (rows, events, stats, sim) = run_parts_bits(&model, Way::exact(threads));
+                    assert!(stats.switching_by_parts && stats.controls_by_parts);
+                    assert!(
+                        sim.each().chunk_steps_run > 50,
+                        "closed-loop {method}/{switching}/{threads}T: expected chunked execution, got {}",
+                        sim.each().chunk_steps_run
+                    );
+                    assert_eq!(
+                        (rows, events, full_counts(&stats)),
+                        (ref_rows.clone(), ref_events.clone(), ref_fc),
+                        "closed-loop chunk mismatch: {method}/{switching}/{threads}T"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windowed_chunk_errors_are_deterministic_across_threads() {
+        // Test (2): when errors occur inside a windowed multi-step chunk (both
+        // control errors with simultaneous multi-part failures and solver
+        // errors with different fail steps/parts), threads = 1/2/4/8 must
+        // return the exact same error at the exact same simulation time.
+        let run_err = |model: &Value, threads: usize| -> (SimError, u64) {
+            let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+            let mut sim = Simulator::from_model(&loaded.model).expect("circuit builds");
+            sim.use_threads(threads);
+            let mut stats = RunStats::default();
+            let err = sim
+                .run_loop_with_controller(
+                    &mut |_, _| Ok(()),
+                    1,
+                    &mut super::super::NoController,
+                    &mut stats,
+                )
+                .expect_err("expected simulation error");
+            let chunk_steps = sim.each().chunk_steps_run;
+            (err, chunk_steps)
+        };
+
+        // (a) Control error (SignalNotFinite from quotient divide-by-zero with
+        // guard = 0) firing inside a chunk: part 2's control block appears
+        // earlier in `controls` than part 1's at the same step (step 120),
+        // while part 0 fails later (step 122). Every thread count must report
+        // part 2's signal at step 120.
+        let h = 1e-5_f64;
+        let mut ctrl_err_model = inverters(&[0, 1, 2, 3]);
+        ctrl_err_model["version"] = json!(openkeito_model::VERSION);
+        ctrl_err_model["simulation"]["time_step_s"] = json!(h);
+        ctrl_err_model["simulation"]["end_time_s"] = json!(300.0 * h);
+        ctrl_err_model["simulation"]["switching"] = json!("interpolated");
+        {
+            let ctrls = ctrl_err_model["controls"].as_array_mut().unwrap();
+            ctrls.push(json!({"type": "constant", "name": "one_num", "value": 1.0}));
+            ctrls.push(json!({"type": "step", "name": "den_early", "time_s": 120.0 * h, "before": 1.0, "after": 0.0}));
+            ctrls.push(json!({"type": "step", "name": "den_late", "time_s": 122.0 * h, "before": 1.0, "after": 0.0}));
+            // Part 2's expression is declared BEFORE Part 1's at the same step 120,
+            // so Part 2's error must win over Part 1's (control order, not part order)
+            // and over Part 0's (step 120 < step 122).
+            ctrls.push(json!({
+                "type": "measurement",
+                "name": "m2",
+                "quantity": {"type": "node_voltage", "node": "b2.a"}
+            }));
+            ctrls.push(json!({
+                "type": "expression",
+                "name": "bad_p2",
+                "inputs": ["one_num", "m2", "den_early"],
+                "expression": "(one_num + 0.0 * m2) / den_early"
+            }));
+            ctrls.push(json!({
+                "type": "measurement",
+                "name": "m1",
+                "quantity": {"type": "node_voltage", "node": "b1.a"}
+            }));
+            ctrls.push(json!({
+                "type": "expression",
+                "name": "bad_p1",
+                "inputs": ["one_num", "m1", "den_early"],
+                "expression": "(one_num + 0.0 * m1) / den_early"
+            }));
+            ctrls.push(json!({
+                "type": "measurement",
+                "name": "m0",
+                "quantity": {"type": "node_voltage", "node": "b0.a"}
+            }));
+            ctrls.push(json!({
+                "type": "expression",
+                "name": "bad_p0",
+                "inputs": ["one_num", "m0", "den_late"],
+                "expression": "(one_num + 0.0 * m0) / den_late"
+            }));
+        }
+
+        let (ref_ctrl_err, ref_chunks) = run_err(&ctrl_err_model, 1);
+        assert_eq!(ref_chunks, 0);
+        let ref_ctrl_str = format!("{ref_ctrl_err:?}");
+        assert!(
+            matches!(ref_ctrl_err, SimError::SignalNotFinite { ref signal, .. } if signal == "bad_p2"),
+            "expected bad_p2 SignalNotFinite, got {ref_ctrl_str}"
+        );
+        for threads in [2usize, 4, 8] {
+            let (err, chunks) = run_err(&ctrl_err_model, threads);
+            assert!(
+                chunks > 0,
+                "control error {threads}T: expected chunked execution before failure"
+            );
+            assert_eq!(
+                format!("{err:?}"),
+                ref_ctrl_str,
+                "control error mismatch on {threads}T"
+            );
+        }
+
+        // (b) Solver error (Singular) firing mid-chunk: add an ideal switch in
+        // part 2 that closes at step 120 to short a voltage source (Singular),
+        // an ideal switch in part 3 that closes at the same step 120, and one
+        // in part 1 that closes later at step 122. Every thread count must
+        // report part 2's error at step 120.
+        let mut solver_err_model = inverters(&[0, 1, 2, 3]);
+        solver_err_model["simulation"]["time_step_s"] = json!(h);
+        solver_err_model["simulation"]["end_time_s"] = json!(300.0 * h);
+        solver_err_model["simulation"]["switching"] = json!("interpolated");
+        {
+            let comps = solver_err_model["components"].as_array_mut().unwrap();
+            for (p, close_step) in [(1usize, 122u64), (2usize, 120u64), (3usize, 120u64)] {
+                comps.push(json!({
+                    "type": "switch",
+                    "name": format!("SHORT{p}"),
+                    "nodes": [format!("dcp{p}"), "gnd"],
+                    "initially_closed": false,
+                    "close_time_s": close_step as f64 * h
+                }));
+            }
+        }
+        let (ref_solver_err, ref_chunks) = run_err(&solver_err_model, 1);
+        assert_eq!(ref_chunks, 0);
+        let ref_solver_str = format!("{ref_solver_err:?}");
+        assert!(
+            matches!(ref_solver_err, SimError::Singular { .. }),
+            "expected Singular solver error, got {ref_solver_str}"
+        );
+        for threads in [2usize, 4, 8] {
+            let (err, chunks) = run_err(&solver_err_model, threads);
+            assert!(
+                chunks > 0,
+                "solver error {threads}T: expected chunked execution before failure"
+            );
+            assert_eq!(
+                format!("{err:?}"),
+                ref_solver_str,
+                "solver error mismatch on {threads}T"
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_chunk_auto_threads_selects_parallel_and_matches_single_thread() {
+        // Test (3): `threads: "auto"` (`ThreadChoice`) measures multi-thread
+        // candidates in Stage B chunks on both `pwm8_grid` and `pwm8_interp`,
+        // matches 1T bit-for-bit across outputs/events/counts, and chooses
+        // multiple threads.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/models/pwm_inverters_8_divided.json");
+        let text = std::fs::read_to_string(&path).expect("read pwm_inverters_8_divided.json");
+        let base: Value = serde_json::from_str(&text).expect("parse benchmark model");
+        let avail = crate::available_threads();
+        let target_pool = avail.min(8);
+
+        for switching in ["grid", "interpolated"] {
+            let mut model = base.clone();
+            model["simulation"]["switching"] = json!(switching);
+            model["simulation"]["end_time_s"] = json!(0.03);
+
+            let (ref_rows, ref_events, ref_stats, ref_sim) = run_parts_bits(&model, Way::exact(1));
+            assert!(ref_stats.switching_by_parts && ref_stats.controls_by_parts);
+            assert_eq!(ref_sim.each().chunk_steps_run, 0);
+            let ref_counts = (
+                solver_counts(&ref_stats),
+                ref_stats.steps_with_actions,
+                ref_stats.control_loop_iterations,
+            );
+
+            let way_auto = Way {
+                threads: target_pool,
+                exact: false,
+                schedule: None,
+                balance: None,
+                order: 0,
+            };
+            let (rows, events, stats, sim) = run_parts_bits(&model, way_auto);
+            assert!(stats.switching_by_parts && stats.controls_by_parts);
+            assert_eq!(
+                (
+                    rows,
+                    events,
+                    (
+                        solver_counts(&stats),
+                        stats.steps_with_actions,
+                        stats.control_loop_iterations,
+                    ),
+                ),
+                (ref_rows, ref_events, ref_counts),
+                "pwm8 {switching} auto threads mismatch vs 1T"
+            );
+            if target_pool >= 2 {
+                let report = stats
+                    .thread_choice
+                    .as_ref()
+                    .expect("auto threads must record a ThreadChoiceReport");
+                assert!(
+                    report.searches >= 1,
+                    "pwm8 {switching}: expected at least one search"
+                );
+                assert!(report.candidates.contains(&report.threads));
+                assert!(
+                    sim.each().chunk_steps_run > 0,
+                    "pwm8 {switching}: expected chunked execution during auto search/hold, got {}",
+                    sim.each().chunk_steps_run
+                );
+                if report.threads > 1 {
+                    assert!(
+                        sim.each().chunk_steps_run > 500,
+                        "pwm8 {switching}: parallel choice ({}T) must stay chunked during hold, got {}",
+                        report.threads,
+                        sim.each().chunk_steps_run
+                    );
+                }
+            }
+        }
+
+        // Deterministic verification of `ThreadChoice` chunk measurement (free
+        // from parallel test-runner CPU contention): with Stage B chunk timings
+        // representative of `pwm8_grid` and `pwm8_interp` (L = 15), the search
+        // measures multi-thread candidates in chunks, stops 1T early, and picks
+        // 8 threads.
+        let drive_chunk_search = |per_step_us: &dyn Fn(usize) -> f64, chunk_len: u64| {
+            let ladder = ThreadChoice::ladder_of(8, &[16, 10, 10, 10, 10, 10, 10, 10]);
+            let mut c = ThreadChoice::new(ladder, 2, Schedule::of_run(6000), false);
+            c.advance_hold(c.holding_steps());
+            while c.holding_steps() == 0 {
+                let cand = c.candidate_threads();
+                if cand == 1 {
+                    let counted = c.begin().expect("searching");
+                    c.end(counted, per_step_us(1) * 1e-6);
+                } else {
+                    let counted = c.begin_chunk_search();
+                    c.end_chunk(
+                        counted,
+                        chunk_len,
+                        per_step_us(cand) * 1e-6 * chunk_len as f64,
+                    );
+                }
+            }
+            c
+        };
+        let grid_choice = drive_chunk_search(
+            &|t| match t {
+                1 => 11.2,
+                2 => 6.3,
+                4 => 4.5,
+                6 => 4.3,
+                _ => 4.0,
+            },
+            15,
+        );
+        let grid_report = grid_choice.report().expect("grid chunk search decided");
+        assert_eq!(grid_report.threads, 8, "grid chunk search: {grid_report:?}");
+        assert!(grid_report.decisions[0].stopped.contains(&1));
+
+        let interp_choice = drive_chunk_search(
+            &|t| match t {
+                1 => 18.7,
+                2 => 10.2,
+                4 => 6.8,
+                6 => 6.2,
+                _ => 5.8,
+            },
+            15,
+        );
+        let interp_report = interp_choice.report().expect("interp chunk search decided");
+        assert_eq!(
+            interp_report.threads, 8,
+            "interp chunk search: {interp_report:?}"
+        );
+        assert!(interp_report.decisions[0].stopped.contains(&1));
     }
 }

@@ -140,9 +140,37 @@ pub(super) struct Program {
     /// Inputs of the products.
     prods: Vec<u32>,
     /// The nodes whose block has a preview, in the order of the plan.
-    pv: Vec<u32>,
+    pub(super) pv: Vec<u32>,
     /// True when the preview can be the program `pv` (see the module).
     pub(super) pv_ok: bool,
+    /// Producer node index in `nodes` for each signal slot (`u32::MAX` if none).
+    producer_node: Vec<u32>,
+    /// Input signal indices for each node in `nodes`.
+    node_inputs: Vec<Vec<u32>>,
+}
+
+/// Preview sub-program for the signals read by one circuit part.
+#[derive(Clone, Debug)]
+pub(crate) struct PartPreview {
+    /// Subset of `Program::pv` nodes needed to compute the part's signals,
+    /// in the topological order of `Program::pv`.
+    pub(super) pv: Vec<u32>,
+    /// Non-previewed input signal indices that must be copied from `values`.
+    pub(super) copy_sigs: Vec<u32>,
+    /// Subset of `Controls::turning` blocks that feed the part's signals.
+    pub(super) turning: Vec<usize>,
+}
+
+impl PartPreview {
+    /// True when any block with turning points feeds this part's preview signals.
+    pub(crate) fn has_vertices(&self) -> bool {
+        !self.turning.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turning(&self) -> &[usize] {
+        &self.turning
+    }
 }
 
 fn bound(l: &Option<model::LimitValue>, index: &dyn Fn(&str) -> usize) -> Option<Bound> {
@@ -157,7 +185,7 @@ fn bound(l: &Option<model::LimitValue>, index: &dyn Fn(&str) -> usize) -> Option
 /// a measuring block to its first measured value.
 pub(super) fn compile(
     controls: &[model::Control],
-    blocks: &[Box<dyn Block>],
+    blocks: &[Option<StoredBlock>],
     ranges: &[(usize, usize)],
     plan: &[model::EvaluationGroup],
     names: &[String],
@@ -178,6 +206,8 @@ pub(super) fn compile(
         prods: Vec::new(),
         pv: Vec::new(),
         pv_ok: true,
+        producer_node: vec![u32::MAX; names.len()],
+        node_inputs: Vec::new(),
     };
     for g in plan {
         let start = prog.nodes.len() as u32;
@@ -297,11 +327,29 @@ pub(super) fn compile(
             *slot = b;
         }
     }
+    prog.node_inputs.reserve(prog.nodes.len());
     for (ni, nd) in prog.nodes.iter().enumerate() {
+        for slot in &mut prog.producer_node[nd.o as usize..(nd.o + nd.n) as usize] {
+            *slot = ni as u32;
+        }
+        let mut ins = Vec::new();
+        for (_, s) in controls[nd.blk as usize].inputs() {
+            if let Some(&k) = map.get(s) {
+                ins.push(k as u32);
+            }
+        }
+        prog.node_inputs.push(ins);
         let has_preview = match nd.op {
             // The previews of the blocks that hold their outputs.
             Op::Const(_) | Op::Meas(_) | Op::Meas3(_) | Op::Init { .. } => false,
-            Op::Gen => nd.n as usize <= MAX_OUTPUTS && blocks[nd.blk as usize].has_preview(),
+            Op::Gen => {
+                nd.n as usize <= MAX_OUTPUTS
+                    && blocks[nd.blk as usize]
+                        .as_ref()
+                        .expect("block present")
+                        .as_ref()
+                        .has_preview()
+            }
             _ => true,
         };
         if !has_preview {
@@ -470,12 +518,19 @@ impl Controls {
                 match nd.op {
                     Op::Gen if n == 1 => {
                         let mut one = [0.0];
-                        self.blocks[nd.blk as usize].evaluate(&ctx, values, &mut one);
+                        self.blocks[nd.blk as usize]
+                            .as_mut()
+                            .expect("block present")
+                            .as_mut()
+                            .evaluate(&ctx, values, &mut one);
                         values[first] = one[0];
                     }
                     Op::Gen => {
                         let out = eval_gen(
-                            &mut *self.blocks[nd.blk as usize],
+                            self.blocks[nd.blk as usize]
+                                .as_mut()
+                                .expect("block present")
+                                .as_mut(),
                             &ctx,
                             values,
                             n,
@@ -509,7 +564,10 @@ impl Controls {
                     let (first, n) = (nd.o as usize, nd.n as usize);
                     if let Op::Gen = nd.op {
                         let out = eval_gen(
-                            &mut *self.blocks[nd.blk as usize],
+                            self.blocks[nd.blk as usize]
+                                .as_mut()
+                                .expect("block present")
+                                .as_mut(),
                             &ctx,
                             values,
                             n,
@@ -571,7 +629,12 @@ impl Controls {
             }
         }
         for &i in &self.external {
-            if let Some((function, message)) = self.blocks[i].failure() {
+            if let Some((function, message)) = self.blocks[i]
+                .as_mut()
+                .expect("block present")
+                .as_mut()
+                .failure()
+            {
                 return Err(ControlError::Dll {
                     block: self.labels[i].0.clone(),
                     function,
@@ -586,7 +649,11 @@ impl Controls {
         }
         if commit {
             for &i in &self.stateful {
-                self.blocks[i].commit(&ctx, &self.values);
+                self.blocks[i]
+                    .as_mut()
+                    .expect("block present")
+                    .as_mut()
+                    .commit(&ctx, &self.values);
             }
             self.started = true;
         }
@@ -627,7 +694,8 @@ impl Controls {
             match nd.op {
                 Op::Gen => {
                     outputs[..n].copy_from_slice(&self.values[first..first + n]);
-                    self.blocks[nd.blk as usize].preview(t, out, &mut outputs[..n]);
+                    self.block(nd.blk as usize)
+                        .preview(t, out, &mut outputs[..n]);
                     out[first..first + n].copy_from_slice(&outputs[..n]);
                 }
                 _ => {
@@ -636,5 +704,1003 @@ impl Controls {
             }
         }
         true
+    }
+
+    /// Builds a minimal preview sub-program for the given target signals.
+    ///
+    /// Returns `None` when the compiled preview program cannot be used or any
+    /// target index is out of range, in which case callers fall back to the
+    /// full preview.
+    pub(crate) fn part_preview(&self, target_signals: &[usize]) -> Option<PartPreview> {
+        build_part_preview(
+            &self.ir,
+            &self.turning,
+            self.blocks.len(),
+            self.values.len(),
+            target_signals,
+        )
+    }
+
+    /// Evaluates only the part's preview sub-program into `out`.
+    #[inline]
+    pub(super) fn preview_ir_part(&self, t: f64, out: &mut [f64], plan: &PartPreview) -> bool {
+        let prog = &self.ir;
+        if !prog.pv_ok {
+            return false;
+        }
+        for &s in &plan.copy_sigs {
+            let s = s as usize;
+            out[s] = self.values[s];
+        }
+        let mut outputs = [0.0; MAX_OUTPUTS];
+        for &ni in &plan.pv {
+            let nd = &prog.nodes[ni as usize];
+            let (first, n) = (nd.o as usize, nd.n as usize);
+            match nd.op {
+                Op::Gen => {
+                    outputs[..n].copy_from_slice(&self.values[first..first + n]);
+                    self.block(nd.blk as usize)
+                        .preview(t, out, &mut outputs[..n]);
+                    out[first..first + n].copy_from_slice(&outputs[..n]);
+                }
+                _ => {
+                    out[first] = prev1(&nd.op, t, out, &prog.terms, &prog.prods);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Builds a minimal `PartPreview` sub-program over `prog` for `target_signals`.
+fn build_part_preview(
+    prog: &Program,
+    turning: &[usize],
+    n_blocks: usize,
+    n_signals: usize,
+    target_signals: &[usize],
+) -> Option<PartPreview> {
+    if !prog.pv_ok {
+        return None;
+    }
+    let n_nodes = prog.nodes.len();
+    let mut is_pv = vec![false; n_nodes];
+    for &ni in &prog.pv {
+        is_pv[ni as usize] = true;
+    }
+    let mut need_node = vec![false; n_nodes];
+    let mut need_copy = vec![false; n_signals];
+    let mut stack: Vec<usize> = target_signals.to_vec();
+    while let Some(sig) = stack.pop() {
+        let &ni = prog.producer_node.get(sig)?;
+        if ni == u32::MAX {
+            need_copy[sig] = true;
+            continue;
+        }
+        let ni = ni as usize;
+        if !is_pv[ni] {
+            need_copy[sig] = true;
+            continue;
+        }
+        if need_node[ni] {
+            continue;
+        }
+        need_node[ni] = true;
+        for &inp in &prog.node_inputs[ni] {
+            stack.push(inp as usize);
+        }
+    }
+    let pv: Vec<u32> = prog
+        .pv
+        .iter()
+        .copied()
+        .filter(|&ni| need_node[ni as usize])
+        .collect();
+    let copy_sigs: Vec<u32> = need_copy
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &c)| c.then_some(s as u32))
+        .collect();
+    let mut block_needed = vec![false; n_blocks];
+    for (ni, nd) in prog.nodes.iter().enumerate() {
+        if need_node[ni] {
+            block_needed[nd.blk as usize] = true;
+        }
+    }
+    let turning: Vec<usize> = turning
+        .iter()
+        .copied()
+        .filter(|&blk| block_needed[blk])
+        .collect();
+    Some(PartPreview {
+        pv,
+        copy_sigs,
+        turning,
+    })
+}
+
+/// Lightweight error returned by `PartControls::evaluate` on a worker thread,
+/// carrying its canonical ordering key so errors across parts are resolved in
+/// the exact same order as `Controls::evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PartControlError {
+    /// Iterative group `plan_group` (index in `Controls::plan`) did not settle.
+    LoopNotConverged { plan_group: usize },
+    /// Global signal `signal` became NaN or infinite.
+    NotFinite {
+        signal: usize,
+        block_type: &'static str,
+    },
+}
+
+impl PartControlError {
+    /// True when `self` would be reported before `other` by whole `Controls::evaluate`.
+    pub(crate) fn precedes(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                PartControlError::LoopNotConverged { plan_group: a },
+                PartControlError::LoopNotConverged { plan_group: b },
+            ) => a < b,
+            (PartControlError::LoopNotConverged { .. }, PartControlError::NotFinite { .. }) => true,
+            (PartControlError::NotFinite { .. }, PartControlError::LoopNotConverged { .. }) => {
+                false
+            }
+            (
+                PartControlError::NotFinite { signal: a, .. },
+                PartControlError::NotFinite { signal: b, .. },
+            ) => a < b,
+        }
+    }
+}
+
+/// Measurement-dependency ownership of a control block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepOwner {
+    /// Depends on no circuit measurement (pure time / constant / measurement-free).
+    None,
+    /// Depends only on measurements owned by circuit part `p`.
+    Part(usize),
+    /// Depends on measurements from multiple parts or a non-part source.
+    CrossPart,
+}
+
+impl DepOwner {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (DepOwner::None, x) | (x, DepOwner::None) => x,
+            (DepOwner::Part(a), DepOwner::Part(b)) if a == b => DepOwner::Part(a),
+            _ => DepOwner::CrossPart,
+        }
+    }
+}
+
+/// How a single control block is assigned across per-part control subgraphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockAssign {
+    /// Owned exclusively by part `p` (moved into `PartControls[p]`).
+    Unique(usize),
+    /// Replicated across multiple parts as a stateless copy; `canonical_part`
+    /// writes its outputs back to `Controls::values`.
+    Shared { canonical_part: usize },
+}
+
+/// Verified partition plan produced before `t = 0+` (`Controls::plan_partition`)
+/// and materialized right after `t = 0+` (`Controls::split_into_parts`).
+pub(crate) struct ControlsPartitionPlan {
+    n_parts: usize,
+    assign: Vec<BlockAssign>,
+    part_blocks: Vec<Vec<bool>>,
+    part_meas_slots: Vec<Vec<usize>>,
+    part_meas_map: Vec<Vec<u32>>,
+    preview_targets: Vec<Option<Vec<usize>>>,
+}
+
+impl ControlsPartitionPlan {
+    /// Global measurement slots read by part `p`, in local slot order.
+    pub(crate) fn part_meas_slots(&self, p: usize) -> &[usize] {
+        &self.part_meas_slots[p]
+    }
+}
+
+/// Self-contained control subgraph evaluated independently for one circuit part.
+///
+/// Owns its single-part blocks (including stateful ones moved from `Controls`
+/// after `t = 0+`) and local copies of any shared stateless sources. Grid
+/// points are evaluated through the regular compiled `evaluate` path (preserving
+/// `step_on_grid`, stateful commits and loop convergence bit-for-bit); instants
+/// within a step use `preview_part` and `vertices_part`.
+pub(crate) struct PartControls {
+    blocks: Vec<Option<Box<dyn Block + Send>>>,
+    block_types: Vec<&'static str>,
+    group_plan_index: Vec<usize>,
+    /// `(local_blk, global_blk)` for blocks moved exclusively from `Controls`.
+    unique_blocks: Vec<(usize, usize)>,
+    /// `(local_ni, global_ni)` for `Op::Init` nodes moved exclusively from `Controls`.
+    unique_inits: Vec<(usize, usize)>,
+    stateful: Vec<usize>,
+    /// Global `(first_signal, count)` ranges canonically owned by this part for
+    /// syncing back to `Controls::values`.
+    sync_ranges: Vec<(u32, u32)>,
+    h: f64,
+    started: bool,
+    values: Vec<f64>,
+    loop_iterations: u64,
+    ir: Program,
+    preview_plan: PartPreview,
+    detail_timing: bool,
+    preview_calls: u64,
+    preview_ns: u64,
+}
+
+impl PartControls {
+    /// True when this part owns no control blocks.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ir.nodes.is_empty()
+    }
+
+    /// Current grid-point signal values indexed by global signal index.
+    #[inline]
+    pub(crate) fn values(&self) -> &[f64] {
+        &self.values
+    }
+
+    /// Evaluates and commits this part's control subgraph at grid point `t`,
+    /// using only this part's local `measured` slice.
+    #[inline(never)]
+    pub(crate) fn evaluate(&mut self, t: f64, measured: &[f64]) -> Result<(), PartControlError> {
+        if self.ir.nodes.is_empty() {
+            return Ok(());
+        }
+        let ctx = Context {
+            t,
+            h: self.h,
+            start: !self.started,
+            measured,
+        };
+        let Program {
+            nodes,
+            groups,
+            terms,
+            prods,
+            ..
+        } = &mut self.ir;
+        let values = &mut self.values[..];
+        let mut buf = [0.0; MAX_OUTPUTS];
+        for (gi, g) in groups.iter().enumerate() {
+            let ns = &mut nodes[g.start as usize..g.end as usize];
+            if !g.iterate {
+                let nd = &mut ns[0];
+                let (first, n) = (nd.o as usize, nd.n as usize);
+                match nd.op {
+                    Op::Gen if n == 1 => {
+                        let mut one = [0.0];
+                        self.blocks[nd.blk as usize]
+                            .as_mut()
+                            .expect("block present")
+                            .evaluate(&ctx, values, &mut one);
+                        values[first] = one[0];
+                    }
+                    Op::Gen => {
+                        let out = &mut buf[..n];
+                        self.blocks[nd.blk as usize]
+                            .as_mut()
+                            .expect("block present")
+                            .evaluate(&ctx, values, out);
+                        values[first..first + n].copy_from_slice(out);
+                    }
+                    Op::Meas3(s) => {
+                        values[first..first + 3].copy_from_slice(&measured[s..s + 3]);
+                    }
+                    _ => {
+                        let y = eval1(&mut nd.op, &ctx, values, terms, prods);
+                        values[first] = y;
+                    }
+                }
+                continue;
+            }
+            let mut passes = 0;
+            loop {
+                let (mut change, mut scale) = (0.0_f64, 0.0_f64);
+                let mut non_finite = false;
+                for nd in ns.iter_mut() {
+                    let (first, n) = (nd.o as usize, nd.n as usize);
+                    if let Op::Gen = nd.op {
+                        let out = &mut buf[..n];
+                        self.blocks[nd.blk as usize]
+                            .as_mut()
+                            .expect("block present")
+                            .evaluate(&ctx, values, out);
+                        for (old, new) in values[first..first + n].iter_mut().zip(out.iter()) {
+                            if !new.is_finite() {
+                                non_finite = true;
+                            }
+                            change = change.max((new - *old).abs());
+                            scale = scale.max(new.abs());
+                            *old = *new;
+                        }
+                    } else {
+                        let new = eval1(&mut nd.op, &ctx, values, terms, prods);
+                        if !new.is_finite() {
+                            non_finite = true;
+                        }
+                        let old = values[first];
+                        change = change.max((new - old).abs());
+                        scale = scale.max(new.abs());
+                        values[first] = new;
+                    }
+                }
+                passes += 1;
+                if non_finite || change <= LOOP_TOLERANCE * scale {
+                    break;
+                }
+                if passes >= MAX_LOOP_ITERATIONS {
+                    return Err(PartControlError::LoopNotConverged {
+                        plan_group: self.group_plan_index[gi],
+                    });
+                }
+            }
+            self.loop_iterations += passes - 1;
+        }
+        let mut any_non_finite = false;
+        for nd in &self.ir.nodes {
+            let (first, n) = (nd.o as usize, nd.n as usize);
+            for &v in &self.values[first..first + n] {
+                any_non_finite |= !v.is_finite();
+            }
+        }
+        if any_non_finite {
+            return Err(self.first_non_finite());
+        }
+        for &i in &self.stateful {
+            self.blocks[i]
+                .as_mut()
+                .expect("block present")
+                .commit(&ctx, &self.values);
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    #[cold]
+    fn first_non_finite(&self) -> PartControlError {
+        let mut best: Option<(usize, &'static str)> = None;
+        for nd in &self.ir.nodes {
+            let (first, n) = (nd.o as usize, nd.n as usize);
+            for k in first..first + n {
+                if !self.values[k].is_finite() && best.is_none_or(|(b, _)| k < b) {
+                    best = Some((k, self.block_types[nd.blk as usize]));
+                }
+            }
+        }
+        let (signal, block_type) = best.expect("a non-finite signal");
+        PartControlError::NotFinite { signal, block_type }
+    }
+
+    /// Evaluates this part's preview sub-program at instant `t` within the step
+    /// into `out`, reading this part's own grid-point values and states.
+    #[inline]
+    pub(crate) fn preview_part(&mut self, t: f64, out: &mut [f64]) {
+        if !self.detail_timing {
+            self.preview_part_untimed(t, out);
+            return;
+        }
+        self.preview_calls += 1;
+        if self.preview_calls % PREVIEW_SAMPLE == 0 {
+            let started = crate::clock::Stopwatch::start();
+            self.preview_part_untimed(t, out);
+            self.preview_ns += (started.elapsed_s() * 1e9) as u64 * PREVIEW_SAMPLE;
+        } else {
+            self.preview_part_untimed(t, out);
+        }
+    }
+
+    #[inline]
+    fn preview_part_untimed(&self, t: f64, out: &mut [f64]) {
+        let prog = &self.ir;
+        let plan = &self.preview_plan;
+        for &s in &plan.copy_sigs {
+            let s = s as usize;
+            out[s] = self.values[s];
+        }
+        let mut outputs = [0.0; MAX_OUTPUTS];
+        for &ni in &plan.pv {
+            let nd = &prog.nodes[ni as usize];
+            let (first, n) = (nd.o as usize, nd.n as usize);
+            match nd.op {
+                Op::Gen => {
+                    outputs[..n].copy_from_slice(&self.values[first..first + n]);
+                    self.blocks[nd.blk as usize]
+                        .as_ref()
+                        .expect("block present")
+                        .preview(t, out, &mut outputs[..n]);
+                    out[first..first + n].copy_from_slice(&outputs[..n]);
+                }
+                _ => {
+                    out[first] = prev1(&nd.op, t, out, &prog.terms, &prog.prods);
+                }
+            }
+        }
+    }
+
+    /// True when any turning block (carrier) feeds this part's preview targets.
+    #[inline]
+    pub(crate) fn has_preview_vertices(&self) -> bool {
+        self.preview_plan.has_vertices()
+    }
+
+    /// Writes the turning times strictly between `ta` and `tb` of blocks
+    /// feeding this part's preview targets, in ascending order.
+    pub(crate) fn vertices_part(&self, ta: f64, tb: f64, out: &mut Vec<f64>) {
+        out.clear();
+        for &i in &self.preview_plan.turning {
+            self.blocks[i]
+                .as_ref()
+                .expect("block present")
+                .vertices(ta, tb, out);
+        }
+        if self.preview_plan.turning.len() > 1 {
+            out.sort_by(f64::total_cmp);
+        }
+    }
+
+    /// True when signal `sig` is canonically owned by this part.
+    #[inline]
+    pub(crate) fn owns_signal(&self, sig: usize) -> bool {
+        self.sync_ranges.iter().any(|&(first, n)| {
+            let first = first as usize;
+            sig >= first && sig < first + n as usize
+        })
+    }
+
+    /// Copies every signal canonically owned by this part into `global_values`.
+    #[inline]
+    pub(crate) fn sync_outputs_to(&self, global_values: &mut [f64]) {
+        for &(first, n) in &self.sync_ranges {
+            let first = first as usize;
+            let n = n as usize;
+            global_values[first..first + n].copy_from_slice(&self.values[first..first + n]);
+        }
+    }
+
+    /// Returns and resets loop iterations accumulated since the last sync.
+    #[inline]
+    pub(crate) fn take_loop_iterations(&mut self) -> u64 {
+        std::mem::take(&mut self.loop_iterations)
+    }
+
+    /// Number of previews counted on this part with detail timing enabled.
+    #[inline]
+    pub(crate) fn preview_calls(&self) -> u64 {
+        self.preview_calls
+    }
+
+    /// Estimated preview time on this part in seconds with detail timing enabled.
+    #[inline]
+    pub(crate) fn preview_seconds(&self) -> f64 {
+        self.preview_ns as f64 * 1e-9
+    }
+}
+
+impl Controls {
+    /// Checks whether all control blocks can be partitioned into independent
+    /// per-part `PartControls` subgraphs (allowing shared stateless sources to
+    /// be replicated across parts). Returns `None` when any block depends on
+    /// cross-part or non-part measurements, spans parts via a stateful block,
+    /// accepts instants within a step, or uses a DLL.
+    pub(crate) fn plan_partition(
+        &self,
+        n_parts: usize,
+        interpolated: bool,
+        measurement_owner: &[Option<usize>],
+        part_read_signals: &[Vec<usize>],
+        part_preview_signals: &[Option<Vec<usize>>],
+    ) -> Option<ControlsPartitionPlan> {
+        if self.is_empty()
+            || !self.external.is_empty()
+            || self.accepts_within_step(interpolated)
+            || !self.ir.pv_ok
+            || n_parts < 2
+            || part_read_signals.len() != n_parts
+            || part_preview_signals.len() != n_parts
+        {
+            return None;
+        }
+        let n_blocks = self.blocks.len();
+        let n_signals = self.values.len();
+        let prog = &self.ir;
+
+        for targets in part_preview_signals.iter().flatten() {
+            if targets.iter().any(|&s| s >= n_signals) {
+                return None;
+            }
+        }
+        let mut producer_block = vec![usize::MAX; n_signals];
+        for (b, &(first, n)) in self.ranges.iter().enumerate() {
+            for slot in &mut producer_block[first..first + n] {
+                *slot = b;
+            }
+        }
+        let mut node_of = vec![0usize; n_blocks];
+        let mut block_group = vec![0usize; n_blocks];
+        for (gi, g) in prog.groups.iter().enumerate() {
+            for (offset, nd) in prog.nodes[g.start as usize..g.end as usize]
+                .iter()
+                .enumerate()
+            {
+                let blk = nd.blk as usize;
+                node_of[blk] = g.start as usize + offset;
+                block_group[blk] = gi;
+            }
+        }
+
+        // Step 1: initial measurement ownership per block.
+        let mut dep_owner = vec![DepOwner::None; n_blocks];
+        for nd in &prog.nodes {
+            let blk = nd.blk as usize;
+            match nd.op {
+                Op::Meas(slot) => {
+                    dep_owner[blk] = match measurement_owner.get(slot).copied().flatten() {
+                        Some(p) if p < n_parts => DepOwner::Part(p),
+                        _ => DepOwner::CrossPart,
+                    };
+                }
+                Op::Meas3(slot) => {
+                    let a = measurement_owner.get(slot).copied().flatten();
+                    let b = measurement_owner.get(slot + 1).copied().flatten();
+                    let c = measurement_owner.get(slot + 2).copied().flatten();
+                    dep_owner[blk] = match (a, b, c) {
+                        (Some(p), Some(q), Some(r)) if p == q && q == r && p < n_parts => {
+                            DepOwner::Part(p)
+                        }
+                        _ => DepOwner::CrossPart,
+                    };
+                }
+                Op::Gen
+                    if matches!(
+                        self.labels[blk].1,
+                        "measurement" | "three_phase_measurement"
+                    ) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        // Step 2: propagate measurement dependencies forward in plan order.
+        for g in &prog.groups {
+            let mut owner = DepOwner::None;
+            for ni in g.start as usize..g.end as usize {
+                let blk = prog.nodes[ni].blk as usize;
+                owner = owner.merge(dep_owner[blk]);
+                for &sig in &prog.node_inputs[ni] {
+                    let src = producer_block[sig as usize];
+                    if src != usize::MAX {
+                        owner = owner.merge(dep_owner[src]);
+                    }
+                }
+            }
+            if owner == DepOwner::CrossPart {
+                return None;
+            }
+            for ni in g.start as usize..g.end as usize {
+                dep_owner[prog.nodes[ni].blk as usize] = owner;
+            }
+        }
+
+        // Step 3: backward reachability from each part's signal readers and
+        // measurement-owned blocks, preserving iterative groups atomically.
+        let mut needed = vec![vec![false; n_blocks]; n_parts];
+        let mut stack = Vec::new();
+        let pull_part =
+            |p: usize, seeds: &mut Vec<usize>, needed_p: &mut [bool]| -> Result<(), ()> {
+                while let Some(b) = seeds.pop() {
+                    if needed_p[b] {
+                        continue;
+                    }
+                    if let DepOwner::Part(q) = dep_owner[b] {
+                        if q != p {
+                            return Err(());
+                        }
+                    }
+                    let g = &prog.groups[block_group[b]];
+                    for ni in g.start as usize..g.end as usize {
+                        let b2 = prog.nodes[ni].blk as usize;
+                        if !needed_p[b2] {
+                            if let DepOwner::Part(q) = dep_owner[b2] {
+                                if q != p {
+                                    return Err(());
+                                }
+                            }
+                            needed_p[b2] = true;
+                            for &sig in &prog.node_inputs[ni] {
+                                let src = producer_block[sig as usize];
+                                if src != usize::MAX {
+                                    seeds.push(src);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+        for p in 0..n_parts {
+            stack.clear();
+            for &sig in &part_read_signals[p] {
+                let src = *producer_block.get(sig)?;
+                if src == usize::MAX {
+                    return None;
+                }
+                stack.push(src);
+            }
+            for (b, &owner) in dep_owner.iter().enumerate() {
+                if owner == DepOwner::Part(p) {
+                    stack.push(b);
+                }
+            }
+            pull_part(p, &mut stack, &mut needed[p]).ok()?;
+        }
+
+        // Step 4: assign any remaining unreferenced measurement-free blocks
+        // (e.g. blocks only observed by signal probes) to the single part
+        // already using their inputs when unique, else part 0.
+        for g in &prog.groups {
+            let first_blk = prog.nodes[g.start as usize].blk as usize;
+            if (0..n_parts).any(|p| needed[p][first_blk]) {
+                continue;
+            }
+            let mut single_part: Option<usize> = None;
+            let mut conflict = false;
+            for inputs in &prog.node_inputs[g.start as usize..g.end as usize] {
+                for &sig in inputs {
+                    let src = producer_block[sig as usize];
+                    if src == usize::MAX {
+                        continue;
+                    }
+                    let mut users = (0..n_parts).filter(|&p| needed[p][src]);
+                    if let Some(p0) = users.next() {
+                        if users.next().is_none() {
+                            match single_part {
+                                None => single_part = Some(p0),
+                                Some(prev) if prev != p0 => conflict = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let target = if conflict {
+                0
+            } else {
+                single_part.unwrap_or(0)
+            };
+            stack.clear();
+            stack.push(first_blk);
+            pull_part(target, &mut stack, &mut needed[target]).ok()?;
+        }
+
+        // Step 5: verify unique ownership or stateless replicability.
+        let mut assign = vec![BlockAssign::Unique(0); n_blocks];
+        for b in 0..n_blocks {
+            let mut users = (0..n_parts).filter(|&p| needed[p][b]);
+            let first = users.next().expect("every block assigned to a part");
+            if users.next().is_none() {
+                assign[b] = BlockAssign::Unique(first);
+            } else {
+                let ni = node_of[b];
+                if prog.groups[block_group[b]].iterate
+                    || self.block(b).has_state()
+                    || matches!(
+                        prog.nodes[ni].op,
+                        Op::Init { .. } | Op::Meas(_) | Op::Meas3(_)
+                    )
+                    || self.block(b).clone_stateless().is_none()
+                {
+                    return None;
+                }
+                assign[b] = BlockAssign::Shared {
+                    canonical_part: first,
+                };
+            }
+        }
+
+        // Step 6: build per-part local measurement mappings (contiguous triplets
+        // for `ThreePhaseMeasurement`).
+        let n_meas = measurement_owner.len();
+        let mut part_meas_slots = vec![Vec::new(); n_parts];
+        let mut part_meas_map = vec![vec![u32::MAX; n_meas]; n_parts];
+        for p in 0..n_parts {
+            let slots = &mut part_meas_slots[p];
+            let map = &mut part_meas_map[p];
+            for nd in &prog.nodes {
+                if !needed[p][nd.blk as usize] {
+                    continue;
+                }
+                match nd.op {
+                    Op::Meas(slot) => {
+                        let local = slots.len() as u32;
+                        slots.push(slot);
+                        map[slot] = local;
+                    }
+                    Op::Meas3(slot) => {
+                        let local = slots.len() as u32;
+                        slots.push(slot);
+                        slots.push(slot + 1);
+                        slots.push(slot + 2);
+                        map[slot] = local;
+                        map[slot + 1] = local + 1;
+                        map[slot + 2] = local + 2;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Some(ControlsPartitionPlan {
+            n_parts,
+            assign,
+            part_blocks: needed,
+            part_meas_slots,
+            part_meas_map,
+            preview_targets: part_preview_signals.to_vec(),
+        })
+    }
+
+    /// Materializes independent per-part `PartControls` from a verified `plan`,
+    /// moving single-part blocks out of `self` (preserving their `t = 0+` state
+    /// and `Op::Init` values) and cloning shared stateless blocks.
+    pub(crate) fn split_into_parts(&mut self, plan: &ControlsPartitionPlan) -> Vec<PartControls> {
+        let n_parts = plan.n_parts;
+        let n_signals = self.values.len();
+        let n_nodes = self.ir.nodes.len();
+        let mut global_is_pv = vec![false; n_nodes];
+        for &ni in &self.ir.pv {
+            global_is_pv[ni as usize] = true;
+        }
+        let mut out = Vec::with_capacity(n_parts);
+        for p in 0..n_parts {
+            let selected = &plan.part_blocks[p];
+            let meas_map = &plan.part_meas_map[p];
+            let mut local_prog = Program {
+                nodes: Vec::new(),
+                groups: Vec::new(),
+                terms: Vec::new(),
+                prods: Vec::new(),
+                pv: Vec::new(),
+                pv_ok: true,
+                producer_node: vec![u32::MAX; n_signals],
+                node_inputs: Vec::new(),
+            };
+            let mut local_blocks: Vec<Option<Box<dyn Block + Send>>> = Vec::new();
+            let mut block_types: Vec<&'static str> = Vec::new();
+            let mut group_plan_index: Vec<usize> = Vec::new();
+            let mut unique_blocks: Vec<(usize, usize)> = Vec::new();
+            let mut unique_inits: Vec<(usize, usize)> = Vec::new();
+            let mut stateful: Vec<usize> = Vec::new();
+            let mut turning: Vec<usize> = Vec::new();
+            let mut sync_ranges: Vec<(u32, u32)> = Vec::new();
+
+            for (gi, g) in self.ir.groups.iter().enumerate() {
+                let first_blk = self.ir.nodes[g.start as usize].blk as usize;
+                if !selected[first_blk] {
+                    debug_assert!((g.start as usize..g.end as usize)
+                        .all(|ni| !selected[self.ir.nodes[ni].blk as usize]));
+                    continue;
+                }
+                let start = local_prog.nodes.len() as u32;
+                group_plan_index.push(gi);
+                for ni in g.start as usize..g.end as usize {
+                    let nd = &self.ir.nodes[ni];
+                    let blk = nd.blk as usize;
+                    debug_assert!(selected[blk]);
+                    let local_blk = local_blocks.len();
+                    let local_ni = local_prog.nodes.len();
+                    let boxed: Box<dyn Block + Send> = match plan.assign[blk] {
+                        BlockAssign::Unique(owner) => {
+                            debug_assert_eq!(owner, p);
+                            unique_blocks.push((local_blk, blk));
+                            sync_ranges.push((nd.o, nd.n));
+                            self.blocks[blk]
+                                .take()
+                                .expect("unique block still in Controls")
+                                .into_built_in()
+                        }
+                        BlockAssign::Shared { canonical_part } => {
+                            if canonical_part == p {
+                                sync_ranges.push((nd.o, nd.n));
+                            }
+                            self.block(blk)
+                                .clone_stateless()
+                                .expect("shared block is stateless and replicable")
+                        }
+                    };
+                    if boxed.has_state() {
+                        stateful.push(local_blk);
+                    }
+                    if boxed.has_vertices() {
+                        turning.push(local_blk);
+                    }
+                    local_blocks.push(Some(boxed));
+                    block_types.push(self.labels[blk].1);
+
+                    let local_op = match nd.op {
+                        Op::Const(c) => Op::Const(c),
+                        Op::Gain { i, k } => Op::Gain { i, k },
+                        Op::Sum2 { a, b, sa, sb } => Op::Sum2 { a, b, sa, sb },
+                        Op::SumN { at, len } => {
+                            let new_at = local_prog.terms.len() as u32;
+                            local_prog.terms.extend_from_slice(
+                                &self.ir.terms[at as usize..(at + len) as usize],
+                            );
+                            Op::SumN { at: new_at, len }
+                        }
+                        Op::ProdN { at, len } => {
+                            let new_at = local_prog.prods.len() as u32;
+                            local_prog.prods.extend_from_slice(
+                                &self.ir.prods[at as usize..(at + len) as usize],
+                            );
+                            Op::ProdN { at: new_at, len }
+                        }
+                        Op::Quot { n, d, guard } => Op::Quot { n, d, guard },
+                        Op::Cmp { a, b } => Op::Cmp { a, b },
+                        Op::Lim { i, min, max } => Op::Lim { i, min, max },
+                        Op::Dead { i, lo, hi } => Op::Dead { i, lo, hi },
+                        Op::Meas(slot) => {
+                            let local = meas_map[slot];
+                            debug_assert_ne!(local, u32::MAX);
+                            Op::Meas(local as usize)
+                        }
+                        Op::Meas3(slot) => {
+                            let local = meas_map[slot];
+                            debug_assert_ne!(local, u32::MAX);
+                            debug_assert_eq!(meas_map[slot + 1], local + 1);
+                            debug_assert_eq!(meas_map[slot + 2], local + 2);
+                            Op::Meas3(local as usize)
+                        }
+                        Op::Init { i, value } => {
+                            if matches!(plan.assign[blk], BlockAssign::Unique(_)) {
+                                unique_inits.push((local_ni, ni));
+                            }
+                            Op::Init { i, value }
+                        }
+                        Op::Tri { f, min, max, phase } => Op::Tri { f, min, max, phase },
+                        Op::Sine {
+                            amplitude,
+                            omega,
+                            phase_rad,
+                            offset,
+                        } => Op::Sine {
+                            amplitude,
+                            omega,
+                            phase_rad,
+                            offset,
+                        },
+                        Op::Step {
+                            time_s,
+                            before,
+                            after,
+                        } => Op::Step {
+                            time_s,
+                            before,
+                            after,
+                        },
+                        Op::Ramp {
+                            start_time_s,
+                            slope_per_s,
+                            initial,
+                        } => Op::Ramp {
+                            start_time_s,
+                            slope_per_s,
+                            initial,
+                        },
+                        Op::Gen => Op::Gen,
+                    };
+
+                    for slot in &mut local_prog.producer_node[nd.o as usize..(nd.o + nd.n) as usize]
+                    {
+                        *slot = local_ni as u32;
+                    }
+                    local_prog.node_inputs.push(self.ir.node_inputs[ni].clone());
+                    if global_is_pv[ni] {
+                        local_prog.pv.push(local_ni as u32);
+                    }
+                    local_prog.nodes.push(Node {
+                        o: nd.o,
+                        n: nd.n,
+                        blk: local_blk as u32,
+                        op: local_op,
+                    });
+                }
+                local_prog.groups.push(Group {
+                    start,
+                    end: local_prog.nodes.len() as u32,
+                    iterate: g.iterate,
+                });
+            }
+
+            let preview_plan = match &plan.preview_targets[p] {
+                Some(targets) => build_part_preview(
+                    &local_prog,
+                    &turning,
+                    local_blocks.len(),
+                    n_signals,
+                    targets,
+                )
+                .expect("verified preview targets"),
+                None => {
+                    let all_targets: Vec<usize> = local_prog
+                        .nodes
+                        .iter()
+                        .flat_map(|nd| nd.o as usize..(nd.o + nd.n) as usize)
+                        .collect();
+                    build_part_preview(
+                        &local_prog,
+                        &turning,
+                        local_blocks.len(),
+                        n_signals,
+                        &all_targets,
+                    )
+                    .expect("valid local program")
+                }
+            };
+
+            out.push(PartControls {
+                blocks: local_blocks,
+                block_types,
+                group_plan_index,
+                unique_blocks,
+                unique_inits,
+                stateful,
+                sync_ranges,
+                h: self.h,
+                started: self.started,
+                values: self.values.clone(),
+                loop_iterations: 0,
+                ir: local_prog,
+                preview_plan,
+                detail_timing: self.detail_timing,
+                preview_calls: 0,
+                preview_ns: 0,
+            });
+        }
+        out
+    }
+
+    /// Reclaims single-part blocks, `Op::Init` states, signal values, loop
+    /// iteration counts and preview timings from `parts` back into `self` so
+    /// whole-circuit evaluation can seamlessly continue from the exact state
+    /// reached by `PartControls`.
+    #[allow(dead_code)]
+    pub(crate) fn reclaim_from_parts(&mut self, parts: &mut [Option<Box<PartControls>>]) {
+        for slot in parts.iter_mut() {
+            let Some(mut pc) = slot.take() else {
+                continue;
+            };
+            pc.sync_outputs_to(&mut self.values);
+            self.loop_iterations += pc.take_loop_iterations();
+            if pc.preview_calls > 0 {
+                self.preview_calls
+                    .fetch_add(pc.preview_calls, Ordering::Relaxed);
+                self.preview_ns.fetch_add(pc.preview_ns, Ordering::Relaxed);
+            }
+            self.started |= pc.started;
+            for &(local_blk, global_blk) in &pc.unique_blocks {
+                let b = pc.blocks[local_blk].take().expect("unique block present");
+                self.blocks[global_blk] = Some(StoredBlock::BuiltIn(b));
+            }
+            for &(local_ni, global_ni) in &pc.unique_inits {
+                if let (
+                    Op::Init { value: src, .. },
+                    Op::Init {
+                        value: ref mut dst, ..
+                    },
+                ) = (&pc.ir.nodes[local_ni].op, &mut self.ir.nodes[global_ni].op)
+                {
+                    *dst = *src;
+                }
+            }
+        }
     }
 }

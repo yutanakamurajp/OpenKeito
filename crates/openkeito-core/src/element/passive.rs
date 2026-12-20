@@ -91,6 +91,10 @@ impl Element for ControlledResistor {
     fn reads_signals(&self) -> bool {
         true
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.signal);
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         let v = signals[self.signal];
         let r = if v < self.r_min {
@@ -555,6 +559,10 @@ impl Element for ControlledInductor {
     fn reads_signals(&self) -> bool {
         true
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.value.signal);
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         self.value.read(signals)
     }
@@ -769,6 +777,10 @@ impl Element for ControlledCapacitor {
         (self.state, self.f_prev) = self.saved;
     }
     fn reads_signals(&self) -> bool {
+        true
+    }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.value.signal);
         true
     }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {

@@ -251,11 +251,15 @@ pub(crate) struct BergeronLine<const M: usize = 3> {
     /// not once per stage with everything else of the circuit in between.
     ahead: [Option<Cached<M>>; 2],
     cache: Cell<Option<Cached<M>>>,
-    /// What a line whose ends are solved apart keeps besides
-    /// (`LinkEnds::split`); `None` otherwise. The functions that a line
-    /// solved whole runs in every step are those it had before the ends
-    /// could be solved apart: the per-end ones are kept apart from them, as
-    /// sharing them slowed every Bergeron line by 40 % (`bergeron_ring_per_step`).
+    /// What a line whose ends are solved apart keeps besides: created upfront
+    /// by `LinkEnds::split` (pinned) or on demand by `ends_apart` /
+    /// `end_alone`, and dropped again once both ends have advanced together
+    /// for long enough that their histories match (`record_both_apart`).
+    /// `None` otherwise so that whole-circuit steps keep one history. The
+    /// functions that a line solved whole runs in every step are those it had
+    /// before the ends could be solved apart: the per-end ones are kept apart
+    /// from them, as sharing them slowed every Bergeron line by 40 %
+    /// (`bergeron_ring_per_step`).
     apart: Option<Box<Apart<M>>>,
 }
 
@@ -327,6 +331,14 @@ struct Apart<const M: usize> {
     /// (`end_terms`).
     terms: RegularTerms<M>,
     end_terms: [EndTerms<M>; 2],
+    /// Consecutive complete regular steps pushed identically to both ends via
+    /// `record_both_apart`, used to re-merge into a single history.
+    synced_steps: u64,
+    /// Every stage pushed in the present step via `record_both_apart` was
+    /// clean (no pending action, split part, or active undo).
+    step_clean: bool,
+    /// Explicitly split via `LinkEnds::split`: kept apart without re-merging.
+    pinned: bool,
 }
 
 /// See `Apart::terms`.
@@ -1102,9 +1114,13 @@ impl<const M: usize> History<M> {
             && to.one_cell.len() == self.one_cell.len()
             && to.step <= self.step
         {
-            // The values of the steps completed since.
+            // The values of the steps completed since, capped to the ring
+            // length so a reset target slot stays O(ring_len).
             let mask = self.at_places.len().wrapping_sub(1);
-            for step in to.step..self.step {
+            let start_step = to
+                .step
+                .max(self.step.saturating_sub(self.at_places.len() as u64));
+            for step in start_step..self.step {
                 let k = step as usize & mask;
                 to.at_places[k] = self.at_places[k];
                 to.one_cell[k] = self.one_cell[k];
@@ -1469,11 +1485,12 @@ impl<const M: usize> LineConst<M> {
     /// to one of two its value for both stages. The weights are not
     /// negative, the same for every stage, add up to 1 for a cell read, and
     /// weighted by the length of the cells that read add up to at most the
-    /// length of a cell read: a lossless line between passive terminations
-    /// does not grow, whatever the actions (checked by numbers; the
-    /// algebraic proof is open). On regular steps this is the straight line
-    /// between the same place of two steps; on cells of unequal lengths it
-    /// is of first order.
+    /// length of a cell read: a `bergeron_line` (or passive pole-free
+    /// `frequency_dependent_line`) between linear passive terminations with
+    /// switches does not grow after the lock, whatever the actions
+    /// (docs/numerical-method.md, "Remap after the lock"). On regular steps
+    /// this is the straight line between the same place of two steps; on
+    /// cells of unequal lengths it is of first order.
     #[inline(never)]
     fn remap(&self, h: &History<M>, k: usize, end: usize, cell: ReadCell) -> f64 {
         let q = self.modes[k].tau / self.step_s;
@@ -1926,10 +1943,96 @@ impl<const M: usize> BergeronLine<M> {
         }
     }
 
+    /// Materializes `Apart` from the single synchronized history on demand.
+    #[cold]
+    #[inline(never)]
+    fn init_apart(&mut self, pinned: bool) {
+        let mut empty = History::new();
+        empty.places = self.hist.places;
+        let published = if pinned {
+            std::array::from_fn(|_| std::array::from_fn(|_| self.hist.clone()))
+        } else {
+            std::array::from_fn(|_| std::array::from_fn(|_| empty.clone()))
+        };
+        let terms = if self.ahead.iter().any(Option::is_some) {
+            Cell::new((self.hist.step, 0, self.ahead))
+        } else {
+            no_terms()
+        };
+        self.apart = Some(Box::new(Apart {
+            hist: self.hist.clone(),
+            work: [EndWork::new(), EndWork::new()],
+            published,
+            stale: true,
+            terms,
+            end_terms: [EndTerms(no_terms()), EndTerms(no_terms())],
+            synced_steps: 0,
+            step_clean: true,
+            pinned,
+        }));
+    }
+
+    /// Re-merges the separate history of end 1 into `self.hist` and drops
+    /// `Apart` once both ends have advanced identically long enough that all
+    /// retained samples, step boundaries, and cell caches match bit for bit.
+    #[cold]
+    #[inline(never)]
+    fn remerge_apart(&mut self) {
+        let n = self.c.n;
+        let apart = self.apart.as_ref().expect("ends solved apart");
+        debug_assert_eq!(self.hist.step, apart.hist.step);
+        debug_assert_eq!(self.hist.first_step, apart.hist.first_step);
+        debug_assert_eq!(self.hist.samples.len(), apart.hist.samples.len());
+        debug_assert_eq!(self.hist.first.len(), apart.hist.first.len());
+        debug_assert_eq!(self.hist.cell, apart.hist.cell);
+        debug_assert!(self
+            .hist
+            .first
+            .iter()
+            .zip(apart.hist.first.iter())
+            .all(|(&f0, &f1)| f0 - self.hist.dropped == f1 - apart.hist.dropped));
+        debug_assert!(self
+            .hist
+            .samples
+            .iter()
+            .zip(apart.hist.samples.iter())
+            .all(|(s0, s1)| s0.fraction.to_bits() == s1.fraction.to_bits()
+                && s0.marks == 0
+                && s1.marks == 0
+                && s0.acts == 0
+                && s1.acts == 0
+                && s0.ends == s1.ends
+                && (0..n).all(|k| s0.a[1][k].to_bits() == s1.a[1][k].to_bits())));
+        debug_assert!((self.hist.first_step..self.hist.step).all(|s| {
+            self.hist.one_cell_of(s).is_some() == apart.hist.one_cell_of(s).is_some()
+                && match (
+                    self.hist.at_places_of(s as i64),
+                    apart.hist.at_places_of(s as i64),
+                ) {
+                    (Some(v0), Some(v1)) => (0..2)
+                        .all(|j| (0..n).all(|k| v0[j][1][k].to_bits() == v1[j][1][k].to_bits())),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }));
+        debug_assert!(!matches!(self.hist.undone, Some((s, _, _)) if s >= self.hist.first_step));
+        debug_assert!(!matches!(apart.hist.undone, Some((s, _, _)) if s >= apart.hist.first_step));
+        self.hist.actions[1] = apart.hist.actions[1];
+        self.hist.start_actions[0][1] = apart.hist.start_actions[0][1];
+        self.hist.start_actions[1][1] = apart.hist.start_actions[1][1];
+        self.hist.last_act[1] = apart.hist.last_act[1];
+        self.hist.last_mark[1] = apart.hist.last_mark[1];
+        self.hist.undone = None;
+        self.apart = None;
+    }
+
     /// End `end` on its own, reading the other end's own history (as it was
     /// at the start of the step: `LineConst::actions_read`, `undo`); the
     /// copies for the other end are then out of date.
     fn end_alone(&mut self, end: usize) -> LineEnd<'_, M> {
+        if self.apart.is_none() {
+            self.init_apart(false);
+        }
         let BergeronLine {
             c,
             hist,
@@ -1940,6 +2043,8 @@ impl<const M: usize> BergeronLine<M> {
         } = self;
         let apart = apart.as_mut().expect("ends solved apart");
         apart.stale = true;
+        apart.synced_steps = 0;
+        apart.step_clean = true;
         let Apart {
             hist: hist1,
             work: [work0, work1],
@@ -1985,14 +2090,60 @@ impl<const M: usize> BergeronLine<M> {
         // before it ended. `begin_part` and `after_action` empty this, so
         // nothing here belongs to a step that is split.
         let key = (stage.alpha.to_bits(), stage.time_fraction.to_bits());
+        if let Some(apart) = &self.apart {
+            // When the ends are solved apart, an end whose history changed in
+            // the present step sees its own action while the other end still
+            // sees the start of the step. Read each end from its own history
+            // when either end changed; when neither changed both ends share
+            // the same cached term.
+            if self.hist.unchanged_in_step() && apart.hist.unchanged_in_step() {
+                for c in self.ahead.iter().flatten() {
+                    if (c.alpha, c.fraction) == key {
+                        return *c;
+                    }
+                }
+                return self.history_of_end(0, stage);
+            }
+            let c0 = self.history_of_end(0, stage);
+            let c1 = self.history_of_end(1, stage);
+            return Cached {
+                alpha: c0.alpha,
+                fraction: c0.fraction,
+                e: [c0.e[0], c1.e[1]],
+                j: [c0.j[0], c1.j[1]],
+            };
+        }
         for c in self.ahead.iter().flatten() {
             if (c.alpha, c.fraction) == key {
                 return *c;
             }
         }
-        if self.apart.is_some() {
-            // Both ends are at the same place; `ahead` stays empty.
-            return self.history_of_end(0, stage);
+        self.history_of_stage(stage)
+    }
+
+    /// The history term of `stage` of the present step for `end`.
+    #[inline]
+    fn history_for_end(&self, end: usize, stage: &Stage) -> Cached<M> {
+        let key = (stage.alpha.to_bits(), stage.time_fraction.to_bits());
+        if let Some(apart) = &self.apart {
+            let unchanged = if end == 0 {
+                self.hist.unchanged_in_step()
+            } else {
+                apart.hist.unchanged_in_step()
+            };
+            if unchanged {
+                for c in self.ahead.iter().flatten() {
+                    if (c.alpha, c.fraction) == key {
+                        return *c;
+                    }
+                }
+            }
+            return self.history_of_end(end, stage);
+        }
+        for c in self.ahead.iter().flatten() {
+            if (c.alpha, c.fraction) == key {
+                return *c;
+            }
         }
         self.history_of_stage(stage)
     }
@@ -2057,6 +2208,8 @@ impl<const M: usize> BergeronLine<M> {
         if let Some(apart) = &mut self.apart {
             apart.hist.begin(a);
             apart.stale = true;
+            apart.synced_steps = 0;
+            apart.step_clean = true;
         }
         self.clear_apart(true);
     }
@@ -2221,8 +2374,21 @@ impl<const M: usize> BergeronLine<M> {
     #[inline(never)]
     fn record_both_apart(&mut self, stage: &Stage, a: Waves<M>) {
         let (keep, n) = (self.c.keep, self.c.n);
-        self.hist.push(stage, a, keep, n);
         let apart = self.apart.as_mut().expect("ends solved apart");
+        let clean = self.hist.action == Action::None
+            && apart.hist.action == Action::None
+            && self.hist.acted == 0
+            && apart.hist.acted == 0
+            && self.hist.part.is_none()
+            && apart.hist.part.is_none()
+            && !matches!(self.hist.undone, Some((s, _, _)) if s >= self.hist.step)
+            && !matches!(apart.hist.undone, Some((s, _, _)) if s >= apart.hist.step)
+            && self.hist.step == apart.hist.step;
+        if !clean {
+            apart.synced_steps = 0;
+            apart.step_clean = false;
+        }
+        let complete0 = self.hist.push(stage, a, keep, n);
         let complete = apart.hist.push(stage, a, keep, n);
         for work in &apart.work {
             work.end_cache.set(None);
@@ -2243,6 +2409,20 @@ impl<const M: usize> BergeronLine<M> {
             // end are made when the ends are next solved apart.
             apart.stale = true;
             self.ahead = terms;
+            if clean && complete0 && apart.step_clean && self.hist.step == apart.hist.step {
+                apart.synced_steps += 1;
+                if !apart.pinned
+                    && apart.synced_steps >= keep + 2
+                    && self.hist.first_step == apart.hist.first_step
+                    && self.hist.samples.len() == apart.hist.samples.len()
+                    && self.hist.cell == apart.hist.cell
+                {
+                    self.remerge_apart();
+                }
+            } else {
+                apart.synced_steps = 0;
+                apart.step_clean = true;
+            }
         }
     }
 
@@ -2397,7 +2577,7 @@ impl<const M: usize> Element for BergeronLine<M> {
         let n = self.c.n;
         let (end, p) = (k / n, k % n);
         let nodes = &self.c.ends[end];
-        let j = self.history(stage).j[end];
+        let j = self.history_for_end(end, stage).j[end];
         (1..n).fold(self.c.g[p][0] * volt(x, nodes[0]), |s, q| {
             s + self.c.g[p][q] * volt(x, nodes[q])
         }) - j[p]
@@ -2422,6 +2602,8 @@ impl<const M: usize> Element for BergeronLine<M> {
         ));
         if let Some(apart) = &mut self.apart {
             apart.hist.begin_part(h, t_start, t_end, ends_at_grid_point);
+            apart.synced_steps = 0;
+            apart.step_clean = false;
         }
         self.cache.set(None);
         // What was computed ahead is for a step that is solved whole.
@@ -2441,6 +2623,8 @@ impl<const M: usize> Element for BergeronLine<M> {
                 self.hist.act(bits);
             }
             Some(apart) => {
+                apart.synced_steps = 0;
+                apart.step_clean = false;
                 if ends[0] {
                     self.hist.act(1);
                 }
@@ -2465,6 +2649,8 @@ impl<const M: usize> Element for BergeronLine<M> {
         self.hist.restore();
         if let Some(apart) = &mut self.apart {
             apart.hist.restore();
+            apart.synced_steps = 0;
+            apart.step_clean = false;
         }
         self.cache.set(None);
         self.ahead = [None; 2];
@@ -2541,23 +2727,81 @@ impl<const M: usize> LinkEnds for BergeronLine<M> {
             .iter()
             .all(|d| !matches!(d, Delay::Whole(1)))
     }
+    fn min_travel_steps(&self) -> u64 {
+        self.c.delay[..self.c.n]
+            .iter()
+            .map(|d| match *d {
+                Delay::Whole(w) => w.max(0) as u64,
+                Delay::Fraction(s) => s.floor().max(0.0) as u64,
+            })
+            .min()
+            .unwrap_or(1)
+    }
+    fn max_chunk_steps(&self) -> u64 {
+        let min_steps = self.min_travel_steps();
+        // After `LOCK_ACTIONS`, 2S-DIRK reads only unmarked cell samples via
+        // `remap` up to `step + 1 - tau/h`, so `min_steps - 1` steps never
+        // depend on step `S` (even within `TRAVEL_TIME_TOLERANCE`). Under the
+        // trapezoidal rule (or without remap), a whole-step delay reads
+        // `(step - m + 1, 0.0)` and an action at step `S - 1` can be amended on
+        // step `S`, so `min_steps - 2` keeps every read strictly before `S - 1`.
+        let margin = if !self.c.trapezoidal && self.c.remap {
+            1
+        } else {
+            2
+        };
+        min_steps.saturating_sub(margin).max(1)
+    }
+    fn extend_keep(&mut self, extra: u64) {
+        if extra == 0 {
+            return;
+        }
+        self.c.keep += extra;
+        let ring_len = (self.c.keep as usize + 2).next_power_of_two();
+        let resize_hist = |h: &mut History<M>| {
+            if h.at_places.len() < ring_len {
+                h.at_places = vec![None; ring_len];
+                h.one_cell = vec![false; ring_len];
+            }
+        };
+        resize_hist(&mut self.hist);
+        if let Some(apart) = &mut self.apart {
+            resize_hist(&mut apart.hist);
+            for copies in &mut apart.published {
+                for c in copies {
+                    resize_hist(c);
+                }
+            }
+            apart.stale = true;
+        }
+    }
+    fn both_ends_locked(&self) -> bool {
+        match &self.apart {
+            Some(apart) => {
+                let min0 = self.hist.start_actions[0][0].min(self.hist.start_actions[1][0]);
+                let min1 = apart.hist.start_actions[0][1].min(apart.hist.start_actions[1][1]);
+                self.hist.actions[0] + min1 >= LOCK_ACTIONS
+                    && apart.hist.actions[1] + min0 >= LOCK_ACTIONS
+            }
+            None => {
+                let min0 = self.hist.start_actions[0][0].min(self.hist.start_actions[1][0]);
+                let min1 = self.hist.start_actions[0][1].min(self.hist.start_actions[1][1]);
+                self.hist.actions[0] + min1 >= LOCK_ACTIONS
+                    && self.hist.actions[1] + min0 >= LOCK_ACTIONS
+            }
+        }
+    }
     fn split(&mut self) {
         debug_assert!(self.hist.samples.is_empty());
-        self.apart = Some(Box::new(Apart {
-            hist: self.hist.clone(),
-            work: [EndWork::new(), EndWork::new()],
-            published: std::array::from_fn(|_| std::array::from_fn(|_| self.hist.clone())),
-            stale: true,
-            terms: no_terms(),
-            end_terms: [EndTerms(no_terms()), EndTerms(no_terms())],
-        }));
+        self.init_apart(true);
         self.cache.set(None);
         self.ahead = [None; 2];
     }
     fn ends_apart(&mut self) -> [EndView<'_>; 2] {
+        if self.apart.is_none() {
+            self.init_apart(false);
+        }
         // Both ends are at the start of the same step.
-        let step = self.hist.step;
-        let q = (step % 2) as usize;
         let BergeronLine {
             c,
             hist,
@@ -2573,13 +2817,28 @@ impl<const M: usize> LinkEnds for BergeronLine<M> {
             published: [copies0, copies1],
             stale,
             end_terms: [EndTerms(terms0), EndTerms(terms1)],
+            synced_steps,
+            step_clean,
             ..
         } = &mut **apart.as_mut().expect("ends solved apart");
-        if std::mem::take(stale) {
+        *synced_steps = 0;
+        *step_clean = true;
+        let q = if std::mem::take(stale) {
             // Taken whole since: each end as it is now, for the other.
-            hist.publish(&mut copies0[q], q);
-            hist1.publish(&mut copies1[q], q);
-        }
+            hist.publish(&mut copies0[0], 0);
+            hist1.publish(&mut copies1[0], 0);
+            copies0[1].step = 0;
+            copies1[1].step = 0;
+            hist.changed[1] = 0;
+            hist1.changed[1] = 0;
+            0
+        } else {
+            debug_assert_eq!(copies0[0].step, copies1[0].step);
+            debug_assert_eq!(copies0[1].step, copies1[1].step);
+            usize::from(copies0[1].step > copies0[0].step)
+        };
+        debug_assert_eq!(copies0[q].step, hist.step);
+        debug_assert_eq!(copies1[q].step, hist1.step);
         let [even0, odd0] = copies0;
         let [even1, odd1] = copies1;
         let ((read0, write0), (read1, write1)) = if q == 0 {
@@ -3475,6 +3734,410 @@ mod tests {
             t0 += 0.29;
         }
         assert!(kept > 30 && declined > 30, "{kept} {declined}");
+    }
+
+    #[derive(Clone, Copy)]
+    struct ApartStep {
+        use_views: bool,
+        split_end0: bool,
+        act_end0: bool,
+        act_end1: bool,
+        half_end1: bool,
+    }
+
+    /// Runs one step apart on `l` using either `ends_apart` (`use_views = true`)
+    /// or `end_alone` (`rhs_end` / `advance_end` / `begin_part_end` /
+    /// `after_action_end`), returning the `rhs` samples read at both ends and
+    /// the currents recorded at the grid point.
+    fn step_apart_case(
+        l: &mut BergeronLine,
+        method: Method,
+        stages: &Stages,
+        h: f64,
+        cfg: ApartStep,
+        v: impl Fn(f64) -> f64,
+    ) -> (Vec<[u64; 6]>, [u64; 6]) {
+        let s = l.hist.step;
+        let t0 = s as f64 * h;
+        let parts: Vec<(f64, f64)> = if cfg.split_end0 {
+            vec![(t0, t0 + 0.3 * h), (t0 + 0.3 * h, t0 + h)]
+        } else {
+            vec![(t0, t0 + h)]
+        };
+        let end1_stages = if cfg.half_end1 {
+            &stages.half_steps
+        } else {
+            &stages.regular
+        };
+        let mut reads = Vec::new();
+        if cfg.use_views {
+            let [mut end0, mut end1] = l.ends_apart();
+            for (k, &(ta, te)) in parts.iter().enumerate() {
+                let split = parts.len() > 1;
+                if split {
+                    end0.begin_part(ta, te, k + 1 == parts.len());
+                }
+                if cfg.act_end0 && ((!split && k == 0) || (split && k == 1)) {
+                    end0.after_action();
+                }
+                let part = Stages::new(method, te - ta);
+                let these = if split {
+                    &part.regular
+                } else {
+                    &stages.regular
+                };
+                for stage in these {
+                    let mut b = [0.0; 6];
+                    end0.rhs(stage, &mut b);
+                    reads.push(b.map(f64::to_bits));
+                    let place = (ta + stage.time_fraction * (te - ta)) / h;
+                    let mut x = [0.0; 6];
+                    x[0] = v(place);
+                    x[1] = 0.5 * v(place + 0.25);
+                    end0.advance(stage, &x);
+                }
+            }
+            if cfg.act_end1 {
+                end1.after_action();
+            }
+            for stage in end1_stages {
+                let mut b = [0.0; 6];
+                end1.rhs(stage, &mut b);
+                reads.push(b.map(f64::to_bits));
+                let place = s as f64 + stage.time_fraction;
+                let mut x = [0.0; 6];
+                x[3] = 0.6 * v(place + 0.5);
+                x[4] = -0.3 * v(place);
+                end1.advance(stage, &x);
+            }
+            end0.publish();
+            end1.publish();
+        } else {
+            for (k, &(ta, te)) in parts.iter().enumerate() {
+                let split = parts.len() > 1;
+                if split {
+                    l.begin_part_end(0, ta, te, k + 1 == parts.len());
+                }
+                if cfg.act_end0 && ((!split && k == 0) || (split && k == 1)) {
+                    l.after_action_end(0);
+                }
+                let part = Stages::new(method, te - ta);
+                let these = if split {
+                    &part.regular
+                } else {
+                    &stages.regular
+                };
+                for stage in these {
+                    let mut b = [0.0; 6];
+                    l.rhs_end(0, stage, &mut b);
+                    reads.push(b.map(f64::to_bits));
+                    let place = (ta + stage.time_fraction * (te - ta)) / h;
+                    let mut x = [0.0; 6];
+                    x[0] = v(place);
+                    x[1] = 0.5 * v(place + 0.25);
+                    l.advance_end(0, stage, &x);
+                }
+            }
+            if cfg.act_end1 {
+                l.after_action_end(1);
+            }
+            for stage in end1_stages {
+                let mut b = [0.0; 6];
+                l.rhs_end(1, stage, &mut b);
+                reads.push(b.map(f64::to_bits));
+                let place = s as f64 + stage.time_fraction;
+                let mut x = [0.0; 6];
+                x[3] = 0.6 * v(place + 0.5);
+                x[4] = -0.3 * v(place);
+                l.advance_end(1, stage, &x);
+            }
+        }
+        let currents = std::array::from_fn(|k| l.current_at_grid(k).to_bits());
+        (reads, currents)
+    }
+
+    /// Runs one whole-circuit regular step on `l`, returning the `rhs` bits of
+    /// every stage.
+    fn step_whole_case(
+        l: &mut BergeronLine,
+        stages: &Stages,
+        h: f64,
+        v: impl Fn(f64) -> f64,
+    ) -> Vec<[u64; 6]> {
+        let s = l.hist.step;
+        let t0 = s as f64 * h;
+        let mut reads = Vec::new();
+        for stage in &stages.regular {
+            let mut b = [0.0; 6];
+            l.rhs(t0, stage, &mut b);
+            reads.push(b.map(f64::to_bits));
+            let place = s as f64 + stage.time_fraction;
+            let mut x = [0.0; 6];
+            x[0] = v(place);
+            x[1] = 0.5 * v(place + 0.25);
+            x[3] = 0.6 * v(place + 0.5);
+            x[4] = -0.3 * v(place);
+            l.advance(stage, &x);
+        }
+        reads
+    }
+
+    #[test]
+    fn lazy_apart_remerges_and_matches_pinned_to_the_bit() {
+        let h = 1e-5;
+        let v = |place: f64| (1.3 * place).sin() + 0.25 * (0.41 * place).cos() + 0.1 * place;
+        for method in [Method::TwoStageDirk, Method::Trapezoidal] {
+            for use_views in [false, true] {
+                for (tau, resistance) in [(2.4e-5, 0.0), (3.7e-5, 4.0), (3e-5 * (1.0 + 1e-13), 0.0)]
+                {
+                    let stages = Stages::new(method, h);
+                    let mut lazy = line(tau, resistance);
+                    let mut pinned = line(tau, resistance);
+                    lazy.prepare(&stages).unwrap();
+                    pinned.prepare(&stages).unwrap();
+                    assert!(lazy.apart());
+                    pinned.split();
+                    assert!(lazy.apart.is_none());
+                    assert!(pinned.apart.as_ref().is_some_and(|a| a.pinned));
+                    for l in [&mut lazy, &mut pinned] {
+                        for stage in &stages.initial {
+                            let x = solution(l, stage, 1.0);
+                            l.advance(stage, &x);
+                        }
+                    }
+                    let keep = lazy.c.keep;
+                    // Phase 1: synchronized whole steps stay on a single history.
+                    for s in 0..5 {
+                        assert_eq!(
+                            step_whole_case(&mut lazy, &stages, h, v),
+                            step_whole_case(&mut pinned, &stages, h, v),
+                            "phase 1 {method:?} views={use_views} tau={tau} step={s}"
+                        );
+                        assert!(lazy.apart.is_none());
+                    }
+                    // Phase 2: apart steps with actions and splits materialize `Apart` lazily.
+                    for (split_end0, act_end0, act_end1) in
+                        [(true, true, false), (false, false, true)]
+                    {
+                        let cfg = ApartStep {
+                            use_views,
+                            split_end0,
+                            act_end0,
+                            act_end1,
+                            half_end1: false,
+                        };
+                        assert_eq!(
+                            step_apart_case(&mut lazy, method, &stages, h, cfg, v),
+                            step_apart_case(&mut pinned, method, &stages, h, cfg, v),
+                            "phase 2 {method:?} views={use_views} tau={tau}"
+                        );
+                        assert!(lazy.apart.as_ref().is_some_and(|a| !a.pinned));
+                    }
+                    // Phase 3: synchronized whole steps re-merge after `keep + 2` clean steps.
+                    // Trapezoidal leaves `Action::Sampled` for the first step after an action,
+                    // so allow one extra step before the clean run begins.
+                    let extra = u64::from(method == Method::Trapezoidal);
+                    for s in 0..keep + 2 + extra {
+                        assert_eq!(
+                            step_whole_case(&mut lazy, &stages, h, v),
+                            step_whole_case(&mut pinned, &stages, h, v),
+                            "phase 3 {method:?} views={use_views} tau={tau} step={s}"
+                        );
+                        if s + 1 < keep + 2 {
+                            assert!(lazy.apart.is_some());
+                        }
+                    }
+                    assert!(
+                        lazy.apart.is_none(),
+                        "{method:?} views={use_views} tau={tau} did not re-merge"
+                    );
+                    assert!(pinned.apart.is_some());
+                    // Phase 4: continued single-history steps match pinned to the bit.
+                    for s in 0..5 {
+                        assert_eq!(
+                            step_whole_case(&mut lazy, &stages, h, v),
+                            step_whole_case(&mut pinned, &stages, h, v),
+                            "phase 4 {method:?} views={use_views} tau={tau} step={s}"
+                        );
+                        assert!(lazy.apart.is_none());
+                    }
+                    // Phase 5: a second apart action re-materializes `Apart`, then re-merges again.
+                    let resplit = ApartStep {
+                        use_views,
+                        split_end0: true,
+                        act_end0: false,
+                        act_end1: true,
+                        half_end1: false,
+                    };
+                    assert_eq!(
+                        step_apart_case(&mut lazy, method, &stages, h, resplit, v),
+                        step_apart_case(&mut pinned, method, &stages, h, resplit, v),
+                        "phase 5 {method:?} views={use_views} tau={tau}"
+                    );
+                    assert!(lazy.apart.as_ref().is_some_and(|a| !a.pinned));
+                    for s in 0..keep + 2 + extra {
+                        assert_eq!(
+                            step_whole_case(&mut lazy, &stages, h, v),
+                            step_whole_case(&mut pinned, &stages, h, v),
+                            "phase 6 {method:?} views={use_views} tau={tau} step={s}"
+                        );
+                    }
+                    assert!(lazy.apart.is_none());
+                    for s in 0..4 {
+                        assert_eq!(
+                            step_whole_case(&mut lazy, &stages, h, v),
+                            step_whole_case(&mut pinned, &stages, h, v),
+                            "phase 7 {method:?} views={use_views} tau={tau} step={s}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_apart_remerges_and_resplits_under_cell_remap() {
+        let h = 1e-5;
+        let stages = Stages::new(Method::TwoStageDirk, h);
+        let v = |place: f64| (0.9 * place).sin() - 0.3 * (0.27 * place).cos() + 0.05 * place;
+        let mut lazy = line(3.6e-5, 3.0);
+        let mut pinned = line(3.6e-5, 3.0);
+        lazy.prepare(&stages).unwrap();
+        pinned.prepare(&stages).unwrap();
+        assert!(lazy.hist.places.iter().all(Option::is_some));
+        pinned.split();
+        for l in [&mut lazy, &mut pinned] {
+            for stage in &stages.initial {
+                let x = solution(l, stage, 0.5);
+                l.advance(stage, &x);
+            }
+        }
+        // Drive both ends past `LOCK_ACTIONS` with mixed split steps and half steps
+        // so 2S-DIRK cell remap is active on both ends.
+        for s in 0..LOCK_ACTIONS {
+            let cfg = ApartStep {
+                use_views: true,
+                split_end0: s % 2 == 0,
+                act_end0: s % 2 == 0,
+                act_end1: s % 2 == 1,
+                half_end1: s % 3 == 1,
+            };
+            assert_eq!(
+                step_apart_case(&mut lazy, Method::TwoStageDirk, &stages, h, cfg, v),
+                step_apart_case(&mut pinned, Method::TwoStageDirk, &stages, h, cfg, v),
+                "lock step {s}"
+            );
+        }
+        let apart_hist = &lazy.apart.as_ref().unwrap().hist;
+        assert!(lazy
+            .c
+            .remap_cell(
+                [&lazy.hist, apart_hist],
+                &lazy.hist,
+                &stages.regular[0],
+                Some(0)
+            )
+            .is_some());
+        // `keep + 2` clean steps re-merge while keeping remap active and `one_cell` intact.
+        let keep = lazy.c.keep;
+        for s in 0..keep + 2 {
+            assert_eq!(
+                step_whole_case(&mut lazy, &stages, h, v),
+                step_whole_case(&mut pinned, &stages, h, v),
+                "remerge step {s}"
+            );
+        }
+        assert!(lazy.apart.is_none());
+        assert!(lazy.hist.actions[0] + lazy.hist.actions[1] >= LOCK_ACTIONS);
+        assert!(lazy.hist.one_cell_of(lazy.hist.step - 1).is_some());
+        assert!(lazy
+            .c
+            .remap_cell(
+                [&lazy.hist, &lazy.hist],
+                &lazy.hist,
+                &stages.regular[0],
+                Some(0)
+            )
+            .is_some());
+        // Whole steps under single-history remap match pinned bit for bit.
+        for s in 0..6 {
+            assert_eq!(
+                step_whole_case(&mut lazy, &stages, h, v),
+                step_whole_case(&mut pinned, &stages, h, v),
+                "single-history remap step {s}"
+            );
+            assert!(lazy.apart.is_none());
+        }
+        // Re-split on demand under active remap (using both `ends_apart` and `end_alone`),
+        // then re-merge once more.
+        for use_views in [true, false] {
+            let cfg = ApartStep {
+                use_views,
+                split_end0: true,
+                act_end0: true,
+                act_end1: true,
+                half_end1: true,
+            };
+            assert_eq!(
+                step_apart_case(&mut lazy, Method::TwoStageDirk, &stages, h, cfg, v),
+                step_apart_case(&mut pinned, Method::TwoStageDirk, &stages, h, cfg, v),
+                "resplit views={use_views}"
+            );
+            assert!(lazy.apart.is_some());
+            for s in 0..keep + 2 {
+                assert_eq!(
+                    step_whole_case(&mut lazy, &stages, h, v),
+                    step_whole_case(&mut pinned, &stages, h, v),
+                    "second remerge views={use_views} step={s}"
+                );
+            }
+            assert!(lazy.apart.is_none());
+            for s in 0..4 {
+                assert_eq!(
+                    step_whole_case(&mut lazy, &stages, h, v),
+                    step_whole_case(&mut pinned, &stages, h, v),
+                    "after second remerge views={use_views} step={s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_split_is_pinned_and_does_not_remerge() {
+        let h = 1e-5;
+        let stages = Stages::new(Method::TwoStageDirk, h);
+        let v = |place: f64| (0.7 * place).sin() + 1.0;
+        let mut l = line(2.4e-5, 0.0);
+        l.prepare(&stages).unwrap();
+        l.split();
+        assert!(l.apart.as_ref().is_some_and(|a| a.pinned));
+        for stage in &stages.initial {
+            let x = solution(&l, stage, 1.0);
+            l.advance(stage, &x);
+        }
+        let keep = l.c.keep;
+        for _ in 0..keep + 10 {
+            step_whole_case(&mut l, &stages, h, v);
+            assert!(l.apart.as_ref().is_some_and(|a| a.pinned));
+        }
+        step_apart_case(
+            &mut l,
+            Method::TwoStageDirk,
+            &stages,
+            h,
+            ApartStep {
+                use_views: true,
+                split_end0: true,
+                act_end0: true,
+                act_end1: false,
+                half_end1: false,
+            },
+            v,
+        );
+        for _ in 0..keep + 10 {
+            step_whole_case(&mut l, &stages, h, v);
+            assert!(l.apart.as_ref().is_some_and(|a| a.pinned));
+        }
     }
 
     /// Time of `rhs` and `advance` per line and step in a ring of n lines,

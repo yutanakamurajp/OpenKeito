@@ -61,6 +61,9 @@ impl Element for ConverterSource {
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         self.source.read_signals(signals)
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        self.source.signal_indices(out)
+    }
     fn stamp_phasor(&self, _omega: f64, m: &mut dyn Stamp<Complex64>) {
         // The branch current flows from `a` to `b` through the source: it
         // leaves `a`, so it is minus the injection.
@@ -149,6 +152,9 @@ impl Element for ConverterDcSource {
     }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         self.source.read_signals(signals)
+    }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        self.source.signal_indices(out)
     }
     fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
         self.source.rhs_phasor(omega, b);

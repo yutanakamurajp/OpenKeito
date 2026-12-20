@@ -43,6 +43,7 @@ pub(super) fn to_abc(dq0: [f64; 3], theta: f64) -> [f64; 3] {
     ]
 }
 
+#[derive(Clone)]
 pub(super) struct AbcToDq0 {
     inputs: [usize; 3],
     angle: usize,
@@ -75,8 +76,12 @@ impl Block for AbcToDq0 {
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
     }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct Dq0ToAbc {
     d: usize,
     q: usize,
@@ -113,6 +118,9 @@ impl Block for Dq0ToAbc {
     }
     fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
         self.write(signals, out);
+    }
+    fn clone_stateless(&self) -> Option<Box<dyn Block + Send>> {
+        Some(Box::new(self.clone()))
     }
 }
 

@@ -529,6 +529,19 @@ impl Element for VoltageDependentLoad {
     fn reads_signals(&self) -> bool {
         true
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        for p in &self.powers {
+            if let LoadPower::Signal(k) = *p {
+                out.push(k);
+            }
+        }
+        if let Some(f) = &self.frequency {
+            if let FrequencySource::Signal(k) = f.source {
+                out.push(k);
+            }
+        }
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         let u = self.voltage_pu();
         self.window.push(square_sum(self.seen));

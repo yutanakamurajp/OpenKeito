@@ -471,6 +471,10 @@ pub struct Simulator {
     whole_switching: bool,
     /// See `with_part_order`.
     part_order: u64,
+    /// Disables per-part `PartControls` in unit tests so `PartControls` can be
+    /// compared bit-for-bit against whole `Controls` on the same `each` path.
+    #[cfg(test)]
+    disable_part_controls: bool,
 }
 
 impl std::fmt::Debug for Simulator {
@@ -787,6 +791,8 @@ impl Simulator {
             each: None,
             whole_switching: false,
             part_order: 0,
+            #[cfg(test)]
+            disable_part_controls: false,
             switching: m.simulation.switching(),
             crossings,
             stage_history: net.elements.iter().any(|e| e.decoupled_ends().is_some()),
@@ -916,6 +922,14 @@ impl Simulator {
     #[cfg(test)]
     pub(crate) fn without_plain_steps(mut self) -> Self {
         self.plain = false;
+        self
+    }
+
+    /// Disables per-part `PartControls`, keeping whole-circuit `Controls`
+    /// evaluation alongside per-part switching (`each.rs`).
+    #[cfg(test)]
+    pub(crate) fn without_part_controls(mut self) -> Self {
+        self.disable_part_controls = true;
         self
     }
 
@@ -1142,7 +1156,14 @@ impl Simulator {
         stats.timing.factorize_s += started.elapsed_s();
         match failed {
             Some((p, e)) => Err(self.part_error(p, e, t)),
-            None => Ok(()),
+            None => {
+                if alpha == self.alpha_regular {
+                    if let Some(each) = self.each.as_mut() {
+                        each.sync_regular_condition(lu);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1322,6 +1343,10 @@ impl Simulator {
         };
         let mut counts = Counts::default();
         let mut failed = None;
+        let mut plain_peaks: &mut [(f64, f64)] = match self.each.as_mut() {
+            Some(each) if !each.plain_peaks.is_empty() => &mut each.plain_peaks[..],
+            _ => &mut [],
+        };
         if self.part_groups.len() == 2 {
             let mut group = PartGroup {
                 first_part: 0,
@@ -1333,6 +1358,7 @@ impl Simulator {
                 x_first: &mut w.x_first,
                 x: &mut w.x,
                 staged: staged_parts,
+                part_peaks: plain_peaks,
                 counts: Counts::default(),
                 error: None,
             };
@@ -1353,6 +1379,11 @@ impl Simulator {
                     let unknowns = last.unknowns.end - first.unknowns.start;
                     let values = outputs.staged_of_parts[bounds[1] - 1].end
                         - outputs.staged_of_parts[bounds[0]].start;
+                    let group_peaks = if plain_peaks.is_empty() {
+                        &mut [][..]
+                    } else {
+                        take(&mut plain_peaks, parts.len())
+                    };
                     groups.push(std::sync::Mutex::new(PartGroup {
                         first_part: bounds[0],
                         parts,
@@ -1363,6 +1394,7 @@ impl Simulator {
                         x_first: take(&mut x_first, unknowns),
                         x: take(&mut x, unknowns),
                         staged: take(&mut staged, values),
+                        part_peaks: group_peaks,
                         counts: Counts::default(),
                         error: None,
                     }));
@@ -1389,6 +1421,9 @@ impl Simulator {
             // What the other parts counted in this step depends on how far
             // they came: it is left out.
             return Err(self.part_error(p, error, t));
+        }
+        if let Some(each) = self.each.as_mut() {
+            each.absorb_plain_peaks();
         }
 
         // The links.
@@ -1576,6 +1611,21 @@ impl Simulator {
                 *out = self.controls.values[i];
             }
         }
+        self.emit_row(t, w, sink, stats)
+    }
+
+    /// Buffers `w.row` (already populated including any signal columns) at time
+    /// `t` and flushes to the sink in batches of `OUTPUT_BATCH`.
+    pub(in crate::sim) fn emit_row<F>(
+        &self,
+        t: f64,
+        w: &mut Work,
+        sink: &mut F,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError>
+    where
+        F: FnMut(f64, &[f64]) -> std::io::Result<()>,
+    {
         w.out_times.push(t);
         w.out_values.extend_from_slice(&w.row);
         w.growth.note(&w.row);
@@ -1785,7 +1835,7 @@ impl Simulator {
         w: &mut Work,
         stats: &mut RunStats,
     ) -> Result<Option<f64>, SimError> {
-        let locate = locate && !self.crossings.is_empty();
+        let locate = locate && self.crossings.any_watching(&self.elements);
         let mut found: Option<f64> = None;
         let mut stage_fraction = None;
         if locate {
@@ -1930,8 +1980,12 @@ impl Simulator {
         t.total_s = started.elapsed_s();
         t.solve_s = (t.total_s - t.factorize_s - t.output_s).max(0.0);
         if self.detail_timing {
-            t.control_preview_calls = self.controls.preview_calls();
-            t.control_preview_s = self.controls.preview_seconds();
+            let (part_calls, part_s) = self
+                .each
+                .as_ref()
+                .map_or((0, 0.0), each::Each::preview_timing);
+            t.control_preview_calls = self.controls.preview_calls() + part_calls;
+            t.control_preview_s = self.controls.preview_seconds() + part_s;
             LAST_DETAIL_CONTROL_S.with(|c| c.set(t.control_s));
         }
         (stats, result)
@@ -2275,7 +2329,16 @@ impl Simulator {
         }
         self.emit(0.0, w, sink, stats)?;
         let divided = !self.layout.is_whole();
-        for step in 0..self.steps {
+        let mut step = 0u64;
+        while step < self.steps {
+            if self.each.is_some() {
+                if let Some(plan) = self.chunk_plan(step, C::ENABLED, steady, w, stats) {
+                    let count = plan.count;
+                    self.step_chunk(step, plan, stages, &mut matrix, w, sink, stats)?;
+                    step += count;
+                    continue;
+                }
+            }
             let call_controller = C::ENABLED && (step + 1) % interval_steps == 0;
             // In a divided circuit, the time of the steps with actions: what
             // solving the parts side by side in those steps could shorten.
@@ -2323,6 +2386,7 @@ impl Simulator {
             if (step + 1) % self.interval == 0 {
                 self.emit((step + 1) as f64 * h, w, sink, stats)?;
             }
+            step += 1;
         }
         Ok(())
     }
@@ -2893,6 +2957,8 @@ impl Simulator {
             // A changed value can be the gate of a thyristor, which changes
             // its zero-crossing function (see `act`).
             self.crossings.start_valid = false;
+        } else {
+            self.crossings.invalidate_if_newly_watching(&self.elements);
         }
         if changed {
             self.after_action_all();
@@ -2993,6 +3059,33 @@ impl Simulator {
         controller: &mut C,
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
+        self.end_of_step_inner(
+            t1,
+            split,
+            false,
+            call_controller,
+            w,
+            steady,
+            controller,
+            stats,
+        )
+    }
+
+    /// Like `end_of_step`, skipping whole-circuit control evaluation when
+    /// `controls_done` is true (per-part `PartControls` already evaluated and
+    /// synchronized `self.controls.values`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::sim) fn end_of_step_inner<C: ControllerHook>(
+        &mut self,
+        t1: f64,
+        split: bool,
+        controls_done: bool,
+        call_controller: bool,
+        w: &mut Work,
+        steady: &mut Option<Steady>,
+        controller: &mut C,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
         stats.steps += 1;
         if let Some(a) = w.alternation.as_mut() {
             a.sample(
@@ -3008,10 +3101,12 @@ impl Simulator {
         if let Some(s) = steady.as_mut() {
             s.check(t1, &w.x, &w.row);
         }
-        if C::ENABLED {
-            self.evaluate_controls_with_controller(t1, call_controller, w, stats, controller)?;
-        } else if !self.controls.is_empty() {
-            self.evaluate_controls(t1, &w.measured, stats)?;
+        if !controls_done {
+            if C::ENABLED {
+                self.evaluate_controls_with_controller(t1, call_controller, w, stats, controller)?;
+            } else if !self.controls.is_empty() {
+                self.evaluate_controls(t1, &w.measured, stats)?;
+            }
         }
         for ((_, k), last) in self
             .grid_forming_limits

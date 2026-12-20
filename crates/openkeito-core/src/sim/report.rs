@@ -192,6 +192,11 @@ pub struct RunStats {
     /// solved over the whole circuit.
     pub switching_by_parts: bool,
     pub switching_whole_reason: Option<&'static str>,
+    /// True when the control blocks were partitioned into per-part
+    /// `PartControls` subgraphs and evaluated independently per part.
+    /// Not part of the serialized summary.
+    #[serde(skip)]
+    pub(crate) controls_by_parts: bool,
     /// In a divided circuit: the steps not solved as steps without an
     /// action (`steps_solved_by_parts`), whose time is
     /// `Timing::action_steps_s`.

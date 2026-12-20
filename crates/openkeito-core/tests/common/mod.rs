@@ -16,6 +16,7 @@
 pub mod convergence;
 pub mod metamorphic;
 pub mod phasors;
+pub mod proptest_support;
 pub mod random_rings;
 
 use openkeito_core::{RunStats, SimError, Simulator};

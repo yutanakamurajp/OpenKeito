@@ -386,6 +386,10 @@ impl Element for ControlledVoltageSource {
     fn reads_signals(&self) -> bool {
         true
     }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.value.signal);
+        true
+    }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {
         response(self.value.follow(signals))
     }
@@ -430,6 +434,10 @@ impl Element for ControlledCurrentSource {
         self.value.at(t)
     }
     fn reads_signals(&self) -> bool {
+        true
+    }
+    fn signal_indices(&self, out: &mut Vec<usize>) -> bool {
+        out.push(self.value.signal);
         true
     }
     fn read_signals(&mut self, signals: &[f64]) -> SignalResponse {

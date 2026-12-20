@@ -1025,10 +1025,19 @@ fn auto_threads_follow_the_affinity_mask_of_the_process() {
             serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap())
                 .unwrap();
         assert_eq!(summary["status"], "completed", "{summary}");
-        (
-            summary["solver"]["threads"].as_u64().unwrap(),
-            std::fs::read(out.join("result.csv")).unwrap(),
-        )
+        // Passive parts skip `grid_point` and `plain_step` uses one thread for
+        // parts this small, so `solver.threads` may stay 1 even when multiple
+        // cores are in the affinity mask; `timing.thread_choice.candidates`
+        // still caps at `available_threads().min(parts)`.
+        let used = summary["solver"]["threads"].as_u64().unwrap();
+        let max_threads = summary["timing"]
+            .get("thread_choice")
+            .and_then(|c| c["candidates"].as_array())
+            .and_then(|a| a.last())
+            .and_then(Value::as_u64)
+            .unwrap_or(used);
+        assert!((1..=max_threads).contains(&used), "{summary}");
+        (max_threads, std::fs::read(out.join("result.csv")).unwrap())
     };
     let (threads, rows) = run("all", None);
     assert_eq!(threads as usize, openkeito_core::available_threads().min(3));
@@ -1059,17 +1068,36 @@ fn the_summary_reports_the_parts_and_the_threads_of_a_divided_circuit() {
         assert_eq!(code, 0, "{summary}");
         (summary, std::fs::read(out.join("result.csv")).unwrap())
     };
-    // Three areas joined by two lines; the model asks for two threads. The
-    // run measures whether they gain in its steps with switching actions,
-    // which it starts on the threads: the most that solved a step is two
-    // (on a machine with two cores or more).
+    // Three areas joined by two lines; the model asks for two threads.
+    // Passive parts skip `grid_point` and `plain_step` takes one thread for
+    // parts this small, so `solver.threads` lies in `1..=cores.min(2)` and
+    // follows `timing.thread_choice`, whose candidates are `[1, 2]` on a
+    // machine with two cores or more.
     let (summary, rows) = run("model", &[]);
     assert_eq!(summary["simulation"]["partitioning"], "every_line");
     assert_eq!(summary["simulation"]["threads"], 2);
     assert_eq!(summary["solver"]["parts"], 3);
     assert_eq!(summary["solver"]["links"], 2);
     let cores = openkeito_core::available_threads() as u64;
-    assert_eq!(summary["solver"]["threads"], cores.min(2));
+    let used = summary["solver"]["threads"].as_u64().unwrap();
+    assert!((1..=cores.min(2)).contains(&used), "{summary}");
+    if cores >= 2 {
+        let choice = &summary["timing"]["thread_choice"];
+        assert_eq!(choice["candidates"], serde_json::json!([1, 2]));
+        let chosen = choice["threads"].as_u64().unwrap();
+        assert!(
+            choice["candidates"]
+                .as_array()
+                .unwrap()
+                .contains(&choice["threads"]),
+            "{summary}"
+        );
+        if choice["searches"].as_u64() == Some(1) {
+            assert_eq!(used, chosen, "{summary}");
+        }
+    } else {
+        assert!(summary["timing"].get("thread_choice").is_none());
+    }
     let unknowns = summary["solver"]["unknowns"].as_u64().unwrap();
     assert!(summary["solver"]["largest_part_unknowns"].as_u64().unwrap() < unknowns);
     assert_eq!(
