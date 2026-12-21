@@ -2109,9 +2109,16 @@ impl Simulator {
             })
             .min()
             .unwrap_or(MAX_CHUNK as u64);
-        let chunk_max = if chunk_outputs_ok && controls_chunk_ok && peaks_by_part && raw_chunk >= 2
+        let chunk_cap = self
+            .max_chunk
+            .map_or(MAX_CHUNK as u64, |n| n.max(1).min(MAX_CHUNK as u64));
+        let chunk_max = if chunk_outputs_ok
+            && controls_chunk_ok
+            && peaks_by_part
+            && raw_chunk >= 2
+            && chunk_cap >= 2
         {
-            raw_chunk.min(MAX_CHUNK as u64)
+            raw_chunk.min(chunk_cap)
         } else {
             0
         };
@@ -2965,7 +2972,7 @@ impl Simulator {
     /// and committing events, counts, controls, limits, and output rows in
     /// exact chronological and model order.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn step_chunk<F>(
+    pub(super) fn step_chunk<F, O>(
         &mut self,
         step: u64,
         plan: ChunkPlan,
@@ -2974,9 +2981,12 @@ impl Simulator {
         w: &mut Work,
         sink: &mut F,
         stats: &mut RunStats,
+        obs_start: Option<Stopwatch>,
+        observer: &mut O,
     ) -> Result<(), SimError>
     where
         F: FnMut(f64, &[f64]) -> std::io::Result<()>,
+        O: super::StepObserver,
     {
         let count = plan.count;
         debug_assert!((2..=MAX_CHUNK as u64).contains(&count));
@@ -3350,6 +3360,12 @@ impl Simulator {
         {
             self.each_mut().chunk_steps_run += count;
         }
+        let obs_compute_ns = if O::ENABLED {
+            let start = obs_start.expect("observer enabled");
+            Stopwatch::start().since_ns(&start)
+        } else {
+            0
+        };
         // Emit output rows recorded inside the chunk in exact chronological order.
         let mut emit_idx = 0usize;
         for j in 0..count {
@@ -3381,6 +3397,15 @@ impl Simulator {
                 self.emit_row(s_next as f64 * h, w, sink, stats)?;
                 emit_idx += 1;
             }
+        }
+        if O::ENABLED {
+            let start = obs_start.expect("observer enabled");
+            let total_ns = if emit_idx > 0 {
+                Stopwatch::start().since_ns(&start).max(obs_compute_ns)
+            } else {
+                obs_compute_ns
+            };
+            observer.on_step(step, count, obs_compute_ns, total_ns);
         }
         Ok(())
     }

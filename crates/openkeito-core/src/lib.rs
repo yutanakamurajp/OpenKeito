@@ -27,7 +27,7 @@ pub use netlist::{component_nodes, ComponentNodes};
 pub use phasor::{FrequencyScanner, ScanColumn, ScanStats};
 pub use prepared::PreparedModel;
 #[doc(hidden)]
-pub use sim::last_detail_control_s;
+pub use sim::{last_detail_control_s, StepTimingRecord};
 pub use sim::{
     ArtificialLineReport, Column, Equations, PartBalanceReport, PhasorValue, RunStats, SimError,
     Simulator, Stages, SteadyStateReport, SwitchEvent, ThreadChoiceReport, ThreadDecision, Timing,

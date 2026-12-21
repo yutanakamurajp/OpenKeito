@@ -998,6 +998,37 @@ impl Table {
     }
 }
 
+/// Thin wrapper around the production result writer (`Table`) for benchmark
+/// examples that compare compute-only runs against OKBIN v1 and CSV output.
+#[doc(hidden)]
+pub struct ResultWriter(Table);
+
+impl ResultWriter {
+    /// Creates `result.csv` or `result.okbin` in `out` using the same writer,
+    /// buffering, and header format as `openkeito run`.
+    pub fn create(
+        out: &Path,
+        force: bool,
+        format: ResultFormat,
+        columns: &Value,
+        names: &[String],
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let dir = OutDir::prepare(out, force)?;
+        let table = Table::create(Some(&dir), format, false, columns, names, false, false)?;
+        Ok(Self(table))
+    }
+
+    /// Writes one time-domain result row.
+    pub fn row(&mut self, time_s: f64, values: &[f64]) -> std::io::Result<()> {
+        self.0.row(time_s, values.iter().copied().map(Some))
+    }
+
+    /// Flushes and closes the result file.
+    pub fn finish(&mut self) -> std::io::Result<()> {
+        self.0.finish().map(|_| ())
+    }
+}
+
 /// Writes `summary.json` (when there is a directory) and returns the output
 /// of the command. It is written last and as a whole ([`output::write_atomic`]):
 /// a directory with a `summary.json` holds a result whose end state is known.

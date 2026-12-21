@@ -5,6 +5,18 @@ OpenKeito の変更履歴。Conventional Commits 1.0.0 のコミットをもと�
 
 ## Unreleased
 
+## 0.39.1 (2026-12-21)
+
+モデル形式は `"0.24"` のまま。既存 54 モデル（`examples/` 51 件と `benchmarks/models/` 3 件）の出力・`events.csv`・`benchmarks/work_counts.json` は前の版と変わらない。
+
+### Performance & Benchmarking
+
+* **core, cli:** リアルタイム性能評価（実時間比 RTF と 1 刻み / 窓チャンクの壁時計時間分布）のための計測基盤を追加した。`openkeito-core` に静的ディスパッチの `StepObserver`（通常経路は `NoObserver` で単相化されホットループへのオーバーヘッド 0）および `#[doc(hidden)]` の `StepTimingRecord`・`Simulator::with_max_chunk`・`Simulator::run_with_step_observer` を導入し、既存公開 API・出力・`benchmarks/work_counts.json`・モデル形式 `"0.24"` を不変に保った。`openkeito-cli` に事前確保バッファと本番 `ResultFormat`（`none` / `binary` / `csv`）を使うベンチマーク例 `examples/realtime_bench.rs`（`required-features = ["native"]`）を、`scripts/realtime_eval.py` に 6 モデル種 × 5 刻み幅 × 出力 3 モードの自動評価・スモーク検証ハーネスを追加し、`crates/openkeito-core/tests/realtime_observer.rs` と `python/tests/test_realtime_eval.py` でビット一致・チャンク制御・ジェネレータ検証を固定した。
+
+### Documentation
+
+* **docs:** 全 6 モデル種 × 5 刻み幅（1, 5, 10, 20, 50 µs）× 出力 5 条件（`none` / OKBIN v1 / CSV、間引き 1・10）のリアルタイム性能実測結果を `docs/performance.md`（新節「Real-time performance: scale limits and per-step latency」）に追記した。主環境（Intel Core Ultra 9 285K・Windows 11 Pro ベアメタル・バランス電源プラン・P コア固定）と補助環境（AMD Ryzen 9 9900X・Linux 6.18 WSL2・物理コア固定）について、オフライン実時間比（`RTF <= 1.0`、窓チャンク L ≥ 2 含む）と毎刻み同期 HIL 基準（L = 1 固定）を分離して規模上限表・代表 1 刻み分布表（`median`・`mean`・`p99`・`p99.9`・`p99.99`・`steady max`・`all-step max`・`Chunk max`）・未確定/未達項目を正確に記録し、`NoObserver` の本番 CLI 一致と `StepObserver` 観測オーバーヘッド（+61.7 ns/step 等）、`stats.events` `Vec` 倍増再確保スパイク（32 台 PWM で最大 18.6–19.9 ms）、`OUTPUT_BATCH = 256` 同期 CSV 書出スパイク（`p99.9` 205–3,976 µs）、`threads: "auto"` 再探索影響（`p99.9` 最大 +62.7 %）、WSL2 仮想化テールジッタ、ハードリアルタイム（HIL）に必要な 7 領域、および再現コマンドを整理した。あわせて `docs/capabilities.md` の「What it cannot do yet」にハードリアルタイム / HIL 制約の 1 行とリンクを追記した。コード・`benchmarks/work_counts.json`・モデル形式 `"0.24"` は無変更。
+
 ## 0.39.0 (2026-12-20)
 
 モデル形式を `"0.24"` に上げる（`inductor`・`coupled_rl` の `artificial_line`）。形式 `"0.23"` までの既存 53 モデル（`examples/` 50 件と `benchmarks/models/` 3 件）の出力・`events.csv`・`benchmarks/work_counts.json` の既存項目は変わらない（新しい代表例 `examples/artificial_line_two_area.json` の項目のみ `benchmarks/work_counts.json` に追加）。

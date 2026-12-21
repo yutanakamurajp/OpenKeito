@@ -284,6 +284,50 @@ where
     }
 }
 
+/// Per-step or per-chunk wall-clock timing emitted by [`Simulator::run_with_step_observer`].
+///
+/// `count == 1` denotes a single simulation step (`step`); `count >= 2` denotes
+/// a windowed multi-step chunk covering `step .. step + count`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepTimingRecord {
+    pub step: u64,
+    pub count: u64,
+    pub compute_ns: u64,
+    pub total_ns: u64,
+}
+
+pub(in crate::sim) trait StepObserver {
+    const ENABLED: bool;
+    fn on_step(&mut self, step: u64, count: u64, compute_ns: u64, total_ns: u64);
+}
+
+struct NoObserver;
+
+impl StepObserver for NoObserver {
+    const ENABLED: bool = false;
+    #[inline(always)]
+    fn on_step(&mut self, _step: u64, _count: u64, _compute_ns: u64, _total_ns: u64) {}
+}
+
+struct FnObserver<O>(O);
+
+impl<O> StepObserver for FnObserver<O>
+where
+    O: FnMut(StepTimingRecord),
+{
+    const ENABLED: bool = true;
+    #[inline]
+    fn on_step(&mut self, step: u64, count: u64, compute_ns: u64, total_ns: u64) {
+        (self.0)(StepTimingRecord {
+            step,
+            count,
+            compute_ns,
+            total_ns,
+        });
+    }
+}
+
 /// The factors of the system matrix, part by part.
 struct Matrix {
     lu: Lu,
@@ -473,6 +517,9 @@ pub struct Simulator {
     whole_switching: bool,
     /// See `with_part_order`.
     part_order: u64,
+    /// Optional cap on the windowed multi-step chunk length (`each.rs`).
+    /// `Some(1)` disables windowed chunking (`L = 1`).
+    max_chunk: Option<u64>,
     /// Disables per-part `PartControls` in unit tests so `PartControls` can be
     /// compared bit-for-bit against whole `Controls` on the same `each` path.
     #[cfg(test)]
@@ -793,6 +840,7 @@ impl Simulator {
             each: None,
             whole_switching: false,
             part_order: 0,
+            max_chunk: None,
             #[cfg(test)]
             disable_part_controls: false,
             switching: m.simulation.switching(),
@@ -917,6 +965,15 @@ impl Simulator {
     /// that. The variable `OPENKEITO_PART_ORDER` does the same for a run.
     pub fn with_part_order(mut self, order: u64) -> Self {
         self.part_order = order;
+        self
+    }
+
+    /// Caps the windowed multi-step chunk length (`each.rs`). `Some(1)`
+    /// disables windowed chunking so every step is solved and observed
+    /// individually (`L = 1`). Values below 1 are clamped to 1.
+    #[doc(hidden)]
+    pub fn with_max_chunk(mut self, max_chunk: Option<u64>) -> Self {
+        self.max_chunk = max_chunk.map(|n| n.max(1));
         self
     }
 
@@ -1920,7 +1977,29 @@ impl Simulator {
     where
         F: FnMut(f64, &[f64]) -> std::io::Result<()>,
     {
-        self.run_with_stats_inner(sink, 1, NoController)
+        self.run_with_stats_inner(sink, 1, NoController, NoObserver)
+    }
+
+    /// Like `run_with_stats`, invoking `on_step` with wall-clock timing after
+    /// every step (or windowed multi-step chunk) for benchmarking.
+    ///
+    /// `on_step` is called only after both the solve and any output emission
+    /// for that step or chunk succeed. If `sink` returns an I/O error during a
+    /// mid-run flush, the failing step or chunk is not delivered to `on_step`
+    /// (so observed counts sum to `stats.steps` minus that step or chunk),
+    /// whereas an error during the final post-loop flush occurs after all
+    /// steps have already been reported.
+    #[doc(hidden)]
+    pub fn run_with_step_observer<F, O>(
+        self,
+        sink: F,
+        on_step: O,
+    ) -> (RunStats, Result<(), SimError>)
+    where
+        F: FnMut(f64, &[f64]) -> std::io::Result<()>,
+        O: FnMut(StepTimingRecord),
+    {
+        self.run_with_stats_inner(sink, 1, NoController, FnObserver(on_step))
     }
 
     /// Runs the simulation with an external controller called at `t = 0` and
@@ -1960,23 +2039,30 @@ impl Simulator {
                 }),
             );
         }
-        self.run_with_stats_inner(sink, interval_steps, FnController(controller))
+        self.run_with_stats_inner(sink, interval_steps, FnController(controller), NoObserver)
     }
 
-    fn run_with_stats_inner<F, C>(
+    fn run_with_stats_inner<F, C, O>(
         mut self,
         mut sink: F,
         interval_steps: u64,
         mut controller: C,
+        mut observer: O,
     ) -> (RunStats, Result<(), SimError>)
     where
         F: FnMut(f64, &[f64]) -> std::io::Result<()>,
         C: ControllerHook,
+        O: StepObserver,
     {
         let started = Stopwatch::start();
         let mut stats = RunStats::default();
-        let result =
-            self.run_loop_with_controller(&mut sink, interval_steps, &mut controller, &mut stats);
+        let result = self.run_loop_with_controller_and_observer(
+            &mut sink,
+            interval_steps,
+            &mut controller,
+            &mut observer,
+            &mut stats,
+        );
         // The DLLs end also after a failure.
         self.finish_dlls(&mut stats);
         let t = &mut stats.timing;
@@ -2041,7 +2127,13 @@ impl Simulator {
     where
         F: FnMut(f64, &[f64]) -> std::io::Result<()>,
     {
-        self.run_loop_with_controller(sink, 1, &mut NoController, stats)
+        self.run_loop_with_controller_and_observer(
+            sink,
+            1,
+            &mut NoController,
+            &mut NoObserver,
+            stats,
+        )
     }
 
     fn run_loop_with_controller<F, C>(
@@ -2054,6 +2146,28 @@ impl Simulator {
     where
         F: FnMut(f64, &[f64]) -> std::io::Result<()>,
         C: ControllerHook,
+    {
+        self.run_loop_with_controller_and_observer(
+            sink,
+            interval_steps,
+            controller,
+            &mut NoObserver,
+            stats,
+        )
+    }
+
+    fn run_loop_with_controller_and_observer<F, C, O>(
+        &mut self,
+        sink: &mut F,
+        interval_steps: u64,
+        controller: &mut C,
+        observer: &mut O,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError>
+    where
+        F: FnMut(f64, &[f64]) -> std::io::Result<()>,
+        C: ControllerHook,
+        O: StepObserver,
     {
         if std::env::var_os("OPENKEITO_DETAIL_TIMING").is_some() {
             self.detail_timing = true;
@@ -2157,6 +2271,7 @@ impl Simulator {
             sink,
             interval_steps,
             controller,
+            observer,
             stats,
         );
         let flush_result = Self::flush_output(&mut w, sink, stats);
@@ -2305,7 +2420,7 @@ impl Simulator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_steps<F, C>(
+    fn run_steps<F, C, O>(
         &mut self,
         stages: &Stages,
         w: &mut Work,
@@ -2313,11 +2428,13 @@ impl Simulator {
         sink: &mut F,
         interval_steps: u64,
         controller: &mut C,
+        observer: &mut O,
         stats: &mut RunStats,
     ) -> Result<(), SimError>
     where
         F: FnMut(f64, &[f64]) -> std::io::Result<()>,
         C: ControllerHook,
+        O: StepObserver,
     {
         let h = self.h;
         self.start(stages, w, steady, controller, stats)?;
@@ -2335,10 +2452,21 @@ impl Simulator {
         let divided = !self.layout.is_whole();
         let mut step = 0u64;
         while step < self.steps {
+            let obs_start = O::ENABLED.then(Stopwatch::start);
             if self.each.is_some() {
                 if let Some(plan) = self.chunk_plan(step, C::ENABLED, steady, w, stats) {
                     let count = plan.count;
-                    self.step_chunk(step, plan, stages, &mut matrix, w, sink, stats)?;
+                    self.step_chunk(
+                        step,
+                        plan,
+                        stages,
+                        &mut matrix,
+                        w,
+                        sink,
+                        stats,
+                        obs_start,
+                        observer,
+                    )?;
                     step += count;
                     continue;
                 }
@@ -2387,7 +2515,17 @@ impl Simulator {
                     stats.timing.action_steps_s += started.elapsed_s();
                 }
             }
-            if (step + 1) % self.interval == 0 {
+            if O::ENABLED {
+                let start = obs_start.expect("observer enabled");
+                let compute_ns = Stopwatch::start().since_ns(&start);
+                if (step + 1) % self.interval == 0 {
+                    self.emit((step + 1) as f64 * h, w, sink, stats)?;
+                    let total_ns = Stopwatch::start().since_ns(&start).max(compute_ns);
+                    observer.on_step(step, 1, compute_ns, total_ns);
+                } else {
+                    observer.on_step(step, 1, compute_ns, compute_ns);
+                }
+            } else if (step + 1) % self.interval == 0 {
                 self.emit((step + 1) as f64 * h, w, sink, stats)?;
             }
             step += 1;

@@ -28,6 +28,10 @@ required-features = ["native"]
 name = "dll"
 required-features = ["native"]
 
+[[example]]
+name = "realtime_bench"
+required-features = ["native"]
+
 [features]
 default = ["native"]
 # The command (argument parsing) and `batch` (threads, files). A host without

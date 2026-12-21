@@ -206,6 +206,7 @@ so.
 | OpenDSS circuits with transformers of more than eight windings, transformers whose short-circuit reactances are not those of a passive transformer, auto-transformers, faults, or a solution mode other than snapshot; the time-series modes of OpenDSS | `ConversionError` names them; a snapshot of the circuit at each time of interest |
 | Coupling with a phasor-domain (RMS) simulation for long transitions of large networks | EMT runs of the whole transition |
 | Returning what an EMT run finds (overvoltages, current limits) to the optimization that made the schedule | — |
+| Hard real-time (hardware-in-the-loop) execution with worst-case execution time guarantees, wall-clock step pacing, overrun handling, and deterministic external I/O | Offline real-time throughput (`RTF <= 1.0`) and observed soft real-time per-step latency distributions on general-purpose OSes are documented in [performance.md](performance.md#real-time-performance-scale-limits-and-per-step-latency), together with the seven requirements for hard real-time HIL |
 | Packages on crates.io and PyPI, and a hosted browser page | Built from source; the page is built and opened locally |
 
 ## Examples

@@ -1981,3 +1981,416 @@ gates are active on every step (`interpolated`: 6 000 / 6 000 action steps; `gri
   parts runs 4 threads under `auto` (`13.857 µs`) even though 2 threads are faster
   (`11.759 µs`) at 132 unknowns per part; with 8 parts or 300 buses, 8 threads / `auto` is the
   fastest configuration.
+
+## Real-time performance: scale limits and per-step latency
+
+This section measures two distinct questions across six representative model families and five
+time steps (`h = 1, 5, 10, 20, 50 µs`): (1) how large a network OpenKeito can simulate within
+wall-clock real time (`1 s` of simulated time in `<= 1 s` of wall-clock time), and (2) what the
+per-step wall-clock latency distribution looks like—including `p99.9`, `p99.99`, and observed
+worst-case spikes—on general-purpose operating systems. All measurements use the zero-cost
+`StepObserver` / `NoObserver` harness (`crates/openkeito-cli/examples/realtime_bench.rs` and
+`scripts/realtime_eval.py`) without altering the production solver hot loop or `work_counts.json`.
+
+### Definitions and measurement setup
+
+Two metrics are reported separately because they correspond to different physical and system
+contracts:
+
+1. **Offline real-time factor (`RTF <= 1.0`).**
+   `RTF = T_wall / T_sim = mean_step_time / h`. Meeting `RTF <= 1.0` means `1 s` of simulated
+   time finishes in at most `1 s` of wall-clock time on average. Multi-step windowed chunks
+   (`L >= 2`, up to `L = 16`, active on divided circuits with `threads >= 2` and no cross-part
+   controls) and batched result output are valid here because throughput is amortized over
+   multiple steps.
+2. **Per-step synchronous HIL deadline (`L = 1`).**
+   Step-by-step closed-loop hardware-in-the-loop (HIL) synchronization requires completing each
+   individual step within `h` before exchanging external I/O. Windowed multi-step chunks
+   (`L >= 2`) cannot be used for step-by-step HIL because `step_chunk` commits link ends,
+   outputs, and control states only at the end of an `L`-step window (imposing a minimum I/O
+   latency of `L · h`, and automatically disabling whenever an external controller hook is
+   attached). All per-step latency bounds (`p99.9 <= h` as a soft real-time indicator, and
+   observed `steady max <= h`) are therefore measured with chunking explicitly disabled
+   (`--max-chunk 1`, `L = 1`). On `L >= 2` rows, `RTF <= 1.0` is evaluated for offline throughput
+   only, and the actual chunk wall-clock maximum (`Chunk max` and `Chunk max / (L · h)`) is
+   reported in separate columns so amortized per-step values (`T_chunk / L`) are never mistaken
+   for single-step HIL deadlines.
+
+**Warm-up vs full-run statistics.** For fixed-thread runs, the first
+`W = min(1000, floor(0.05 · N))` steps are excluded from steady-loop statistics (`median`, `mean`,
+`p99`, `p99.9`, `p99.99`, `steady max`) so instruction/data caches, worker thread wake-up,
+`BergeronLine` `LOCK_ACTIONS = 8` history locking, and the initial 512-step `PartBalance` window
+have settled. All physical disturbances (three-phase faults, clearing, and power-reference steps)
+are placed at `t >= max(W · h, 0.05 s)` so physical worst-case transients are always included in
+the steady-loop statistics. Full-run `all-step max` (`step >= 0`) is also reported alongside
+`steady max`.
+
+**Search and confirmation protocol.** For scalable families, Stage 1 brackets and bisects scale
+limits using shortened probes, and Stage 2 confirms boundaries at full `T_sim = 1.0 s`
+(`1 000 000` steps at `1 µs` down to `20 000` steps at `50 µs`) across 3 interleaved rounds of
+`--mode throughput` (`NoObserver`) and `--mode latency` (`StepObserver`), taking the round
+median. Any Stage-1 provisional bound that fails Stage-2 confirmation at full `1.0 s` duration is
+reported explicitly as `unconfirmed`, and any criterion not met even at the smallest tested scale
+is reported as `not met` (`—` in summary tables). Every generated model is validated before
+running; all recorded runs passed with 0 validation errors, 0 abnormal terminations, and 0 `W223`
+divergence warnings.
+
+**Machines and pinning (Date: 2026-12-21, OpenKeito 0.39.0, model format `"0.24"`, default
+`2s-dirk`):**
+
+- **Primary (Windows 11 bare metal).** Intel Core Ultra 9 285K (8 P-cores + 16 E-cores, 24
+  logical processors), 63 GB RAM, Windows 11 Pro (Build 26300, native bare metal, no
+  virtualization), **Balanced** power plan (measured as configured on the system, not High
+  Performance), light background load (3.2–8.2 % CPU before runs), Rust 1.100.0
+  (`--release --locked`). Pinned to P-cores: `1T` mask `0x400`, `2T` `0xC00`, `4T` `0x3C00`,
+  `8T` and `auto` `0xC03C03`. Audit across all 2 202 raw runs: 100 % `valid == true`, 100 %
+  `status == "completed"`, 0 `W223`.
+- **Secondary (Linux WSL2).** AMD Ryzen 9 9900X (12 physical cores, 24 threads, two 6-core CCDs,
+  64 MiB L3), 47 GB RAM, Linux 6.18 (WSL2, x86_64, glibc 2.43), 99.9–100.0 % idle, Rust 1.100.1
+  (`--release --locked`). Pinned with `taskset` to `0x40` (1 physical core, CPU 6 on CCD 0) and
+  `0x5555` (8 physical cores, CPUs `0,2,4,6,8,10,12,14`, no SMT: 6 cores on CCD 0 + 2 on CCD 1).
+  Audit across all 738 Stage-2 raw runs: 100 % `valid`, 100 % `completed`, 0 `W223`.
+
+**Timer calibration, `NoObserver` parity, and `StepObserver` overhead.**
+
+- On Windows 11, the empty `Instant::now()` pair calibration (`timer_calibration_ns`) has median
+  `0 ns` (min `0 ns`, max `0 ns` across all 2 202 runs) because Windows `QueryPerformanceCounter`
+  ticks at 10 MHz (`100 ns` quantization); consecutive calls typically fall within the same
+  `100 ns` tick, and sub-microsecond single-step timings are quantized to `100 ns`. On Linux WSL2,
+  `timer_calibration_ns` is `20.0 ns` (min/median/max `20.0 ns`).
+- Production `openkeito run --result-format binary` (`OPENKEITO_EXACT_THREADS=1`, compute time
+  `(run_s - output_s) / steps`) matches `realtime_bench --mode throughput` (`NoObserver`) across
+  5 interleaved rounds on Windows 11 (median values):
+
+| Case | Config (mask) | Unknowns | Steps | `openkeito run` compute (µs/step) | `throughput + binary` (µs/step) | Diff vs CLI | `throughput + none` (µs/step) | Diff vs CLI | `latency + none` (µs/step) | `StepObserver` overhead (ns/step) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ring_100_pi` | 1T (`0x400`) | 483 | 6 000 | 20.602 | 20.476 | −0.61 % | 20.595 | −0.03 % | 20.536 | −58.3 |
+| `ring_100_bergeron_divided` | 1T (`0x400`) | 483 | 6 000 | 25.497 | 25.595 | +0.38 % | 25.612 | +0.45 % | 25.603 | −9.7 |
+| `ring_100_bergeron_divided` | 8T (`0xC03C03`) | 483 | 6 000 | 13.401 | 13.284 | −0.87 % | 13.427 | +0.19 % | 13.417 | −10.5 |
+| `pwm_inverters_8_divided` | 1T (`0x400`) | 86 | 2 000 | 19.374 | 19.392 | +0.09 % | 19.354 | −0.11 % | 19.358 | +4.0 |
+| `pwm_inverters_8_divided` | 8T (`0xC03C03`) | 86 | 2 000 | 6.673 | 6.446 | −3.41 % | 6.407 | −3.99 % | 6.385 | −21.8 |
+| `buck` (1 s at 1 µs, `grid`) | 1T (`0x400`) | 4 | 1 000 000 | 0.145 | 0.150 | +3.29 % | 0.147 | +1.16 % | 0.209 | **+61.7** |
+
+The `NoObserver` path adds zero regression relative to `openkeito run` (the −3.4 to −4.0 %
+difference on `pwm_inverters_8_divided` 8T reflects `openkeito run`'s per-column summary
+statistics accumulation). Actual `StepObserver` instrumentation overhead (`Instant::now()` × 2
+plus push to a pre-allocated `Vec`) is **`+61.7 ns/step`** (`0.147 → 0.209 µs`, `+42.0 %`) on the
+1 µs `buck` converter on Windows 11, and median **`+66.2 ns/step`** across all 123 Linux WSL2
+cases (`+74.1 ns/step` on 1T; `+79.0 ns/step` on 10 µs `buck` `grid`). On networks taking
+`10–50 µs/step`, this is below `0.5 %` and within run-to-run noise. Accordingly, all `RTF <= 1.0`
+averages below come from `--mode throughput` (`NoObserver`), while per-step quantiles come from
+`--mode latency` (`StepObserver`).
+
+### Scale limits across time steps (1, 5, 10, 20, 50 µs)
+
+Primary environment (Intel Core Ultra 9 285K, Windows 11 Pro, Balanced power plan, P-core masks,
+compute-only `O0`, `2s-dirk`, `1.0 s` × 3 interleaved rounds). All travelling-wave ties use 50 km
+lines (`tau_1 = 169.3 µs`, `tau_0 = 229.1 µs`, or `tau ≈ 166 µs` for 3-phase `frequency_dependent_line`)
+so the same topology supports `switching_by_parts` and windowed chunking across all five time steps
+(`L = 16` at `1` and `5 µs`, `L = 15` at `10 µs`, `L = 7` at `20 µs`, `L = 2` at `50 µs`).
+
+**Scalable network families** (each cell reports `max scale (unknowns)` for
+`RTF <= 1.0 / p99.9 <= h / steady max <= h`; `—` means `not met` even at minimum scale;
+`unconf(N)` means Stage 1 provisionally passed `N` but Stage 2 failed at full `1.0 s`; `Lchunk`
+rows evaluate offline `RTF <= 1.0` only):
+
+| Model family | Mode (unit) | `1 µs` (`RTF / p99.9 / max`) | `5 µs` (`RTF / p99.9 / max`) | `10 µs` (`RTF / p99.9 / max`) | `20 µs` (`RTF / p99.9 / max`) | `50 µs` (`RTF / p99.9 / max`) |
+|---|---|---|---|---|---|---|
+| **1. Passive π-line ring** | `1T` (buses) | `— / — / —` | `25 (132) / 10 (51) / —` | `50 (243) / 20 (99) / —` | `90 (435) / 40 (195) / —` | `220 (1 059) / 10 (51)¹ / —` |
+| **1. Artificial-line reference** | `artificial_line 8T` (buses) | `— / — / —` | `— / — / —` | `90 (435) / 20 (99) / —` | `250 (1 203) / 20 (99) / —` | `680 (3 267) / 90 (435) / —` |
+| **2a. Bergeron ring** | `auto 1T` (buses) | `— / — / —` | `20 (99) / — / —` | `40 (195) / 10 (51) / —` | `80 (387) / 25 (132) / —` | `200 (963) / 35 (180) / 10 (51)` |
+| **2a. Bergeron ring** | `auto 8T L=1` (buses) | `— / — / —` | `10 (51) / — / —` | `70 (339) / 10 (51) / —` | `240 (1 155) / 30 (147) / —` | `740 (3 555) / 15 (84)¹ / 10 (51)` |
+| **2a. Bergeron ring** | `auto 8T Lchunk` (buses) | `—` | `10 (51)` | `75 (372)` | `240 (1 155)` | `760 (3 651)` |
+| **2b. Frequency-dependent line ring** | `fd_line 1T` (lines) | `— / — / —` | `2 (15) / — / —` | `5 (24) / — / —` | `12 (57) / 7 (36) / —` | `30 (129) / 7 (36) / unconf(5)²` |
+| **2b. Frequency-dependent line ring** | `fd_line 8T` (lines) | `— / — / —` | `2 (15) / — / —` | `10 (45) / — / —` | `29 (126) / 6 (33) / unconf(2)²` | `104 (441) / 9 (42) / 4 (21)` |
+| **3a. Multi-machine synchronous** | `pi 1T` (machines) | `— / — / —` | `2 (81) / — / —` | `5 (153) / 2 (81) / —` | `10 (273) / 4 (129) / —` | `24 (609) / 1 (57)¹ / —` |
+| **3a. Multi-machine synchronous** | `bergeron 8T L=1` (machines) | `— / — / —` | `2 (81) / — / —` | `8 (225) / 3 (105) / —` | `23 (585) / 5 (153) / —` | `64 (1 569) / 8 (225) / —` |
+| **3a. Multi-machine synchronous** | `bergeron 8T Lchunk` (machines) | `—` | `2 (81)` | `8 (225)` | `23 (585)` | `64 (1 569)` |
+| **4. Averaged GFL converter** | `shared 1T` (units) | `1 (18) / — / —` | `9 (90) / 3 (36) / —` | `17 (162) / 6 (63) / —` | `35 (324) / 10 (99) / —` | `80 (729) / 16 (153) / 7 (72)` |
+| **4. Averaged GFL converter** | `divided 8T L=1` (units) | `— / — / —` | `6 (111) / — / —` | `13 (237) / 5 (93) / —` | `31 (561) / 7 (129) / —` | `84 (1 515) / 15 (273) / 3 (57)` |
+| **4. Averaged GFL converter** | `divided 8T Lchunk` (units) | `—` | `5 (93)` | `13 (237)` | `31 (561)` | `84 (1 515)` |
+| **6. GFM converter (LC + VI)** | `lc_shared 1T` (units) | `— / — / —` | `1 (24) / — / —` | `3 (54) / 1 (24) / —` | `6 (99) / 3 (54) / —` | `16 (249) / 5 (84) / —` |
+| **6. GFM converter (LC + VI)** | `lc_divided 8T L=1` (units) | `— / — / —` | `— / — / —` | `8 (267) / — / —` | `16 (531) / 3 (102) / —` | `44 (1 455) / 8 (267) / unconf(4)²` |
+| **6. GFM converter (LC + VI)** | `lc_divided 8T Lchunk` (units) | `—` | `—` | `8 (267)` | `16 (531)` | `40 (1 323)` |
+
+Across the 200 scalable search cells, 102 were `confirmed`, 95 were `not met` (predominantly at
+`h = 1 µs`, where only 1 shared GFL converter met `RTF <= 1.0`, and under `steady max <= h`,
+where fault refactorization plus general-purpose OS preemption produces `100–700 µs` single-step
+spikes), and 3 were `unconfirmed`:
+
+- ¹ **Non-monotonic `p99.9` at `50 µs`.** At `50 µs`, a `1.0 s` run has `20 000` steps (`19 000`
+  steady steps), so `p99.9` is the 19th–20th slowest step. Fault-application/clearing
+  refactorizations, operating-point iterations, and Windows timer-interrupt jitter therefore occupy
+  a larger quantile fraction at `50 µs` than at `10–20 µs` (`100 000` / `50 000` steps), yielding
+  smaller confirmed `p99.9` scales on `pi_ring 1T` (10 vs 40 buses), `bergeron auto 8T L=1` (15 vs
+  30 buses), and `sync_machine pi 1T` (1 vs 4 machines).
+- ² **All 3 `unconfirmed` Stage-2 cases (Windows 11):**
+  - `fd_line 8T`, `20 µs`, `max`: Stage-1 provisional `2` lines; Stage-2 full `1.0 s` run gave
+    `RTF = 0.177`, `p99.9 = 6.3 µs`, `steady max = 47.7 µs > 20 µs`.
+  - `fd_line 1T`, `50 µs`, `max`: Stage-1 provisional `5` lines (last Stage-2 attempt `2` lines);
+    full `1.0 s` run gave `RTF = 0.095`, `p99.9 = 8.8 µs`, `steady max = 68.2 µs > 50 µs`.
+  - `gfm lc_divided 8T L=1`, `50 µs`, `max`: Stage-1 provisional `4` units (last Stage-2 attempt
+    `2` units); full `1.0 s` run gave `RTF = 0.104`, `p99.9 = 9.1 µs`,
+    `steady max = 70.6 µs > 50 µs`.
+  All three reflect rare single-step spikes (`48–71 µs`) that did not occur during the shorter
+  Stage-1 probe but appeared within `1.0 s`.
+
+**Discrete and standard reference models (Windows 11, compute-only `O0`, `1.0 s` × 3 rounds):**
+
+- **6-conductor phase-domain line (`phase_domain_line`, 1 line, 24 unknowns, 1T).** Average step
+  time is nearly constant across time steps (`7.42–7.51 µs/step`): `RTF = 7.453` (`1 µs`),
+  `1.491` (`5 µs`), **`0.744`** (`10 µs`), **`0.371`** (`20 µs`), and **`0.150`** (`50 µs`),
+  meeting `RTF <= 1.0` from `h >= 10 µs`. Steady `p99.9` is `10.1–10.6 µs` (`p99.9 <= h` from
+  `20 µs`), and `steady max` is `79.1–320.4 µs`.
+- **IEEE 9 / 39 / 118 synchronous-machine benchmarks** (`openkeito.pandapower`, `pi_line`
+  undivided, 1T, AVR + governor + 3-phase fault; cells show `RTF / mean / p99.9 / steady max` in
+  `µs`):
+
+| System | Unknowns | `1 µs` | `5 µs` | `10 µs` | `20 µs` | `50 µs` |
+|---|---:|---|---|---|---|---|
+| **IEEE 9** (2 machines) | 36 | `1.635` / 1.63 / 3.10 / 171.0 | **`0.330`** / 1.65 / **3.30** / 145.7 | **`0.165`** / 1.65 / **3.50** / 204.4 | **`0.085`** / 1.69 / **3.50** / 103.7 | **`0.036`** / 1.80 / **4.10** / **44.9** |
+| **IEEE 39** (9 machines) | 225 | `10.295` / 10.29 / 15.70 / 1 327.0 | `2.064` / 10.32 / 14.50 / 877.2 | `1.050` / 10.50 / 17.30 / 180.0 | **`0.532`** / 10.64 / **18.70** / 196.9 | **`0.222`** / 11.10 / **22.60** / 199.4 |
+| **IEEE 118** (53 machines) | 480 | `46.105` / 46.11 / 68.50 / 3 719.6 | `9.334` / 46.67 / 68.30 / 945.0 | `4.812` / 48.12 / 73.90 / 3 624.8 | `2.437` / 48.74 / 78.20 / 737.3 | `1.028` / 51.42 / 89.50 / 748.4 |
+
+  IEEE 9 meets both `RTF <= 1.0` and `p99.9 <= h` from `5 µs` and `steady max <= h` at `50 µs`
+  (`44.9 µs`); IEEE 39 sits right at the `10 µs` real-time boundary (`RTF = 1.050`) and passes
+  both `RTF` and `p99.9` from `20 µs`; IEEE 118 (53 machines, undivided 1T) sits right at the
+  `50 µs` boundary (`RTF = 1.028`, `51.42 µs/step`).
+- **Buck converter (`examples/buck.json` / `buck_interpolated.json`, 10 kHz PWM, 4 unknowns, 1T).**
+  Meets `RTF <= 1.0` at all five time steps: `grid` runs at `0.15 µs` (`RTF 0.148`) at `1 µs`,
+  `0.22 µs` (`0.044`) at `5 µs`, `0.31 µs` (`0.031`) at `10 µs`, `0.48 µs` (`0.024`) at `20 µs`,
+  and `0.97 µs` (`0.019`) at `50 µs`; `interpolated` runs at `0.22 µs` (`0.222`) at `1 µs`,
+  `0.37 µs` (`0.075`) at `5 µs`, `0.56 µs` (`0.056`) at `10 µs`, `0.93 µs` (`0.046`) at `20 µs`,
+  and `1.75 µs` (`0.035`) at `50 µs`. Both meet `p99.9 <= h` from `5 µs` (`1.50` / `2.40 µs`),
+  while `steady max` is `560.6–590.9 µs` (`not met` at all time steps; see the `stats.events`
+  analysis below).
+- **Three-phase two-level PWM inverters** (`K ∈ {1, 2, 4, 8, 16, 32}`, 2450 Hz carrier, 50 km
+  `bergeron_line` links; cells show max `K (unknowns)` for `RTF <= 1.0 / p99.9 <= h / max <= h`;
+  `Lchunk` rows evaluate offline `RTF <= 1.0` only):
+
+| Switching | Mode | `1 µs` | `5 µs` | `10 µs` | `20 µs` | `50 µs` |
+|---|---|---|---|---|---|---|
+| `grid` | `1T` | `1 (16) / — / —` | `4 (46) / — / —` | `4 (46) / 1 (16) / —` | `8 (86) / 2 (26) / —` | `16 (172) / 4 (46) / —` |
+| `grid` | `8T L=1` | `— / — / —` | `2 (26) / — / —` | `8 (86) / — / —` | `16 (172) / 2 (26) / —` | `32 (344) / 4 (46) / —` |
+| `grid` | `8T Lchunk` | `—` | `2 (26)` | **`16 (172)`** | **`32 (344)`** | **`32 (344)`** |
+| `interpolated` | `1T` | `1 (16) / — / —` | `2 (26) / — / —` | `2 (26) / — / —` | `4 (46) / — / —` | `4 (46) / 1 (16) / —` |
+| `interpolated` | `8T L=1` | `— / — / —` | `2 (26) / — / —` | `4 (46) / — / —` | `8 (86) / — / —` | `16 (172) / 2 (26) / —` |
+| `interpolated` | `8T Lchunk` | `—` | **`8 (86)`** | **`16 (172)`** | **`16 (172)`** | **`16 (172)`** |
+
+  On continuous-switching PWM circuits, windowed chunking (`L >= 2`) dramatically raises the
+  offline real-time scale limit: at `h = 10 µs` (`L = 15`), `interpolated` 8-inverter RTF drops
+  from `1.846` (`1T`) to `1.175` (`8T L=1`) to **`0.546`** (`8T L=15`, `3.38×` vs `1T`), raising
+  the `RTF <= 1.0` ceiling from `2` to `4` to `16` inverters. On fault-dominated networks
+  (Bergeron ring, synchronous machines, averaged GFL, GFM), almost all steps are quiet
+  (`plain_step`), so `8T L=1` and `8T Lchunk` yield virtually identical limits.
+- **Model and solver variant sensitivities (Windows 11, `10 µs`):**
+  - *Integration method (`pi_ring` 100 buses, 483 unknowns, 1T):* `trapezoidal` runs in
+    `10.62 µs/step` (`RTF 1.062`) vs `20.03 µs/step` (`RTF 2.003`) for `2s-dirk` (`1.89×` faster,
+    single-stage).
+  - *Linear solver (`pwm` 8 inverters, `interpolated`, 86 unknowns):* `"linear_solver": "dense"`
+    removes Part 0's 16-unknown sparse-LU asymmetry (`1T`: `18.47 → 17.02 µs`, `−7.9 %`; `8T L=1`:
+    `11.61 → 10.21 µs`, `−12.1 %`; `8T L=15`: `5.49 → 4.25 µs`, `−22.5 %`).
+  - *GFM variant (8 units, `10 µs`):* VSM without LC filter runs `2.27×` faster on shared 1T
+    (`10.56` vs `23.93 µs`) and `1.29×` faster on divided `8T L=1` (`7.13` vs `9.18 µs`) than the
+    LC-filter + virtual-impedance model.
+
+### Per-step latency distribution at representative scales
+
+Primary environment (Windows 11 bare metal, compute-only `O0`, `1.0 s` × 3 rounds, fixed threads).
+For `L >= 2` windowed rows, `Median` through `All-step max` are amortized per step (`T_chunk / L`),
+and the actual chunk wall-clock maximum is reported in `Chunk max` and `Chunk max / (L · h)`:
+
+| Model | Scale (unknowns) | `h` (µs) | Mode (`T, L`) | `RTF` (NoObs) | Mean (µs) | Median (µs) | `p99` (µs) | `p99.9` (µs) | `p99.99` (µs) | Steady max (µs) | All-step max (µs) | Chunk max (µs) | `Chunk max / (L·h)` |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Passive π-line ring | 50 buses (243) | 10 | `1T, L=1` | 0.928 | 9.28 | 9.20 | 10.60 | 12.60 | 83.40 | 377.60 | 377.60 | — | — |
+| Passive π-line ring | 220 buses (1 059) | 50 | `1T, L=1` | 0.899 | 44.95 | 43.40 | 48.10 | 76.10 | 1 447.70 | 1 661.50 | 1 661.50 | — | — |
+| Artificial-line ring | 680 buses (3 267) | 50 | `8T, L=1` | 0.870 | 43.52 | 42.00 | 47.90 | 103.00 | 356.80 | 399.20 | 399.20 | — | — |
+| Bergeron ring (`auto`) | 70 buses (339) | 10 | `8T, L=1` | 0.896 | 8.96 | 9.00 | 10.80 | 16.80 | 105.00 | 278.90 | 278.90 | — | — |
+| Bergeron ring (`auto`) | 740 buses (3 555) | 50 | `8T, L=1` | 0.894 | 44.72 | 43.00 | 52.10 | 130.00 | 400.90 | 498.00 | 498.00 | — | — |
+| FD line ring | 104 lines (441) | 50 | `8T, L=1` | 0.964 | 48.22 | 47.30 | 56.00 | 129.20 | 298.70 | 366.90 | 400.20 | — | — |
+| Phase-domain line (6-cond.) | 1 line (24) | 10 | `1T, L=1` | 0.744 | 7.44 | 7.40 | 8.10 | 10.30 | 33.50 | 126.80 | 126.80 | — | — |
+| Multi-machine sync. (`bergeron`) | 8 machines (225) | 10 | `8T, L=1` | 0.880 | 8.80 | 7.90 | 11.50 | 27.20 | 109.00 | 327.50 | 327.50 | — | — |
+| Multi-machine sync. (`bergeron`) | 64 machines (1 569) | 50 | `8T, L=1` | 0.865 | 43.27 | 39.30 | 61.60 | 120.50 | 190.20 | 388.80 | 748.10 | — | — |
+| IEEE 9 (2 machines, `pi`) | 9 buses (36) | 50 | `1T, L=1` | 0.036 | 1.80 | 1.60 | 2.90 | 4.10 | 29.80 | 44.90 | 44.90 | — | — |
+| IEEE 39 (9 machines, `pi`) | 39 buses (225) | 20 | `1T, L=1` | 0.532 | 10.64 | 10.30 | 17.00 | 18.70 | 135.10 | 196.90 | 196.90 | — | — |
+| Averaged GFL (`shared`) | 17 units (162) | 10 | `1T, L=1` | 0.908 | 9.08 | 9.10 | 10.30 | 12.50 | 65.00 | 183.20 | 183.20 | — | — |
+| Averaged GFL (`divided`) | 84 units (1 515) | 50 | `8T, L=1` | 0.919 | 45.95 | 45.20 | 63.90 | 122.20 | 265.00 | 447.30 | 2 779.80 | — | — |
+| GFM (`lc_divided`) | 8 units (267) | 10 | `8T, L=1` | 0.903 | 9.03 | 9.00 | 16.20 | 29.60 | 99.00 | 331.00 | 331.00 | — | — |
+| GFM (`lc_divided`) | 44 units (1 455) | 50 | `8T, L=1` | 0.939 | 46.96 | 45.30 | 63.60 | 108.30 | 284.80 | 500.40 | 2 037.20 | — | — |
+| Buck (`interpolated`) | 1 unit (4) | 1 | `1T, L=1` | 0.222 | 0.22 | 0.20 | 1.80 | 2.00 | 4.00 | 590.90 | 590.90 | — | — |
+| PWM inverters (`interpolated`) | 8 units (86) | 10 | `8T, L=1` | 1.175 | 11.75 | 10.70 | 24.20 | 44.60 | 131.20 | 4 861.70 | 4 861.70 | — | — |
+| PWM inverters (`interpolated`) | 8 units (86) | 10 | `8T, L=15` | 0.546 | 5.46 | 4.93 | 7.33 | 20.58 | 325.38 | 325.38 | 325.38 | 4 882.50 | 32.550 |
+| PWM inverters (`interpolated`) | 16 units (172) | 10 | `8T, L=15` | 0.975 | 9.75 | 9.59 | 12.51 | 30.40 | 656.99 | 656.99 | 656.99 | 9 855.90 | 65.706 |
+| PWM inverters (`interpolated`) | 32 units (344) | 10 | `8T, L=1` | 3.477 | 34.77 | 33.60 | 54.60 | 102.40 | 217.70 | 19 452.00 | 19 452.00 | — | — |
+
+Two solver-internal mechanisms dominate the observed tail spikes on Windows 11:
+
+- **Unbounded `stats.events` `Vec` doubling reallocation (up to `18.6–19.9 ms`).** In every
+  switching-converter run on Windows 11, `steady max` scales strictly linearly with inverter count
+  and hits the exact step across all 3 rounds where the cumulative `event_count` crosses a power
+  of two (`2^k -> 2^(k+1)` capacity doubling and heap copy):
+  - `buck` (`40 001` events): crosses `2^15 = 32 768` at step `819 179–819 180` (`1 µs`) /
+    `81 917` (`10 µs`) → **`575.9–590.9 µs`**.
+  - `pwm` (`interpolated`, `10 µs`, 1T): 1 unit (`45 607` events, `2^15` at step `71 840`) →
+    **`579.9 µs`**; 2 units (`91 011`, `2^16` at step `72 004`) → **`1 160.5 µs`**; 4 units
+    (`181 419`, `2^17` at step `72 241`) → **`2 417.8 µs`**; 8 units (`362 271`, `2^18 = 262 144`
+    at step `72 355`) → **`4 693.6 µs`** (`8T L=1`: `4 861.7 µs`; `8T L=15` `chunk_max`:
+    `4 882.5 µs`); 16 units (`724 129`, `2^19` at step `72 399`) → **`9 405.7 µs`** (`8T L=15`
+    `chunk_max`: `9 855.9 µs`); 32 units (`1 449 657`, `2^20 = 1 048 576` at step `72 327`) →
+    **`18 649.9 µs`** (`18.65 ms`; `50 µs` `grid`: `18.42 ms`; `50 µs` `interpolated`:
+    `18.58 ms`; `8T L=1` `10 µs`: `19.45 ms`; `8T L=15` `10 µs` `chunk_max`: `19.92 ms`).
+  This reallocation spike is the primary reason `steady max <= h` is `not met` for every
+  switching-converter configuration.
+- **Runtime `threads: "auto"` re-probing (`ThreadChoice`, up to `+62.7 %` `p99.9`).** Because
+  `ThreadChoice` re-runs its multi-candidate search every `16 384` steps (6 times in a `100 000`-step
+  run at `10 µs`), intentionally probing slower thread counts including `1T`, `threads: "auto"`
+  materially inflates `p99.9` compared to a fixed thread count on the same 8 P-core mask
+  (`0xC03C03`, Windows 11, `1.0 s` × 3 rounds):
+
+| Model (`h`, `L`) | `1T` (`0x400`) mean / `p99.9` (µs) | `2T` (`0xC00`) mean / `p99.9` (µs) | `4T` (`0x3C00`) mean / `p99.9` (µs) | `8T` (`0xC03C03`) mean / `p99.9` (µs) | `auto` (`0xC03C03`) mean / `p99.9` (µs) | `auto` vs fixed `8T` (`ThreadChoice` runs) |
+|---|---|---|---|---|---|---|
+| `bergeron_100` (`10 µs`, `L=1`, 7 parts) | 23.26 / 30.60 | 18.92 / 25.40 | 13.50 / 20.50 | **9.96** / 22.80 | 10.16 / **35.70** | `p99.9` **+56.6 %** (`6` searches) |
+| `bergeron_300` (`50 µs`, `L=1`, 21 parts) | 69.20 / 115.10 | 45.68 / 67.80 | 33.19 / 48.00 | **23.05** / 91.40 | 23.34 / 89.70 | `p99.9` −1.9 % (`2` searches at `50 µs`) |
+| `pwm_8_interp` (`10 µs`, `L=1`) | 18.47 / 45.00 | 17.34 / 42.30 | 13.74 / 36.40 | **11.61** / 42.60 | 11.76 / **54.50** | `p99.9` **+27.9 %**, `p99.99` **+39.0 %** (`6`) |
+| `pwm_8_interp` (`10 µs`, `L=15`) | — | 12.20 / 25.85 | 7.58 / 16.10 | **5.49** / 16.72 | 5.39 / **27.20** | `p99.9` **+62.7 %** (`6` searches) |
+| `sync_machine_8_bg` (`10 µs`, `L=1`) | — | — | — | **8.49** / 27.80 | 10.04 / **35.60** | converged to 6T (+18.2 % mean, +28.1 % `p99.9`, `6`) |
+| `gfl_16_div` (`10 µs`, `L=1`) | — | — | — | **10.45** / 32.20 | 10.67 / **38.20** | `p99.9` **+18.6 %** (`6` searches) |
+| `gfm_lc_8_div` (`10 µs`, `L=1`) | — | — | — | **9.04** / 30.30 | 9.23 / 31.90 | `p99.9` +5.3 % (`6` searches) |
+
+  Latency-sensitive runs should therefore specify a fixed thread count rather than `"auto"`.
+
+### Effect of result output (compute-only vs binary OKBIN vs CSV)
+
+Comparison across five output conditions—`O0` (`none`, compute-only), `O1` (`binary` OKBIN v1,
+`interval = 1`), `O2` (`binary`, `interval = 10`), `O3` (`csv`, `interval = 1`), and `O4`
+(`csv`, `interval = 10`)—on Windows 11 (`1.0 s` × 3 interleaved rounds, `RTF = wall_run_s / T_sim`):
+
+| Model (`h`, columns, mode) | `O0` none (`RTF / p99 / p99.9 / max` µs) | `O1` binary `iv=1` (`RTF / p99 / p99.9 / max` µs) | `O2` binary `iv=10` (`RTF / p99 / p99.9 / max` µs) | `O3` csv `iv=1` (`RTF / p99 / p99.9 / max` µs) | `O4` csv `iv=10` (`RTF / p99 / p99.9 / max` µs) |
+|---|---|---|---|---|---|
+| `buck` (`1 µs`, 5 cols, 1T) | `0.147` / 0.9 / 1.1 / 591.2 | `0.166` / 1.0 / 1.8 / 591.6 | `0.142` / 0.9 / 1.1 / 583.4 | **`0.943`** / 1.0 / **`205.2`** / 1 050.6 | `0.220` / 1.0 / 1.1 / 712.3 |
+| `pi_ring_100` (`10 µs`, 7 cols, 1T) | `2.014` / 22.4 / 26.0 / 716.0 | `1.998` / 22.5 / 27.4 / 750.7 | `2.007` / 22.3 / 26.6 / 779.9 | `2.066` / 22.9 / **`229.3`** / 1 071.5 | `1.993` / 22.3 / 39.3 / 655.2 |
+| `pi_ring_100` (`50 µs`, 7 cols, 1T) | `0.405` / 22.3 / 40.7 / 588.4 | `0.411` / 22.3 / 49.3 / 663.2 | `0.405` / 22.3 / 36.5 / 594.4 | `0.422` / 22.9 / **`229.7`** / 618.5 | `0.407` / 22.2 / 65.3 / 591.4 |
+| `pi_ring_100_wide` (`10 µs`, **97 cols**, 1T) | `2.044` / 22.5 / 26.0 / 720.5 | `2.057` / 23.1 / **87.8** / 2 732.2 | `2.010` / 22.4 / 31.0 / 902.9 | **`3.549`** / 23.1 / **`3 976.1`** / 6 359.2 | `2.157` / 22.6 / 44.5 / **4 132.0** |
+| `sync_machine_4` (`10 µs`, 11 cols, 1T) | `0.693` / 10.4 / 12.4 / 199.3 | `0.694` / 10.6 / 13.9 / 499.3 | `0.687` / 10.3 / 12.7 / 541.0 | `0.828` / 10.9 / **`372.3`** / 561.7 | `0.705` / 10.4 / 13.1 / 436.0 |
+| `gfl_8` (`10 µs`, 12 cols, 1T) | `0.430` / 4.9 / 6.9 / 306.6 | `0.433` / 5.1 / 8.4 / 466.1 | `0.433` / 4.9 / 7.4 / 1 041.0 | `0.634` / 5.2 / **`533.1`** / 873.6 | `0.449` / 5.0 / 7.5 / 590.2 |
+| `pwm_8_interp` (`10 µs`, 6 cols, 8T `L=15`) | `0.533` / 7.3 / 19.7 / 324.2 | `0.535` / 7.5 / 24.1 / 326.8 | `0.529` / 7.3 / 24.6 / 330.3 | `0.661` / 26.3 / 30.8 / 330.3 | `0.546` / 7.8 / 29.4 / 325.1 |
+
+- **OKBIN v1 (`O1` / `O2`).** Writing every step (`O1`) adds `0–13 %` to average RTF (`+0.6 %`
+  even at 97 columns) and adds only `0.7–8.6 µs` to `p99.9` at 5–12 columns (`+61.8 µs` at 97
+  columns). Decimating to `interval = 10` (`O2`) matches compute-only `O0` on both RTF and `p99.9`.
+- **CSV (`O3` / `O4`) and `OUTPUT_BATCH = 256`.** Because the solver buffers `OUTPUT_BATCH = 256`
+  rows and calls the output sink synchronously on the solver thread every 256th emitted row
+  (`0.39 %` of steps at `interval = 1`), **`p99` stays virtually unchanged while `p99.9` jumps to
+  `205.2 µs` (5 columns) through `3 976.1 µs` (97 columns)** under `O3`. Decimating CSV to
+  `interval = 10` (`O4`) restores average RTF and `p99.9`, but a synchronous 256-row flush still
+  fires every 2 560 steps (`steady max = 4 132.0 µs` at 97 columns).
+
+### Secondary environment comparison (Linux WSL2, 10 and 50 µs)
+
+To isolate OS, CPU architecture, and virtualization effects on tail latency, representative cases
+at `h = 10` and `50 µs` were run on the secondary machine (AMD Ryzen 9 9900X, 12 cores / 24
+threads, Linux 6.18 under WSL2, Rust 1.100.1, `taskset 0x40` for 1T on 1 physical core and
+`0x5555` for 8T across 8 physical cores without SMT, 99.9–100.0 % idle, `1.0 s` × 3 interleaved
+rounds). Production `openkeito run` vs `realtime_bench --mode throughput` on `pi_ring_100`
+matched within `−0.22 %` to `+0.94 %` (`run_s`) across both `binary` and `csv` at `10` and
+`50 µs`.
+
+**Scale limits on Linux WSL2 (`RTF <= 1.0 / p99.9 <= h / steady max <= h`, compute-only `O0`):**
+
+| Model family | Mode | `10 µs` (`RTF / p99.9 / max`) | `50 µs` (`RTF / p99.9 / max`) |
+|---|---|---|---|
+| **1. Passive π-line ring** | `1T` (buses) | `50 (243) / — / —` | `240 (1 155) / 20 (99) / —` |
+| **1. Artificial-line reference** | `artificial_line 8T` (buses) | `90 (435) / — / —` | `660 (3 171) / 70 (339) / 30 (147)` |
+| **2a. Bergeron ring** | `auto 1T` (buses) | `40 (195) / — / —` | `180 (867) / 15 (84) / unconf(10)¹` |
+| **2a. Bergeron ring** | `auto 8T L=1` (buses) | `85 (420) / — / —` | `560 (2 691) / 15 (84) / —` |
+| **2b. Frequency-dependent line ring** | `fd_line 1T` / `8T` (lines) | `5 (24)` / `9 (42)` (`p99.9` & `max`: `—`) | `28 (123) / 11 (54) / —` ; `104 (441) / 17 (78) / —` |
+| **3a. Multi-machine synchronous** | `pi 1T` / `bergeron 8T L=1` (machines) | `4 (129)` / `7 (201)` (`p99.9` & `max`: `—`) | `25 (633) / 2 (81) / —` ; `56 (1 377) / 16 (417) / —` |
+| **4. Averaged GFL converter** | `shared 1T` / `divided 8T L=1` (units) | `15 (144)` / `7 (129)` (`p99.9` & `max`: `—`) | `76 (693) / 10 (99) / 1 (18)` ; `60 (1 083) / 13 (237) / 4 (75)` |
+| **5. PWM inverters (`interpolated`)** | `1T` / `8T L=1` / `8T Lchunk` (units, `RTF`) | `2 (26)` / `4 (46)` / **`8 (86)`** (`16`: RTF `1.053`) | `4 (46)` / `8 (86)` (`16`: `1.004`) / **`16 (172)`** |
+| **5. PWM inverters (`grid`)** | `1T` / `8T L=1` / `8T Lchunk` (units, `RTF`) | `4 (46)` / `8 (86)` / **`16 (172)`** | `8 (86)` / `32 (344)` / **`32 (344)`** |
+| **6. GFM converter (LC + VI)** | `lc_shared 1T` / `lc_divided 8T L=1` (units) | `2 (39)` / `6 (201)` (`p99.9` & `max`: `—`) | `13 (204) / 2 (39) / —` ; `34 (1 125) / 8 (267) / unconf(2)¹` |
+
+¹ Linux WSL2 Stage-2 `unconfirmed` cases: `bergeron auto 1T` `50 µs` `max` (provisional `10`
+buses, confirmed `steady max = 50.69 µs > 50 µs`) and `gfm lc_divided 8T L=1` `50 µs` `max`
+(provisional `2` units, confirmed `steady max = 88.91 µs > 50 µs`).
+
+**Representative comparison (bare-metal Windows 11 vs virtualized Linux WSL2):**
+
+| Case | Windows 11 bare metal (`RTF / median / p99.9 / steady max` µs) | Linux WSL2 (`RTF / median / p99.9 / steady max` µs) |
+|---|---|---|
+| `pd_line_1` (`10 µs`, 1T) | `0.744` / 7.40 / **10.30** / 126.80 | `0.802` / 7.87 / **25.35** / 143.98 |
+| `pi_ring_100` `O0` none (`10 µs`, 1T, 7 cols) | `2.014` / 20.14 (mean) / **26.00** / 716.00 | `1.818` / 18.18 (mean) / **43.72** / 468.81 |
+| `pi_ring_100` `O1` binary `iv=1` (`10 µs`, 1T) | `1.998` / 19.98 (mean) / **27.40** / 750.70 | `1.813` / 18.13 (mean) / **46.07** / 469.58 |
+| `pi_ring_100` `O3` csv `iv=1` (`10 µs`, 1T) | `2.066` / 20.66 (mean) / **229.30** / 1 071.50 | `1.872` / 18.72 (mean) / **164.87** / **2 834.78** |
+| `buck` `interpolated` (`10 µs`, 1T) | `0.056` / 0.20 / **3.30** / 575.90 | `0.064` / 0.28 / **5.92** / 42.96 |
+| `pwm_8_interp` (`10 µs`, `8T L=1`) | `1.175` / 10.70 / **44.60** / 4 861.70 | `1.456` / 13.63 / **50.37** / 309.41 |
+| `pwm_8_interp` (`10 µs`, `8T L=15`) | `0.546` / 4.93 / 20.58 / 325.38 (`chunk_max` 4 882.5, `32.55×`) | `0.645` / 5.94 / 11.38 / 16.14 (`chunk_max` 242.9, `1.62×`) |
+| `pwm_32_interp` (`50 µs`, 1T) | `4.671` / 226.70 / 312.30 / **18 581.70** | `5.532` / 268.27 / 441.96 / **3 126.71** |
+
+- **Hypervisor tail jitter under WSL2.** Even at `99.9–100.0 %` idle, WSL2 introduces a
+  `20–40 µs` `p99.9` floor: at `h = 10 µs`, `p99.9 <= 10 µs` is `not met` by every network model
+  on WSL2 (only 4-unknown `buck` passes at `4.21` / `5.92 µs`), whereas bare-metal Windows 11
+  passes `p99.9 <= 10 µs` for 20-bus `pi_ring`, 10-bus `bergeron`, 2–3 synchronous machines, 5–6
+  GFL converters, and 1 GFM converter. Over `1.0 s` runs, WSL2 also exhibits rare `2.5–3.1 ms`
+  single-step hypervisor stalls (`3 126.71 µs` on `pwm_32_interp` `50 µs` 1T, `2 834.78 µs` on
+  `pi_ring_100` `10 µs` `O3`, `2 640.70 µs` on 28-line `fd_line` `50 µs` 1T, `2 565.85 µs` on
+  560-bus `bergeron_auto` `50 µs` 8T).
+- **Allocator contrast on `stats.events`.** Unlike Windows heap reallocation (which copies the
+  full `Vec<SwitchEvent>` buffer on capacity doubling, producing `4.7–19.9 ms` spikes on 8–32 PWM
+  inverters), glibc on Linux can grow large buffers via `mremap` without physical copying, so
+  `pwm_8_interp` `8T L=15` `chunk_max` is `242.91 µs` (`1.619 · Lh`) on Linux vs `4 882.50 µs`
+  (`32.550 · Lh`) on Windows. Nevertheless, unbounded `Vec` growth remains incompatible with hard
+  real-time guarantees on any OS.
+
+### What hard real-time (HIL) simulation requires
+
+The measurements above characterize **offline real-time throughput and observed soft real-time
+latency distributions on general-purpose operating systems**, not hard real-time worst-case
+execution time (WCET) guarantees. Moving from offline EMT simulation to hard real-time HIL
+requires addressing seven architectural gaps identified in the current solver:
+
+| # | Area | Current implementation | Required for hard real-time (HIL) |
+|---|---|---|---|
+| **1** | **Heap allocations in the time loop** | `plain_step` allocates `Vec<Mutex<...>>` per step; `for_each_part` allocates `views`, `g_units`, and group `Vec`s per hand-over; `step_non_quiet` allocates `quiet: Vec<bool>`; `stats.events: Vec<SwitchEvent>` grows unbounded with per-event `String`s (observed `0.58–19.9 ms` doubling spikes on Windows); non-divided `settle`/`act` allocate `Vec`s; sparse LU refactorizations allocate fresh `SparseColMat`/`SimplicialLu`/`MemBuffer`; CSV output allocates a `String` per cell via `format!("{v:e}")`. | Strict zero-allocation time loop after initialization: pre-allocated arenas, fixed-capacity ring buffers with integer event IDs, reusable sparse LU numeric workspaces, and zero-allocation binary telemetry. |
+| **2** | **Thread synchronization and dynamic selection** | `Pool` spins for `SPIN_ROUNDS = 200 000` then sleeps via `park_timeout(50 ms)` and degrades to `yield_now()` after `CROWDED_ROUNDS = 32 768`; workers have no per-thread isolated-core pinning or RT priority; `std::sync::Mutex` is created/locked per step; `ThreadChoice` re-probes every `16 384` steps (observed up to `+62.7 %` `p99.9` inflation) and `PartBalance` regroups every `512` steps. | One worker pinned per isolated physical core, lock-free/wait-free spin barriers, and static offline partition and thread-count assignment with all runtime probing disabled. |
+| **3** | **Data-dependent iteration counts (unbounded WCET)** | Operating-point iterations up to `50` with refactorizations; diode `settle` up to `20 + 2 · diodes`; `interpolated` splitting up to `20 + 2 · (two_state + crossings)` with 40-step bisection and substep LU refactorizations; control-loop iterations up to `100`; on-the-fly E208 uniqueness checks (up to 32–100 power iterations on low pivots); gap damping up to `8` extensions. | Strict upper bound on work per step: fixed-admittance / associated discrete circuit switching or pre-factorized switch-state tables, bounded iteration counts, `switching: "grid"` or fixed substeps, and offline uniqueness verification. |
+| **4** | **Windowed chunking (`L >= 2`) I/O latency** | `step_chunk` executes `L` steps before publishing link ends, outputs, and control states (minimum I/O latency `L · h`, automatically disabled when an external controller hook is present). | Closed-loop step-by-step HIL must meet the deadline at `L = 1` (1T or `L = 1` parallel); `L >= 2` applies only to offline acceleration or batch I/O that tolerates `L · h` delay. |
+| **5** | **Synchronous output flushing and blocking file I/O** | `OUTPUT_BATCH = 256` flushes synchronously on the solver thread (`write_all`), causing `205–3 976 µs` CSV `p99.9` spikes and up to `6.36 ms` `steady max`. | Decouple compute and logging threads via a lock-free SPSC ring buffer that never blocks the solver (counting drops if full). |
+| **6** | **General-purpose OS jitter** | Preemption, timer ticks, C-states and frequency scaling (including Balanced power plans), page faults, SMM interrupts, shared LLC/memory bandwidth contention, and (under WSL2) hypervisor scheduling produce `20 µs` to several-millisecond stalls. | RTOS or Linux `PREEMPT_RT` with `isolcpus`, `nohz_full`, `rcu_nocbs`, IRQ isolation, `mlockall`, disabled C-states / locked clock frequencies, or dedicated FPGA/DSP hardware. |
+| **7** | **Wall-clock pacing, overrun handling, and deterministic I/O** | The simulation loop is free-running with no period pacing to `k · h`, no deadline-overrun detection/counting or safe fallback contract, and no deterministic external I/O layer. | Hardware-timer / TSC period pacing, overrun monitoring with defined fault handling, and deterministic low-latency external I/O (PCIe DAQ, FPGA, EtherCAT, IEC 61850 SV/GOOSE, PTP). |
+
+### Reproducing the measurements
+
+Build the benchmark runner (and optionally the CLI for `NoObserver` parity checks):
+
+```sh
+cargo build --release --locked --example realtime_bench
+cargo build --release --locked -p openkeito-cli
+```
+
+Run a quick end-to-end smoke check across all six model families and output modes:
+
+```sh
+python scripts/realtime_eval.py --smoke --out rt-smoke
+```
+
+Run the full five-time-step matrix on Windows (P-core affinity masks; install `pandapower` in the
+active Python environment to include the IEEE 9/39/118 benchmarks):
+
+```sh
+python scripts/realtime_eval.py --out rt-win --affinity-1t 0x400 --affinity-mt 0xC03C03 --threads-mt 8 --rounds 3 --sim-time-s 1.0
+```
+
+Run the representative `10` and `50 µs` matrix on Linux with physical-core `taskset` masks:
+
+```sh
+python scripts/realtime_eval.py --out rt-linux --time-steps-us 10,50 --affinity-1t 0x40 --affinity-mt 0x5555 --threads-mt 8 --rounds 3 --sim-time-s 1.0
+```
+
+Measure a single model directly with `realtime_bench` (for example, comparing `NoObserver`
+throughput against `L = 1` per-step latency and binary output):
+
+```sh
+target/release/examples/realtime_bench --model benchmarks/models/pwm_inverters_8_divided.json --threads 8 --max-chunk 1 --mode throughput --output-mode none --json
+target/release/examples/realtime_bench --model benchmarks/models/pwm_inverters_8_divided.json --threads 8 --max-chunk 1 --mode latency --output-mode binary --out rt-single --force --json
+```

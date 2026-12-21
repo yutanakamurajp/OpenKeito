@@ -25,6 +25,11 @@ mod imp {
     pub fn seconds(from: Moment, to: Moment) -> f64 {
         to.duration_since(from).as_secs_f64()
     }
+
+    #[inline(always)]
+    pub fn nanos(from: Moment, to: Moment) -> u64 {
+        u64::try_from(to.duration_since(from).as_nanos()).unwrap_or(u64::MAX)
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -47,6 +52,20 @@ mod imp {
     pub fn seconds(from: Moment, to: Moment) -> f64 {
         // A host clock may step back; a time spent is not negative.
         (to - from).max(0.0)
+    }
+
+    #[inline]
+    pub fn nanos(from: Moment, to: Moment) -> u64 {
+        let s = (to - from).max(0.0);
+        if !s.is_finite() {
+            return u64::MAX;
+        }
+        let ns = s * 1e9;
+        if ns >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            ns as u64
+        }
     }
 }
 
@@ -80,6 +99,12 @@ impl Stopwatch {
     pub fn since(&self, earlier: &Stopwatch) -> f64 {
         imp::seconds(earlier.0, self.0)
     }
+
+    /// Nanoseconds from `earlier` to this moment (0 when `earlier` is later).
+    #[inline(always)]
+    pub fn since_ns(&self, earlier: &Stopwatch) -> u64 {
+        imp::nanos(earlier.0, self.0)
+    }
 }
 
 #[cfg(test)]
@@ -95,5 +120,8 @@ mod tests {
         assert!(whole >= b.since(&a));
         // The other way round is 0, not negative.
         assert_eq!(a.since(&b), 0.0);
+        assert_eq!(a.since_ns(&b), 0);
+        let c = Stopwatch::start();
+        assert!(c.since_ns(&a) >= b.since_ns(&a));
     }
 }
