@@ -821,6 +821,7 @@ impl Simulator {
                     let tol = Tolerance {
                         voltage: zero * of(true).max(1e-6),
                         current: zero * of(false).max(1e-9),
+                        rounding: 0.0,
                     };
                     let op = self.layout.with(i, &x[..n], |x| e.update_dc(x, &tol));
                     if op != OperatingPoint::Consistent {

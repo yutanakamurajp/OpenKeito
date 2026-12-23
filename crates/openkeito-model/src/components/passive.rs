@@ -98,6 +98,9 @@ impl ComponentSpec for Resistor {
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
     }
+    fn conductance(&self, _h: f64) -> Option<f64> {
+        Some(1.0 / self.resistance_ohm)
+    }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         if !positive(self.resistance_ohm) {
             range_error(
@@ -297,6 +300,9 @@ impl ComponentSpec for Inductor {
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
     }
+    fn conductance(&self, h: f64) -> Option<f64> {
+        Some(h / self.inductance_h)
+    }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         if !positive(self.inductance_h) {
             range_error(
@@ -474,6 +480,9 @@ impl ComponentSpec for Capacitor {
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
+    }
+    fn capacitance(&self) -> Option<f64> {
+        Some(self.capacitance_f)
     }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         if !positive(self.capacitance_f) {
@@ -803,6 +812,9 @@ impl ComponentSpec for ControlledCapacitor {
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
+    }
+    fn capacitance(&self) -> Option<f64> {
+        Some(self.initial_capacitance())
     }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         check_value_limits(

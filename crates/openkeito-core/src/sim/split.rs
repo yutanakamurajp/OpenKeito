@@ -50,8 +50,9 @@ pub(super) const SAFE_PART: f64 = 0.05;
 /// conductances alpha C grow and 1/(alpha L) shrink against the blocking and
 /// conducting resistances, so the condition estimate grows as 1/f at most.
 /// 1e11 keeps the smallest scaled pivot 100 times above the threshold of a
-/// singular matrix (1e-13) and the thresholds of the diode states (1e-14
-/// times the estimate) at 1e-3.
+/// singular matrix (1e-13) and the rounding part of the voltage thresholds
+/// of the diode states (1e-14 times the estimate) at 1e-3 of the potentials
+/// of an element.
 pub(super) const MAX_PART_CONDITION: f64 = 1e11;
 
 /// Where the zero-crossing functions are evaluated.
@@ -267,6 +268,7 @@ impl Crossings {
         let zero = Tolerance {
             voltage: 0.0,
             current: 0.0,
+            rounding: 0.0,
         };
         let tol = tol.unwrap_or(&zero);
         let g = match at {
@@ -295,6 +297,7 @@ impl Crossings {
         let zero = Tolerance {
             voltage: 0.0,
             current: 0.0,
+            rounding: 0.0,
         };
         let tol = tol.unwrap_or(&zero);
         let g = match at {
@@ -606,7 +609,7 @@ impl Simulator {
     ) -> Result<GridPoint, SimError> {
         self.set_time(t);
         let start = self.diode_states();
-        let start_current = self.diode_currents(&w.x);
+        let start_current = self.diode_currents();
         if w.instant_time != t {
             w.instant_time = t;
             w.instant_states.clone_from(&start);

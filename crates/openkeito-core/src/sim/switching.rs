@@ -6,6 +6,25 @@ use super::report::push_event;
 use super::{DampWatch, Lu, RunStats, SimError, Simulator, Work};
 use crate::element::{SignalResponse, Stage, SwitchAction, Tolerance};
 
+/// The thresholds of the diode states from the largest voltage `v` and
+/// current `i` of the solution, the `peaks` of the run so far and the
+/// condition estimate of the factors (`Simulator::tolerance`).
+///
+/// The condition estimate enters only the rounding part of the voltage
+/// thresholds. An ill-conditioned matrix here comes from a part whose common
+/// potential is held only weakly (stray capacitances, ADR 0011 and 0012):
+/// its rounding lies in that potential, not in the currents through the
+/// diodes, so the current threshold stays 1e-6 of the largest current
+/// (ADR 0013).
+pub(super) fn tolerance_of(v: f64, i: f64, peaks: (f64, f64), condition: f64) -> Tolerance {
+    let rounding = 1e-14 * condition;
+    Tolerance {
+        voltage: (1e-6 * v.max(peaks.0)).max(1e-12),
+        current: (1e-6 * i.max(peaks.1)).max(1e-12),
+        rounding: if rounding > 1e-6 { rounding } else { 0.0 },
+    }
+}
+
 impl Simulator {
     /// The current of the two-state element `e` in the solution `x`.
     #[inline]
@@ -37,22 +56,21 @@ impl Simulator {
     }
 
     /// Thresholds below which a diode voltage or current counts as zero:
-    /// 1e-6 of the largest voltage and current seen in the run so far, or
-    /// more when the matrix is badly conditioned (1e-14 times the condition
-    /// estimate, about the size of the rounding errors). Peaks rather than
+    /// 1e-6 of the largest voltage and current seen in the run so far, and
+    /// for the voltage more when the matrix is badly conditioned (1e-14
+    /// times the condition estimate, about the size of the rounding errors);
+    /// the current threshold does not grow with it (ADR 0013). Peaks rather than
     /// the present values, because at a commutation every current of the
     /// circuit can be near zero at once. At the slopes of a switching circuit
     /// the thresholds move a decision by far less than a time step. A part of
     /// the circuit held only by blocking resistances, such as the DC side of
     /// a bridge with every diode off, has a potential the equations fix only
-    /// weakly; the condition estimate covers it.
+    /// weakly; the condition estimate covers it in the voltage threshold,
+    /// where it scales the potentials of the terminals of each element
+    /// (`Tolerance::voltage_between`), not the largest voltage.
     pub(super) fn tolerance(&self, x: &[f64], lu: &Lu) -> Tolerance {
         let (v, i) = self.magnitudes(x);
-        let relative = 1e-6_f64.max(1e-14 * lu.condition_estimate());
-        Tolerance {
-            voltage: (relative * v.max(self.peaks.0)).max(1e-12),
-            current: (relative * i.max(self.peaks.1)).max(1e-12),
-        }
+        tolerance_of(v, i, self.peaks, lu.condition_estimate())
     }
 
     /// The error for diode states that do not settle; names the diodes that
@@ -169,23 +187,21 @@ impl Simulator {
         }
     }
 
-    /// Currents of the diodes in the solution `x`.
-    pub(super) fn diode_currents(&self, x: &[f64]) -> Vec<f64> {
+    /// Currents of the diodes just before the present instant
+    /// (`Element::last_current`). They do not come from `Work::x`, which
+    /// within a step can hold a discarded part or the trial solution of
+    /// `settle`.
+    pub(super) fn diode_currents(&self) -> Vec<f64> {
         let mut currents = Vec::new();
-        self.diode_currents_into(x, &mut currents);
+        self.diode_currents_into(&mut currents);
         currents
     }
 
     /// `diode_currents` into a vector that is kept.
-    pub(super) fn diode_currents_into(&self, x: &[f64], currents: &mut Vec<f64>) {
+    pub(super) fn diode_currents_into(&self, currents: &mut Vec<f64>) {
         currents.clear();
-        if self.layout.is_whole() {
-            let direct = |&i: &usize| self.elements[i].conduction_current(x);
-            currents.extend(self.diodes.iter().map(direct));
-        } else {
-            let mapped = |&i: &usize| self.conduction_current(i, x);
-            currents.extend(self.diodes.iter().map(mapped));
-        }
+        let last = |&i: &usize| self.elements[i].last_current();
+        currents.extend(self.diodes.iter().map(last));
     }
 
     /// Records the diodes whose state differs from `start` as switching
@@ -267,5 +283,33 @@ impl Simulator {
             }
         }
         (switched, value_changed, restamped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tolerance_of;
+
+    #[test]
+    fn a_well_conditioned_matrix_keeps_the_thresholds_of_the_run() {
+        // At a condition estimate up to 1e8 the thresholds are 1e-6 of the
+        // peaks, as before #309, and there is no rounding part.
+        for condition in [1.0, 4.0e5, 1e8] {
+            let t = tolerance_of(80.0, 3.0, (100.0, 2.0), condition);
+            assert_eq!(t.voltage, 1e-6 * 100.0);
+            assert_eq!(t.current, 1e-6 * 3.0);
+            assert_eq!(t.rounding, 0.0);
+        }
+        // Above it, the thresholds keep 1e-6 of the peaks; the rounding part
+        // goes to the potentials of each element (ADR 0011). The current
+        // threshold does not grow with the condition estimate (#313, ADR
+        // 0013).
+        let t = tolerance_of(80.0, 3.0, (100.0, 2.0), 1e11);
+        assert_eq!(t.voltage, 1e-6 * 100.0);
+        assert_eq!(t.current, 1e-6 * 3.0);
+        assert_eq!(t.rounding, 1e-3);
+        // A circuit at rest has no peaks yet.
+        let t = tolerance_of(0.0, 0.0, (0.0, 0.0), 1.0);
+        assert_eq!((t.voltage, t.current), (1e-12, 1e-12));
     }
 }

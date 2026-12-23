@@ -77,9 +77,10 @@ pub(super) fn two_state(
         latching: false,
         fired: false,
         i_last: 0.0,
-        saved: 0.0,
+        saved: Default::default(),
         stress: element::DefaultStress::of(on, off),
         recovery: None,
+        hold: Default::default(),
     })
 }
 
@@ -163,9 +164,10 @@ pub(super) fn thyristor(b: &mut Builder, s: &model::Thyristor) -> Expansion {
         latching: true,
         fired: false,
         i_last: 0.0,
-        saved: 0.0,
+        saved: Default::default(),
         stress: element::DefaultStress::of(s.on_resistance_ohm, s.off_resistance_ohm),
         recovery: (s.turn_off_time() > 0.0).then(|| element::Recovery::new(s.turn_off_time())),
+        hold: Default::default(),
     }));
     Expansion::two_terminal(e, a, bb)
 }

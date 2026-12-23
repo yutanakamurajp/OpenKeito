@@ -700,3 +700,84 @@ fn a_machine_with_saturation_offers_the_same_signals() {
     };
     assert_eq!(offers(&with_saturation(saturation("same"), "0.20")), 15);
 }
+
+#[test]
+fn w282_does_not_count_a_discarded_part() {
+    // The generator with a diode from a fast source (58.8 kV, 1618 Hz) on
+    // phase a. S1 closes at 0.557 ms and S2 at 0.678 ms; the part between them
+    // commits its first half under the trapezoidal rule and is discarded for
+    // the diode (#316). The reference has a switch in place of the diode,
+    // closed and opened at the instants of the diode: nothing is discarded
+    // there, and the largest air-gap flux is that of the same solution.
+    let components = |diode: Vec<Value>| {
+        let rl = |l: f64| json!({"type": "sequence", "r1_ohm": 0.010378, "l1_h": l, "r0_ohm": 0.010378, "l0_h": l});
+        let mut all = vec![
+            json!({"type": "three_phase_source", "name": "E1", "bus": "b0", "line_voltage_rms_v": 24e3,
+                   "frequency_hz": F0, "impedance": rl(2.753e-3)}),
+            json!({"type": "coupled_rl", "name": "Z1", "buses": ["b0", "b1"], "impedance": rl(2.753e-4)}),
+            machine(json!({
+                "operating_point": {"voltage_pu": 1.0, "active_power_mw": 300.0, "reactive_power_mvar": 50.0},
+                "saturation": {"open_circuit_curve": [[0.5, 0.5], [0.62, 0.6]], "q_axis": "same"},
+            })),
+            json!({"type": "switch", "name": "S1", "nodes": ["b1.a", "s1"], "close_time_s": 5.5718e-4}),
+            json!({"type": "resistor", "name": "R1", "nodes": ["s1", "gnd"], "resistance_ohm": 0.31135}),
+            json!({"type": "switch", "name": "S2", "nodes": ["b1.a", "s2"], "close_time_s": 6.7827e-4}),
+            json!({"type": "resistor", "name": "R2", "nodes": ["s2", "gnd"], "resistance_ohm": 103.78}),
+            json!({"type": "voltage_source", "name": "EF", "nodes": ["f1", "gnd"],
+                   "waveform": {"type": "sine", "amplitude": 58.8e3, "frequency_hz": 1618.0, "phase_deg": 340.0}}),
+            json!({"type": "resistor", "name": "RF", "nodes": ["f1", "f2"], "resistance_ohm": 0.01038}),
+        ];
+        all.extend(diode);
+        all
+    };
+    let run = |diode: Vec<Value>| {
+        let out = run_model(&json!({
+            "format": "openkeito-model", "version": "0.24",
+            "simulation": {"time_step_s": 5e-4, "end_time_s": 1e-3, "method": "trapezoidal",
+                           "switching": "interpolated", "initialization": "none"},
+            "components": components(diode),
+            "outputs": [{"type": "branch_current", "component": "G1"}],
+        }));
+        let w: Vec<String> = out
+            .stats
+            .warnings
+            .iter()
+            .filter(|w| w.code == "W282")
+            .map(|w| w.message.clone())
+            .collect();
+        assert_eq!(w.len(), 1, "{:?}", out.stats.warnings);
+        (w[0].clone(), out)
+    };
+    let (of_diode, out) = run(vec![
+        json!({"type": "diode", "name": "D1", "nodes": ["f2", "b1.a"],
+        "on_resistance_ohm": 1e-3, "off_resistance_ohm": 1e5}),
+    ]);
+    let times = |action: &str| -> Vec<f64> {
+        out.stats
+            .events
+            .iter()
+            .filter(|e| e.component == "D1" && e.action == action)
+            .map(|e| e.time_s)
+            .collect()
+    };
+    // It conducts from t = 0 on and again from the instant of S1 on.
+    let (close, open) = (times("close"), times("open"));
+    assert_eq!((close.len(), open.len()), (2, 2), "{:?}", out.stats.events);
+    assert_eq!(close[0], 0.0);
+    let switch = |name: &str| {
+        json!({"type": "switch", "name": name, "nodes": ["f2", "b1.a"],
+               "on_resistance_ohm": 1e-3, "off_resistance_ohm": 2e5, "open_at_current_zero": false})
+    };
+    let (mut first, mut second) = (switch("D1"), switch("D2"));
+    first["initially_closed"] = json!(true);
+    first["open_time_s"] = json!(open[0]);
+    second["close_time_s"] = json!(close[1]);
+    second["open_time_s"] = json!(open[1]);
+    let (of_switches, reference) = run(vec![first, second]);
+    for (a, b) in out.rows.iter().zip(&reference.rows).skip(1) {
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < 1e-9 * 1e4, "{a} vs {b}");
+        }
+    }
+    assert_eq!(of_diode, of_switches);
+}

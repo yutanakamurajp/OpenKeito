@@ -16,6 +16,7 @@ mod components;
 mod controls;
 mod dc;
 mod diagnostic;
+mod islands;
 mod matrix;
 pub mod migrate;
 mod model;
@@ -34,6 +35,7 @@ pub use catalog::{component_catalog, ComponentInfo, ParameterInfo};
 pub use dc::{dc_part, solves_dc_part, DcPart, DC_INITIALIZATION_SINCE};
 use diagnostic::DocumentKind;
 pub use diagnostic::{Diagnostic, Severity, Subject};
+pub use islands::{floating_islands, FloatingIsland};
 pub use migrate::{
     migrate, normalize, MigrateError, Migrated, MigrationBlocker, MigrationStep, Normalized,
 };

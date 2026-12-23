@@ -285,10 +285,57 @@ pub fn validate(model: &Model) -> Vec<Diagnostic> {
     // without errors.
     if d.iter().all(|e| e.severity != Severity::Error) {
         check_ideal_branches(model, &mut d);
+        check_floating_islands(model, &mut d);
     }
 
     d
 }
+
+/// W145: a part of the circuit that reaches gnd only through capacitances
+/// (`crate::islands`), one warning per island (at most eight).
+fn check_floating_islands(model: &Model, d: &mut Vec<Diagnostic>) {
+    let h = model.simulation.time_step_s;
+    for island in crate::islands::floating_islands(model)
+        .iter()
+        .take(MAX_SWITCHING_WARNINGS)
+    {
+        let mut shown: Vec<&str> = island.nodes.iter().take(8).map(String::as_str).collect();
+        let more = format!("{} more", island.nodes.len().saturating_sub(8));
+        if island.nodes.len() > 8 {
+            shown.push(&more);
+        }
+        d.push(
+            Diagnostic::warning(
+                "W145",
+                format!("components[{}]", island.capacitors[0]),
+                format!(
+                    "the nodes {} reach gnd only through the capacitances of {} ({:.3e} F in \
+                     all): the equations fix their common potential only through about C / \
+                     time_step_s = {:.1e} S, and the run refines the solutions of the part of \
+                     the circuit that holds them",
+                    in_words(&shown),
+                    named(model, &island.capacitors),
+                    island.capacitance_f,
+                    island.capacitance_f / h,
+                ),
+                FLOATING_ISLAND_HINT,
+            )
+            .about_components(names_of(model, &island.capacitors))
+            .about_nodes(island.nodes.iter().filter(|n| !n.contains(':')).cloned()),
+        );
+    }
+}
+
+const FLOATING_ISLAND_HINT: &str = "In a part that floats with its stray capacitances, such as \
+    the secondary winding of a transformer, the rounding of the solutions moves the common \
+    potential at every step. Every solution of the part of the circuit that holds it is refined \
+    once or twice with a residual of twice the precision, which reduces that error by orders \
+    of magnitude but does not remove it (these solutions take two to four times as long). If its \
+    potential to gnd does not matter, a resistance from one of its nodes to gnd, \
+    with a conductance well above C / time_step_s and well below the conductances of the \
+    circuit (1 Mohm beside picofarads at a step of microseconds), holds it and makes the \
+    refinement unneeded. At long time steps the equations of such a part can become singular \
+    (E200): shorten time_step_s or add that resistance.";
 
 /// Column names that `o` produces in `result.csv`.
 fn output_columns(o: &Output, model: &Model) -> Vec<String> {

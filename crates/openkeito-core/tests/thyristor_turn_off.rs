@@ -196,3 +196,86 @@ fn the_turn_off_time_and_its_version_are_checked() {
     older["version"] = json!("0.13");
     assert_eq!(codes(&older), ["E102"]);
 }
+
+/// `components` alone (one part), or beside a line between two buses
+/// (several parts, each solved on its own when something switches).
+fn alone_and_divided(mut model: Value) -> [Value; 2] {
+    model["simulation"]["partitioning"] = json!("every_line");
+    let mut divided = model.clone();
+    let more = json!([
+        {"type": "voltage_source", "name": "EX", "nodes": ["x1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+        {"type": "bergeron_line", "name": "LX", "nodes": [["x1"], ["x2"]], "length_km": 60.0,
+         "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]],
+                    "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-8]]}},
+        {"type": "resistor", "name": "RX", "nodes": ["x2", "gnd"], "resistance_ohm": 300.0},
+    ]);
+    divided["components"]
+        .as_array_mut()
+        .unwrap()
+        .extend(more.as_array().unwrap().iter().cloned());
+    [model, divided]
+}
+
+#[test]
+fn a_thyristor_that_never_conducted_does_not_recover_after_a_discarded_part() {
+    // -10 V up to 203.5 us, +100 V from 204.5 us on, across T1 and 10 ohm.
+    // S1 closes at 202.5 us, and the gate of T1 falls 5 ps later (the same
+    // instant to the solver). The trial solution that settles the states
+    // there looks ahead to the forward voltage and lets T1 conduct; the part
+    // that follows starts with a reverse voltage and is discarded (#316). T1
+    // has carried no current when its gate falls, so it has nothing to
+    // recover from: it blocks the forward voltage whatever its turn-off time.
+    let model = |method: &str, turn_off: Option<f64>| {
+        let mut t1 = json!({"type": "thyristor", "name": "T1", "nodes": ["a", "k"], "gate": "gt"});
+        if let Some(t) = turn_off {
+            t1["turn_off_time_s"] = json!(t);
+        }
+        json!({
+            "format": "openkeito-model",
+            "version": "0.24",
+            "simulation": {"time_step_s": 1e-5, "end_time_s": 6e-4, "method": method, "switching": "interpolated"},
+            "components": [
+                {"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"],
+                 "waveform": {"type": "table", "times_s": [0.0, 203.5e-6, 204.5e-6], "values": [-10.0, -10.0, 100.0]}},
+                t1,
+                {"type": "resistor", "name": "R1", "nodes": ["k", "gnd"], "resistance_ohm": 10.0},
+                {"type": "controlled_switch", "name": "S1", "nodes": ["a", "c"], "gate": "gs"},
+                {"type": "resistor", "name": "R2", "nodes": ["c", "gnd"], "resistance_ohm": 10.0},
+            ],
+            "controls": [
+                {"type": "constant", "name": "d1", "value": 0.405},
+                {"type": "constant", "name": "d2", "value": 0.405 + 1e-8},
+                {"type": "triangle_wave", "name": "tri", "frequency_hz": 1000.0},
+                {"type": "comparator", "name": "gs", "inputs": ["tri", "d1"]},
+                {"type": "comparator", "name": "gt", "inputs": ["d2", "tri"]},
+            ],
+            "outputs": [{"type": "branch_current", "component": "R1"}],
+        })
+    };
+    // The blocking resistance (1e6 ohm) in series with 10 ohm.
+    let leak = |v: f64| v / (1e6 + 10.0);
+    for method in ["trapezoidal", "2s-dirk"] {
+        for turn_off in [None, Some(1e-6), Some(1e-4), Some(1e-3)] {
+            for m in alone_and_divided(model(method, turn_off)) {
+                let divided = m["components"].as_array().unwrap().len() > 5;
+                let out = run_model(&m);
+                let what = format!("{method} t_q = {turn_off:?} divided = {divided}");
+                assert_eq!(out.stats.switching_by_parts, divided, "{what}");
+                assert!(
+                    closes(&out).is_empty(),
+                    "{what}: T1 closed at {:?}",
+                    closes(&out)
+                );
+                assert_eq!(out.stats.instant_limit_steps, 0, "{what}");
+                let i = column(&out, "I(R1)");
+                for (t, i) in out.t.iter().zip(&i) {
+                    let v = if *t < 203.5e-6 { -10.0 } else { 100.0 };
+                    assert!(
+                        (i - leak(v)).abs() < 1e-9 * leak(100.0),
+                        "{what} t = {t}: {i}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1171,6 +1171,9 @@ pub(crate) struct SynchronousMachine {
     y: [f64; STATES],
     f_prev: [f64; STATES],
     saved: ([f64; STATES], [f64; STATES], [f64; SIGNALS]),
+    /// `Saturation::largest` and `Induction::reversed` stored by `save`: the
+    /// warnings W282 and W331 count no part that is discarded.
+    saved_records: (f64, Option<f64>),
     /// The guess of the dq currents of the stage `pinned` (time, alpha, c).
     guess: Vec2,
     pinned: (f64, f64, f64),
@@ -1270,6 +1273,7 @@ impl SynchronousMachine {
             y: [0.0; STATES],
             f_prev: [0.0; STATES],
             saved: ([0.0; STATES], [0.0; STATES], [0.0; SIGNALS]),
+            saved_records: (0.0, None),
             guess: [0.0; 2],
             pinned: (f64::NAN, 0.0, 0.0),
             last_change: f64::INFINITY,
@@ -1354,6 +1358,7 @@ impl SynchronousMachine {
             y: [0.0; STATES],
             f_prev: [0.0; STATES],
             saved: ([0.0; STATES], [0.0; STATES], [0.0; SIGNALS]),
+            saved_records: (0.0, None),
             guess: [0.0; 2],
             pinned: (f64::NAN, 0.0, 0.0),
             last_change: f64::INFINITY,
@@ -2121,12 +2126,22 @@ impl Element for SynchronousMachine {
     }
     fn save(&mut self) {
         self.saved = (self.y, self.f_prev, self.out);
+        self.saved_records = (
+            self.saturation.as_ref().map_or(0.0, |s| s.largest),
+            self.induction.as_ref().and_then(|m| m.reversed),
+        );
         if let Some(shaft) = &mut self.shaft {
             shaft.saved = (shaft.y, shaft.f_prev, shaft.out);
         }
     }
     fn restore(&mut self) {
         (self.y, self.f_prev, self.out) = self.saved;
+        if let Some(s) = &mut self.saturation {
+            s.largest = self.saved_records.0;
+        }
+        if let Some(m) = &mut self.induction {
+            m.reversed = self.saved_records.1;
+        }
         if let Some(shaft) = &mut self.shaft {
             (shaft.y, shaft.f_prev, shaft.out) = shaft.saved;
         }

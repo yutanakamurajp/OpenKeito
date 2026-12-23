@@ -132,6 +132,50 @@ pub struct Lu<T = f64> {
     perm: Vec<usize>,
     /// Smallest pivot relative to the largest entry of its row.
     min_scaled_pivot: f64,
+    /// The entries of the matrix as the elements wrote them, kept for the
+    /// refinement of the solutions (`Factors::refine_kept`).
+    kept: Option<Kept<T>>,
+}
+
+/// What the factors of a part with a floating island keep for the
+/// refinement of its solutions (`Factors::refine_kept`): the entries of the
+/// matrix as the elements wrote them, and the contraction of a step of
+/// refinement (the second correction over the first, NaN until a solution
+/// measured it), stored as the bits of an f64 so that the factors stay
+/// `Sync`.
+#[derive(Debug)]
+pub(crate) struct Kept<T> {
+    pub entries: Vec<(usize, usize, T)>,
+    contraction: std::sync::atomic::AtomicU64,
+}
+
+impl<T: Clone> Clone for Kept<T> {
+    fn clone(&self) -> Self {
+        Kept {
+            entries: self.entries.clone(),
+            contraction: std::sync::atomic::AtomicU64::new(
+                self.contraction.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+impl<T> Kept<T> {
+    fn new(entries: Vec<(usize, usize, T)>) -> Self {
+        Kept {
+            entries,
+            contraction: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
+        }
+    }
+
+    fn contraction(&self) -> f64 {
+        f64::from_bits(self.contraction.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn set_contraction(&self, c: f64) {
+        self.contraction
+            .store(c.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// A pivot smaller than this, relative to the largest entry of its row in the
@@ -226,6 +270,7 @@ impl<T: Scalar> Lu<T> {
             lu: a,
             perm,
             min_scaled_pivot,
+            kept: None,
         })
     }
 
@@ -330,6 +375,24 @@ pub enum Factors<T: Scalar + faer::traits::ComplexField> {
 }
 
 impl<T: Scalar + faer::traits::ComplexField> Factors<T> {
+    /// Keeps `entries`, those of the matrix as the elements wrote them, for
+    /// the refinement of the solutions (`Factors::refine_kept`).
+    pub(crate) fn keep(&mut self, entries: Vec<(usize, usize, T)>) {
+        match self {
+            Factors::Dense(lu) => lu.kept = Some(Kept::new(entries)),
+            Factors::Sparse(lu) => lu.kept = Some(Kept::new(entries)),
+        }
+    }
+
+    /// What `keep` kept.
+    #[inline]
+    pub(crate) fn kept(&self) -> Option<&Kept<T>> {
+        match self {
+            Factors::Dense(lu) => lu.kept.as_ref(),
+            Factors::Sparse(lu) => lu.kept.as_ref(),
+        }
+    }
+
     #[inline]
     pub fn solve(&self, b: &[T], x: &mut [T]) {
         match self {
@@ -438,7 +501,7 @@ impl Solver {
         assemble: impl Fn(&mut dyn Stamp<T>),
         doubt: &mut Option<Box<crate::unique::Inconclusive>>,
     ) -> Result<Factors<T>, FactorError> {
-        self.factor_unique_reusing(assemble, None, doubt)
+        self.factor_unique_reusing(assemble, None, false, doubt)
     }
 
     /// `factor_unique` in the vectors of `reuse`, factors no longer needed
@@ -447,12 +510,13 @@ impl Solver {
         &self,
         assemble: impl Fn(&mut dyn Stamp<T>),
         reuse: Option<Factors<T>>,
+        keep: bool,
         doubt: &mut Option<Box<crate::unique::Inconclusive>>,
     ) -> Result<Factors<T>, FactorError> {
         // The largest magnitude written into every row, in a buffer of the
         // thread that the factorizations share.
         let mut largest = Buffer(LARGEST.with(|c| std::mem::take(&mut *c.borrow_mut())));
-        let (factors, entries) = match self {
+        let (mut factors, entries) = match self {
             Solver::Dense(n) => {
                 largest.0.clear();
                 largest.0.resize(*n, 0.0);
@@ -491,7 +555,8 @@ impl Solver {
         };
         let largest = &largest.0;
         let n = largest.len();
-        if !factors.low_pivot(largest, crate::unique::TRIGGER) {
+        let low = factors.low_pivot(largest, crate::unique::TRIGGER);
+        if !low && !keep {
             return Ok(factors);
         }
         let entries = entries.unwrap_or_else(|| {
@@ -501,15 +566,19 @@ impl Solver {
             assemble(&mut t);
             t.entries
         });
-        let pivots: Vec<(usize, f64)> = (0..n).map(|k| factors.stamped_pivot(largest, k)).collect();
-        match crate::unique::examine(&factors, &entries, &pivots) {
-            crate::unique::Uniqueness::Unique => Ok(factors),
-            crate::unique::Uniqueness::Inconclusive(d) => {
-                *doubt = Some(Box::new(d));
-                Ok(factors)
+        if low {
+            let pivots: Vec<(usize, f64)> =
+                (0..n).map(|k| factors.stamped_pivot(largest, k)).collect();
+            match crate::unique::examine(&factors, &entries, &pivots) {
+                crate::unique::Uniqueness::Unique => {}
+                crate::unique::Uniqueness::Inconclusive(d) => *doubt = Some(Box::new(d)),
+                crate::unique::Uniqueness::NotUnique(e) => return Err(FactorError::NotUnique(e)),
             }
-            crate::unique::Uniqueness::NotUnique(e) => Err(FactorError::NotUnique(e)),
         }
+        if keep {
+            factors.keep(entries);
+        }
+        Ok(factors)
     }
 }
 
@@ -670,6 +739,104 @@ impl Scales {
     }
 }
 
+/// r = b - A x into `r`, of twice the precision: every product and sum keeps
+/// its rounding (`Compensated`, and the product by a fused multiply-add).
+/// `entries` are those of A as the elements wrote them; `sums` is work space.
+fn residual(
+    entries: &[(usize, usize, f64)],
+    b: &[f64],
+    x: &[f64],
+    sums: &mut Vec<Compensated>,
+    r: &mut Vec<f64>,
+) {
+    sums.clear();
+    sums.extend(b.iter().map(|&s| Compensated { s, e: 0.0 }));
+    for &(row, col, a) in entries {
+        let p = -a * x[col];
+        sums[row].add(p);
+        // The rounding of the product.
+        sums[row].e += (-a).mul_add(x[col], -p);
+    }
+    r.clear();
+    r.extend(sums.iter().map(|r| r.s + r.e));
+}
+
+/// Above this contraction of a step of refinement, every solution of the
+/// factors takes two steps (`Factors::refine_kept`): measured 2.7e-3 and
+/// 4.7e-3 in a secondary of 2e-15 F at 10 us beside 1e5 S, which one step left
+/// at 1.8 V and 3.6 V of 200 V; 3e-7 to 6e-7 in the transformer and the delta
+/// of `tests/floating_secondary.rs`, which one step leaves at their floor.
+const TWO_STEPS_ABOVE: f64 = 1e-6;
+
+thread_local! {
+    /// The work vectors of `Factors::refine_kept`: the sums of the residual,
+    /// the residual and the correction.
+    static REFINE: std::cell::RefCell<(Vec<Compensated>, Vec<f64>, Vec<f64>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+impl Factors<f64> {
+    /// Iterative refinement of the solution `x` of A x = b, with a residual
+    /// of twice the precision from the entries the factors keep (`keep`),
+    /// where they keep them: the factors of a part of the circuit that holds
+    /// a floating island (`openkeito_model::floating_islands`, #309). The
+    /// rounding of the factors and of the sums of the entries would
+    /// otherwise move the common potential of the island at every step; the
+    /// refinement reduces that error by orders of magnitude but does not
+    /// remove it (`docs/numerical-method.md`, Floating parts). Nothing where
+    /// the factors keep no entries.
+    ///
+    /// A step multiplies the error by about the componentwise condition of
+    /// the factors times the machine epsilon: the contraction, a property of
+    /// the factors that does not depend on b. Factors with low pivots are
+    /// examined, and those whose solution that condition leaves to rounding
+    /// alone are refused (E208, `crate::unique`); the others have no low
+    /// pivot. So with the factors that are kept a step shrinks the error.
+    /// The first solution with new factors takes two steps and measures the
+    /// contraction, the second correction over the first; every later one
+    /// takes one step, or two where the contraction is above
+    /// `TWO_STEPS_ABOVE` (one step would leave more than 1e-6 of the error of
+    /// the factors, which adds up over the steps of a run). Checking each
+    /// solution instead would cost a second residual, as much as a step.
+    #[inline]
+    pub(crate) fn refine_kept(&self, b: &[f64], x: &mut [f64]) {
+        let Some(kept) = self.kept() else {
+            return;
+        };
+        let contraction = kept.contraction();
+        if contraction.is_nan() {
+            let first = self.refine_step(&kept.entries, b, x);
+            let second = self.refine_step(&kept.entries, b, x);
+            if first > 0.0 {
+                kept.set_contraction(second / first);
+            }
+        } else {
+            self.refine_step(&kept.entries, b, x);
+            if contraction > TWO_STEPS_ABOVE {
+                self.refine_step(&kept.entries, b, x);
+            }
+        }
+    }
+
+    /// One step of refinement; the largest magnitude of its correction.
+    #[inline(never)]
+    fn refine_step(&self, entries: &[(usize, usize, f64)], b: &[f64], x: &mut [f64]) -> f64 {
+        REFINE.with(|w| {
+            let (sums, r, d) = &mut *w.borrow_mut();
+            residual(entries, b, x, sums, r);
+            d.clear();
+            d.resize(x.len(), 0.0);
+            self.solve(r, d);
+            let mut largest = 0.0_f64;
+            for (x, d) in x.iter_mut().zip(d.iter()) {
+                *x += d;
+                largest = largest.max(d.abs());
+            }
+            largest
+        })
+    }
+}
+
 /// Improves the solution `x` of A x = b from the factors of A by iterative
 /// refinement with a residual of twice the precision: r = b - A x, A d = r,
 /// x + d (Moler, "Iterative refinement in floating point", J. ACM 14(2),
@@ -694,15 +861,9 @@ pub(crate) fn refine(
     let mut d = vec![0.0; x.len()];
     let mut before = f64::INFINITY;
     let mut solves = 0;
+    let (mut sums, mut r) = (Vec::new(), Vec::new());
     loop {
-        let mut r: Vec<Compensated> = b.iter().map(|&s| Compensated { s, e: 0.0 }).collect();
-        for &(row, col, a) in entries {
-            let p = -a * x[col];
-            r[row].add(p);
-            // The rounding of the product.
-            r[row].e += (-a).mul_add(x[col], -p);
-        }
-        let r: Vec<f64> = r.iter().map(|r| r.s + r.e).collect();
+        residual(entries, b, x, &mut sums, &mut r);
         lu.solve(&r, &mut d);
         solves += 1;
         for (x, d) in x.iter_mut().zip(&d) {
@@ -784,6 +945,60 @@ mod tests {
         lu.solve(b, &mut x);
         let r = refine(&lu, entries, b, &mut x, &one_set(b.len(), n));
         (x, r)
+    }
+
+    #[test]
+    fn factors_that_keep_their_entries_refine_each_solution_once() {
+        // The two nodes of 1e6 S, each with 1.1e-6 S to gnd and 1 A into
+        // node 0 (as above): a floating pair whose common potential only the
+        // small conductances hold. Rounded, the diagonal loses 1e-4 of them.
+        let (g, small) = (1e6, 1.1e-6);
+        let entries = [
+            (0, 0, g),
+            (1, 1, g),
+            (0, 1, -g),
+            (1, 0, -g),
+            (0, 0, small),
+            (1, 1, small),
+        ];
+        let b = [1.0, 0.0];
+        let exact = 0.5 / small;
+        for sparse in [false, true] {
+            let solver = Solver::new(sparse, 2, |m| {
+                entries.iter().for_each(|&(r, c, _)| m.add(r, c, 1.0))
+            });
+            let assemble = |m: &mut dyn Stamp| entries.iter().for_each(|&(r, c, v)| m.add(r, c, v));
+            let mut doubt = None;
+            let plain = solver
+                .factor_unique_reusing(assemble, None, false, &mut doubt)
+                .unwrap();
+            let kept = solver
+                .factor_unique_reusing(assemble, None, true, &mut doubt)
+                .unwrap();
+            assert!(plain.kept().is_none());
+            assert_eq!(kept.kept().map(|k| k.entries.len()), Some(entries.len()));
+            let (mut x, mut y) = ([0.0; 2], [0.0; 2]);
+            plain.solve(&b, &mut x);
+            // Without kept entries nothing changes.
+            let before = x;
+            plain.refine_kept(&b, &mut x);
+            assert_eq!(before.map(f64::to_bits), x.map(f64::to_bits));
+            kept.solve(&b, &mut y);
+            kept.refine_kept(&b, &mut y);
+            let error = |v: [f64; 2]| v.iter().fold(0.0_f64, |m, v| m.max((v - exact).abs()));
+            println!(
+                "sparse {sparse}: error {:e} unrefined, {:e} refined",
+                error(x),
+                error(y)
+            );
+            // One step takes the error from 7.6e-6 to 5.9e-11 of the value
+            // (dense) and from 9.3e-5 to 8.6e-9 (sparse, rows scaled).
+            assert!(error(x) > 1e-6 * exact, "{x:?}");
+            assert!(
+                error(y) < 1e-8 * exact && error(y) < 1e-4 * error(x),
+                "{y:?}"
+            );
+        }
     }
 
     #[test]

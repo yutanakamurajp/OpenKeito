@@ -53,3 +53,6 @@ none.
 | [0008](0008-instant-timer-reads-input-changes-by-preview.md) | A timer that counts from instants takes the instant at which its input changes, found by preview | Accepted |
 | [0009](0009-per-part-diode-peaks-and-condition-number.md) | Each part of a divided circuit keeps its own diode-threshold peaks and regular condition estimate | Accepted |
 | [0010](0010-artificial-one-step-line-for-explicit-decoupling.md) | Explicit artificial one-step travelling-wave lines for circuit decoupling | Accepted |
+| [0011](0011-rounding-threshold-scales-the-potentials-of-each-element.md) | The rounding part of the voltage threshold of a diode scales the potentials of its own terminals | Accepted |
+| [0012](0012-refine-the-solutions-of-parts-with-a-floating-island.md) | The parts of a circuit that hold a floating island refine their solutions with a residual of twice the precision | Accepted |
+| [0013](0013-the-current-threshold-of-a-diode-does-not-scale-with-the-condition-estimate.md) | The current threshold of a diode does not scale with the condition estimate | Accepted |

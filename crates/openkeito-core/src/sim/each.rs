@@ -174,6 +174,8 @@ pub(super) struct PartState {
     peaks: (f64, f64),
     end_peaks: (f64, f64),
     run_peaks: (f64, f64),
+    /// `Simulator::rounding_watch` of the part.
+    rounding_watch: bool,
     /// Largest condition estimate of this part's regular-stage factorizations
     /// up to the start of the present step (for `shortest_part`).
     regular_condition: f64,
@@ -1926,6 +1928,7 @@ impl Simulator {
                 peaks: (0.0, 0.0),
                 end_peaks: (0.0, 0.0),
                 run_peaks: (0.0, 0.0),
+                rounding_watch: false,
                 regular_condition: 1.0,
                 damp_watch: Vec::new(),
                 capped: Vec::new(),
@@ -4842,11 +4845,8 @@ impl PartCtx<'_> {
             sh.peaks
         };
         let condition = self.lu.active().condition_estimate();
-        let relative = 1e-6_f64.max(1e-14 * condition);
-        Tolerance {
-            voltage: (relative * v.max(base.0).max(own.0)).max(1e-12),
-            current: (relative * i.max(base.1).max(own.1)).max(1e-12),
-        }
+        let peaks = (base.0.max(own.0), base.1.max(own.1));
+        super::switching::tolerance_of(v, i, peaks, condition)
     }
 
     /// True when the solution of the part contradicts the state of element
@@ -4886,16 +4886,12 @@ impl PartCtx<'_> {
         self.s.spare_indices.push(v);
     }
 
-    /// The currents of the diodes of the part in its solution.
+    /// The currents of the diodes of the part just before the present
+    /// instant (`Simulator::diode_currents`).
     fn diode_currents(&mut self) -> Vec<f64> {
         let mut v = self.s.spare_currents.pop().unwrap_or_default();
         v.clear();
-        v.extend(
-            self.s
-                .diodes
-                .iter()
-                .map(|&i| self.el(i).conduction_current(self.x)),
-        );
+        v.extend(self.s.diodes.iter().map(|&i| self.el(i).last_current()));
         v
     }
 
@@ -5038,8 +5034,14 @@ impl PartCtx<'_> {
         if !start.is_empty() {
             // The factors the step before left.
             let tol = self.tolerance(sh);
+            let watch = self.s.rounding_watch || tol.rounding != 0.0;
+            self.s.rounding_watch = tol.rounding != 0.0;
             for (k, &state) in start.iter().enumerate() {
                 let e = self.s.diodes[k];
+                if watch {
+                    let x: &[f64] = self.x;
+                    self.elements[e - self.part.elements.start].note_rounding_hold(t0, x, &tol);
+                }
                 if self.inconsistent(e, &tol) {
                     if state != 0 {
                         reversed.push(k);

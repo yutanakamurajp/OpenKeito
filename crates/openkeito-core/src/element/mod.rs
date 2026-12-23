@@ -116,8 +116,125 @@ pub enum SwitchAction {
 /// states of diodes are checked, so that rounding cannot flip a state.
 #[derive(Debug, Clone, Copy)]
 pub struct Tolerance {
+    /// The voltage threshold of every element (1e-6 of the largest voltage).
     pub voltage: f64,
+    /// The current threshold of every element (1e-6 of the largest current).
+    /// It does not grow with the condition estimate (ADR 0013).
     pub current: f64,
+    /// The rounding of an ill-conditioned matrix relative to the potentials
+    /// of the terminals of an element (1e-14 times the condition estimate
+    /// when that is above 1e-6, otherwise 0): see `voltage_between`.
+    pub rounding: f64,
+}
+
+/// Grid points in a row at which the rounding part of its voltage threshold
+/// must hold a diode or thyristor blocking before W274 reports it.
+pub const HOLD_GRID_POINTS: u32 = 10;
+
+/// A diode or a fired thyristor that the rounding part of its voltage
+/// threshold held blocking (W274, #309): its forward voltage was above the
+/// threshold of every element (`Tolerance::voltage`) but not above the
+/// rounding of the potentials of its terminals
+/// (`Tolerance::voltage_between`), at `HOLD_GRID_POINTS` grid points in a row
+/// or more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundingHold {
+    /// The first grid point of the first such run of grid points.
+    pub time_s: f64,
+    /// At the grid point where that run reached `HOLD_GRID_POINTS`: the
+    /// forward voltage, the two thresholds, the larger terminal potential
+    /// and the condition estimate.
+    pub voltage_v: f64,
+    pub base_v: f64,
+    pub threshold_v: f64,
+    pub potential_v: f64,
+    pub condition: f64,
+    /// Every grid point at which it was held, in runs of any length.
+    pub grid_points: u64,
+}
+
+/// Counts the grid points in a row at which an element was held blocking by
+/// the rounding part of its threshold (`RoundingHold`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundingWatch {
+    streak: u32,
+    start: f64,
+    /// The last grid point noted: a grid point solved again (a trial that
+    /// is dropped) counts once.
+    last: f64,
+    grid_points: u64,
+    first: Option<RoundingHold>,
+}
+
+impl Default for RoundingWatch {
+    fn default() -> Self {
+        RoundingWatch {
+            streak: 0,
+            start: 0.0,
+            last: f64::NEG_INFINITY,
+            grid_points: 0,
+            first: None,
+        }
+    }
+}
+
+impl RoundingWatch {
+    /// Notes the grid point `t` of a blocking element whose terminals are
+    /// at `va` and `vb`; `allowed`: its state may follow a forward voltage
+    /// (a diode, a fired or recovering thyristor).
+    pub fn note(&mut self, t: f64, allowed: bool, va: f64, vb: f64, tol: &Tolerance) {
+        if t <= self.last {
+            return;
+        }
+        self.last = t;
+        let v = va - vb;
+        let threshold = tol.voltage_between(va, vb);
+        if !(allowed && v > tol.voltage && v <= threshold) {
+            self.streak = 0;
+            return;
+        }
+        if self.streak == 0 {
+            self.start = t;
+        }
+        self.streak = self.streak.saturating_add(1);
+        self.grid_points += 1;
+        if let Some(first) = self.first.as_mut() {
+            first.grid_points = self.grid_points;
+        } else if self.streak >= HOLD_GRID_POINTS {
+            self.first = Some(RoundingHold {
+                time_s: self.start,
+                voltage_v: v,
+                base_v: tol.voltage,
+                threshold_v: threshold,
+                potential_v: va.abs().max(vb.abs()),
+                condition: tol.rounding / 1e-14,
+                grid_points: self.grid_points,
+            });
+        }
+    }
+
+    /// The first run of `HOLD_GRID_POINTS` grid points or more.
+    pub fn hold(&self) -> Option<RoundingHold> {
+        self.first
+    }
+}
+
+impl Tolerance {
+    /// The voltage threshold of an element whose terminals are at the
+    /// potentials `va` and `vb`: `voltage`, or the rounding of those
+    /// potentials if that is larger (#309). The rounding of a potential is
+    /// about the condition estimate times the machine epsilon times the
+    /// potential itself, not times the largest voltage of the circuit: a
+    /// floating secondary at 100 V beside a primary at 100 kV keeps its own
+    /// scale.
+    #[inline]
+    pub fn voltage_between(&self, va: f64, vb: f64) -> f64 {
+        if self.rounding == 0.0 {
+            self.voltage
+        } else {
+            self.voltage.max(self.rounding * va.abs().max(vb.abs()))
+        }
+    }
 }
 
 /// What an element found when it compared its operating point with the
@@ -216,6 +333,15 @@ pub trait Element: Send {
     /// Current of an element with two states (a diode or a controlled
     /// switch) in a solution `x`. It does not depend on the stage.
     fn conduction_current(&self, _x: &[f64]) -> f64 {
+        0.0
+    }
+    /// The `conduction_current` at the end of the last stage that was kept
+    /// (`advance`; a discarded part gives it back with `restore`): at a
+    /// switching instant, the current just before it. The solution the
+    /// solver holds there can be a trial solution of a later time (#315).
+    /// Every element with a state that follows from the solution
+    /// (`conducting`) gives it.
+    fn last_current(&self) -> f64 {
         0.0
     }
     /// True for an element with an operating point that follows from the
@@ -354,7 +480,9 @@ pub trait Element: Send {
         0.0
     }
     /// Stores the state at the start of a step, so that the step can be
-    /// solved again after `restore`.
+    /// solved again after `restore`. The state is everything that a stage
+    /// with `commit` changes in `advance`, also what is only kept for a
+    /// warning (#316).
     fn save(&mut self) {}
     /// Returns to the state stored by `save`.
     fn restore(&mut self) {}
@@ -529,6 +657,16 @@ pub trait Element: Send {
     /// when the solution `x` at the end of a step contradicts the state.
     fn inconsistent(&self, _x: &[f64], _tol: &Tolerance) -> bool {
         false
+    }
+    /// At a grid point `t` at which the states are checked against the
+    /// solution `x`, before a contradicted state changes: a diode or
+    /// thyristor notes whether only the rounding part of its voltage
+    /// threshold holds it blocking (`RoundingWatch`, W274).
+    fn note_rounding_hold(&mut self, _t: f64, _x: &[f64], _tol: &Tolerance) {}
+    /// What `note_rounding_hold` found: the first run of grid points at
+    /// which the element was held, if one was long enough.
+    fn rounding_hold(&self) -> Option<RoundingHold> {
+        None
     }
     /// Changes the state of such an element.
     fn flip(&mut self) {}
@@ -918,4 +1056,66 @@ pub(crate) fn branch_voltages<const M: usize>(
         *vk = volt(x, a[k]) - volt(x, b[k]);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tol(rounding: f64) -> Tolerance {
+        Tolerance {
+            voltage: 0.1,
+            current: 1e-3,
+            rounding,
+        }
+    }
+
+    #[test]
+    fn the_threshold_of_an_element_scales_the_rounding_by_its_own_potentials() {
+        // Without the rounding part, every element has the threshold of the run.
+        assert_eq!(tol(0.0).voltage_between(1e6, -1e6), 0.1);
+        // With it, the larger potential of the two terminals counts, not the
+        // largest voltage of the circuit; below the threshold of the run it
+        // does not count.
+        assert_eq!(tol(1e-3).voltage_between(-500.0, 200.0), 0.5);
+        assert_eq!(tol(1e-3).voltage_between(20.0, -50.0), 0.1);
+    }
+
+    #[test]
+    fn a_hold_is_counted_in_grid_points_in_a_row() {
+        let t = tol(1e-3);
+        let mut w = RoundingWatch::default();
+        // 1 V forward at terminals of 1000 V: threshold 1 V, held.
+        let held = |w: &mut RoundingWatch, k: u32| w.note(k as f64 * 1e-5, true, 1000.0, 999.0, &t);
+        for k in 1..HOLD_GRID_POINTS {
+            held(&mut w, k);
+        }
+        assert_eq!(w.hold(), None);
+        // A forward voltage above the rounding ends the run of grid points.
+        w.note(1e-5 * HOLD_GRID_POINTS as f64, true, 1000.0, 998.0, &t);
+        // A thyristor that its gate does not fire is not held by the rounding.
+        w.note(
+            1e-5 * (HOLD_GRID_POINTS + 1) as f64,
+            false,
+            1000.0,
+            999.0,
+            &t,
+        );
+        let start = HOLD_GRID_POINTS + 2;
+        for k in start..start + HOLD_GRID_POINTS {
+            held(&mut w, k);
+            // A grid point solved again counts once.
+            held(&mut w, k);
+        }
+        let h = w.hold().expect("held");
+        assert_eq!(h.time_s, start as f64 * 1e-5);
+        assert_eq!(h.grid_points, u64::from(2 * HOLD_GRID_POINTS - 1));
+        assert_eq!((h.voltage_v, h.base_v, h.threshold_v), (1.0, 0.1, 1.0));
+        assert_eq!(h.potential_v, 1000.0);
+        // Later grid points add to the count, not to the first run.
+        held(&mut w, 3 * HOLD_GRID_POINTS);
+        let later = w.hold().unwrap();
+        assert_eq!(later.time_s, h.time_s);
+        assert_eq!(later.grid_points, h.grid_points + 1);
+    }
 }

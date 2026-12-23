@@ -107,6 +107,9 @@ impl ComponentSpec for Switch {
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
     }
+    fn conductance(&self, _h: f64) -> Option<f64> {
+        self.on_resistance_ohm.filter(|r| *r > 0.0).map(|r| 1.0 / r)
+    }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         let s = self;
         if s.command.is_some() {
@@ -523,6 +526,9 @@ impl ComponentSpec for Diode {
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
     }
+    fn conductance(&self, _h: f64) -> Option<f64> {
+        Some(1.0 / self.on_resistance_ohm.ohm())
+    }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         check_resistances(
             &self.name,
@@ -586,6 +592,9 @@ impl ComponentSpec for ControlledSwitch {
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
+    }
+    fn conductance(&self, _h: f64) -> Option<f64> {
+        Some(1.0 / self.on_resistance_ohm.ohm())
     }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         check_resistances(
@@ -682,6 +691,9 @@ impl ComponentSpec for Thyristor {
     }
     fn two_nodes(&self) -> Option<&[String; 2]> {
         Some(&self.nodes)
+    }
+    fn conductance(&self, _h: f64) -> Option<f64> {
+        Some(1.0 / self.on_resistance_ohm.ohm())
     }
     fn check_parameters(&self, p: &str, d: &mut Vec<Diagnostic>) {
         check_resistances(

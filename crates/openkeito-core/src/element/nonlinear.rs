@@ -335,6 +335,11 @@ pub(crate) struct GappedResistor {
     v_seen: f64,
     /// Peak of the steady-state voltage, when the run started from one.
     steady_peak: Option<f64>,
+    /// Current at the end of the last completed step. It is kept as a value:
+    /// a discarded solution can have moved the segment.
+    i_last: f64,
+    /// `i_last` stored by `save`.
+    saved: f64,
 }
 
 impl GappedResistor {
@@ -360,6 +365,8 @@ impl GappedResistor {
             sign: 1.0,
             v_seen: 0.0,
             steady_peak: None,
+            i_last: 0.0,
+            saved: 0.0,
         }
     }
 
@@ -406,6 +413,20 @@ impl Element for GappedResistor {
             0.0
         }
     }
+    fn advance(&mut self, stage: &Stage, x: &[f64]) {
+        if stage.commit {
+            self.i_last = self.conduction_current(x);
+        }
+    }
+    fn save(&mut self) {
+        self.saved = self.i_last;
+    }
+    fn restore(&mut self) {
+        self.i_last = self.saved;
+    }
+    fn last_current(&self) -> f64 {
+        self.i_last
+    }
     fn has_operating_point(&self) -> bool {
         true
     }
@@ -419,10 +440,11 @@ impl Element for GappedResistor {
         }
     }
     fn inconsistent(&self, x: &[f64], tol: &Tolerance) -> bool {
+        let threshold = tol.voltage_between(volt(x, self.a), volt(x, self.b));
         if self.on {
-            self.sign * self.voltage(x) < -tol.voltage
+            self.sign * self.voltage(x) < -threshold
         } else {
-            self.voltage(x).abs() - self.sparkover > tol.voltage
+            self.voltage(x).abs() - self.sparkover > threshold
         }
     }
     fn flip(&mut self) {
@@ -458,10 +480,11 @@ impl Element for GappedResistor {
         // As `inconsistent`: the voltage in the direction of the sparkover
         // while the gap conducts, the margin to the sparkover voltage while
         // it is open.
+        let threshold = tol.voltage_between(volt(x, self.a), volt(x, self.b));
         g[0] = if self.on {
-            [self.sign * self.voltage(x), tol.voltage]
+            [self.sign * self.voltage(x), threshold]
         } else {
-            [self.sparkover - self.voltage(x).abs(), tol.voltage]
+            [self.sparkover - self.voltage(x).abs(), threshold]
         };
     }
     fn take_event(&mut self, _k: usize, _actions: &mut Vec<(String, super::SwitchAction)>) {

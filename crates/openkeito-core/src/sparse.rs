@@ -92,6 +92,9 @@ pub struct SparseLu<T: ComplexField> {
     min_scaled_pivot: f64,
     /// Workspace of the solutions.
     work: RefCell<MemBuffer>,
+    /// The entries of the matrix as the elements wrote them, kept for the
+    /// refinement of the solutions (`Factors::refine_kept`).
+    pub(crate) kept: Option<crate::linalg::Kept<T>>,
 }
 
 impl<T: Scalar + ComplexField> SparseLu<T> {
@@ -197,6 +200,7 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
             pivots,
             min_scaled_pivot,
             work: RefCell::new(mem),
+            kept: None,
         })
     }
 

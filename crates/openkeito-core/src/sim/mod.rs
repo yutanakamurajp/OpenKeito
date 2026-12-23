@@ -451,6 +451,11 @@ pub struct Simulator {
     interval: u64,
     /// Largest node voltage and current of the solutions so far.
     peaks: (f64, f64),
+    /// The thresholds of the last grid point had a rounding part: the
+    /// diodes note whether it held them (`Element::note_rounding_hold`).
+    /// Without it nothing can hold them, and they note once that nothing
+    /// did.
+    rounding_watch: bool,
     /// Frequency of the steady state to start from.
     init_frequency: Option<f64>,
     /// Named nodes and their unknowns.
@@ -767,7 +772,14 @@ impl Simulator {
         let current_unknowns = (0..net.labels.len())
             .filter(|&i| !net.is_voltage[i])
             .collect();
-        let layout = Layout::new(&net, m.simulation.linear_solver);
+        let mut layout = Layout::new(&net, m.simulation.linear_solver);
+        // The parts that hold a floating island refine their solutions (#309).
+        for island in model::floating_islands(m) {
+            if let Some(&u) = island.nodes.iter().find_map(|n| net.node_index.get(n)) {
+                let p = layout.part_of_unknown(u);
+                layout.parts[p].refine = true;
+            }
+        }
         let divided = !layout.is_whole();
         let order = divided.then(|| net.order.clone());
         let outputs = divided.then(|| {
@@ -891,6 +903,7 @@ impl Simulator {
             steps: model::step_count(&m.simulation),
             interval: m.simulation.output_interval(),
             peaks: (0.0, 0.0),
+            rounding_watch: false,
             init_frequency,
             named_nodes,
             artificial_lines: net.artificial_lines,
@@ -2282,6 +2295,7 @@ impl Simulator {
         run_result?;
         flush_result?;
         self.growth_warning(&w.growth, stats);
+        self.rounding_hold_warning(stats);
         self.alternation_warning(w.alternation.as_ref(), stats);
         self.inconclusive_warning(stats);
         self.finish(steady.as_ref(), stats);
@@ -2372,6 +2386,58 @@ impl Simulator {
              sources: an index 3 circuit), the alternation grows by about 4 C a / h at every \
              step, and halving time_step_s does not stop it. Use \"method\": \"2s-dirk\", the \
              default, which damps it.",
+        ));
+    }
+
+    /// W274 for the diodes and fired thyristors that the rounding part of
+    /// their voltage threshold held blocking at `HOLD_GRID_POINTS` grid
+    /// points in a row (`Element::rounding_hold`, #309): one warning, of the
+    /// earliest (then of the first element), and the number of the others.
+    fn rounding_hold_warning(&self, stats: &mut RunStats) {
+        let held: Vec<(usize, crate::element::RoundingHold)> = self
+            .elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.rounding_hold().map(|h| (i, h)))
+            .collect();
+        let Some(&(i, h)) = held
+            .iter()
+            .min_by(|a, b| a.1.time_s.total_cmp(&b.1.time_s).then(a.0.cmp(&b.0)))
+        else {
+            return;
+        };
+        let name = self.elements[i].name().to_string();
+        let others = match held.len() {
+            1 => String::new(),
+            2 => " (1 more element was held the same way)".to_string(),
+            n => format!(" ({} more elements were held the same way)", n - 1),
+        };
+        stats.warnings.push(Diagnostic::warning(
+            "W274",
+            name.clone(),
+            format!(
+                "{name} was held blocking at {} grid points in a row from t = {:e} s ({} in \
+                 all): its forward voltage, {:.3e} V, was above the threshold of the run, \
+                 {:.3e} V, but not above {:.3e} V, the rounding of the potentials of its \
+                 terminals ({:.3e} V at a condition estimate of {:.2e}){others}",
+                crate::element::HOLD_GRID_POINTS,
+                h.time_s,
+                h.grid_points,
+                h.voltage_v,
+                h.base_v,
+                h.threshold_v,
+                h.potential_v,
+                h.condition,
+            ),
+            "The equations fix the potentials of this element only to within their rounding: \
+             a part of the circuit held to gnd only by small capacitances (a floating secondary \
+             winding with stray capacitances of a picofarad or less) beside large conductances, \
+             so that the condition estimate (about time_step_s / C times the largest \
+             conductance) is high. \
+             A forward voltage below the rounding cannot be told from 0, and the element keeps \
+             blocking where it may conduct. Hold the floating part with a resistance to gnd \
+             whose conductance is well above C / time_step_s of the small capacitances, raise \
+             those capacitances, or shorten time_step_s.",
         ));
     }
 
@@ -3068,12 +3134,19 @@ impl Simulator {
         let mut start = std::mem::take(&mut w.diode_states);
         let mut start_current = std::mem::take(&mut w.diode_currents);
         self.diode_states_into(&mut start);
-        self.diode_currents_into(&w.x, &mut start_current);
+        self.diode_currents_into(&mut start_current);
         let mut reversed = Vec::new();
         if !self.diodes.is_empty() {
             let tol_x = self.tolerance(&w.x, &matrix.lu);
+            let watch = self.rounding_watch || tol_x.rounding != 0.0;
+            self.rounding_watch = tol_x.rounding != 0.0;
             for k in 0..self.diodes.len() {
                 let e = self.diodes[k];
+                if watch {
+                    let elements = &mut self.elements;
+                    self.layout
+                        .with(e, &w.x, |x| elements[e].note_rounding_hold(t0, x, &tol_x));
+                }
                 if self.inconsistent(e, &w.x, &tol_x) {
                     if start[k] != 0 {
                         reversed.push(k);

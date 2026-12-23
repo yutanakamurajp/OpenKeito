@@ -584,13 +584,27 @@ pub(crate) struct TwoState {
     pub fired: bool,
     /// Current at the end of the last completed step.
     pub i_last: f64,
-    /// `i_last` stored by `save`.
-    pub saved: f64,
+    /// Stored by `save`.
+    pub saved: SavedTwoState,
     /// What the element blocked and carried, kept when the model leaves a
     /// resistance to its default.
     pub stress: Option<DefaultStress>,
     /// For a thyristor with a turn-off time.
     pub recovery: Option<Recovery>,
+    /// The grid points at which the rounding part of the voltage threshold
+    /// held the element blocking (W274).
+    pub hold: super::RoundingWatch,
+}
+
+/// What a stage that commits changes in a `TwoState` (`advance`), stored by
+/// `save`: a part that is solved and discarded must leave none of it (#316).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SavedTwoState {
+    i_last: f64,
+    /// `Recovery::committed_on`.
+    committed_on: bool,
+    /// `DefaultStress::blocked_v` and `DefaultStress::carried_a`.
+    stress: (f64, f64),
 }
 
 /// The turn-off time t_q of a thyristor: within t_q after it stopped
@@ -715,14 +729,29 @@ impl Element for TwoState {
             }
         }
     }
+    fn last_current(&self) -> f64 {
+        self.i_last
+    }
     fn default_stress(&self) -> Option<DefaultStress> {
         self.stress
     }
     fn save(&mut self) {
-        self.saved = self.i_last;
+        self.saved = SavedTwoState {
+            i_last: self.i_last,
+            committed_on: self.recovery.is_some_and(|r| r.committed_on),
+            stress: self
+                .stress
+                .map_or((0.0, 0.0), |s| (s.blocked_v, s.carried_a)),
+        };
     }
     fn restore(&mut self) {
-        self.i_last = self.saved;
+        self.i_last = self.saved.i_last;
+        if let Some(r) = self.recovery.as_mut() {
+            r.committed_on = self.saved.committed_on;
+        }
+        if let Some(s) = self.stress.as_mut() {
+            (s.blocked_v, s.carried_a) = self.saved.stress;
+        }
     }
     fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
         self.g() * (phasor(x, self.a) - phasor(x, self.b))
@@ -774,14 +803,26 @@ impl Element for TwoState {
         if self.gate.is_some() && !self.latching {
             return false;
         }
-        let v = volt(x, self.a) - volt(x, self.b);
+        let (va, vb) = (volt(x, self.a), volt(x, self.b));
+        let v = va - vb;
         if self.on {
             self.g_on * v < -tol.current
         } else {
             // A thyristor that its gate does not fire keeps blocking, unless
             // it is within its turn-off time.
-            (!self.latching || self.fired || self.recovering()) && v > tol.voltage
+            (!self.latching || self.fired || self.recovering()) && v > tol.voltage_between(va, vb)
         }
+    }
+    fn note_rounding_hold(&mut self, t: f64, x: &[f64], tol: &Tolerance) {
+        if self.gate.is_some() && !self.latching {
+            return;
+        }
+        let allowed = !self.on && (!self.latching || self.fired || self.recovering());
+        self.hold
+            .note(t, allowed, volt(x, self.a), volt(x, self.b), tol);
+    }
+    fn rounding_hold(&self) -> Option<super::RoundingHold> {
+        self.hold.hold()
     }
     fn update_dc(&mut self, x: &[f64], tol: &Tolerance) -> OperatingPoint {
         // Validation lets only diodes into the dc part.
@@ -797,8 +838,10 @@ impl Element for TwoState {
     }
     fn sine_switches(&self, ac: &[Complex64], x: &[f64], tol: &Tolerance) -> bool {
         let sine = std::f64::consts::SQRT_2 * (phasor(ac, self.a) - phasor(ac, self.b)).norm();
-        let dc = volt(x, self.a) - volt(x, self.b);
-        sine > tol.voltage && (self.on || dc + sine > tol.voltage)
+        let (va, vb) = (volt(x, self.a), volt(x, self.b));
+        let dc = va - vb;
+        let threshold = tol.voltage_between(va, vb);
+        sine > threshold && (self.on || dc + sine > threshold)
     }
     fn init_from_dc(&mut self, x: &[f64]) {
         self.i_last = self.conduction_current(x);
@@ -847,13 +890,14 @@ impl Element for TwoState {
         // As `inconsistent`: the current while conducting, the reverse
         // voltage while blocking (never crossed by a thyristor that its gate
         // does not fire).
-        let v = volt(x, self.a) - volt(x, self.b);
+        let (va, vb) = (volt(x, self.a), volt(x, self.b));
+        let v = va - vb;
         g[0] = if self.on {
             [self.g_on * v, tol.current]
         } else if self.latching && !self.fired && !self.recovering() {
             [f64::INFINITY, 0.0]
         } else {
-            [-v, tol.voltage]
+            [-v, tol.voltage_between(va, vb)]
         };
     }
     fn take_event(&mut self, _k: usize, _actions: &mut Vec<(String, SwitchAction)>) {
@@ -888,15 +932,17 @@ mod tests {
             latching: true,
             fired: false,
             i_last: 0.0,
-            saved: 0.0,
+            saved: SavedTwoState::default(),
             stress: None,
             recovery: Some(Recovery::new(1e-3)),
+            hold: Default::default(),
         }
     }
 
     const TOL: Tolerance = Tolerance {
         voltage: 1e-9,
         current: 1e-9,
+        rounding: 0.0,
     };
 
     /// A committed step at which the thyristor has the voltage `v`.

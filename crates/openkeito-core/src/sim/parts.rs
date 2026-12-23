@@ -54,6 +54,10 @@ pub(super) struct Part {
     /// The ports of links that lie in the part: the unknown within the part
     /// and the place of the port in the port buffers.
     pub ports: Vec<(usize, usize)>,
+    /// The part holds a floating island (`openkeito_model::floating_islands`):
+    /// its regular factors keep their entries and its solutions are refined
+    /// (`Factors::refine_kept`, #309).
+    pub refine: bool,
 }
 
 /// An element that joins parts.
@@ -180,6 +184,7 @@ impl Layout {
                 solver,
                 operating_points: Vec::new(),
                 ports,
+                refine: false,
             });
         }
         layout.find_operating_points(&net.elements);
@@ -612,7 +617,7 @@ pub(super) fn factor_part_reusing(
     let mut doubt = None;
     let factors = if examine {
         part.solver
-            .factor_unique_reusing(assemble, reuse, &mut doubt)
+            .factor_unique_reusing(assemble, reuse, part.refine, &mut doubt)
     } else {
         part.solver.factor(assemble).map_err(FactorError::Singular)
     };
@@ -972,6 +977,7 @@ pub(super) fn solve_and_check(
         e.rhs(t, stage, b);
     }
     lu.solve(b, x);
+    lu.refine_kept(b, x);
     match x.iter().position(|v| !v.is_finite()) {
         Some(k) => Err(k),
         None => Ok(()),

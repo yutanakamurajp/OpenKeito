@@ -126,7 +126,10 @@ pub(crate) enum Branch {
     /// branch current is an unknown (voltage source, closed switch).
     Voltage(String, String),
     /// An ideal transformer: one equation, the sum of coefficient * V(node)
-    /// = 0, with a current as unknown.
+    /// = 0, with a current as unknown. One between windings lists every
+    /// winding as two consecutive terms (dotted node, c), (other node, -c),
+    /// so that it fixes only the voltages across the windings; the floating
+    /// islands rely on that order (`crate::islands::constraint_groups`).
     Constraint(Vec<(String, f64)>),
     /// A dependent source (`vcvs`, `vccs`, `cccs`, `ccvs`): its control or
     /// sense port `input`, its output and its gain. The output of a source
@@ -244,6 +247,22 @@ pub(crate) trait ComponentSpec {
     /// (the shunt capacitances of a line).
     fn grounds_implicitly(&self) -> bool {
         false
+    }
+
+    /// The capacitance of a component that is a capacitance between its two
+    /// nodes and nothing else (at t = 0), in farad: such a component does
+    /// not connect a floating island to the rest of the circuit
+    /// (`crate::islands`).
+    fn capacitance(&self) -> Option<f64> {
+        None
+    }
+
+    /// The largest conductance that the component puts between its nodes,
+    /// about as the solver stamps it at the time step `h` (an inductance
+    /// h / L, a switch closed): for how weakly a floating island is held
+    /// (`crate::islands`). `None` where it is not known or ideal.
+    fn conductance(&self, _h: f64) -> Option<f64> {
+        None
     }
 
     /// True when the component has windings that are not connected to each

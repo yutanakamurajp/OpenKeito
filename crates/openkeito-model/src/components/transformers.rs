@@ -318,6 +318,8 @@ fn unit_branches(
     if saturation || g > 0.0 || y * y - g * g > 0.0 {
         v.push(Branch::Conductance(m.clone(), hn.clone()));
     }
+    // Every winding as two consecutive terms of opposite coefficients
+    // (`Branch::Constraint`): the floating islands rely on it.
     v.push(Branch::Constraint(vec![
         (m, 1.0),
         (hn, -1.0),
@@ -354,6 +356,8 @@ fn windings_branches(t: &Transformer, v: &mut Vec<Branch>) {
     for (k, [lp, ln]) in t.windings.iter().enumerate().skip(1) {
         let x = format!("{label}x{k}");
         let ratio = t.rated_voltage_kv[0] / t.rated_voltage_kv[k];
+        // Every winding as two consecutive terms of opposite coefficients
+        // (`Branch::Constraint`): the floating islands rely on it.
         v.push(Branch::Constraint(vec![
             (m.clone(), 1.0),
             (hn.clone(), -1.0),

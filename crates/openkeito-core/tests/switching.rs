@@ -995,3 +995,345 @@ fn from_format_0_10_on_the_instants_are_interpolated_by_default() {
     assert!(default_new.stats.instants_within_steps > 0);
     assert_eq!(default_old.stats.instants_within_steps, 0);
 }
+
+/// `components` alone (one part: `sim/split.rs`), or beside a line between
+/// two buses (several parts: `sim/each.rs`).
+fn run_both_paths(
+    method: &str,
+    h: f64,
+    end: f64,
+    components: &Value,
+    controls: &Value,
+) -> [Run; 2] {
+    [false, true].map(|divided| {
+        let mut all = components.as_array().unwrap().clone();
+        if divided {
+            all.extend(
+                json!([
+                    {"type": "voltage_source", "name": "EX", "nodes": ["x1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+                    {"type": "bergeron_line", "name": "LX", "nodes": [["x1"], ["x2"]], "length_km": 60.0,
+                     "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]],
+                                "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-8]]}},
+                    {"type": "resistor", "name": "RX", "nodes": ["x2", "gnd"], "resistance_ohm": 300.0},
+                ])
+                .as_array()
+                .unwrap()
+                .clone(),
+            );
+        }
+        let out = run_model(&json!({
+            "format": "openkeito-model", "version": "0.24",
+            "simulation": {"time_step_s": h, "end_time_s": end, "method": method,
+                           "switching": "interpolated", "partitioning": "every_line"},
+            "components": all, "controls": controls,
+            "outputs": [{"type": "branch_current", "component": "D1"}],
+        }));
+        assert_eq!(out.stats.switching_by_parts, divided);
+        out
+    })
+}
+
+/// Time and current of the only opening of D1.
+fn opening_of_d1(out: &Run) -> (f64, f64) {
+    let e: Vec<_> = out
+        .stats
+        .events
+        .iter()
+        .filter(|e| e.component == "D1" && e.action == "open")
+        .collect();
+    assert_eq!(e.len(), 1, "{:?}", out.stats.events);
+    (e[0].time_s, e[0].interrupted_current_a.unwrap())
+}
+
+// The current of an "open" event is that of the last solution kept before the
+// instant, not that of a discarded or a trial solution (#315).
+
+#[test]
+fn a_current_zero_at_a_grid_point_interrupts_no_current() {
+    // 100 V sin(100 pi t) on 10 ohm: the current (10 A at its peak) is zero at
+    // 10 ms, grid point 200. The step after it, which is discarded, ends at
+    // -10 A sin(100 pi 50 us) = -0.157 A.
+    // The gap has 10 ohm of its own: half of these currents.
+    let e1 = json!({"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"],
+                    "waveform": {"type": "sine", "amplitude": 100.0, "frequency_hz": 50.0}});
+    let r1 =
+        json!({"type": "resistor", "name": "R1", "nodes": ["n2", "gnd"], "resistance_ohm": 10.0});
+    let fire = json!([{"type": "constant", "name": "g", "value": 1.0}]);
+    let elements = [
+        (
+            json!({"type": "diode", "name": "D1", "nodes": ["n1", "n2"]}),
+            json!([]),
+        ),
+        (
+            json!({"type": "thyristor", "name": "D1", "nodes": ["n1", "n2"], "gate": "g"}),
+            fire,
+        ),
+        (
+            json!({"type": "nonlinear_resistor", "name": "D1", "nodes": ["n1", "n2"], "sparkover_voltage_v": 50.0,
+                   "characteristic": {"type": "table", "voltage_v": [-100.0, 0.0, 100.0], "current_a": [-10.0, 0.0, 10.0]}}),
+            json!([]),
+        ),
+    ];
+    for method in ["2s-dirk", "trapezoidal"] {
+        for (d1, controls) in &elements {
+            let components = json!([e1, d1, r1]);
+            for out in run_both_paths(method, 5e-5, 0.011, &components, controls) {
+                let (t, i) = opening_of_d1(&out);
+                println!("{method} {}: {t:e} s, {i:e} A", d1["type"]);
+                assert!((t - 0.01).abs() < 1e-9, "{method}: {t:e}");
+                // The threshold of a current zero: 1e-6 of the peak.
+                assert!(i.abs() <= 1e-5, "{method} {}: {i:e} A", d1["type"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_current_zero_at_a_corner_within_a_step_interrupts_no_current() {
+    // R-L behind a diode: 10 V up to 5 ms, then -v, chosen so that the current
+    // is zero at 10.02 ms, where the voltage has a corner (the part of the
+    // step ends there).
+    let (r, r_on, l, h) = (1.0, 1e-3, 0.01, 5e-5);
+    let (t1, tz) = (5e-3, 0.01 + 0.4 * h);
+    let decay = |t: f64| (-t * (r + r_on) / l).exp();
+    let i1 = 10.0 / (r + r_on) * (1.0 - decay(t1));
+    let v = (r + r_on) * i1 * decay(tz - t1) / (1.0 - decay(tz - t1));
+    let components = json!([
+        {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "table",
+         "times_s": [0.0, t1, t1 + 1e-12, tz, tz + 3e-3], "values": [10.0, 10.0, -v, -v, -v - 30.0]}},
+        {"type": "diode", "name": "D1", "nodes": ["n1", "n2"], "on_resistance_ohm": r_on},
+        {"type": "resistor", "name": "R1", "nodes": ["n2", "n3"], "resistance_ohm": r},
+        {"type": "inductor", "name": "L1", "nodes": ["n3", "gnd"], "inductance_h": l},
+    ]);
+    for out in run_both_paths("2s-dirk", h, 0.011, &components, &json!([])) {
+        let (t, i) = opening_of_d1(&out);
+        println!("{t:e} s, {i:e} A");
+        assert!((t - tz).abs() < 1e-9, "{t:e}");
+        // The error of the method up to there, beside the threshold.
+        assert!(i.abs() <= 1e-5, "{i:e} A");
+    }
+}
+
+#[test]
+fn a_diode_blocked_by_the_second_of_two_gates_at_one_instant_opens_the_current_before_it() {
+    // D1 carries i_L(t) + 2 A when S2 cuts the 2 A at 202.5 us; S1 closes
+    // 5 ps later, which is the same instant to the solver, and blocks D1. The
+    // current before the instant: 10 A (1 - e^(-t / 0.1 ms)) + 2 A.
+    let components = json!([
+        {"type": "voltage_source", "name": "E1", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 100.0}},
+        {"type": "voltage_source", "name": "E2", "nodes": ["gnd", "n3"], "waveform": {"type": "dc", "value": 10.0}},
+        {"type": "controlled_switch", "name": "S1", "nodes": ["n1", "n2"], "gate": "g1", "on_resistance_ohm": 1e-6},
+        {"type": "diode", "name": "D1", "nodes": ["gnd", "n2"], "on_resistance_ohm": 1e-6},
+        {"type": "resistor", "name": "R1", "nodes": ["n2", "n4"], "resistance_ohm": 1.0},
+        {"type": "inductor", "name": "L1", "nodes": ["n4", "n3"], "inductance_h": 1e-4},
+        {"type": "controlled_switch", "name": "S2", "nodes": ["n2", "n5"], "gate": "g2", "on_resistance_ohm": 1e-6},
+        {"type": "resistor", "name": "R2", "nodes": ["n5", "n3"], "resistance_ohm": 5.0},
+    ]);
+    let controls = json!([
+        {"type": "constant", "name": "d1", "value": 0.405 + 1e-8},
+        {"type": "constant", "name": "d2", "value": 0.405},
+        {"type": "triangle_wave", "name": "c", "frequency_hz": 1000.0},
+        {"type": "comparator", "name": "g1", "inputs": ["c", "d1"]},
+        {"type": "comparator", "name": "g2", "inputs": ["d2", "c"]},
+    ]);
+    for out in run_both_paths("2s-dirk", 1e-5, 3e-4, &components, &controls) {
+        let (t, i) = opening_of_d1(&out);
+        let exact = 10.0 * (1.0 - (-t / 1e-4_f64).exp()) + 2.0;
+        println!("{t:e} s, {i} A, exact {exact} A");
+        assert!((t - 2.025e-4).abs() < 1e-9);
+        // The error of 2S-DIRK over the rise, h^2 / tau^2 of 10 A at most.
+        assert!((i - exact).abs() < 0.01 * exact, "{i} vs {exact}");
+    }
+}
+
+#[test]
+fn a_voltage_blocked_only_in_a_discarded_part_does_not_count_for_the_default_resistances() {
+    // -1 kV on D1 (default resistances) up to 203 us, then a rise to 50 kV at
+    // 204.5 us, back to -1 kV at 206 us and up again to 50 kV at 208 us. S1
+    // closes at 202.5 us and S2 at 204.5 us; under the trapezoidal rule the
+    // part between them commits its first half, where D1 still blocks 11.7 kV,
+    // and is discarded because D1 conducts from its voltage zero on (#316). In
+    // the solution that is kept D1 blocks 1 kV, far below the 10 kV of W271.
+    let smooth = |t: f64, (a, b): (f64, f64), (from, to): (f64, f64)| {
+        let x = ((t - a) / (b - a)).clamp(0.0, 1.0);
+        from + (to - from) * 0.5 * (1.0 - (std::f64::consts::PI * x).cos())
+    };
+    let voltage = |us: f64| {
+        if us < 204.55 {
+            smooth(us, (203.0, 204.5), (-1e3, 5e4))
+        } else if us < 206.1 {
+            smooth(us, (204.6, 206.0), (5e4, -1e3))
+        } else {
+            smooth(us, (206.3, 208.0), (-1e3, 5e4))
+        }
+    };
+    let us: Vec<f64> = std::iter::once(0.0)
+        .chain((2000..=2100).map(|k| f64::from(k) / 10.0))
+        .collect();
+    let times: Vec<f64> = us.iter().map(|t| t * 1e-6).collect();
+    let values: Vec<f64> = us.iter().map(|t| voltage(*t)).collect();
+    let components = json!([
+        {"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"],
+         "waveform": {"type": "table", "times_s": times, "values": values}},
+        {"type": "diode", "name": "D1", "nodes": ["a", "k"]},
+        {"type": "resistor", "name": "R1", "nodes": ["k", "gnd"], "resistance_ohm": 1000.0},
+        {"type": "switch", "name": "S1", "nodes": ["a", "c"], "close_time_s": 202.5e-6},
+        {"type": "resistor", "name": "R2", "nodes": ["c", "gnd"], "resistance_ohm": 1e5},
+        {"type": "switch", "name": "S2", "nodes": ["a", "d"], "close_time_s": 204.5e-6},
+        {"type": "resistor", "name": "R3", "nodes": ["d", "gnd"], "resistance_ohm": 1e5},
+    ]);
+    for method in ["trapezoidal", "2s-dirk"] {
+        for out in run_both_paths(method, 1e-5, 3e-4, &components, &json!([])) {
+            assert!(codes(&out).is_empty(), "{method}: {:?}", out.stats.warnings);
+        }
+    }
+}
+
+#[test]
+fn a_current_zero_after_a_discarded_part_that_commits_its_first_half_interrupts_no_current() {
+    // 600 V falling to -600 V in 120 us on 10 ohm: the current of D1 is zero
+    // at 60 us, a grid point. The gap G sparks over just before 52 us, on its
+    // way up to 520 V; the step after that is damped, so the step from 60 us
+    // is taken in two halves, and the first is committed (65 us, a reverse
+    // current of some ampere) before the step is discarded: the current must
+    // come back with it. RC only puts D1 and G into one part.
+    let curve = json!({"type": "table", "voltage_v": [-100.0, 0.0, 100.0], "current_a": [-10.0, 0.0, 10.0]});
+    let elements = [
+        json!({"type": "diode", "name": "D1", "nodes": ["a", "b"], "on_resistance_ohm": 1e-6}),
+        json!({"type": "nonlinear_resistor", "name": "D1", "nodes": ["a", "b"],
+               "sparkover_voltage_v": 200.0, "characteristic": curve}),
+    ];
+    for d1 in &elements {
+        let components = json!([
+            {"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"],
+             "waveform": {"type": "table", "times_s": [0.0, 120e-6], "values": [600.0, -600.0]}},
+            d1,
+            {"type": "resistor", "name": "RL", "nodes": ["b", "gnd"], "resistance_ohm": 10.0},
+            {"type": "voltage_source", "name": "EG", "nodes": ["g", "gnd"],
+             "waveform": {"type": "table", "times_s": [0.0, 52e-6, 1e-3], "values": [0.0, 520.0, 520.0]}},
+            {"type": "resistor", "name": "RG", "nodes": ["g", "k"], "resistance_ohm": 1.0},
+            {"type": "nonlinear_resistor", "name": "G", "nodes": ["k", "gnd"],
+             "sparkover_voltage_v": 519.99948, "characteristic": curve},
+            {"type": "resistor", "name": "RC", "nodes": ["a", "g"], "resistance_ohm": 100.0},
+        ]);
+        for method in ["trapezoidal", "2s-dirk"] {
+            for out in run_both_paths(method, 1e-5, 8e-5, &components, &json!([])) {
+                let (t, i) = opening_of_d1(&out);
+                println!("{method} {}: {t:e} s, {i:e} A", d1["type"]);
+                assert!((t - 60e-6).abs() < 1e-12, "{method}: {t:e}");
+                // 1e-6 of the 60 A at t = 0.
+                assert!(i.abs() <= 6e-5, "{method} {}: {i:e} A", d1["type"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gap_that_a_step_of_the_voltage_clears_interrupts_the_current_before_it() {
+    // 300 V behind 10 ohm on a gap of 10 ohm that has sparked over: 15 A. At
+    // 52 us, within a step, the voltage steps to -100 V, less than the 200 V
+    // of the sparkover: the gap clears and stays open.
+    let components = json!([
+        {"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"],
+         "waveform": {"type": "step", "time_s": 52e-6, "before": 300.0, "after": -100.0}},
+        {"type": "resistor", "name": "R1", "nodes": ["a", "b"], "resistance_ohm": 10.0},
+        {"type": "nonlinear_resistor", "name": "D1", "nodes": ["b", "gnd"], "sparkover_voltage_v": 200.0,
+         "characteristic": {"type": "table", "voltage_v": [-100.0, 0.0, 100.0], "current_a": [-10.0, 0.0, 10.0]}},
+    ]);
+    for method in ["trapezoidal", "2s-dirk"] {
+        for out in run_both_paths(method, 1e-5, 8e-5, &components, &json!([])) {
+            let (t, i) = opening_of_d1(&out);
+            println!("{method}: {t:e} s, {i} A");
+            assert!((t - 52e-6).abs() < 1e-12, "{method}: {t:e}");
+            assert!((i - 15.0).abs() < 1e-9, "{method}: {i} A");
+        }
+    }
+}
+
+/// The message of the only W271 of a run.
+fn w271(run: &Run) -> String {
+    assert_eq!(codes(run), ["W271"], "{:?}", run.stats.warnings);
+    run.stats.warnings[0].message.clone()
+}
+
+#[test]
+fn a_discarded_part_does_not_erase_the_voltage_blocked_before_it() {
+    // D1 blocks 12 kV up to 100 us and 1 kV from then on. S1 closes at 202.5
+    // us and S2 at 204.5 us; the part between them is discarded for the
+    // voltage zero of D1, as in the test above. What D1 blocked before stays:
+    // 12 kV over its blocking resistance (1e6 ohm) and 1 kohm.
+    let rise = |us: f64| 0.5 * (1.0 - (std::f64::consts::PI * (us - 203.0) / 1.5).cos());
+    let fall = |us: f64| 0.5 * (1.0 + (std::f64::consts::PI * (us - 204.6) / 1.4).cos());
+    let voltage = |us: f64| match us {
+        t if t <= 203.0 => -1e3,
+        t if t <= 204.5 => -1e3 + 51e3 * rise(t),
+        t if t <= 204.6 => 5e4,
+        t if t <= 206.0 => -1e3 + 51e3 * fall(t),
+        t if t <= 206.3 => -1e3,
+        t if t <= 208.0 => {
+            -1e3 + 51e3 * 0.5 * (1.0 - (std::f64::consts::PI * (t - 206.3) / 1.7).cos())
+        }
+        _ => 5e4,
+    };
+    let mut times = vec![0.0, 100e-6, 101e-6];
+    let mut values = vec![-12e3, -12e3, -1e3];
+    for k in 2000..=2100 {
+        let us = f64::from(k) / 10.0;
+        times.push(us * 1e-6);
+        values.push(voltage(us));
+    }
+    let components = json!([
+        {"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"],
+         "waveform": {"type": "table", "times_s": times, "values": values}},
+        {"type": "diode", "name": "D1", "nodes": ["a", "k"]},
+        {"type": "resistor", "name": "R1", "nodes": ["k", "gnd"], "resistance_ohm": 1000.0},
+        {"type": "switch", "name": "S1", "nodes": ["a", "c"], "close_time_s": 202.5e-6},
+        {"type": "resistor", "name": "R2", "nodes": ["c", "gnd"], "resistance_ohm": 1e5},
+        {"type": "switch", "name": "S2", "nodes": ["a", "d"], "close_time_s": 204.5e-6},
+        {"type": "resistor", "name": "R3", "nodes": ["d", "gnd"], "resistance_ohm": 1e5},
+    ]);
+    let blocked: f64 = 12.0 * 1e6 / (1e6 + 1e3);
+    for method in ["trapezoidal", "2s-dirk"] {
+        for out in run_both_paths(method, 1e-5, 3e-4, &components, &json!([])) {
+            let message = w271(&out);
+            assert!(
+                message.contains(&format!("blocked {blocked:.3} kV")),
+                "{method}: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_current_carried_only_in_a_discarded_part_does_not_count_for_the_default_resistances() {
+    // -10 kV up to 203.5 us and 20 kV from 204.5 us on, across T1 and 10 ohm.
+    // S1 closes at 202.5 us and the gate of T1 falls at the same instant. The
+    // solution that settles the states looks ahead to the forward voltage and
+    // closes T1; the part that follows starts with 1 kA in reverse and is
+    // discarded (#316). T1 never conducts: it blocks 20 kV and carries nothing.
+    let components = json!([
+        {"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"],
+         "waveform": {"type": "table", "times_s": [0.0, 203.5e-6, 204.5e-6], "values": [-1e4, -1e4, 2e4]}},
+        {"type": "thyristor", "name": "D1", "nodes": ["a", "k"], "gate": "gt"},
+        {"type": "resistor", "name": "R1", "nodes": ["k", "gnd"], "resistance_ohm": 10.0},
+        {"type": "controlled_switch", "name": "S1", "nodes": ["a", "c"], "gate": "gs",
+         "on_resistance_ohm": 1e-3, "off_resistance_ohm": 1e6},
+        {"type": "resistor", "name": "R2", "nodes": ["c", "gnd"], "resistance_ohm": 1000.0},
+    ]);
+    let controls = json!([
+        {"type": "constant", "name": "d1", "value": 0.405},
+        {"type": "constant", "name": "d2", "value": 0.405 + 1e-8},
+        {"type": "triangle_wave", "name": "tri", "frequency_hz": 1000.0},
+        {"type": "comparator", "name": "gs", "inputs": ["tri", "d1"]},
+        {"type": "comparator", "name": "gt", "inputs": ["d2", "tri"]},
+    ]);
+    for method in ["trapezoidal", "2s-dirk"] {
+        for out in run_both_paths(method, 1e-5, 6e-4, &components, &controls) {
+            let message = w271(&out);
+            assert!(
+                message.contains("blocked 20.000 kV") && message.contains("carried 0.000 A"),
+                "{method}: {message}"
+            );
+        }
+    }
+}

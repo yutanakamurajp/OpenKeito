@@ -39,6 +39,59 @@ resonance can be singular, which no graph shows. Dependent sources make the matr
 [[G, C], [B, D]] with C ≠ Bᵀ; how the checks treat them, and the check of their gains
 (E144, E145), are in [Dependent sources](#dependent-sources).
 
+### Floating parts
+
+A part of the circuit that reaches gnd only through capacitances (a secondary winding of an
+ideal transformer with stray capacitances at its terminals) has a common potential that
+the equations fix only through the conductances `C / (α h)` of those capacitances. Beside
+the conductances within the part they can be 1e12 times smaller: the sum of the rows of
+the part then holds `C / (α h)` while each row holds the large conductances, and the
+rounding of the factors (and of the sums of the entries, `g1 + g2` on a diagonal) leaves a
+residual of about the machine epsilon times the large conductances times the voltages of
+the part. Divided by `C / (α h)`, it moves the common potential at every step, and the
+capacitances keep what it moved (#309). In a delta of three sources of 200 V behind
+1e-5 ohm and 1 µH with 1e-12 F from every corner to gnd, at 10 µs, the common potential
+(exactly 0) reached 1.2 V (2S-DIRK) and 0.99 V (trapezoidal) in 20 ms; the leak current
+was about 0.1 times `ε V G` (2.2e-16 · 200 V · 1e5 S), and in a sweep of `C`, `h`, the
+resistance and the voltage it stayed proportional to `V G` and about independent of `C`
+and `h`, so the movement grows as `1/C`. Rounded sums act as a conductance from the part
+to gnd of either sign: with 2e-15 F at 1 µs a floating secondary grew to 9.8e7 V (W223).
+
+Validation finds such parts from the components (`floating_islands`): sets of nodes that
+the components other than capacitances connect to each other but not to gnd at t = 0
+(blocking diodes and thyristors connect through their resistances; current sources, the
+outputs of current sources, control ports and capacitances do not; a line holds its ends;
+the ideal transformer of a winding of a `transformer` or a `three_phase_transformer` fixes
+only the voltage across the winding and joins only its two ends, while a
+`three_phase_ideal_transformer` fixes the voltages to gnd and joins both sides),
+of two nodes or more, that capacitances connect to the rest, and whose largest conductance
+(resistors, `h / L` of inductors, closed switches, diodes and thyristors) is at least 1e9
+times `C / h` of those capacitances. It warns of each (W145). The part of the circuit that
+holds one keeps the entries of its matrix as the elements wrote them with its regular
+factors, and every solution of a stage there is refined: the residual `b − A x` is summed
+with the rounding of every product and sum kept (as in the refinement of the dc solution,
+[The dc part](#the-dc-part)), and the correction is solved with the same factors. A step
+shrinks the error by a factor, the contraction, about the componentwise condition of the
+factors times the machine epsilon. The first solution with new factors takes two steps and
+measures it (the second correction over the first); every later solution takes one step,
+or two where the contraction is above 1e-6. This reduces the movement by orders of
+magnitude but does not remove it: in the delta above it was 7.3e-7 V (2S-DIRK) and
+1.4e-10 V (trapezoidal), the floating secondary at 1 µs stays at its few volts, and a
+secondary of a `transformer` 0.2/0.2 kV with 0.1 ohm and 2e-15 F at either end moved by
+3.2e-3 V (2S-DIRK) and 2.0e-3 V (trapezoidal) of its 95 V in 0.1 s, against 0.23 V and
+0.28 V unrefined. Near the limits more is left: an ideal transformer 1:1 of 200 V (a `cccs`
+and a `vcvs`) behind 1e-5 ohm and 1 µH, with 0.1 ohm across the secondary and 2e-15 F from
+either end to gnd, at 10 µs, has a contraction of 2.7e-3 (2S-DIRK) and 4.7e-3
+(trapezoidal); its common potential (exactly 0) moved by 7.0e-3 V and 1.6e-2 V in 20 ms
+with two steps, 1.8 V and 3.6 V with one, and grew to 5.7e9 V unrefined
+(`crates/openkeito-core/tests/floating_secondary.rs`). The solutions of such a part take a
+residual and a solution more per step: runs of 1 s at 1 µs took 1.83 times as long with
+one step (the delta, trapezoidal) and 2.9 to 4.0 times with two (the delta under 2S-DIRK,
+the transformer 1:1). Parts without a floating island are solved as before, to the bit.
+At long steps `C / (α h)` can fall below the pivot threshold (1e-13
+of the largest entry of its row) and the matrix is singular (E200); refinement does not
+change the matrix.
+
 ## Integration as one stage formula
 
 For a state `y` (inductor current, capacitor voltage) with derivative `f = dy/dt`, every
@@ -346,15 +399,40 @@ kept changing.
 Thresholds: `ε_v` and `ε_i` are 1e-6 of the largest node voltage and the largest current
 (sources, ideal-closed switches, diodes) of the time steps completed so far (excluding the
 `t = 0+` solution, whose negligible interval ε turns inconsistent initial conditions into
-artificial impulse spikes), or 1e-14 times the condition estimate of
-the LU (the reciprocal of its smallest scaled pivot) if that is larger, and never less than
-1e-12 V and 1e-12 A (a circuit that is still at rest has no peaks yet). In a divided
-circuit whose parts take their own switching actions, each part tracks its own running peaks
-and uses its own factors' condition estimate (ADR 0009). Peaks of the run
+artificial impulse spikes), and never less than 1e-12 V and 1e-12 A (a circuit that is
+still at rest has no peaks yet). When 1e-14 times the condition estimate κ of the LU (the
+reciprocal of its smallest scaled pivot) is larger than 1e-6, the voltage threshold of a
+diode, a thyristor or a gap grows with it: 1e-14 κ multiplies the larger potential of the
+two terminals of that element in the present solution,
+`ε_v,e = max(ε_v, 1e-14 κ max(|V_a|, |V_b|))` (ADR 0011). `ε_i` does not grow with κ
+(ADR 0013): the rounding that κ measures in a floating part lies in its common potential,
+which moves both terminals of a conducting element together, not in the current through it.
+In a divided circuit whose parts take their own switching actions, each part tracks its own
+running peaks and uses its own factors' condition estimate (ADR 0009). Peaks of the run
 rather than the present solution, because at a commutation every current of the circuit
 can be near zero at once; the condition estimate covers rounding in the weakly fixed
-potential of a floating part of the circuit. At the slopes of switching circuits these
+potential of a floating part of the circuit. That rounding is relative to the potentials of
+the floating part, not to the largest voltage of the circuit. A secondary winding of 5 V
+that reaches gnd only through stray capacitances of 2e-14 F, beside a primary of 100 kV,
+has κ = 7.3e9 (2S-DIRK) and 1.26e10 (trapezoidal) at 10 µs; at its gate, 1e-14 κ times the
+59 kV that the primary has reached is 4.3 V and 7.4 V, above the forward voltage of 2.9 V
+of its thyristor, which the former threshold kept blocking for the whole run, while 1e-14 κ
+times the potentials of the secondary (a few volts) is below 1 mV (#309;
+`crates/openkeito-core/tests/floating_secondary.rs`). κ grows as `time_step_s / C` for such
+a part. With 2e-15 F the same secondary reaches κ = 1.26e11 (2S-DIRK) and 2.1e11
+(trapezoidal); when `ε_i` was 1e-14 κ times the largest current, its thyristor was not
+cut within the step of its current zero: with `grid` at the next grid point, at −1.6 A, and
+with `interpolated` at the grid point that ends that step, at −0.28 A (ADR 0013). With 1e-6 of the largest current it opens at the
+same instant as with the secondary held at gnd, under both methods, both kinds of switching
+and in a divided circuit, and the currents of its conducting elements change by about
+1e-11 A when the solution is refined (#313). At the slopes of switching circuits these
 thresholds move a decision by nanoseconds, far less than a step.
+
+A diode or a fired thyristor whose forward voltage lies above `ε_v` but not above its
+`ε_v,e` at 10 grid points in a row is held blocking by rounding alone: the run warns with
+W274 (the element, the first instant, its forward voltage and the two thresholds). Its
+part of the circuit needs a resistance to gnd whose conductance is well above
+`C / time_step_s` of its small capacitances, larger capacitances, or a shorter step.
 
 ### The step after an action
 
@@ -758,7 +836,9 @@ and is one of the diodes of [the section above](#diode-states):
 
 s is the sign of the voltage at the sparkover, the direction of the voltage and the current
 while the gap conducts (the element keeps the voltage of the last solution it was given and
-takes the sign from it when it changes to the sparked-over state). The current comes to zero
+takes the sign from it when it changes to the sparked-over state; for a sparkover placed at
+the start of a part that is discarded, below, that is the voltage at the end of that part,
+which can have reversed since). The current comes to zero
 where the voltage does: the characteristic passes through the origin and does not decrease,
 so i and v have the same sign, and a segment of zero current around the origin is an open
 circuit in which the gap may clear at any instant without a difference. The voltage is the
@@ -4321,7 +4401,11 @@ Where the instants come from:
   across a contact that waits to close, in its direction at the command). The solver evaluates it at the start of a part, after
   the first stage and at the end. When the value at the end contradicts the state, the
   crossing is placed by linear interpolation between the two neighbouring values, the part
-  is discarded and solved again up to the crossing. After an action the value at the start
+  is discarded and solved again up to the crossing. A discarded part leaves nothing in the
+  elements but the starting points of their iterations and, in a spark gap, the voltage that
+  gives a sparkover at the start of that part its direction: nothing in the recovery of a
+  thyristor from its turn-off, nor in the values that the warnings W271, W282 and W331
+  report. After an action the value at the start
   is not known (voltages and currents jump there); the line through the stage value and
   the end value is then followed back. A gate that starts or stops firing a thyristor
   changes its function without an action (its reverse voltage is armed or not); the
@@ -4353,6 +4437,13 @@ Limits:
 - At most 20 + 2·(two-state elements + zero-crossing functions) instants are placed within
   one step. Beyond that the states stay until the grid point and the run continues there
   as with `"switching": "grid"`; warning W270 counts such steps.
+- The trial solution that settles the states after an action lies up to 1/α later than the
+  action. Where a voltage reverses in between, the states can be those of the later time
+  (#318): a thyristor under a reverse voltage whose gate still fires it can be closed for
+  the forward voltage to come, opened by the part that follows and closed again up to the
+  limit above, and then conducts without its gate (W270 counts the step); a gap that sparks
+  over at the start of a discarded part can take the direction of the later voltage and
+  conduct through the voltage zero, without a warning. A shorter step removes both.
 - The corners of source waveforms (the points of a `table`) divide a step that holds at most 10
   of them. A step with more is divided at its sharp corners only, at which the slope jumps by at
   least half of the steepest slope of the waveform in the step (and not at all when more than 10

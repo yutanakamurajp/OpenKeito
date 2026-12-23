@@ -1010,3 +1010,70 @@ fn a_frequency_scan_sees_rs_and_x_transient() {
         .all(|x| x.is_some_and(|x| x.is_finite() && x != 0.0))));
     assert_eq!(format!("{a:?}"), format!("{b:?}"));
 }
+
+#[test]
+fn w331_gives_no_time_of_a_discarded_part() {
+    // A light motor at standstill under a load of 0.8 pu, turned backwards. A
+    // resistance on phase a opens at 0.974 ms and a diode takes over; S2
+    // closes at 1.024 ms. The part from there commits its first half (1.262
+    // ms) under the trapezoidal rule, with the speed below -0.01 pu, and is
+    // discarded for the end of the diode's current (#316). The reference has a
+    // switch in place of the diode, closed and opened at the instants of the
+    // diode: nothing is discarded there.
+    let run = |valve: Value| {
+        let out = run_model(&circuit(
+            json!({"time_step_s": 5e-4, "end_time_s": 2e-3, "method": "trapezoidal",
+                   "switching": "interpolated", "initialization": "none"}),
+            motor(
+                json!({"initial_slip": 1.0, "inertia_h_s": 0.05, "load_torque": {"constant_pu": 0.8}}),
+            ),
+            0.3,
+            Complex64::new(0.02, 0.4),
+            vec![
+                json!({"type": "switch", "name": "SA", "nodes": ["b1.a", "s1"], "initially_closed": true,
+                       "open_time_s": 9.7396e-4, "open_at_current_zero": false}),
+                json!({"type": "resistor", "name": "RA", "nodes": ["s1", "gnd"], "resistance_ohm": 0.016}),
+                json!({"type": "switch", "name": "SB", "nodes": ["b1.a", "s2"], "close_time_s": 1.02388e-3}),
+                json!({"type": "resistor", "name": "RB", "nodes": ["s2", "gnd"], "resistance_ohm": 32.0}),
+                json!({"type": "voltage_source", "name": "EC", "nodes": ["c1", "gnd"], "waveform": {"type": "dc", "value": 96.2}}),
+                json!({"type": "resistor", "name": "RC", "nodes": ["c1", "c2"], "resistance_ohm": 0.064}),
+                valve,
+            ],
+        ));
+        let w: Vec<String> = out
+            .stats
+            .warnings
+            .iter()
+            .filter(|w| w.code == "W331")
+            .map(|w| w.message.clone())
+            .collect();
+        assert_eq!(w.len(), 1, "{:?}", out.stats.warnings);
+        (w[0].clone(), out)
+    };
+    let (of_diode, out) = run(
+        json!({"type": "diode", "name": "D1", "nodes": ["b1.a", "c2"],
+                                     "on_resistance_ohm": 3e-4, "off_resistance_ohm": 3e4}),
+    );
+    let at = |action: &str| {
+        let t: Vec<f64> = out
+            .stats
+            .events
+            .iter()
+            .filter(|e| e.component == "D1" && e.action == action)
+            .map(|e| e.time_s)
+            .collect();
+        assert_eq!(t.len(), 1, "{:?}", out.stats.events);
+        t[0]
+    };
+    let (of_switch, reference) = run(
+        json!({"type": "switch", "name": "D1", "nodes": ["b1.a", "c2"],
+        "on_resistance_ohm": 3e-4, "off_resistance_ohm": 3e4, "open_at_current_zero": false,
+        "close_time_s": at("close"), "open_time_s": at("open")}),
+    );
+    let (a, b) = (column(&out, "speed_pu"), column(&reference, "speed_pu"));
+    assert!(
+        a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-12),
+        "{a:?} {b:?}"
+    );
+    assert_eq!(of_diode, of_switch);
+}
