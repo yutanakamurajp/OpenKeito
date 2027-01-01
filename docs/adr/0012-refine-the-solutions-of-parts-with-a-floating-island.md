@@ -62,7 +62,9 @@ steps at the first solution with new factors, is above 1e-6.
 - Open questions: at long steps `C / (α h)` falls below the pivot threshold and the matrix is
   singular (E200); refinement does not change the matrix. A formulation that writes the
   sum of the rows of an island exactly (its charge) would also make the matrix
-  well conditioned; it is left for that case.
+  well conditioned; it is left for that case. (Done in
+  [ADR 0054](0054-replace-a-node-equation-of-a-floating-part-by-the-balance-of-its-charge.md),
+  which also covers the parts that switches make.)
 
 ## Decided by and use of AI
 

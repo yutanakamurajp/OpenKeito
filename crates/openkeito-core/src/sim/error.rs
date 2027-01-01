@@ -96,6 +96,25 @@ pub enum SimError {
         function: &'static str,
         message: String,
     },
+    /// The voltage at t = 0+ is an impulse whose rounding reaches the steps:
+    /// the initial states contradict each other.
+    StartImpulse {
+        unknown: String,
+        voltage_v: f64,
+        /// The largest voltage of a step from the same states.
+        step_voltage_v: f64,
+    },
+    /// The same, where the rounding of the first step reaches the next
+    /// (trapezoidal rule).
+    StartRounding {
+        unknown: String,
+        voltage_v: f64,
+        /// The unknown that the rounding moves most.
+        moved: String,
+        moved_v: f64,
+        /// The largest voltage of its set in the first step without the impulse.
+        step_voltage_v: f64,
+    },
     /// The output sink failed.
     Output(std::io::Error),
 }
@@ -126,7 +145,8 @@ fn singular_hint(dependent_sources: &[String]) -> String {
     let mut hint = String::from(
         "Typical causes: a node that is fed only by current sources or is left hanging by an open switch \
          (add a resistor to gnd); a loop made only of voltage sources and closed switches \
-         (add a series resistor).",
+         (add a series resistor); a very small resistance, such as 1e-9 ohm, between nodes that \
+         little else holds (make that one larger, or leave it out and join its nodes).",
     );
     if !dependent_sources.is_empty() {
         let mut names: Vec<String> = dependent_sources
@@ -148,6 +168,24 @@ fn singular_hint(dependent_sources: &[String]) -> String {
 }
 
 impl SimError {
+    /// True when a matrix was refused: the same circuit can have one that is not
+    /// for the stage coefficient of a longer part of a step.
+    pub(super) fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            SimError::Singular { .. }
+                | SimError::NotUnique { .. }
+                | SimError::IllConditioned { .. }
+        )
+    }
+
+    /// True for an error of a trial solution that says nothing about the step in
+    /// whose place it was tried: its matrix was refused, or its operating points
+    /// did not settle.
+    pub(super) fn of_trial(&self) -> bool {
+        self.is_refusal() || matches!(self, SimError::OperatingPointNotConverged { .. })
+    }
+
     pub fn to_diagnostic(&self) -> Diagnostic {
         match self {
             SimError::Singular {
@@ -201,6 +239,26 @@ impl SimError {
                         quoted(components)
                     )
                 };
+                // Below the limit of a unique solution only a part that sums
+                // of node equations carried past a refusal is refused.
+                if *condition <= crate::unique::LIMIT {
+                    return Diagnostic::error(
+                        "E208",
+                        unknown.clone(),
+                        format!(
+                            "{solution} is not resolved: rounding errors reach {unknown} \
+                             (componentwise condition {condition:.1e}, limit {:.1e} once a \
+                             part of the circuit needed sums of node equations)",
+                            crate::unique::SUMMED_LIMIT
+                        ),
+                        format!(
+                            "{around}A small resistance joins nodes that little else holds, for \
+                             example inductances alone after a switch has opened. Leave the small \
+                             resistance out, make it larger, or add a resistance to gnd."
+                        ),
+                    )
+                    .about_components(components.clone());
+                }
                 Diagnostic::error(
                     "E208",
                     unknown.clone(),
@@ -214,12 +272,61 @@ impl SimError {
                          resistances it feeds back to (a loop gain of exactly 1, a negative \
                          conductance equal to the positive ones), or a lossless L-C resonance at \
                          exactly the frequency solved. Change the gain or the value, or add a \
-                         small resistance (to gnd or in the loop). The result would depend on the \
-                         order of the components."
+                         small resistance (to gnd or in the loop). If the cause is instead a very \
+                         small resistance that the circuit already has, such as 1e-9 ohm between \
+                         nodes that little else holds, make that one larger, or leave it out and \
+                         join its nodes. The result would depend on the order of the components."
                     ),
                 )
                 .about_components(components.clone())
             }
+            SimError::StartImpulse {
+                unknown,
+                voltage_v,
+                step_voltage_v,
+            } => Diagnostic::error(
+                "E208",
+                unknown.clone(),
+                format!(
+                    "the solution at t = 0 s is not resolved: {unknown} reaches {voltage_v:.1e} V \
+                     there, more than {:.0e} times the largest voltage of the first step \
+                     ({step_voltage_v:.1e} V), and the rounding of it stays in the results",
+                    super::IMPULSE
+                ),
+                "An initial current or an initial voltage contradicts the circuit: the current of \
+                 an inductor has no way on at t = 0 (an open switch, another inductor with \
+                 another current), a current source that is not 0 at t = 0 feeds an inductor \
+                 with another current, or the voltage of a capacitor is not that of what it is \
+                 connected to. Make initial_current_a and initial_voltage_v agree with the \
+                 circuit and with the states of the switches at t = 0, give the current a way \
+                 (a resistor), or use method \"2s-dirk\", which leaves the impulse behind \
+                 after t = 0.",
+            ),
+            SimError::StartRounding {
+                unknown,
+                voltage_v,
+                moved,
+                moved_v,
+                step_voltage_v,
+            } => Diagnostic::error(
+                "E208",
+                unknown.clone(),
+                format!(
+                    "the solution at t = 0 s is not resolved: {unknown} reaches {voltage_v:.1e} V \
+                     there, and the rounding of the first step after it moves {moved} by up to \
+                     {moved_v:.1e} V, more than {:.0e} of the largest voltage once the impulse \
+                     is over ({step_voltage_v:.1e} V), and stays in the results",
+                    0.5 * f64::EPSILON * super::IMPULSE
+                ),
+                "An initial current or an initial voltage contradicts the circuit, and a \
+                 controlled source or another inductor makes a larger voltage of the impulse: the \
+                 current of an inductor has no way on at t = 0 (an open switch, another inductor \
+                 with another current), a current source that is not 0 at t = 0 feeds an inductor \
+                 with another current, or the voltage of a capacitor is not that of what it is \
+                 connected to. Make initial_current_a and initial_voltage_v agree with the \
+                 circuit and with the states of the switches at t = 0, give the current a way \
+                 (a resistor), or use a longer time_step_s, which makes the impulse smaller.",
+            ),
             SimError::DcOperatingPoint {
                 unknown,
                 components,
@@ -235,7 +342,10 @@ impl SimError {
                     format!("the dc solution of the steady state failed: {detail}"),
                     "A part of the dc part that only capacitors reach starts without their \
                      charge, but a direct current into it has no steady state: add a resistance \
-                     across it, or exclude the components there. The current of an inductor across a dc \
+                     across it, or exclude the components there. A nonlinear resistor whose \
+                     characteristic ends in a segment of constant current carries no more than \
+                     that at any voltage: give the last segment of its table a slope, or put a \
+                     resistor in parallel with it. The current of an inductor across a dc \
                      voltage source, or between two sources of different voltages, grows \
                      without end: add the resistance of its winding in series. A converter cannot draw its power from a dc \
                      side that cannot give it (P above E^2/(4R) from a source E behind R): lower \

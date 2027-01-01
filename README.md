@@ -7,7 +7,9 @@ transient (EMT) simulator for power systems. It computes the instantaneous volta
 currents of networks with lines, transformers, machines, power electronics and their
 controls; it starts from the power flow of a planning model; and it is driven the same way
 by people and by AI agents: a model is one JSON document, a run writes a CSV and a JSON
-summary, and no GUI is needed.
+summary, and no GUI is needed. Built around EMT simulation, it aims to be a tool
+for power systems that works from planned values to instantaneous values
+([docs/product.md](docs/product.md)).
 
 Status: before 1.0. The model format and the APIs can still change between minor versions;
 [CHANGELOG.md](CHANGELOG.md) (in Japanese) lists the changes.
@@ -150,6 +152,7 @@ hosted yet: [web/README.md](web/README.md) says how to build and open it locally
 | Document | Content |
 |---|---|
 | [docs/tutorial/](docs/tutorial/README.md) | tutorials: the first run, an electrolyzer behind a rectifier, then a 10 MW plant with alkaline and PEM stacks, then a PEM stack that heats itself under a heat balance of control blocks, each with a script and figures |
+| [docs/product.md](docs/product.md) | what OpenKeito is for, who it is for, and what it does not promise |
 | [docs/capabilities.md](docs/capabilities.md) | what OpenKeito can do, with the test or example for each, and what it cannot do yet |
 | [docs/model.md](docs/model.md) | the model format: conventions, settings, components, results, batch files, diagnostics |
 | [docs/python.md](docs/python.md) | the Python package: runs, conversion from pandapower and PowSyBl, schedules, transitions, grid-connection tests, impedance by perturbation |

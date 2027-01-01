@@ -1,8 +1,10 @@
 //! The source of an averaged converter.
 
-use super::{phasor, Element, Node, OperatingPoint, SignalResponse, Stage, Tolerance};
+use super::{
+    phasor, DcSide, DcState, Element, Node, OperatingPoint, SignalResponse, Stage, Tolerance,
+};
 use crate::element::sources::{ControlledCurrentSource, ControlledVoltageSource};
-use crate::linalg::{Complex64, Stamp};
+use crate::linalg::{AddTo, Complex64, Keeping, Stamp};
 use crate::sim::Stages;
 use openkeito_model::Diagnostic;
 
@@ -52,6 +54,9 @@ impl Element for ConverterSource {
     fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
         self.source.rhs(t, stage, b);
     }
+    fn rhs_keeping(&self, t: f64, stage: &Stage, b: &mut Keeping) {
+        self.source.rhs_keeping(t, stage, b);
+    }
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
         self.source.current(k, t, stage, x)
     }
@@ -96,7 +101,8 @@ impl Element for ConverterSource {
 /// V_floor, and so does the dc solution on its way, but an operating point
 /// there is not taken (E206). Where the power can be drawn at two
 /// voltages (from a source behind a resistance), the iteration from the
-/// rated voltage ends at the higher one.
+/// rated voltage usually ends at the higher one, which lasts
+/// (`sim/dc/lasting.rs`).
 pub(crate) struct ConverterDcSource {
     pub source: ControlledCurrentSource,
     /// The sources of the phases in the part: (inner node, star point,
@@ -106,6 +112,8 @@ pub(crate) struct ConverterDcSource {
     pub floor_v: f64,
     /// The power drawn in the dc solution, in watt.
     pub power_w: f64,
+    /// The part of it that is drawn (`Element::dc_share`).
+    pub share: f64,
     /// The rated dc voltage, where the linearization starts, and its present
     /// voltage.
     pub rated_v: f64,
@@ -119,7 +127,7 @@ pub(crate) struct ConverterDcSource {
 impl ConverterDcSource {
     /// Conductance and current (from `a` to `b`) of the linearized source.
     fn linearized(&self) -> (f64, f64) {
-        let (p, v0) = (self.power_w, self.v_guess);
+        let (p, v0) = (self.share * self.power_w, self.v_guess);
         if v0 > self.floor_v {
             (-p / (v0 * v0), 2.0 * p / v0)
         } else {
@@ -143,6 +151,9 @@ impl Element for ConverterDcSource {
     }
     fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
         self.source.rhs(t, stage, b);
+    }
+    fn rhs_keeping(&self, t: f64, stage: &Stage, b: &mut Keeping) {
+        self.source.rhs_keeping(t, stage, b);
     }
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
         self.source.current(k, t, stage, x)
@@ -184,7 +195,7 @@ impl Element for ConverterDcSource {
         let (g, _) = self.linearized();
         super::stamp_conductance(m, self.source.a, self.source.b, g);
     }
-    fn rhs_dc(&self, b: &mut [f64]) {
+    fn rhs_dc(&self, b: &mut dyn AddTo<f64>) {
         let (_, i) = self.linearized();
         super::inject(b, self.source.a, self.source.b, i);
     }
@@ -193,6 +204,11 @@ impl Element for ConverterDcSource {
         // side cannot give the power at a voltage the converter works at,
         // and the iteration does not settle there (E206).
         let v = super::volt(x, self.source.a) - super::volt(x, self.source.b);
+        if self.share == 0.0 {
+            // Without a power any voltage will do.
+            self.v_guess = v;
+            return OperatingPoint::Consistent;
+        }
         if v > self.floor_v && (v - self.v_guess).abs() <= 1e-13 * v {
             return OperatingPoint::Consistent;
         }
@@ -202,9 +218,28 @@ impl Element for ConverterDcSource {
     fn restart_dc(&mut self) {
         self.v_guess = self.rated_v;
     }
+    fn dc_state(&self) -> DcState {
+        DcState::Converter(self.v_guess)
+    }
+    fn set_dc_state(&mut self, state: &DcState) {
+        if let DcState::Converter(v) = *state {
+            self.v_guess = v;
+        }
+    }
     fn init_from_dc(&mut self, x: &[f64]) {
         let v = super::volt(x, self.source.a) - super::volt(x, self.source.b);
         self.source.value.set(self.power_w / v.max(self.floor_v));
+    }
+    fn dc_side(&self) -> Option<DcSide> {
+        Some(DcSide {
+            a: self.source.a,
+            b: self.source.b,
+            power_w: self.power_w,
+            rated_v: self.rated_v,
+        })
+    }
+    fn dc_share(&mut self) -> Option<&mut f64> {
+        Some(&mut self.share)
     }
     fn dc_power(&self) -> Option<f64> {
         Some(self.power_w)

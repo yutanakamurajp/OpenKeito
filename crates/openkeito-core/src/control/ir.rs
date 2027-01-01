@@ -36,7 +36,7 @@
 //! it reads directly, so the check holds for every model; it keeps a block
 //! type that breaks this from changing the results.
 
-use super::blocks::{carrier, compare, gain, sum_of};
+use super::blocks::{carrier, compare, gain, sum_of, Tips};
 use super::nonlinear::{dead_band, initial_value, limit, product_of, quotient};
 use super::time::{ramp_at, sine_at, step_at, step_on_grid};
 use super::*;
@@ -72,6 +72,12 @@ pub(super) enum Op {
     Cmp {
         a: usize,
         b: usize,
+    },
+    /// A comparison with carriers behind its inputs.
+    CmpTips {
+        a: usize,
+        b: usize,
+        tips: std::sync::Arc<Tips>,
     },
     Lim {
         i: usize,
@@ -182,7 +188,8 @@ fn bound(l: &Option<model::LimitValue>, index: &dyn Fn(&str) -> usize) -> Option
 
 /// Compiles the blocks `controls` (with the `blocks` built from them) in the
 /// order of `plan`. `names` are the signals; `measurement` maps the index of
-/// a measuring block to its first measured value.
+/// a measuring block to its first measured value; `tips` are those of the
+/// comparators.
 pub(super) fn compile(
     controls: &[model::Control],
     blocks: &[Option<StoredBlock>],
@@ -190,6 +197,7 @@ pub(super) fn compile(
     plan: &[model::EvaluationGroup],
     names: &[String],
     measurement: &dyn Fn(usize) -> usize,
+    tips: &[Option<std::sync::Arc<Tips>>],
 ) -> Program {
     let map: std::collections::HashMap<&str, usize> = names
         .iter()
@@ -253,10 +261,17 @@ pub(super) fn compile(
                     d: u(&q.inputs[1]),
                     guard: q.minimum_denominator,
                 },
-                model::Control::Comparator(c) => Op::Cmp {
-                    a: u(&c.inputs[0]),
-                    b: u(&c.inputs[1]),
-                },
+                model::Control::Comparator(c) => {
+                    let (a, b) = (u(&c.inputs[0]), u(&c.inputs[1]));
+                    match &tips[i] {
+                        Some(tips) => Op::CmpTips {
+                            a,
+                            b,
+                            tips: tips.clone(),
+                        },
+                        None => Op::Cmp { a, b },
+                    }
+                }
                 model::Control::Limiter(l) => Op::Lim {
                     i: u(&l.input),
                     min: bound(&l.minimum, index),
@@ -404,6 +419,7 @@ fn eval1(op: &mut Op, ctx: &Context, v: &[f64], terms: &[(u32, f64)], prods: &[u
         Op::ProdN { at, len } => product_of(prods_of(*at, *len, v, prods)),
         Op::Quot { n, d, guard } => quotient(v[*n], v[*d], *guard),
         Op::Cmp { a, b } => compare(v[*a], v[*b]),
+        Op::CmpTips { a, b, tips } => tips.compare(v[*a], v[*b], ctx.t),
         Op::Lim { i, min, max } => limit(v, *i, min, max),
         Op::Dead { i, lo, hi } => dead_band(v[*i], *lo, *hi),
         Op::Meas(s) => ctx.measured[*s],
@@ -440,6 +456,7 @@ fn prev1(op: &Op, t: f64, v: &[f64], terms: &[(u32, f64)], prods: &[u32]) -> f64
         Op::ProdN { at, len } => product_of(prods_of(*at, *len, v, prods)),
         Op::Quot { n, d, guard } => quotient(v[*n], v[*d], *guard),
         Op::Cmp { a, b } => compare(v[*a], v[*b]),
+        Op::CmpTips { a, b, tips } => tips.compare(v[*a], v[*b], t),
         Op::Lim { i, min, max } => limit(v, *i, min, max),
         Op::Dead { i, lo, hi } => dead_band(v[*i], *lo, *hi),
         Op::Tri { f, min, max, phase } => carrier(*min, *max, *f, *phase, t),
@@ -1163,6 +1180,12 @@ impl PartControls {
         }
     }
 
+    /// Loop iterations accumulated since the last sync.
+    #[inline]
+    pub(crate) fn loop_iterations(&self) -> u64 {
+        self.loop_iterations
+    }
+
     /// Returns and resets loop iterations accumulated since the last sync.
     #[inline]
     pub(crate) fn take_loop_iterations(&mut self) -> u64 {
@@ -1545,6 +1568,11 @@ impl Controls {
                         }
                         Op::Quot { n, d, guard } => Op::Quot { n, d, guard },
                         Op::Cmp { a, b } => Op::Cmp { a, b },
+                        Op::CmpTips { a, b, ref tips } => Op::CmpTips {
+                            a,
+                            b,
+                            tips: tips.clone(),
+                        },
                         Op::Lim { i, min, max } => Op::Lim { i, min, max },
                         Op::Dead { i, lo, hi } => Op::Dead { i, lo, hi },
                         Op::Meas(slot) => {

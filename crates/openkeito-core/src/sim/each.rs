@@ -47,27 +47,38 @@ use std::collections::BTreeMap;
 
 use openkeito_model::Method;
 
+use super::corners::{CircuitCorners, Corners, Follow, Kink};
+use super::moved::Moved;
+use super::overshoot::{self, Guard, Ladder, Look};
 use super::parts::{
     eval_terms, peak_magnitudes, Counts, Entry, Layout, Magnitudes, Outputs, Part, PartError,
-    PartGroup, PartLu, PartRun, Plain, Version,
+    PartGroup, PartLu, PartRun, Plain, Version, WentOn,
 };
 use super::report::{
-    cancel_reversals_by, push_event, Events, PartBalanceReport, SwitchEvent, ThreadChoiceReport,
-    ThreadDecision,
+    cancel_reversals_by, push_event, Events, PartBalanceReport, RunCounts, SwitchEvent,
+    ThreadChoiceReport, ThreadDecision, ThreadSearch,
 };
+use super::segments::{moved_by_refusal, refused, return_segments, segments_of};
 use super::split::{
-    scheduled_times, shortest_part, time_tolerance, At, Crossings, Scheduled, SAFE_PART,
+    acting_on_time, command_tolerance, instant_limit_of, is_short, latest_crossing,
+    scheduled_times, shortest_part, shortest_trial, time_tolerance, wider, At, Crossings, First,
+    Quiet, Scheduled, Taken, EARLY, EARLY_CHARGE, PLACED_AGAIN, SAFE_PART,
 };
-use super::stages::StepKind;
+use super::stages::{Damping, StepKind};
+use super::switching::{
+    end_between, firing_first, gaps_last, is_too_short, last_trial, longer_trial, may_end,
+    may_wait, reversal_time, reverse_at_start, shorter_trial, shortest_reversal, watch_reversal,
+    Waits, RECOVERED, SHORTER, WAIT,
+};
 use super::{
     part_error_in, ControllerHook, DampWatch, GridPoint, Matrix, RunStats, SimError, Simulator,
     Stages, Steady, Work, DAMPING_FLOOR, MAX_DAMPING_EXTENSIONS,
 };
 use crate::clock::Stopwatch;
 use crate::control::{
-    Controls, ControlsPartitionPlan, PartControlError, PartControls, PartPreview,
+    Controls, ControlsPartitionPlan, PartControlError, PartControls, PartPreview, NO_WIDTH,
 };
-use crate::element::{Element, EndView, SignalResponse, Stage, SwitchAction, Tolerance};
+use crate::element::{Element, EndView, SignalResponse, Stage, State, SwitchAction, Tolerance};
 
 /// Maximum number of consecutive steps solved per part inside a single
 /// windowed multi-step hand-over.
@@ -147,19 +158,38 @@ pub(super) struct PartState {
     steppers: Vec<usize>,
     /// Its diodes, in the order of `Simulator::diodes`.
     diodes: Vec<usize>,
+    /// See `Simulator::snubbers`.
+    snubbers: Vec<super::snubbers::Snubber>,
+    /// Those of `Simulator::reversals` in the part.
+    reversals: Vec<usize>,
+    /// `Simulator::reversals_due` of the part.
+    reversals_due: bool,
     /// Its elements that are told the time and that read control signals.
     timed: Vec<usize>,
     signal_readers: Vec<usize>,
     crossings: Crossings,
     action_times: Vec<f64>,
     next_action: usize,
+    /// The instants moved away from their commands (`Simulator::moved`).
+    moved: Moved,
+    /// `Simulator::restamped` of the part.
+    restamped: u64,
+    /// See `Simulator::taken`.
+    taken: Taken,
     /// Largest number of switching instants placed within one step.
     instant_limit: u64,
     /// Something in the part keeps what every stage leaves (a line, or the
     /// end of a link).
     stage_history: bool,
-    /// See `Simulator::damp_until`.
+    /// See `Simulator::damp_until` and `gap_until`.
     damp_until: f64,
+    /// See `Simulator::follows`.
+    follows: Follow,
+    /// See `Simulator::row_share`.
+    row_share: Option<f64>,
+    gap_until: f64,
+    /// The corners of the sources of the circuit that lines join to the part.
+    corners: Corners,
     /// See `Work::instant_time`.
     instant_time: f64,
     instant_states: Vec<i8>,
@@ -173,6 +203,8 @@ pub(super) struct PartState {
     /// start of the present step.
     peaks: (f64, f64),
     end_peaks: (f64, f64),
+    /// The step was solved in short parts (`PartCtx::end_peaks`).
+    short_step: bool,
     run_peaks: (f64, f64),
     /// `Simulator::rounding_watch` of the part.
     rounding_watch: bool,
@@ -184,12 +216,20 @@ pub(super) struct PartState {
     /// limit in the present step.
     damp_watch: Vec<DampWatch>,
     capped: Vec<usize>,
+    /// `Simulator::guard`, `guarded` and `overshot` of the part.
+    guard: Guard,
+    look: Look,
+    overshot: bool,
     /// The zones the part acted in since its last action
     /// (`Simulator::acted`), numbered within the part (`Each::zone_place`);
     /// the last place is for any zone outside the part.
     acted: Vec<bool>,
+    /// `Simulator::instant` of the part.
+    instant: super::switching::SameInstant,
     /// The crossings located in the last attempt (`Simulator::located`).
     located: Vec<(usize, f64)>,
+    /// The solution at the start of a step that can be solved again from there.
+    x_start: Vec<f64>,
     /// The switching actions being handled.
     actions: Vec<(String, SwitchAction)>,
     /// The control signals previewed at `preview_time` (NaN when none).
@@ -233,6 +273,9 @@ pub(super) struct PartState {
     chunk_limit_mask: u64,
     chunk_active_mask: u64,
     chunk_err: Option<ChunkError>,
+    /// What the part had counted in every step of the chunk it took or
+    /// failed in.
+    chunk_marks: Vec<ChunkMark>,
     /// The vertices of the carriers within a part of the step.
     vertices: Vec<f64>,
     /// The ports of its link ends: the unknown within the part and the
@@ -286,6 +329,34 @@ struct StatsMark {
     capped: usize,
 }
 
+/// What a part had counted since the start of a chunk when it ended one of
+/// its steps (or failed in it), so that a run that ends within the chunk
+/// keeps what it had counted by then (`Simulator::chunk_counts`).
+#[derive(Clone, Copy)]
+struct ChunkMark {
+    /// After the grid point of the step, and at its end.
+    grid: StatsMark,
+    end: StatsMark,
+    factorizations: u64,
+    solves: u64,
+    condition: f64,
+    iterations: u64,
+    max_iterations: u64,
+    overshoots: u64,
+    unresolved: u64,
+    control_loops: u64,
+}
+
+impl RunCounts {
+    /// Adds what a part counted between two marks.
+    fn add_part(&mut self, to: &StatsMark, from: &StatsMark) {
+        self.resolves += to.resolves - from.resolves;
+        self.max_resolves_per_step = self.max_resolves_per_step.max(to.max_resolves_per_step);
+        self.cycle_fallbacks += to.cycle_fallbacks - from.cycle_fallbacks;
+        self.instants_within_steps += to.instants_within_steps - from.instants_within_steps;
+    }
+}
+
 impl PartState {
     /// True when the part has any element that can act at a grid point
     /// (diodes, steppers, signal readers, or gaps watched for damping).
@@ -299,15 +370,21 @@ impl PartState {
 
     /// Marks what the part counted so far (`grid_mark`).
     fn mark(&mut self) {
+        self.grid_mark = self.counted();
+    }
+
+    /// What the part counted so far.
+    #[inline]
+    fn counted(&self) -> StatsMark {
         let ps = &self.stats;
-        self.grid_mark = StatsMark {
+        StatsMark {
             events: ps.events.len(),
             resolves: ps.resolves,
             max_resolves_per_step: ps.max_resolves_per_step,
             cycle_fallbacks: ps.cycle_fallbacks,
             instants_within_steps: ps.instants_within_steps,
             capped: self.capped.len(),
-        };
+        }
     }
 
     /// Forgets what the part counted after `grid_mark`, and the end of the
@@ -461,8 +538,8 @@ pub(super) struct Each {
     scheduled_parts: Vec<usize>,
     /// Parts with zero-crossing functions (`!crossings.is_empty()`).
     crossing_parts: Vec<usize>,
-    /// Largest `PartState::damp_until` across all parts.
-    damp_until_max: f64,
+    /// Largest `PartState::special_until` across all parts.
+    special_until_max: f64,
     /// True when every part's `PartState::alpha` already equals the regular
     /// stage coefficient.
     all_regular_alpha: bool,
@@ -496,13 +573,21 @@ pub(super) struct Each {
     /// Total steps executed through `step_chunk` (used by unit tests to verify
     /// that windowed chunk execution actually ran).
     #[cfg(test)]
-    chunk_steps_run: u64,
+    pub(super) chunk_steps_run: u64,
 }
 
 impl Each {
     /// Minimum active steps in the last 64 `grid` steps for multi-threaded
     /// runs to fuse `grid_point` and `whole` into one hand-over.
     const GRID_ONE_CALL_MIN_ACTIVE: u32 = 32;
+
+    /// Tells the parts what the instant t = 0 took over the whole circuit.
+    pub(super) fn taken_at_start(&mut self, taken: Taken, moved: &Moved) {
+        for s in &mut self.parts {
+            s.taken = taken;
+            s.moved.start_from(moved);
+        }
+    }
 
     /// Updates each part's `regular_condition` from its own regular-stage
     /// factorization history in `lu`.
@@ -907,7 +992,8 @@ impl PartBalance {
 /// when its fastest counted step is `GIVE_UP` times slower than the best so
 /// far, or its mean after 16 counted steps `GIVE_UP_MEAN` times, so that a
 /// candidate that does not pay costs few steps. After `HOLD` steps the
-/// search starts again at the choice, the top and one thread.
+/// search starts again at the choice, the top and one thread; with
+/// `ThreadSearch::Once` it does not, and the first choice holds.
 ///
 /// The results do not depend on the choice. The decisions are kept for the
 /// summary (`ThreadChoice::report`, `timing.thread_choice`), and with the
@@ -929,6 +1015,9 @@ pub(super) struct ThreadChoice {
     at: usize,
     /// Steps left before the next search.
     hold: u32,
+    /// Only one search (`ThreadSearch::Once`): its choice holds to the end
+    /// of the run.
+    pub once: bool,
     /// The steps of the segment so far, the time and steps they counted, their
     /// per-step times and the fastest of them.
     step: u32,
@@ -1157,7 +1246,11 @@ impl ThreadChoice {
     /// the next search starts from the most threads of `ladder` up to the
     /// choice, and the first guess is kept the same way.
     pub fn reladder(&mut self, ladder: Vec<usize>) {
-        if ladder == self.ladder || self.step != 0 || self.means.iter().any(Option::is_some) {
+        if self.settled()
+            || ladder == self.ladder
+            || self.step != 0
+            || self.means.iter().any(Option::is_some)
+        {
             return;
         }
         let place = |threads: usize| ladder.iter().rposition(|&n| n <= threads).unwrap_or(0);
@@ -1182,9 +1275,19 @@ impl ThreadChoice {
         self.ladder[self.at]
     }
 
-    /// Steps left in the current warmup or hold period (0 when searching).
+    /// Whether the choice holds to the end of the run.
+    fn settled(&self) -> bool {
+        self.once && self.searches > 0
+    }
+
+    /// Steps left in the current warmup or hold period (0 when searching,
+    /// `u64::MAX` when no search follows).
     pub fn holding_steps(&self) -> u64 {
-        self.hold as u64
+        if self.settled() {
+            u64::MAX
+        } else {
+            self.hold as u64
+        }
     }
 
     /// Advances the warmup or hold counter by `n` steps solved in one chunk.
@@ -1216,6 +1319,9 @@ impl ThreadChoice {
     /// choice holds, else whether the time of the step counts.
     pub fn begin(&mut self) -> Option<bool> {
         self.seen += 1;
+        if self.settled() {
+            return None;
+        }
         if self.hold > 0 {
             self.hold -= 1;
             return None;
@@ -1516,6 +1622,8 @@ struct Shared<'a> {
     preview_time: f64,
     boundary_regular: &'a [Vec<Entry>],
     alpha_regular: f64,
+    /// `PartRun::together`.
+    together: bool,
     magnitudes: &'a [Magnitudes],
     outputs: &'a Outputs,
     /// The currents of the links at their ports for the regular stages of
@@ -1786,6 +1894,16 @@ impl Simulator {
     /// synchronized again.
     pub(super) fn prepare_each(&mut self, stats: &mut RunStats) {
         self.each = None;
+        self.circuit_corners = CircuitCorners::of(
+            &self.elements,
+            &self.zones,
+            self.acted.len(),
+            self.method,
+            self.switching == openkeito_model::Switching::Interpolated,
+        );
+        self.corners = self
+            .circuit_corners
+            .in_zones(self.zones.iter().flatten().copied());
         if std::env::var_os("OPENKEITO_WHOLE_SWITCHING").is_some() {
             self.whole_switching = true;
         }
@@ -1865,6 +1983,17 @@ impl Simulator {
                     .iter()
                     .any(|e| e.decoupled_ends().is_some());
             let diodes: Vec<usize> = self.diodes.iter().copied().filter(inside).collect();
+            let across = self.diodes.iter().zip(&self.snubbers);
+            let snubbers: Vec<super::snubbers::Snubber> = across
+                .filter(|(d, _)| inside(d))
+                .map(|(_, s)| s.clone())
+                .collect();
+            let of_elements = range.clone().flat_map(|e| self.zones[e]);
+            let links = &self.layout.links;
+            let of_ends = ends
+                .iter()
+                .map(|&(l, end)| self.zones[links[l].element][end]);
+            let corners = self.circuit_corners.in_zones(of_elements.chain(of_ends));
             // The ports of its link ends get places of their own, end after
             // end; the ports of the part read them there.
             let mut end_slots = Vec::with_capacity(ends.len());
@@ -1910,30 +2039,55 @@ impl Simulator {
             };
             part_preview_signals.push(preview_known.then_some(preview_sigs));
             state.push(PartState {
-                instant_limit: 20 + 2 * (two_state + crossings.len()) as u64,
+                instant_limit: instant_limit_of(
+                    two_state + crossings.len() + acting_on_time(&self.elements[range.clone()]),
+                ),
                 ends,
                 steppers,
                 instant_states: Vec::with_capacity(diodes.len()),
                 diodes,
+                snubbers,
+                reversals: self.reversals.iter().copied().filter(inside).collect(),
+                reversals_due: true,
                 timed: self.timed.iter().copied().filter(inside).collect(),
                 signal_readers,
                 crossings,
                 action_times,
                 next_action: 0,
+                moved: self
+                    .moved
+                    .of_part(&self.elements[range.clone()], range.start),
+                restamped: 0,
+                taken: Taken::nothing(),
                 stage_history,
                 damp_until: f64::NEG_INFINITY,
+                follows: Follow::nothing(),
+                row_share: None,
+                gap_until: f64::NEG_INFINITY,
+                corners,
                 instant_time: f64::NAN,
                 alpha: f64::NAN,
                 boundary_other: (f64::NAN, Vec::new()),
                 peaks: (0.0, 0.0),
                 end_peaks: (0.0, 0.0),
+                short_step: false,
                 run_peaks: (0.0, 0.0),
                 rounding_watch: false,
                 regular_condition: 1.0,
                 damp_watch: Vec::new(),
                 capped: Vec::new(),
+                guard: Guard::new(
+                    &self.elements,
+                    range.clone(),
+                    self.diodes.iter().any(|e| range.contains(e)),
+                    self.h,
+                ),
+                look: Look::Nothing,
+                overshot: false,
                 acted: vec![false; zone_counts[p] + 1],
+                instant: Default::default(),
                 located: Vec::new(),
+                x_start: Vec::new(),
                 actions: Vec::new(),
                 preview: vec![0.0; self.controls.values.len()],
                 preview_time: f64::NAN,
@@ -1960,6 +2114,7 @@ impl Simulator {
                 chunk_limit_mask: 0,
                 chunk_active_mask: 0,
                 chunk_err: None,
+                chunk_marks: Vec::new(),
                 vertices: Vec::new(),
                 ports,
                 port_b: vec![0.0; slots],
@@ -2170,7 +2325,7 @@ impl Simulator {
             grid_parts,
             scheduled_parts,
             crossing_parts,
-            damp_until_max: f64::NEG_INFINITY,
+            special_until_max: f64::NEG_INFINITY,
             all_regular_alpha: false,
             has_signal_readers,
             all_signal_readers,
@@ -2326,16 +2481,14 @@ impl Simulator {
                 };
             }
             match pc.evaluate(t1, &s.meas_buf) {
-                Ok(()) => {
-                    pc.sync_outputs_to(&mut self.controls.values);
-                    extra_loops += pc.take_loop_iterations();
-                }
+                Ok(()) => pc.sync_outputs_to(&mut self.controls.values),
                 Err(err) => {
                     if earliest_err.as_ref().is_none_or(|prev| err.precedes(prev)) {
                         earliest_err = Some(err);
                     }
                 }
             }
+            extra_loops += pc.take_loop_iterations();
         }
         self.controls.loop_iterations += extra_loops;
         stats.control_loop_iterations = self.controls.loop_iterations;
@@ -2352,13 +2505,16 @@ impl Simulator {
     }
 
     /// Makes part `p` take its steps with backward Euler up to `until`
-    /// after a gap sparked over (`damping`), when the parts take their own
-    /// switching actions.
-    pub(super) fn damp_part(&mut self, p: usize, until: f64) {
+    /// for `reason` (`damping`), when the parts take their own switching
+    /// actions.
+    pub(super) fn damp_part(&mut self, p: usize, reason: Damping, until: f64) {
         if let Some(each) = self.each.as_mut() {
             let state = &mut each.parts[p];
             state.damp_until = state.damp_until.max(until);
-            each.damp_until_max = each.damp_until_max.max(until);
+            if reason.of_gap() {
+                state.gap_until = state.gap_until.max(until);
+            }
+            each.special_until_max = each.special_until_max.max(until);
         }
     }
 
@@ -2381,6 +2537,16 @@ impl Simulator {
     /// it counted them (`PartBalance::report`).
     pub(super) fn part_balance_report(&self) -> Option<PartBalanceReport> {
         self.each.as_ref().and_then(|e| e.balance.report())
+    }
+
+    /// What the parts that take their own instants noted of them.
+    pub(super) fn moved_of_parts(&self) -> impl Iterator<Item = &Moved> {
+        self.each.iter().flat_map(|e| &e.parts).map(|s| &s.moved)
+    }
+
+    /// `Simulator::restamped` of the parts that take their own actions.
+    pub(super) fn restamped_of_parts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.each.iter().flat_map(|e| &e.parts).map(|s| s.restamped)
     }
 
     fn each(&self) -> &Each {
@@ -2428,6 +2594,7 @@ impl Simulator {
             peaks,
             diodes,
             detail_timing,
+            probe,
             ..
         } = self;
         let Each {
@@ -2485,6 +2652,7 @@ impl Simulator {
             preview_time: *preview_time,
             boundary_regular,
             alpha_regular: *alpha_regular,
+            together: probe.is_none(),
             magnitudes,
             outputs,
             ahead,
@@ -2735,10 +2903,12 @@ impl Simulator {
             let guess = self.plain_pool_threads;
             let work: Vec<usize> = self.layout.parts.iter().map(super::parts::work).collect();
             let steps = self.steps;
-            self.each_mut().choice = ThreadChoice::for_pool(all, guess, &work, steps);
+            let mut choice = ThreadChoice::for_pool(all, guess, &work, steps);
+            choice.once = self.thread_search == ThreadSearch::Once;
+            self.each_mut().choice = choice;
         }
         let parts = self.layout.parts.len();
-        if all == 1 || self.exact_threads {
+        if all == 1 || self.fixed_threads() {
             self.each_mut().choice.threads = all;
             let counted = self.balance_begin(Some(all.min(parts)));
             let result = self.step_parts(
@@ -2893,7 +3063,9 @@ impl Simulator {
             let guess = self.plain_pool_threads;
             let work: Vec<usize> = self.layout.parts.iter().map(super::parts::work).collect();
             let steps = self.steps;
-            self.each_mut().choice = ThreadChoice::for_pool(all, guess, &work, steps);
+            let mut choice = ThreadChoice::for_pool(all, guess, &work, steps);
+            choice.once = self.thread_search == ThreadSearch::Once;
+            self.each_mut().choice = choice;
         }
         if !self.each().links_locked {
             let locked = self.layout.links.iter().all(|l| {
@@ -2911,7 +3083,7 @@ impl Simulator {
         if remaining < 2 {
             return None;
         }
-        if self.exact_threads {
+        if self.fixed_threads() {
             let threads = all.min(parts);
             if threads <= 1 {
                 return None;
@@ -2984,7 +3156,7 @@ impl Simulator {
         w: &mut Work,
         sink: &mut F,
         stats: &mut RunStats,
-        obs_start: Option<Stopwatch>,
+        obs_start: Option<(Stopwatch, u64)>,
         observer: &mut O,
     ) -> Result<(), SimError>
     where
@@ -2998,7 +3170,7 @@ impl Simulator {
         let h = self.h;
         let interval = self.interval;
         let interpolated = self.places_instants();
-        if !self.exact_threads {
+        if !self.fixed_threads() {
             if let Some(pool) = &self.pool {
                 pool.keep(plan.threads);
             }
@@ -3009,6 +3181,7 @@ impl Simulator {
             self.balance_begin(Some(plan.threads))
         };
         let events_before = stats.events.len();
+        let counts_before = stats.counts();
         let mut tally = Tally::default();
         let mut acc = std::mem::take(&mut self.each_mut().acc);
         w.preview_time = f64::NAN;
@@ -3038,7 +3211,8 @@ impl Simulator {
             each.alt_sample_mask = alt_sample_mask;
             each.alt_scale_mask = alt_scale_mask;
         }
-        acc.collect = true;
+        // The parts keep their events until it is known how far they count.
+        acc.collect = false;
         acc.pending = false;
         acc.points.clear();
         self.for_each_part(matrix, w, stages, &mut acc, true, |ctx, sh, links| {
@@ -3052,6 +3226,7 @@ impl Simulator {
             ctx.s.chunk_limit_mask = 0;
             ctx.s.chunk_active_mask = 0;
             ctx.s.chunk_err = None;
+            ctx.s.chunk_marks.clear();
             for j in 0..count {
                 let s_cur = step + j;
                 let t0 = s_cur as f64 * h;
@@ -3069,16 +3244,20 @@ impl Simulator {
                         Err(e) => {
                             ctx.s.chunk_err = Some(ChunkError::GridPoint(j, e));
                             ctx.tally.part_solves = 0;
+                            ctx.end_chunk_step(ctx.s.counted());
                             break;
                         }
                     }
                 } else {
                     GridPoint::default()
                 };
+                let grid = ctx.s.counted();
                 let gp_solves = std::mem::take(&mut ctx.tally.part_solves);
                 let active = !sh.plain
                     || point.changed
                     || ctx.damping(sh, t0)
+                    || ctx.s.guard.watches(t0, sh.h)
+                    || ctx.follows(sh, t0)
                     || (interpolated && !ctx.nothing_scheduled_self(sh, t0, t1));
                 if active {
                     ctx.s.chunk_active_mask |= 1u64 << j;
@@ -3088,11 +3267,12 @@ impl Simulator {
                 let result = if interpolated {
                     ctx.split(sh, links, s_cur, point)
                 } else {
-                    ctx.whole(sh, links, t0, t1, point)
+                    ctx.whole(sh, links, s_cur, point)
                 };
                 if let Err(e) = result {
                     ctx.s.chunk_err = Some(ChunkError::Step(j, e));
                     ctx.tally.part_solves = 0;
+                    ctx.end_chunk_step(grid);
                     break;
                 }
                 let rest_solves = std::mem::take(&mut ctx.tally.part_solves);
@@ -3112,6 +3292,7 @@ impl Simulator {
                     ctx.s.chunk_limit_mask |= 1u64 << j;
                 }
                 ctx.evaluate_part_controls(sh, t1, false);
+                ctx.end_chunk_step(grid);
                 if let Some(err) = ctx.s.control_error.take() {
                     ctx.s.chunk_err = Some(ChunkError::Control(j, err));
                     break;
@@ -3183,32 +3364,27 @@ impl Simulator {
                 }
             }
         }
+        if let Some((p, err)) = earliest_err {
+            return Err(self.fail_chunk(step, p, err, &counts_before, w, sink, stats));
+        }
         let mut no_steady = None;
+        self.collect_parts(&mut acc);
         self.apply(&mut acc, &mut tally, &mut no_steady, stats);
         self.each_mut().acc = acc;
-        if let Some((_, err)) = earliest_err {
-            return Err(match err {
-                ChunkError::GridPoint(_, e) | ChunkError::Step(_, e) => e,
-                ChunkError::Control(j, cerr) => {
-                    let t1 = (step + j + 1) as f64 * h;
-                    Self::map_control_error(t1, self.controls.resolve_part_error(cerr))
-                }
-            });
-        }
         let mut split_mask = 0u64;
         let mut limit_mask = 0u64;
         let mut active_mask = 0u64;
         let mut chunk_solves = 0u64;
         {
             let each = self.each_mut();
-            let mut dmax = each.damp_until_max;
+            let mut dmax = each.special_until_max;
             for s in &each.parts {
                 split_mask |= s.chunk_split_mask;
                 limit_mask |= s.chunk_limit_mask;
                 active_mask |= s.chunk_active_mask;
-                dmax = dmax.max(s.damp_until);
+                dmax = dmax.max(s.special_until());
             }
-            each.damp_until_max = dmax;
+            each.special_until_max = dmax;
             for j in 0..count as usize {
                 let mut max_j = 0u64;
                 for s in &each.parts {
@@ -3227,26 +3403,7 @@ impl Simulator {
                 .enumerate()
                 .all(|(p, s)| !s.can_grid_point() || each.grid_parts.binary_search(&p).is_ok()));
         }
-        if stats.events.len() > events_before + 1 {
-            let order = &self.each().event_order;
-            let place = |name: &str| {
-                let mut name = name;
-                loop {
-                    if let Some(&place) = order.get(name) {
-                        return place;
-                    }
-                    match name.rfind('.') {
-                        Some(dot) => name = &name[..dot],
-                        None => return (3, usize::MAX),
-                    }
-                }
-            };
-            stats.events[events_before..].sort_by(|a, b| {
-                a.time_s
-                    .total_cmp(&b.time_s)
-                    .then_with(|| place(&a.component).cmp(&place(&b.component)))
-            });
-        }
+        self.order_events(stats, events_before);
         let active_steps = u64::from(active_mask.count_ones());
         let quiet_steps = count - active_steps;
         stats.split_steps += u64::from(split_mask.count_ones());
@@ -3286,6 +3443,12 @@ impl Simulator {
             for j in 0..count {
                 if (alt_sample_mask & (1u64 << j)) == 0 {
                     alt.skip_step();
+                    continue;
+                }
+                // The parts took it in case the burst goes on.
+                if !alt.takes_next() {
+                    alt.skip_step();
+                    sample_idx += 1;
                     continue;
                 }
                 let scales = if (alt_scale_mask & (1u64 << j)) != 0 {
@@ -3336,6 +3499,7 @@ impl Simulator {
         if self.each().part_controls_active {
             self.sync_part_controls((step + count) as f64 * h, stats)?;
         }
+        debug_assert_eq!(self.chunk_counts(&counts_before, count), stats.counts());
         if let Some(counted) = plan.search_counted {
             let seconds = search_start.expect("search timer").elapsed().as_secs_f64();
             let each = self.each_mut();
@@ -3343,14 +3507,14 @@ impl Simulator {
             each.balance
                 .end_step(step + count - 1, None, &mut each.groups);
         } else {
-            if !self.exact_threads {
+            if !self.fixed_threads() {
                 self.each_mut().choice.advance_hold(count);
             }
             self.balance_end_steps(
                 step + count - 1,
                 count as u32,
                 balanced,
-                !self.exact_threads,
+                !self.fixed_threads(),
             );
         }
         let elapsed = started.elapsed_s();
@@ -3364,53 +3528,247 @@ impl Simulator {
             self.each_mut().chunk_steps_run += count;
         }
         let obs_compute_ns = if O::ENABLED {
-            let start = obs_start.expect("observer enabled");
-            Stopwatch::start().since_ns(&start)
+            let (start, output_ns) = obs_start.expect("observer enabled");
+            Stopwatch::start()
+                .since_ns(&start)
+                .saturating_sub(output_ns)
         } else {
             0
         };
-        // Emit output rows recorded inside the chunk in exact chronological order.
-        let mut emit_idx = 0usize;
-        for j in 0..count {
-            let s_next = step + j + 1;
-            if s_next % interval == 0 {
-                let outputs = self.outputs.as_ref().expect("a divided circuit");
-                let rows = self.probes.len();
-                let each = self.each();
-                for (p, range) in outputs.staged_of_parts.iter().enumerate() {
-                    let len = range.len();
-                    if len > 0 {
-                        let slice =
-                            &each.parts[p].chunk_staged[emit_idx * len..(emit_idx + 1) * len];
-                        for (&v, &dest) in slice.iter().zip(&outputs.destinations[range.clone()]) {
-                            if dest < rows {
-                                w.row[dest] = v;
-                            }
-                        }
-                    }
-                    let n_sig = each.parts[p].signal_probe_slots.len();
-                    if n_sig > 0 {
-                        let sigs = &each.parts[p].chunk_signal_values
-                            [emit_idx * n_sig..(emit_idx + 1) * n_sig];
-                        for (&(col, _), &v) in each.parts[p].signal_probe_slots.iter().zip(sigs) {
-                            w.row[col] = v;
-                        }
-                    }
-                }
-                self.emit_row(s_next as f64 * h, w, sink, stats)?;
-                emit_idx += 1;
-            }
-        }
+        let emitted = (step + count) / interval - step / interval;
+        self.emit_chunk(step, count, &counts_before, w, sink, stats)?;
         if O::ENABLED {
-            let start = obs_start.expect("observer enabled");
-            let total_ns = if emit_idx > 0 {
+            let (start, output_ns) = obs_start.expect("observer enabled");
+            let total_ns = if emitted > 0 || self.event_receiver.is_some() {
                 Stopwatch::start().since_ns(&start).max(obs_compute_ns)
             } else {
-                obs_compute_ns
+                obs_compute_ns + output_ns
             };
             observer.on_step(step, count, obs_compute_ns, total_ns);
         }
         Ok(())
+    }
+
+    /// The counts of the run after the first `steps` steps of the chunk that
+    /// started with `before`.
+    fn chunk_counts(&self, before: &RunCounts, steps: u64) -> RunCounts {
+        let mut c = *before;
+        let Some(last) = (steps as usize).checked_sub(1) else {
+            return c;
+        };
+        let (mut split, mut limit, mut active) = (0u64, 0u64, 0u64);
+        for s in &self.each().parts {
+            split |= s.chunk_split_mask;
+            limit |= s.chunk_limit_mask;
+            active |= s.chunk_active_mask;
+            let m = &s.chunk_marks[last];
+            c.add_part(&m.end, &StatsMark::default());
+            c.factorizations += m.factorizations;
+            c.solves += m.solves;
+            c.overshoots += m.overshoots;
+            c.unresolved += m.unresolved;
+            c.max_condition_estimate = c.max_condition_estimate.max(m.condition);
+            c.operating_point_iterations += m.iterations;
+            c.max_operating_point_iterations =
+                c.max_operating_point_iterations.max(m.max_iterations);
+            c.control_loop_iterations += m.control_loops;
+        }
+        for j in 0..=last {
+            let solves = self.each().parts.iter().map(|s| s.chunk_solves[j]);
+            c.solves += solves.max().unwrap_or(0);
+        }
+        let of_steps = |mask: u64| u64::from((mask & ((1 << steps) - 1)).count_ones());
+        c.steps += steps;
+        c.split_steps += of_steps(split);
+        c.instant_limit_steps += of_steps(limit);
+        c.steps_with_actions += of_steps(active);
+        c.steps_solved_by_parts += steps - of_steps(active);
+        c
+    }
+
+    /// Ends a chunk in which part `failed` stopped at `err`, the first error
+    /// in the order of the steps: the steps before it are part of the run,
+    /// and of its own step what a step solved alone leaves (`step_parts`).
+    /// What the other parts did after it is forgotten. Returns the error of
+    /// the run: that of an output of an earlier step comes first.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn fail_chunk<F>(
+        &mut self,
+        step: u64,
+        failed: usize,
+        err: ChunkError,
+        before: &RunCounts,
+        w: &mut Work,
+        sink: &mut F,
+        stats: &mut RunStats,
+    ) -> SimError
+    where
+        F: FnMut(f64, &[f64]) -> std::io::Result<()>,
+    {
+        let j = err.step();
+        let whole = |s: &PartState| match j {
+            0 => StatsMark::default(),
+            _ => s.chunk_marks[j as usize - 1].end,
+        };
+        let events = stats.events.len();
+        for s in &mut self.each_mut().parts {
+            let n = whole(s).events;
+            stats.events.extend(s.stats.events.drain(..n));
+        }
+        self.order_events(stats, events);
+        let mut counts = self.chunk_counts(before, j);
+        stats.set_counts(counts);
+        if let Err(e) = self.emit_chunk(step, j, before, w, sink, stats) {
+            return e;
+        }
+        if j > 0 {
+            if let Err(e) = self.send_events_before(step + j, stats) {
+                return e;
+            }
+        }
+        // The step that failed. When only a control block failed, every part
+        // solved it; else the parts up to the failed one count what they did,
+        // but not their solutions.
+        let control = matches!(err, ChunkError::Control(..));
+        if control {
+            counts = RunCounts {
+                steps: counts.steps,
+                split_steps: counts.split_steps,
+                steps_with_actions: counts.steps_with_actions,
+                ..self.chunk_counts(before, j + 1)
+            };
+        }
+        let events = stats.events.len();
+        for (p, s) in self.each_mut().parts.iter_mut().enumerate() {
+            if !control && p > failed {
+                break;
+            }
+            let from = whole(s);
+            let mark = &s.chunk_marks[j as usize];
+            let to = match err {
+                ChunkError::GridPoint(..) => mark.grid,
+                _ => mark.end,
+            };
+            if !control {
+                counts.add_part(&to, &from);
+            }
+            let n = to.events - from.events;
+            stats.events.extend(s.stats.events.drain(..n));
+        }
+        if control {
+            self.order_events(stats, events);
+        }
+        stats.set_counts(counts);
+        match err {
+            ChunkError::GridPoint(_, e) | ChunkError::Step(_, e) => e,
+            ChunkError::Control(_, e) => {
+                let t1 = (step + j + 1) as f64 * self.h;
+                Self::map_control_error(t1, self.controls.resolve_part_error(e))
+            }
+        }
+    }
+
+    /// Hands over the rows and the waiting events of the first `steps` steps
+    /// of the chunk from `step`, in the order in which steps solved one by
+    /// one do. When that fails, the events and counts of the steps after it
+    /// are taken back.
+    fn emit_chunk<F>(
+        &mut self,
+        step: u64,
+        steps: u64,
+        before: &RunCounts,
+        w: &mut Work,
+        sink: &mut F,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError>
+    where
+        F: FnMut(f64, &[f64]) -> std::io::Result<()>,
+    {
+        let mut emit_idx = 0usize;
+        for j in 0..steps {
+            if j > 0 {
+                if let Err(e) = self.send_events_before(step + j, stats) {
+                    stats.set_counts(self.chunk_counts(before, j));
+                    return Err(e);
+                }
+            }
+            let s_next = step + j + 1;
+            if s_next % self.interval != 0 {
+                continue;
+            }
+            let outputs = self.outputs.as_ref().expect("a divided circuit");
+            let rows = self.probes.len();
+            let each = self.each();
+            for (p, range) in outputs.staged_of_parts.iter().enumerate() {
+                let len = range.len();
+                if len > 0 {
+                    let slice = &each.parts[p].chunk_staged[emit_idx * len..(emit_idx + 1) * len];
+                    for (&v, &dest) in slice.iter().zip(&outputs.destinations[range.clone()]) {
+                        if dest < rows {
+                            w.row[dest] = v;
+                        }
+                    }
+                }
+                let n_sig = each.parts[p].signal_probe_slots.len();
+                if n_sig > 0 {
+                    let sigs = &each.parts[p].chunk_signal_values
+                        [emit_idx * n_sig..(emit_idx + 1) * n_sig];
+                    for (&(col, _), &v) in each.parts[p].signal_probe_slots.iter().zip(sigs) {
+                        w.row[col] = v;
+                    }
+                }
+            }
+            let t1 = s_next as f64 * self.h;
+            if let Err(e) = self.emit_row(t1, w, sink, stats) {
+                stats.events.truncate(stats.events_before(t1));
+                stats.set_counts(self.chunk_counts(before, j + 1));
+                return Err(e);
+            }
+            emit_idx += 1;
+        }
+        Ok(())
+    }
+
+    /// `RunStats::send_events` at the start of `step`, within a chunk.
+    #[inline]
+    fn send_events_before(&mut self, step: u64, stats: &mut RunStats) -> Result<(), SimError> {
+        let Some(receiver) = &mut self.event_receiver else {
+            return Ok(());
+        };
+        stats
+            .send_events_before(step as f64 * self.h, receiver)
+            .map_err(SimError::Output)
+    }
+
+    /// Puts the events from `from` on, which came part by part, in the order
+    /// of the run: only the order of the events of different parts within a
+    /// step follows from the order of the parts.
+    fn order_events(&self, stats: &mut RunStats, from: usize) {
+        if stats.events.len() <= from + 1 {
+            return;
+        }
+        let order = &self.each().event_order;
+        // An element that acts per phase names its events after them
+        // (a fault: `F1.a`): the place of the element whose name is the
+        // part before the last dot.
+        let place = |name: &str| {
+            let mut name = name;
+            loop {
+                if let Some(&place) = order.get(name) {
+                    return place;
+                }
+                match name.rfind('.') {
+                    Some(dot) => name = &name[..dot],
+                    None => return (3, usize::MAX),
+                }
+            }
+        };
+        stats.events[from..].sort_by(|a, b| {
+            a.time_s
+                .total_cmp(&b.time_s)
+                .then_with(|| place(&a.component).cmp(&place(&b.component)))
+        });
     }
 
     /// `step_each` with the threads or without, as `Each::choice` says.
@@ -3446,7 +3804,7 @@ impl Simulator {
         // Fast path for quiet steps when no part has diodes, signal readers,
         // or active damping: check steppers in `grid_parts` directly without
         // moving `StepAcc`/`Work::points` or building `Shared`.
-        let any_damping_before = self.any_damping(t0);
+        let any_damping_before = self.any_damping(t0) || self.any_watched(t0);
         if self.plain
             && !self.one_call(step, interpolated)
             && self.diodes.is_empty()
@@ -3461,11 +3819,11 @@ impl Simulator {
         {
             debug_assert!(self.timed.is_empty());
             debug_assert_eq!(
-                self.each().damp_until_max.to_bits(),
+                self.each().special_until_max.to_bits(),
                 self.each()
                     .parts
                     .iter()
-                    .map(|s| s.damp_until)
+                    .map(|s| s.special_until())
                     .fold(f64::NEG_INFINITY, f64::max)
                     .to_bits()
             );
@@ -3611,6 +3969,8 @@ impl Simulator {
                         Err(e) => {
                             ctx.s.error = Some(e);
                             ctx.tally.part_done();
+                            // What it did up to the failure stays.
+                            ctx.s.mark();
                             return;
                         }
                     }
@@ -3626,7 +3986,7 @@ impl Simulator {
                 let result = if interpolated {
                     ctx.split(sh, links, step, point)
                 } else {
-                    ctx.whole(sh, links, t0, t1, point)
+                    ctx.whole(sh, links, step, point)
                 };
                 match result {
                     Ok(()) => {
@@ -3647,6 +4007,9 @@ impl Simulator {
                 } else {
                     s.steady_off |= std::mem::take(&mut s.rest_steady_off);
                     s.error = s.rest_error.take();
+                    // `collect_parts` takes the error also when no part counted
+                    // anything.
+                    acc.pending |= s.error.is_some();
                     s.control_error = s.rest_control_error.take();
                     s.control_s += std::mem::take(&mut s.rest_control_s);
                 }
@@ -3663,15 +4026,17 @@ impl Simulator {
             self.collect_parts(&mut acc);
             let was_quiet = if !interpolated {
                 let tol = time_tolerance(self.h, t0);
+                let after_corner = self.after_corner_anywhere(t0);
                 let plain = self.plain;
+                let watched = self.any_watched(t0);
                 let each = self.each_mut();
-                let mut dmax = each.damp_until_max;
+                let mut dmax = each.special_until_max;
                 for &p in &each.grid_parts {
-                    dmax = dmax.max(each.parts[p].damp_until);
+                    dmax = dmax.max(each.parts[p].special_until());
                 }
-                each.damp_until_max = dmax;
+                each.special_until_max = dmax;
                 let any_changed = each.grid_parts.iter().any(|&p| points[p].changed);
-                let any_damping = t0 < dmax - tol;
+                let any_damping = t0 < dmax - tol || watched || after_corner;
                 let quiet = plain && !any_changed && !any_damping;
                 each.record_grid_step(!quiet);
                 quiet
@@ -3713,16 +4078,16 @@ impl Simulator {
         // Nothing happens anywhere: the parts on their own as in a step
         // without actions, side by side.
         debug_assert_eq!(
-            self.each().damp_until_max.to_bits(),
+            self.each().special_until_max.to_bits(),
             self.each()
                 .parts
                 .iter()
-                .map(|s| s.damp_until)
+                .map(|s| s.special_until())
                 .fold(f64::NEG_INFINITY, f64::max)
                 .to_bits()
         );
         let any_changed = self.each().grid_parts.iter().any(|&p| points[p].changed);
-        let any_damping = self.any_damping(t0);
+        let any_damping = self.any_damping(t0) || self.any_watched(t0);
         let quiet = self.plain
             && !any_changed
             && !any_damping
@@ -3768,6 +4133,54 @@ impl Simulator {
         )
     }
 
+    /// The error of a quiet step in which the matrix of a part could not be
+    /// factorized (`first`). `refresh` factorizes every part before any is
+    /// solved, but a part before that one can fail in its solution: solved
+    /// part by part, as on threads, the step fails with the error of the first
+    /// part that fails in any way.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn fail_quiet_step<C: ControllerHook>(
+        &mut self,
+        first: SimError,
+        step: u64,
+        t0: f64,
+        t1: f64,
+        stages: &Stages,
+        matrix: &mut Matrix,
+        call_controller: bool,
+        w: &mut Work,
+        steady: &mut Option<Steady>,
+        controller: &mut C,
+        stats: &mut RunStats,
+    ) -> SimError {
+        let mut points = std::mem::take(&mut w.points);
+        points.clear();
+        points.resize(self.layout.parts.len(), GridPoint::default());
+        let mut acc = std::mem::take(&mut self.each_mut().acc);
+        acc.collect = false;
+        let (events, interpolated) = (stats.events.len(), self.places_instants());
+        let again = self.step_non_quiet(
+            step,
+            t0,
+            t1,
+            events,
+            interpolated,
+            points,
+            acc,
+            Tally::default(),
+            stages,
+            matrix,
+            call_controller,
+            w,
+            steady,
+            controller,
+            stats,
+        );
+        debug_assert!(again.is_err(), "the factorization that failed succeeds");
+        again.err().unwrap_or(first)
+    }
+
     /// Executes a quiet step through `plain_step`, keeping `Each::all_regular_alpha`
     /// and `Crossings::start_valid` synchronized.
     #[allow(clippy::too_many_arguments)]
@@ -3784,8 +4197,25 @@ impl Simulator {
         controller: &mut C,
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
+        // A step that fails counts no solution, however its parts are solved.
+        let before = stats.counts();
         if matrix.alpha != stages.alpha() {
-            self.refresh(&mut matrix.lu, stages.alpha(), t0, stats)?;
+            if let Err(first) = self.refresh(&mut matrix.lu, stages.alpha(), t0, stats) {
+                stats.set_counts(before);
+                return Err(self.fail_quiet_step(
+                    first,
+                    step,
+                    t0,
+                    t1,
+                    stages,
+                    matrix,
+                    call_controller,
+                    w,
+                    steady,
+                    controller,
+                    stats,
+                ));
+            }
             matrix.alpha = stages.alpha();
         }
         let alpha = stages.alpha();
@@ -3805,7 +4235,8 @@ impl Simulator {
             .iter()
             .all(|s| s.crossings.is_empty() || !s.crossings.start_valid));
         let t2 = (step + 2) as f64 * self.h;
-        self.plain_step(&mut matrix.lu, &stages.regular, t0, t1, t2, w, stats)?;
+        self.plain_step(&mut matrix.lu, &stages.regular, t0, t1, t2, w, stats)
+            .inspect_err(|_| stats.set_counts(before))?;
         self.each_mut().sync_regular_condition(&matrix.lu);
         let controls_done = if self.each().part_controls_active {
             self.evaluate_part_controls_plain(t1, w, stats)?;
@@ -3857,16 +4288,18 @@ impl Simulator {
             let part = &layout.parts[p];
             let s = &mut states[p];
             let tol = if interpolated {
-                shortest_part(s.regular_condition, h, t0)
+                command_tolerance(h, t0)
             } else {
                 time_tolerance(h, t0)
             };
             #[cfg(debug_assertions)]
             super::check_quiet_at_steps(&mut part_elements[part.elements.clone()], t0, tol);
+            s.taken.times(t0, tol);
             let mut changed = false;
             let mut actions = std::mem::take(&mut s.actions);
             for &e in &s.steppers {
                 if part_elements[e].pre_step_changed(t0, tol, &mut actions) {
+                    s.moved.acted.push(e);
                     if !changed {
                         s.acted.fill(false);
                         changed = true;
@@ -3885,6 +4318,8 @@ impl Simulator {
                     }
                 }
             }
+            let waiting = |e: usize| part_elements[e].waiting_for_a_zero();
+            s.moved.scheduled(t0, tol, waiting);
             if !changed && actions.is_empty() {
                 s.actions = actions;
                 continue;
@@ -3899,6 +4334,7 @@ impl Simulator {
             }
             s.actions = actions;
             s.crossings.start_valid = false;
+            s.guard.watch(t0, h);
             // Notify elements and link ends in the acted zones (`PartCtx::after_action`).
             let any_zone = s.acted.iter().any(|&a| a);
             let told = |z: u32, acted: &[bool]| {
@@ -3941,8 +4377,9 @@ impl Simulator {
             }
             let point = GridPoint {
                 changed,
-                opened_at_zero: false,
+                cut: changed,
                 fresh: false,
+                ..GridPoint::default()
             };
             s.point = point;
             let pts = points.get_or_insert_with(|| {
@@ -3986,6 +4423,7 @@ impl Simulator {
                 self.plain
                     && !points[p].changed
                     && !self.damping_of(p, t0)
+                    && !self.each().parts[p].guard.watches(t0, self.h)
                     && (!interpolated || self.nothing_scheduled_in(p, t0, t1))
             })
             .collect();
@@ -4029,7 +4467,7 @@ impl Simulator {
             } else if interpolated {
                 ctx.split(sh, links, step, points[p])
             } else {
-                ctx.whole(sh, links, t0, t1, points[p])
+                ctx.whole(sh, links, step, points[p])
             };
             match result {
                 // The other ends read the step from the next one on.
@@ -4095,11 +4533,11 @@ impl Simulator {
             });
             std::mem::swap(&mut acc.points, points);
             let each = self.each_mut();
-            let mut dmax = each.damp_until_max;
+            let mut dmax = each.special_until_max;
             for &p in &each.grid_parts {
-                dmax = dmax.max(each.parts[p].damp_until);
+                dmax = dmax.max(each.parts[p].special_until());
             }
-            each.damp_until_max = dmax;
+            each.special_until_max = dmax;
             return;
         }
         let interpolated = self.places_instants();
@@ -4122,6 +4560,7 @@ impl Simulator {
             peaks,
             diodes,
             detail_timing,
+            probe,
             ..
         } = self;
         let Each {
@@ -4131,7 +4570,7 @@ impl Simulator {
             zone_place,
             peaks_by_part,
             grid_parts,
-            damp_until_max,
+            special_until_max,
             balance,
             alt_sample_mask,
             alt_scale_mask,
@@ -4157,6 +4596,7 @@ impl Simulator {
             preview_time: *preview_time,
             boundary_regular,
             alpha_regular: *alpha_regular,
+            together: probe.is_none(),
             magnitudes,
             outputs,
             ahead,
@@ -4212,7 +4652,7 @@ impl Simulator {
                 }
                 ctx.tally.part_done();
             }
-            *damp_until_max = (*damp_until_max).max(s.damp_until);
+            *special_until_max = (*special_until_max).max(s.special_until());
             if let Some(before) = before {
                 let events = s.stats.events.len().saturating_sub(before) as u64;
                 if events > 0 {
@@ -4252,11 +4692,11 @@ impl Simulator {
         let each = self.each_mut();
         each.acc = acc;
         each.all_regular_alpha = false;
-        let mut dmax = each.damp_until_max;
+        let mut dmax = each.special_until_max;
         for &p in &each.grid_parts {
-            dmax = dmax.max(each.parts[p].damp_until);
+            dmax = dmax.max(each.parts[p].special_until());
         }
-        each.damp_until_max = dmax;
+        each.special_until_max = dmax;
         debug_assert!(each
             .parts
             .iter()
@@ -4266,31 +4706,7 @@ impl Simulator {
             return Err(e);
         }
         w.points = points;
-        // Only the order of the events of different parts within the step
-        // follows from the order of the parts.
-        if stats.events.len() > events + 1 {
-            let order = &self.each().event_order;
-            // An element that acts per phase names its events after them
-            // (a fault: `F1.a`): the place of the element whose name is the
-            // part before the last dot.
-            let place = |name: &str| {
-                let mut name = name;
-                loop {
-                    if let Some(&place) = order.get(name) {
-                        return place;
-                    }
-                    match name.rfind('.') {
-                        Some(dot) => name = &name[..dot],
-                        None => return (3, usize::MAX),
-                    }
-                }
-            };
-            stats.events[events..].sort_by(|a, b| {
-                a.time_s
-                    .total_cmp(&b.time_s)
-                    .then_with(|| place(&a.component).cmp(&place(&b.component)))
-            });
-        }
+        self.order_events(stats, events);
         if tally.limit {
             stats.instant_limit_steps += 1;
         }
@@ -4332,7 +4748,7 @@ impl Simulator {
                     s.run_peaks = (s.run_peaks.0.max(v), s.run_peaks.1.max(i));
                 }
             }
-            let (v, i) = if by_part {
+            let (v, i) = if by_part || self.each().parts.iter().any(|s| s.short_step) {
                 (0.0, 0.0)
             } else {
                 self.magnitudes(&w.x)
@@ -4422,14 +4838,14 @@ impl Simulator {
 
     /// `nothing_scheduled` for part `p`.
     fn nothing_scheduled_in(&self, p: usize, t0: f64, t1: f64) -> bool {
-        let min_part = self.min_part_of(p, t1);
+        let min_part = command_tolerance(self.h, t1);
         let s = &self.each().parts[p];
         !s.crossings.any_watching(&self.elements)
             && s.signal_readers.is_empty()
             && !s.action_times[s.next_action..]
                 .iter()
                 .take_while(|&&t| t < t1 - min_part)
-                .any(|&t| t > t0 + min_part)
+                .any(|&t| t > s.taken.times_until(t0, min_part))
     }
 
     /// Adds what the parts of a step counted to the run.
@@ -4443,33 +4859,103 @@ impl Simulator {
 
     /// Shortest split part for part `p`, using only that part's own
     /// regular-stage condition estimate.
+    #[cfg(test)]
     fn min_part_of(&self, p: usize, t: f64) -> f64 {
         shortest_part(self.each().parts[p].regular_condition, self.h, t)
     }
 
-    /// `Simulator::action_tolerance` for part `p`.
-    fn action_tolerance_of(&self, p: usize, t: f64) -> f64 {
+    /// `Simulator::action_tolerance`, the same for every part.
+    fn tolerance_of_actions(&self, t: f64) -> f64 {
         if self.places_instants() {
-            self.min_part_of(p, t)
+            command_tolerance(self.h, t)
         } else {
             time_tolerance(self.h, t)
         }
     }
 
-    /// True when any part is in post-sparkover or startup damping at time `t`.
+    /// True when any part is in post-sparkover or startup damping at time
+    /// `t`, or follows a corner of a source.
     fn any_damping(&self, t: f64) -> bool {
         let each = self.each();
-        each.damp_until_max.is_finite() && (0..each.parts.len()).any(|p| self.damping_of(p, t))
+        (each.special_until_max.is_finite() || self.corners.near(t, self.h))
+            && (0..each.parts.len()).any(|p| self.damping_of(p, t))
+    }
+
+    /// True when any part follows a corner of a source at time `t`.
+    fn after_corner_anywhere(&self, t: f64) -> bool {
+        self.corners.near(t, self.h)
+            && (0..self.each().parts.len()).any(|p| self.after_corner_of(p, t))
+    }
+
+    /// True when the step of part `p` from `t` follows a corner of a source
+    /// of its circuit (`corners.rs`).
+    fn after_corner_of(&self, p: usize, t: f64) -> bool {
+        let tol = self.tolerance_of_actions(t);
+        self.each().parts[p].corners.before(t, self.h, tol)
+    }
+
+    /// True when a part looks for an overshoot in the step from `t` although
+    /// nothing happens in it (`Guard::watch`).
+    fn any_watched(&self, t: f64) -> bool {
+        self.guard.active() && self.each().parts.iter().any(|s| s.guard.watches(t, self.h))
     }
 
     /// True when the step of part `p` from `t` follows a gap of the part
-    /// that sparked over (`Simulator::damping`).
+    /// that sparked over (`Simulator::damping`), an action within a step
+    /// (`Simulator::follow`), or a corner of a source.
     fn damping_of(&self, p: usize, t: f64) -> bool {
-        t < self.each().parts[p].damp_until - self.action_tolerance_of(p, t)
+        t < self.each().parts[p].special_until() - self.tolerance_of_actions(t)
+            || self.after_corner_of(p, t)
+    }
+}
+
+impl PartState {
+    /// Until when the part does not take the regular stages everywhere, the
+    /// corners of its sources aside.
+    fn special_until(&self) -> f64 {
+        self.damp_until.max(self.follows.until)
     }
 }
 
 impl PartCtx<'_> {
+    /// Notes what the part counted up to the end of a step of a chunk, or up
+    /// to its failure there; `grid` is what it had counted after the grid
+    /// point.
+    #[inline]
+    fn end_chunk_step(&mut self, grid: StatsMark) {
+        // Every field is named, so that a new one does not compile until it
+        // is either marked or known to be of no use to a run that fails.
+        // The four left out are read by the steps that follow and for the
+        // warnings of a completed run; a run that fails has neither.
+        let Counts {
+            solves,
+            factorizations,
+            condition,
+            regular_condition: _,
+            iterations,
+            max_iterations,
+            overshoots,
+            unresolved,
+            peaks: _,
+            inconclusive: _,
+            first_inconclusive: _,
+            passed_over: _,
+        } = self.tally.counts;
+        let mark = ChunkMark {
+            grid,
+            end: self.s.counted(),
+            factorizations,
+            solves,
+            condition,
+            iterations,
+            max_iterations,
+            overshoots,
+            unresolved,
+            control_loops: self.s.controls.as_ref().map_or(0, |c| c.loop_iterations()),
+        };
+        self.s.chunk_marks.push(mark);
+    }
+
     /// Tells the ends that the actions at the grid point touched without a
     /// view of them (`PartState::deferred`).
     fn tell_deferred(&mut self, links: &mut Ends) {
@@ -4498,6 +4984,7 @@ impl PartCtx<'_> {
     fn touch(&mut self, sh: &Shared, e: usize) {
         debug_assert_eq!(sh.layout.part_of(e), Some(self.p));
         self.version.0 += 1;
+        self.s.reversals_due = true;
         self.acted_in(sh, e);
     }
 
@@ -4518,7 +5005,7 @@ impl PartCtx<'_> {
     /// `Simulator::action_tolerance` for this part.
     fn action_tolerance(&self, sh: &Shared, t: f64) -> f64 {
         if sh.interpolated {
-            self.min_part(sh, t)
+            command_tolerance(sh.h, t)
         } else {
             time_tolerance(sh.h, t)
         }
@@ -4533,7 +5020,7 @@ impl PartCtx<'_> {
     /// True when this part has no active zero crossings, signal readers, or
     /// scheduled action times within `(t0, t1)`.
     fn nothing_scheduled_self(&self, sh: &Shared, t0: f64, t1: f64) -> bool {
-        let min_part = self.min_part(sh, t1);
+        let min_part = command_tolerance(sh.h, t1);
         let s = &*self.s;
         !s.crossings
             .any_watching_part(self.elements, self.part.elements.start)
@@ -4541,35 +5028,104 @@ impl PartCtx<'_> {
             && !s.action_times[s.next_action..]
                 .iter()
                 .take_while(|&&t| t < t1 - min_part)
-                .any(|&t| t > t0 + min_part)
+                .any(|&t| t > s.taken.times_until(t0, min_part))
+    }
+
+    /// `Simulator::follow` for the part.
+    fn follow(&mut self, sh: &Shared, kink: Kink, t: f64) {
+        if sh.method == Method::Trapezoidal {
+            self.s.follows.follow(kink, t, sh.h);
+        }
+    }
+
+    /// `Simulator::follows` for the part.
+    fn follows(&self, sh: &Shared, t: f64) -> bool {
+        self.after_corner(sh, t) || t < self.s.follows.until - self.action_tolerance(sh, t)
+    }
+
+    /// `Simulator::damping_of_gap` for the part.
+    fn damping_of_gap(&self, sh: &Shared, t: f64) -> bool {
+        t < self.s.gap_until - self.action_tolerance(sh, t)
+    }
+
+    /// True when the step of the part from `t` follows a corner of a source
+    /// of its circuit (`corners.rs`).
+    fn after_corner(&self, sh: &Shared, t: f64) -> bool {
+        let tol = self.action_tolerance(sh, t);
+        self.s.corners.before(t, sh.h, tol)
     }
 
     /// The stages of the part from `t` (`kind_after`).
-    fn kind(&self, sh: &Shared, t: f64, after_action: bool, opened_at_zero: bool) -> StepKind {
-        if (opened_at_zero && sh.method == Method::TwoStageDirk) || self.damping(sh, t) {
+    fn kind(
+        &self,
+        sh: &Shared,
+        t: f64,
+        after_action: bool,
+        opened_at_zero: bool,
+        cut: bool,
+    ) -> StepKind {
+        if self.damping_of_gap(sh, t) || (opened_at_zero && !cut && !self.damping(sh, t)) {
             StepKind::HalfSteps
+        } else if opened_at_zero || self.damping(sh, t) {
+            StepKind::HalfStepsAfterCut
         } else if after_action {
+            // Before the step that follows short parts: the trapezoidal rule
+            // would keep, with a change of sign at every step, what one step
+            // of 2S-DIRK leaves of a current that is cut here.
             StepKind::AfterEvent
+        } else if self.follows(sh, t) {
+            StepKind::AfterCorner
+        } else if self.s.guard.follows(t, sh.h) {
+            StepKind::Graded
         } else {
             StepKind::Regular
         }
     }
 
-    /// The step of the part from t0 to t1 with switching at grid points.
+    /// The time step `step` of the part with switching at grid points.
     fn whole(
         &mut self,
         sh: &Shared,
         links: &mut Ends,
-        t0: f64,
-        t1: f64,
+        step: u64,
         point: GridPoint,
     ) -> Result<(), SimError> {
-        let kind = self.kind(sh, t0, point.changed, point.opened_at_zero);
-        let stages_now = sh.stages.of(kind);
-        let alpha = stages_now[0].alpha;
+        let t0 = step as f64 * sh.h;
+        let t1 = (step + 1) as f64 * sh.h;
+        let kind = self.kind(sh, t0, point.changed, point.opened_at_zero, point.cut);
+        if self.s.guard.ladder.is_some() {
+            return self.parts_of_step(sh, links, step, point, First::default(), false);
+        }
+        let whole = sh.stages.of(kind);
         let dirty = point.changed && !point.fresh;
-        self.matrix(sh, links, alpha, dirty, t0)?;
-        self.attempt(sh, links, stages_now, t0, t1, t1, false, false, None)?;
+        self.matrix(sh, links, whole[0].alpha, dirty, t0)?;
+        self.note_segments(sh, kind);
+        if !self.s.guard.looks(kind, t0, sh.h, 1.0) {
+            self.attempt(sh, links, whole, t0, t1, t1, false, false, None)?;
+            return Ok(());
+        }
+        let mut start = std::mem::take(&mut self.s.x_start);
+        start.clear();
+        start.extend_from_slice(self.x);
+        self.attempt_guarded(
+            sh,
+            links,
+            &sh.stages.part(kind, 1.0),
+            Some(kind),
+            (t0, t1, t1),
+            false,
+            false,
+            None,
+            (&mut false, &start),
+        )?;
+        let overshot = std::mem::take(&mut self.s.guard.divide);
+        if overshot {
+            self.x.copy_from_slice(&start);
+        }
+        self.s.x_start = start;
+        if overshot {
+            self.parts_of_step(sh, links, step, point, First::default(), true)?;
+        }
         Ok(())
     }
 
@@ -4648,9 +5204,13 @@ impl PartCtx<'_> {
             alpha_regular: sh.alpha_regular,
             ports: &s.ports,
             index: self.p,
+            together: sh.together,
         };
         let result = run.refresh(alpha, t, &mut self.tally.counts);
-        s.alpha = alpha;
+        // As in `set_matrix`, only when the part has the factors.
+        if result.is_ok() {
+            s.alpha = alpha;
+        }
         self.tally.factorize_s += started.elapsed_s();
         result.map_err(|e| self.error(sh, e, t))
     }
@@ -4721,6 +5281,7 @@ impl PartCtx<'_> {
             port_b: [&sh.ahead[0], &sh.ahead[1]],
             boundary: sh.boundary_regular,
             alpha_regular: sh.alpha_regular,
+            together: sh.together,
             outputs: sh.outputs,
             magnitudes: sh.has_diodes.then_some(sh.magnitudes),
         };
@@ -4816,35 +5377,68 @@ impl PartCtx<'_> {
     }
 
     /// The largest voltage and current of the solution of the part at the
-    /// end of the step (`PartState::end_peaks`), when there are diodes.
+    /// end of the step (`PartState::end_peaks`), when there are diodes; none
+    /// after a step that was solved in short parts (`Guard::short_parts`).
     fn end_peaks(&mut self, sh: &Shared) {
-        if sh.has_diodes {
-            let x: &[f64] = self.x;
-            let m = &sh.magnitudes[self.p];
-            let elements: &[Box<dyn Element>] = self.elements;
-            self.s.end_peaks = peak_magnitudes(&m.voltages, &m.currents, &m.two_state, x, |e| {
-                elements[e].conduction_current(x)
-            });
+        self.s.short_step = std::mem::take(&mut self.s.guard.short_parts);
+        if self.s.short_step {
+            self.s.end_peaks = (0.0, 0.0);
+        } else if sh.has_diodes {
+            self.s.end_peaks = self.magnitudes(sh);
         }
     }
 
     /// Thresholds of the diode states of the part (`tolerance`): its own
     /// solution and factors, and the peaks of this part up to the start of
-    /// the step and within it.
+    /// the step and within it. `x` and `b` are those of the last solution.
     fn tolerance(&self, sh: &Shared) -> Tolerance {
+        self.tolerance_from(sh, self.magnitudes(sh))
+    }
+
+    /// The largest voltage and current of the solution of the part.
+    fn magnitudes(&self, sh: &Shared) -> (f64, f64) {
         let x: &[f64] = self.x;
         let m = &sh.magnitudes[self.p];
         let elements: &[Box<dyn Element>] = self.elements;
-        let (v, i) = peak_magnitudes(&m.voltages, &m.currents, &m.two_state, x, |e| {
+        peak_magnitudes(&m.voltages, &m.currents, &m.two_state, x, |e| {
             elements[e].conduction_current(x)
-        });
+        })
+    }
+
+    /// `tolerance` where the `magnitudes` are known.
+    fn tolerance_from(&self, sh: &Shared, largest: (f64, f64)) -> Tolerance {
+        let wide = self.tolerance_with(sh, largest, self.lu.condition_estimate());
+        if wide.rounding == 0.0 {
+            return wide;
+        }
+        let boundary = |alpha: f64| {
+            if alpha == sh.alpha_regular || sh.layout.links.is_empty() {
+                Some(&sh.boundary_regular[self.p][..])
+            } else {
+                let (of, entries) = &self.s.boundary_other;
+                (*of == alpha).then_some(&entries[..])
+            }
+        };
+        let measured = super::switching::rounding_of_held(
+            self.part,
+            self.lu,
+            self.elements,
+            &self.s.diodes,
+            boundary,
+            (self.b, self.x),
+            &wide,
+        );
+        super::switching::narrowed(wide, measured)
+    }
+
+    /// `tolerance` with a condition estimate of its own.
+    fn tolerance_with(&self, sh: &Shared, (v, i): (f64, f64), condition: f64) -> Tolerance {
         let own = self.s.peaks;
         let base = if sh.peaks_by_part {
             self.s.run_peaks
         } else {
             sh.peaks
         };
-        let condition = self.lu.active().condition_estimate();
         let peaks = (base.0.max(own.0), base.1.max(own.1));
         super::switching::tolerance_of(v, i, peaks, condition)
     }
@@ -4920,7 +5514,8 @@ impl PartCtx<'_> {
         let first = self.part.elements.start;
         let locate = locate && self.s.crossings.any_watching_part(self.elements, first);
         let mut found = None;
-        let mut stage_fraction = None;
+        let (mut fractions, mut before_last) = ([0.0; 2], 0);
+        let looks = self.s.look != Look::Nothing;
         if locate {
             self.s.located.clear();
             let crossings = &mut self.s.crossings;
@@ -4954,6 +5549,7 @@ impl PartCtx<'_> {
                     alpha_regular: sh.alpha_regular,
                     ports: &s.ports,
                     index: self.p,
+                    together: sh.together,
                 };
                 self.tally.part_solves += 1;
                 let result = run.stage(stage, t, &s.port_b, self.b, self.x, &mut self.tally.counts);
@@ -4961,38 +5557,68 @@ impl PartCtx<'_> {
                     return Err(self.error(sh, e, t));
                 }
             }
-            if locate && k == 0 && !last {
+            if locate && !last {
+                let at = [At::Stage, At::Second][k];
                 self.s
                     .crossings
-                    .evaluate_part(self.elements, first, self.x, None, At::Stage);
-                stage_fraction = Some(stage.time_fraction);
-            }
-            if last {
-                if locate {
+                    .evaluate_part(self.elements, first, self.x, None, at);
+                if self.s.crossings.near_action {
+                    self.s.crossings.note_conducting(self.elements, first);
+                }
+                if start_known && self.s.crossings.turned(at) || self.s.crossings.against(at) {
                     let tol = self.tolerance(sh);
+                    self.s
+                        .crossings
+                        .evaluate_part(self.elements, first, self.x, Some(&tol), at);
+                }
+                fractions[k] = stage.time_fraction;
+                before_last = k + 1;
+            }
+            if !last {
+                if looks {
+                    self.look_at(sh, stage, (k == 0, false), (0.0, 0.0), &mut None);
+                }
+            } else {
+                // See `Simulator::attempt_located`.
+                let watches = !self.s.diodes.is_empty() && !stage.is_initial();
+                let (mut largest, mut tol) = ((0.0, 0.0), None);
+                if watches || locate || looks {
+                    largest = self.magnitudes(sh);
+                }
+                if looks && self.look_at(sh, stage, (k == 0, true), largest, &mut tol) {
+                    return Ok(None);
+                }
+                if locate {
+                    let tol = tol.unwrap_or_else(|| self.tolerance_from(sh, largest));
                     let s = &mut *self.s;
                     s.crossings
                         .evaluate_part(self.elements, first, self.x, Some(&tol), At::End);
                     s.crossings
-                        .locate(start_known, stage_fraction, &mut s.located);
+                        .locate(start_known, &fractions[..before_last], &mut s.located);
+                    if let Some(share) = s.row_share {
+                        let wide = (te - ta) / share;
+                        let sooner = !start_known && wide < SAFE_PART * sh.h;
+                        super::split::within_part(share, sooner, &mut s.located);
+                    }
+                    if s.guard.excess {
+                        let (crossings, elements) = (&s.crossings, &*self.elements);
+                        s.located.retain(|l| {
+                            elements[crossings.function(l.0).0 - first].always_watching_events()
+                        });
+                    }
                     found = s.located.iter().map(|l| l.1).reduce(f64::min);
                     if let (Some(theta), Some(limit)) = (found, stop_before) {
                         if theta < limit {
                             return Ok(found);
                         }
                     }
-                    s.crossings.accept();
+                    self.s.crossings.accept();
                 }
                 if te == t1 {
                     self.record(sh, t, stage);
                 }
-                if !self.s.diodes.is_empty() && !stage.is_initial() {
-                    let x: &[f64] = self.x;
-                    let m = &sh.magnitudes[self.p];
-                    let elements: &[Box<dyn Element>] = self.elements;
-                    let (v, i) = peak_magnitudes(&m.voltages, &m.currents, &m.two_state, x, |e| {
-                        elements[e].conduction_current(x)
-                    });
+                if watches && !self.s.guard.short_parts {
+                    let (v, i) = largest;
                     let peaks = &mut self.s.peaks;
                     *peaks = (peaks.0.max(v), peaks.1.max(i));
                 }
@@ -5002,14 +5628,214 @@ impl PartCtx<'_> {
         Ok(found)
     }
 
+    /// `Simulator::look_at` for the solution of the part.
+    #[inline(never)]
+    fn look_at(
+        &mut self,
+        sh: &Shared,
+        stage: &Stage,
+        (first, last): (bool, bool),
+        largest: (f64, f64),
+        tol: &mut Option<Tolerance>,
+    ) -> bool {
+        let looks = matches!(self.s.look, Look::Overshoot | Look::Trial);
+        let zero = self.part.elements.start;
+        if !last {
+            if first && looks {
+                let elements = &self.elements;
+                self.s.guard.begin(
+                    |i, give| elements[i - zero].starts(give),
+                    |i| elements[i - zero].curve(),
+                );
+            } else if self.s.look == Look::Overshoot {
+                let elements = &self.elements;
+                self.s.guard.pass(|i| elements[i - zero].curve());
+            }
+            return false;
+        }
+        if first {
+            self.s.guard.one_stage();
+        }
+        let (mut moved_on, mut contradicted) = (false, false);
+        let looks = looks && stage.c != 0.0 && !stage.is_initial();
+        if looks {
+            moved_on = self.s.guard.moved_on(|i| self.el(i).curve());
+            contradicted = self.s.guard.has_diodes() && {
+                let tol = tol.insert(self.tolerance_from(sh, largest));
+                let bad = |&e: &usize| self.inconsistent(e, tol);
+                self.s.diodes.iter().any(bad)
+            };
+        }
+        let (elements, x, s) = (&*self.elements, &*self.x, &mut *self.s);
+        let guard = &mut s.guard;
+        let states = |i: usize, give: &mut dyn FnMut(State)| {
+            elements[i - zero].states(stage, x, give);
+        };
+        let mut overshot = false;
+        if moved_on || contradicted || looks && guard.has_passed() {
+            overshot = guard.overshoots(stage, states, moved_on, contradicted);
+        } else if looks {
+            guard.keep_largest(|i, give| elements[i - zero].starts(give));
+        }
+        s.overshot = match s.look {
+            Look::Nothing => false,
+            Look::Overshoot => overshot,
+            Look::Trial => {
+                guard.tried = overshot;
+                true
+            }
+            Look::Rest => guard.rests(stage, states),
+            Look::Error => guard.too_long(stage, states, |i| elements[i - zero].curve()),
+        };
+        s.overshot
+    }
+
+    /// `Simulator::note_segments` for the part.
+    fn note_segments(&mut self, sh: &Shared, kind: StepKind) {
+        let three = kind == StepKind::AfterCorner;
+        self.s.guard.three_stages = three;
+        if three
+            || kind == StepKind::Graded
+            || (kind == StepKind::Regular && sh.method == Method::Trapezoidal)
+        {
+            let first = self.part.elements.start;
+            let elements = &self.elements;
+            self.s.guard.note_segments(|i| elements[i - first].curve());
+        }
+    }
+
+    /// `Simulator::attempt_guarded` for the part; `t1` is the end of the
+    /// step.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_guarded(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        part: &super::stages::Part,
+        kind: Option<StepKind>,
+        (ta, te, t1): (f64, f64, f64),
+        locate: bool,
+        start_known: bool,
+        stop_before: Option<f64>,
+        (saved, start): (&mut bool, &[f64]),
+    ) -> Result<Option<f64>, SimError> {
+        let hidden = kind.is_some_and(|k| k.hides_overshoot(sh.method));
+        // Only the first stage of a step may move nothing that the stages read.
+        let (_, before) = part.stages().split_last().expect("a step has stages");
+        let moves = hidden || self.s.stage_history || before.iter().any(|s| s.commit);
+        if kind.is_some() && moves && !*saved {
+            self.save(links, false);
+            *saved = true;
+        }
+        self.s.look = match kind {
+            Some(_) if hidden => Look::Rest,
+            Some(_) => Look::Overshoot,
+            None => Look::Nothing,
+        };
+        let fraction = sh.stages.fraction(ta, te);
+        let attempt = |ctx: &mut Self, links: &mut Ends, part: &super::stages::Part, again| {
+            if again {
+                ctx.save(links, true);
+                if !start.is_empty() {
+                    ctx.x.copy_from_slice(start);
+                }
+                if fraction < 1.0 || ctx.s.stage_history {
+                    ctx.begin_part(links, ta, te, te == t1);
+                }
+                ctx.matrix(sh, links, part.alpha(), false, ta)?;
+            }
+            ctx.attempt(
+                sh,
+                links,
+                part.stages(),
+                ta,
+                te,
+                t1,
+                locate,
+                start_known,
+                stop_before,
+            )
+        };
+        let found = attempt(self, links, part, false);
+        self.s.look = Look::Nothing;
+        let found = found?;
+        if !std::mem::take(&mut self.s.overshot) {
+            return Ok(found);
+        }
+        if !*saved {
+            // The first stage has moved nothing that the stages read.
+            self.save(links, false);
+            *saved = true;
+        }
+        if hidden {
+            self.s.look = Look::Trial;
+            let graded = sh.stages.part(StepKind::Graded, fraction);
+            let tried = attempt(self, links, &graded, true);
+            self.s.look = Look::Nothing;
+            self.s.overshot = false;
+            if let Err(e) = tried {
+                let stays = sh.method == Method::Trapezoidal && e.of_trial();
+                if !stays || !self.lu.forget_refusal() {
+                    return Err(e);
+                }
+                self.s.alpha = f64::NAN;
+                self.s.guard.tried = false;
+                let message = e.to_diagnostic().message;
+                let passed_over = &mut self.tally.counts.passed_over;
+                passed_over.add(WentOn::Unchecked, ta, &message);
+            }
+            if !self.s.guard.tried {
+                return attempt(self, links, part, true);
+            }
+        }
+        self.save(links, true);
+        self.s.guard.solve_again(ta, sh.h);
+        Ok(None)
+    }
+
+    /// `Simulator::attempt_short` for the part.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_short(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        stages: &[Stage],
+        ladder: &mut Ladder,
+        (ta, te, t1): (f64, f64, f64),
+        locate: bool,
+        start_known: bool,
+        stop_before: f64,
+    ) -> Result<Option<Option<f64>>, SimError> {
+        let length = te - ta;
+        self.s.guard.short_part(ta, length, ladder);
+        self.s.guard.ends_step = te == t1;
+        self.s.look = Look::Error;
+        let stop = Some(stop_before);
+        let found = self.attempt(sh, links, stages, ta, te, t1, locate, start_known, stop);
+        self.s.look = Look::Nothing;
+        let found = found?;
+        if std::mem::take(&mut self.s.overshot) {
+            self.save(links, true);
+            ladder.shorten(length);
+            return Ok(None);
+        }
+        ladder.taken(length, self.s.guard.error);
+        Ok(Some(found))
+    }
+
     /// The outputs and measured quantities of the part from its solution
     /// of `stage` at the end of the step, before it is advanced.
     fn record(&mut self, sh: &Shared, t: f64, stage: &Stage) {
         let x: &[f64] = self.x;
         let elements: &[Box<dyn Element>] = self.elements;
         for owned in &sh.outputs.of_parts[self.p] {
-            self.staged[owned.staged] =
-                eval_terms(&owned.terms, x, |e, k| elements[e].current(k, t, stage, x));
+            self.staged[owned.staged] = eval_terms(&owned.terms, x, |e, k| {
+                let i = elements[e].current(k, t, stage, x);
+                match self.s.row_share {
+                    Some(share) => elements[e].share_of_current(k, i, share),
+                    None => i,
+                }
+            });
         }
     }
 
@@ -5026,42 +5852,67 @@ impl PartCtx<'_> {
         // after it) is not an action now.
         self.s.acted.fill(false);
         let mut opened_at_zero = false;
+        let mut opened = false;
+        self.s.guard.excess = false;
         let mut fresh = false;
         self.extend_damping(sh, t0);
         let start = self.diode_states();
         let start_current = self.diode_currents();
         let mut reversed = self.indices();
+        let mut sparked = false;
+        let mut left = false;
         if !start.is_empty() {
             // The factors the step before left.
             let tol = self.tolerance(sh);
             let watch = self.s.rounding_watch || tol.rounding != 0.0;
             self.s.rounding_watch = tol.rounding != 0.0;
-            for (k, &state) in start.iter().enumerate() {
+            let mut bad = self.indices();
+            for k in 0..start.len() {
                 let e = self.s.diodes[k];
                 if watch {
                     let x: &[f64] = self.x;
                     self.elements[e - self.part.elements.start].note_rounding_hold(t0, x, &tol);
                 }
                 if self.inconsistent(e, &tol) {
-                    if state != 0 {
-                        reversed.push(k);
-                    }
-                    self.el_mut(e).flip();
-                    self.touch(sh, e);
-                    changed = true;
+                    sparked |= self.is_open_gap(k);
+                    bad.push(k);
                 }
             }
+            // See `Simulator::grid_point`.
+            left = gaps_last(&mut bad, |k| self.sparkover_instant(k));
+            for &k in &bad {
+                if start[k] == 0 {
+                    self.s.guard.excess = !sh.interpolated;
+                } else {
+                    reversed.push(k);
+                }
+                let e = self.s.diodes[k];
+                self.el_mut(e).flip();
+                self.touch(sh, e);
+                changed = true;
+            }
+            self.give_indices(bad);
         }
         let tol = self.action_tolerance(sh, t0);
         let mut actions = std::mem::take(&mut self.s.actions);
-        changed |= self.pre_step(sh, t0, tol, &mut actions);
+        let (elements, first) = (&*self.elements, self.part.elements.start);
+        let watching = |e: usize| elements[e - first].watching_events();
+        self.s.guard.wait(watching);
+        let mut cut = self.pre_step(sh, t0, tol, &mut actions);
+        let mut acted = cut;
         for (name, action) in actions.drain(..) {
-            changed = true;
+            acted = true;
             push_event(&mut self.s.stats, t0, &name, action);
         }
         self.s.actions = actions;
         let (switched, value_changed, restamped) = self.read_signals(sh, t0);
-        changed |= switched || restamped;
+        self.s.restamped += u64::from(restamped);
+        acted |= switched || restamped;
+        changed |= acted;
+        cut |= switched || restamped;
+        if acted {
+            self.s.guard.acted(t0);
+        }
         if changed || value_changed {
             self.s.crossings.start_valid = false;
         } else {
@@ -5072,8 +5923,12 @@ impl PartCtx<'_> {
         if changed {
             self.after_action(sh, links);
             self.s.steady_off = true;
+            self.s.guard.watch(t0, sh.h);
         }
         if changed && !start.is_empty() {
+            self.s.instant.moves_on();
+            self.s.instant.left = left;
+            self.s.instant.jumps = acted || sparked;
             self.settle(sh, links, &sh.stages.probe, t0)?;
             fresh = true;
             self.diode_events(sh, t0, &start, &start_current);
@@ -5081,14 +5936,21 @@ impl PartCtx<'_> {
             self.s.instant_states.clone_from(&start);
             let now = self.diode_states();
             opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
+            opened = super::split::opened(&start, &now);
+            cut |= overshoot::closed(&start, &now);
             self.give_states(now);
         }
         self.give_states(start);
         self.give_currents(start_current);
         self.give_indices(reversed);
+        if changed {
+            cut &= sh.interpolated || !self.s.guard.late(t0, opened_at_zero);
+        }
         Ok(GridPoint {
             changed,
             opened_at_zero,
+            opened,
+            cut,
             fresh,
         })
     }
@@ -5104,14 +5966,20 @@ impl PartCtx<'_> {
         #[cfg(debug_assertions)]
         super::check_quiet_at_steps(self.elements, t, tol);
         let mut any = false;
+        self.s.taken.times(t, tol);
         let steppers = std::mem::take(&mut self.s.steppers);
         for &e in &steppers {
             if self.el_mut(e).pre_step_changed(t, tol, actions) {
                 self.touch(sh, e);
+                self.s.moved.acted.push(e);
+                self.s.guard.acts(e);
                 any = true;
             }
         }
         self.s.steppers = steppers;
+        let (elements, first) = (&*self.elements, self.part.elements.start);
+        let waiting = |e: usize| elements[e - first].waiting_for_a_zero();
+        self.s.moved.scheduled(t, tol, waiting);
         any
     }
 
@@ -5159,9 +6027,18 @@ impl PartCtx<'_> {
             Some(pc) => pc.values(),
             None => &sh.controls.values,
         };
+        let widened = self.s.moved.widened(command_tolerance(sh.h, t));
         for &i in &readers {
             let e = self.el_mut(i);
-            match e.read_signals(signals) {
+            let response = e.read_signals(signals);
+            let switches = response.switches();
+            if widened && (switches || e.waiting_for_a_zero()) {
+                self.s.moved.switched_at_grid(i, t, switches);
+            } else if switches {
+                self.s.moved.acted_here(i, t);
+            }
+            let e = self.el_mut(i);
+            match response {
                 SignalResponse::Unchanged => {}
                 SignalResponse::ValueChanged => value_changed = true,
                 SignalResponse::Restamped => {
@@ -5183,6 +6060,7 @@ impl PartCtx<'_> {
         }
         self.s.controls = controls;
         self.s.signal_readers = readers;
+        self.s.moved.signals_read(t);
         (switched, value_changed, restamped)
     }
 
@@ -5221,8 +6099,19 @@ impl PartCtx<'_> {
         self.s.damp_watch = watch;
         self.s.capped = capped;
         if extend {
-            self.s.damp_until = self.s.damp_until.max(t0 + sh.h);
+            self.damp(sh, Damping::Falling, t0, t0 + sh.h);
         }
+    }
+
+    /// `Simulator::sparkover_instant` for diode `k` of the part.
+    fn sparkover_instant(&self, k: usize) -> Option<f64> {
+        self.el(self.s.diodes[k]).sparkover_instant(self.x)
+    }
+
+    /// `Simulator::is_open_gap` for diode `k` of the part.
+    fn is_open_gap(&self, k: usize) -> bool {
+        let e = self.el(self.s.diodes[k]);
+        e.damps_after_closing() && e.conducting() == Some(false)
     }
 
     /// `settle` for the diodes of the part.
@@ -5233,6 +6122,519 @@ impl PartCtx<'_> {
         probe: &Stage,
         t: f64,
     ) -> Result<(), SimError> {
+        let again = std::mem::take(&mut self.s.instant.again);
+        let left = std::mem::take(&mut self.s.instant.left);
+        let place = if again || left { 0.0 } else { 1.0 };
+        let start = self.diode_states();
+        let lit = self.lit(sh);
+        let mut trial = *probe;
+        if !lit.is_empty() {
+            trial = self.before_next_command(sh, probe, t);
+        }
+        let mut settled = Ok(false);
+        while trial.alpha != probe.alpha {
+            settled = self
+                .use_alpha(sh, trial.alpha)
+                .and_then(|()| self.settle_with(sh, links, &trial, t, place, true));
+            if !matches!(&settled, Err(e) if e.is_refusal()) {
+                break;
+            }
+            // See `Simulator::settle`.
+            self.return_to(sh, &start);
+            trial = longer_trial(&trial, probe);
+            self.use_alpha(sh, trial.alpha)?;
+        }
+        if trial.alpha == probe.alpha {
+            settled = self.settle_with(sh, links, probe, t, place, true);
+        }
+        let probe = &trial;
+        let waited = match settled {
+            Ok(waited) => waited,
+            Err(e) if self.has_gap() => {
+                // See `Simulator::settle`.
+                self.return_to(sh, &start);
+                let waited = self.settle_with(sh, links, probe, t, place, false)?;
+                if (0..start.len()).any(|k| start[k] == 0 && self.is_sparked_gap(k)) {
+                    let message = e.to_diagnostic().message;
+                    let passed_over = &mut self.tally.counts.passed_over;
+                    passed_over.add(WentOn::AtOnce, t, &message);
+                }
+                waited
+            }
+            Err(e) => return Err(e),
+        };
+        if !again && self.s.instant.jumps && (waited || sh.interpolated) {
+            let currents = self.currents_of(&lit);
+            self.ask_open_gaps(sh, links, probe, t, place, waited)?;
+            if !lit.is_empty() {
+                self.ask_lit(sh, links, probe, t, &lit, currents, &start)?;
+            }
+        }
+        let s = &mut *self.s;
+        let waiting = s.instant.waiting.drain(..);
+        s.crossings.wait(waiting.map(|(k, v)| (s.diodes[k], v)));
+        if std::mem::take(&mut self.s.instant.stale) {
+            self.s.alpha = f64::NAN;
+        }
+        self.give_indices(lit);
+        self.give_states(start);
+        Ok(())
+    }
+
+    /// `Simulator::currents_of` for the diodes of the part.
+    fn currents_of(&self, lit: &[usize]) -> Vec<f64> {
+        let current = |&k: &usize| self.el(self.s.diodes[k]).conduction_current(self.x);
+        lit.iter().map(current).collect()
+    }
+
+    /// `Simulator::lit` for the diodes of the part.
+    fn lit(&mut self, sh: &Shared) -> Vec<usize> {
+        let mut lit = self.indices();
+        if sh.interpolated && !self.lu.summed {
+            let ends = |&k: &usize| self.el(self.s.diodes[k]).may_go_out();
+            let free = |k: &usize| !self.s.instant.is_pinned(*k);
+            lit.extend((0..self.s.diodes.len()).filter(ends).filter(free));
+        }
+        lit
+    }
+
+    /// `Simulator::before_next_command` for the commands of the part.
+    fn before_next_command(&mut self, sh: &Shared, probe: &Stage, t: f64) -> Stage {
+        let shortest = shortest_trial(sh.h, t);
+        let mut trial = *probe;
+        while self.command_within(sh, t, t + 1.0 / trial.alpha) {
+            match shorter_trial(&trial, shortest) {
+                Some(next) => trial = next,
+                None => break,
+            }
+        }
+        trial
+    }
+
+    /// `Simulator::command_within` for the commands of the part, which are
+    /// never those of a timer that counts from instants: a model with one is solved
+    /// as a whole (`reason_for_whole`).
+    fn command_within(&mut self, sh: &Shared, t: f64, end: f64) -> bool {
+        debug_assert!(!sh.controls.has_instant_timers());
+        let taken = self.s.taken.times_until(t, self.action_tolerance(sh, t));
+        let mut times = self.s.action_times.iter();
+        if times.any(|&x| x > taken && x <= end) {
+            return true;
+        }
+        let has_controls = self.s.controls.is_some() || !sh.controls.is_empty();
+        if self.s.signal_readers.is_empty() || !has_controls {
+            return false;
+        }
+        if self.would_switch(sh, end) {
+            return true;
+        }
+        if !self.find_vertices(sh, t, end) {
+            return false;
+        }
+        let vertices = std::mem::take(&mut self.s.vertices);
+        let within = vertices.iter().any(|&v| self.would_switch(sh, v));
+        self.s.vertices = vertices;
+        within
+    }
+
+    /// `Simulator::has_gap` for the diodes of the part.
+    fn has_gap(&self) -> bool {
+        let gap = |&e: &usize| self.el(e).damps_after_closing();
+        self.s.diodes.iter().any(gap)
+    }
+
+    /// `Simulator::is_sparked_gap` for diode `k` of the part.
+    fn is_sparked_gap(&self, k: usize) -> bool {
+        let e = self.el(self.s.diodes[k]);
+        e.damps_after_closing() && e.conducting() == Some(true)
+    }
+
+    /// `Simulator::may_latch` for diode `k` of the part.
+    fn may_latch(&self, sh: &Shared, k: usize) -> bool {
+        self.is_open_gap(k) || sh.interpolated && self.el(self.s.diodes[k]).may_fire()
+    }
+
+    /// `Simulator::volts_at_instant` for the gaps `open` of the part.
+    fn volts_at_instant(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        trial: &Stage,
+        t: f64,
+        open: &[usize],
+    ) -> Result<Option<Vec<f64>>, SimError> {
+        self.s.stats.resolves += 1;
+        let before = segments_of(self.elements);
+        if let Err(e) = self.trial(sh, links, trial, t, 0.0) {
+            self.lu.pass_over();
+            self.without_volts(sh, links, trial, t, &before, open, e)?;
+            return Ok(None);
+        }
+        let tol = self.tolerance(sh);
+        let mut beyond = open.iter().map(|&k| self.s.diodes[k]);
+        let found = beyond.any(|e| self.inconsistent(e, &tol));
+        Ok(found.then(|| {
+            let volts = |&k: &usize| self.el(self.s.diodes[k]).gap_voltage(self.x);
+            open.iter().map(volts).collect()
+        }))
+    }
+
+    /// `Simulator::without_volts` for the gaps `open` of the part.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn without_volts(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        trial: &Stage,
+        t: f64,
+        before: &[(usize, usize)],
+        open: &[usize],
+        error: SimError,
+    ) -> Result<(), SimError> {
+        if !moved_by_refusal(self.elements, before, &error) {
+            if refused(&error) {
+                let message = error.to_diagnostic().message;
+                let passed_over = &mut self.tally.counts.passed_over;
+                passed_over.add(WentOn::Unknown, t, &message);
+            }
+            return Ok(());
+        }
+        self.back_to(before);
+        let below = self.look_by_sums(sh, links, trial, t) && {
+            let tol = self.tolerance_with(sh, self.magnitudes(sh), 1.0);
+            let mut open = open.iter().map(|&k| self.s.diodes[k]);
+            !open.any(|e| self.inconsistent(e, &tol))
+        };
+        self.back_to(before);
+        if !below || self.refresh(sh, links, trial.alpha, t).is_err() {
+            return Err(error);
+        }
+        let passed_over = &mut self.tally.counts.passed_over;
+        passed_over.add(WentOn::Stay, t, &error.to_diagnostic().message);
+        Ok(())
+    }
+
+    /// `Simulator::back_to` for the part.
+    fn back_to(&mut self, before: &[(usize, usize)]) {
+        return_segments(self.elements, before);
+        self.version.0 += 1;
+    }
+
+    /// `PartRun::look_by_sums` for the part, with the sources at `t` itself, into
+    /// `x`.
+    fn look_by_sums(&mut self, sh: &Shared, links: &mut Ends, trial: &Stage, t: f64) -> bool {
+        let (stage, at) = super::switching::trial_at(trial, t, 0.0);
+        self.port_currents(sh, links, &stage);
+        let s = &mut *self.s;
+        let other = stage.alpha != sh.alpha_regular && !sh.layout.links.is_empty();
+        let mut run = PartRun {
+            part: self.part,
+            elements: self.elements,
+            lu: self.lu,
+            version: &mut self.version.0,
+            boundary: if other {
+                &s.boundary_other.1
+            } else {
+                &sh.boundary_regular[self.p]
+            },
+            alpha_regular: sh.alpha_regular,
+            ports: &s.ports,
+            index: self.p,
+            together: sh.together,
+        };
+        let counts = &mut self.tally.counts;
+        run.look_by_sums(&stage, at, &s.port_b, self.x, counts)
+    }
+
+    /// `Simulator::sparked_against` for diode `k` of the part.
+    fn sparked_against(&self, k: usize, volts: f64) -> bool {
+        let e = self.el(self.s.diodes[k]);
+        e.conducting() == Some(true)
+            && f64::from(e.direction()) * volts < 0.0
+            && volts.abs() > e.sparkover_voltage()
+    }
+
+    /// `Simulator::ask_open_gaps` for the gaps of the part.
+    fn ask_open_gaps(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        probe: &Stage,
+        t: f64,
+        place: f64,
+        waited: bool,
+    ) -> Result<(), SimError> {
+        let n = self.s.diodes.len();
+        let mut open = self.indices();
+        open.extend((0..n).filter(|&k| self.may_latch(sh, k) && !self.s.instant.is_pinned(k)));
+        let shortest = shortest_trial(sh.h, t);
+        let mut found = self.diode_states();
+        let mut of_found = (*probe, place);
+        let mut trial = *probe;
+        let mut unknown: Option<String> = None;
+        while !open.is_empty() {
+            let mut volts = Vec::new();
+            if !waited {
+                match self.volts_at_instant(sh, links, &trial, t, &open)? {
+                    Some(v) => volts = v,
+                    None => break,
+                }
+            }
+            let Some(next) = shorter_trial(&trial, shortest) else {
+                break;
+            };
+            trial = next;
+            let settled = self
+                .use_alpha(sh, trial.alpha)
+                .and_then(|()| self.settle_with(sh, links, &trial, t, 1.0, true));
+            if let Some(e) = settled.as_ref().err().filter(|e| refused(e)) {
+                unknown.get_or_insert_with(|| e.to_diagnostic().message);
+            }
+            let mut now = open.iter().zip(&volts);
+            if settled.is_err() {
+                self.lu.pass_over();
+            }
+            if settled.is_err() || now.any(|(&k, &v)| self.sparked_against(k, v)) {
+                self.return_to(sh, &found);
+                continue;
+            }
+            let asked = open.len();
+            for k in std::mem::take(&mut open) {
+                if self.may_latch(sh, k) {
+                    open.push(k);
+                } else {
+                    self.s.instant.pin(k, n);
+                }
+            }
+            if open.len() < asked {
+                let now = self.diode_states();
+                self.give_states(std::mem::replace(&mut found, now));
+                of_found = (trial, 1.0);
+            }
+        }
+        if let Some(message) = unknown.filter(|_| !open.is_empty()) {
+            let passed_over = &mut self.tally.counts.passed_over;
+            passed_over.add(WentOn::Unknown, t, &message);
+        }
+        let (stage, place) = of_found;
+        if trial.alpha != stage.alpha {
+            self.return_to(sh, &found);
+            self.use_alpha(sh, stage.alpha)?;
+            self.settle_with(sh, links, &stage, t, place, true)?;
+        }
+        self.give_indices(open);
+        self.give_states(found);
+        Ok(())
+    }
+
+    /// `Simulator::ask_lit` for the thyristors `lit` of the part.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_lit(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        probe: &Stage,
+        t: f64,
+        lit: &[usize],
+        mut currents: Vec<f64>,
+        start: &[i8],
+    ) -> Result<(), SimError> {
+        let shortest = shortest_reversal(sh.h, t);
+        let mut found = self.diode_states();
+        let (mut left, out): (Vec<usize>, Vec<usize>) = lit.iter().partition(|&&k| found[k] != 0);
+        let start: Vec<i8> = (0..found.len())
+            .map(|k| [start[k], found[k]][usize::from(self.s.instant.is_pinned(k))])
+            .collect();
+        let mut out: Vec<(usize, Stage)> = out.into_iter().map(|k| (k, *probe)).collect();
+        let last = last_trial(probe, shortest);
+        let mut asks = !left.is_empty() && last.alpha > probe.alpha;
+        if asks {
+            let ended = self.ended_in(sh, links, &last, t, &left, &found);
+            asks = !ended.is_some_and(|ended| ended.is_empty())
+                || left.iter().any(|&k| {
+                    let e = self.el(self.s.diodes[k]);
+                    may_end(e.last_current(), e.conduction_current(self.x), &last, probe)
+                });
+        }
+        let mut next = shorter_trial(probe, shortest).filter(|_| asks);
+        let mut longer = *probe;
+        let mut short = Vec::new();
+        while let Some(trial) = next {
+            let lasts = 1.0 / longer.alpha;
+            left.retain(|&k| self.el(self.s.diodes[k]).turn_off_time() < lasts);
+            let mut ended = self.ended_in(sh, links, &trial, t, &left, &found);
+            if start != found && ended.as_ref().is_some_and(|ended| !ended.is_empty()) {
+                ended = self.ended_in(sh, links, &trial, t, &left, &start);
+            }
+            let ended = ended.unwrap_or_default();
+            if !ended.is_empty() {
+                let now = self.diode_states();
+                self.give_states(std::mem::replace(&mut found, now));
+                for (&k, &now) in lit.iter().zip(&currents) {
+                    let e = self.el(self.s.diodes[k]);
+                    let reversal = reversal_time(e.last_current(), now, &longer, &trial);
+                    if ended.contains(&k) && is_too_short(reversal, e.turn_off_time()) {
+                        short.push(k);
+                    }
+                }
+                out.extend(ended.into_iter().map(|k| (k, trial)));
+                break;
+            }
+            longer = trial;
+            currents = self.currents_of(lit);
+            next = shorter_trial(&trial, shortest).filter(|_| !left.is_empty());
+        }
+        out.retain(|&(k, _)| self.el(self.s.diodes[k]).needs_time());
+        let lasted: Vec<f64> = out.iter().map(|(_, s)| t + 1.0 / s.alpha).collect();
+        let ends = self.ends_of(sh, links, t, out, &start);
+        self.return_to(sh, &found);
+        for ((k, end), until) in ends.into_iter().zip(lasted) {
+            let e = self.s.diodes[k];
+            let recovered = until - end >= RECOVERED * self.el(e).turn_off_time();
+            let end = if recovered { f64::NEG_INFINITY } else { end };
+            self.el_mut(e).stopped_at(end);
+        }
+        for k in short {
+            self.el_mut(self.s.diodes[k]).note_short_reversal(t);
+        }
+        self.give_states(found);
+        Ok(())
+    }
+
+    /// `Simulator::ended_in` for the part.
+    fn ended_in(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        trial: &Stage,
+        t: f64,
+        lit: &[usize],
+        from: &[i8],
+    ) -> Option<Vec<usize>> {
+        self.return_to(sh, from);
+        self.use_alpha(sh, trial.alpha)
+            .and_then(|()| self.settle_with(sh, links, trial, t, 1.0, true))
+            .ok()?;
+        let blocks = |&k: &usize| self.el(self.s.diodes[k]).conducting() == Some(false);
+        Some(lit.iter().copied().filter(blocks).collect())
+    }
+
+    /// `Simulator::ends_of` for the part.
+    fn ends_of(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        t: f64,
+        out: Vec<(usize, Stage)>,
+        start: &[i8],
+    ) -> Vec<(usize, f64)> {
+        let shortest = shortest_reversal(sh.h, t);
+        let all: Vec<usize> = out.iter().map(|&(k, _)| k).collect();
+        let mut next = out.last().and_then(|(_, s)| shorter_trial(s, shortest));
+        let middle = |(k, s): (usize, Stage)| (k, s, 0.5 / s.alpha);
+        let mut out: Vec<(usize, Stage, f64)> = out.into_iter().map(middle).collect();
+        while let Some(trial) = next {
+            let ended = self.ended_in(sh, links, &trial, t, &all, start);
+            let ended = ended.unwrap_or_default();
+            for (k, stage, end) in &mut out {
+                if ended.contains(k) {
+                    (*stage, *end) = (trial, 0.5 / trial.alpha);
+                } else if stage.alpha * SHORTER == trial.alpha {
+                    let e = self.s.diodes[*k];
+                    let (before, now) = (
+                        self.el(e).last_current(),
+                        self.el(e).conduction_current(self.x),
+                    );
+                    *end = end_between(before, now, &trial, stage);
+                }
+            }
+            next = shorter_trial(&trial, shortest).filter(|_| !ended.is_empty());
+        }
+        let end = |(k, stage, end): (usize, Stage, f64)| match shorter_trial(&stage, shortest) {
+            Some(_) => (k, t + end),
+            None => (k, t),
+        };
+        out.into_iter().map(end).collect()
+    }
+
+    /// `Simulator::return_to` for the diodes of the part.
+    fn return_to(&mut self, sh: &Shared, found: &[i8]) {
+        let now = self.diode_states();
+        for (k, (&now, &before)) in now.iter().zip(found).enumerate() {
+            let e = self.s.diodes[k];
+            if (now != 0) != (before != 0) {
+                self.el_mut(e).flip();
+                self.touch(sh, e);
+            }
+            if before != 0 {
+                self.el_mut(e).turn(before);
+            }
+        }
+        self.give_states(now);
+    }
+
+    /// The trial solution of the part from `t` with the sources at the
+    /// fraction `place` of its interval (`trial_at`), left in `x`.
+    fn trial(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        probe: &Stage,
+        t: f64,
+        place: f64,
+    ) -> Result<(), SimError> {
+        let (stage, at) = super::switching::trial_at(probe, t, place);
+        self.refresh(sh, links, stage.alpha, t)?;
+        self.port_currents(sh, links, &stage);
+        let s = &mut *self.s;
+        let other = stage.alpha != sh.alpha_regular && !sh.layout.links.is_empty();
+        let mut run = PartRun {
+            part: self.part,
+            elements: self.elements,
+            lu: self.lu,
+            version: &mut self.version.0,
+            boundary: if other {
+                &s.boundary_other.1
+            } else {
+                &sh.boundary_regular[self.p]
+            },
+            alpha_regular: sh.alpha_regular,
+            ports: &s.ports,
+            index: self.p,
+            together: sh.together,
+        };
+        self.tally.part_solves += 1;
+        let counts = &mut self.tally.counts;
+        let result = run.stage(&stage, at, &s.port_b, self.b, self.x, counts);
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.error(sh, e, at)),
+        }
+    }
+
+    /// `Simulator::waiting_among` in the solution of the part.
+    fn waiting_among(&self, bad: &[usize], trial: &Stage, h: f64) -> Vec<(usize, f64)> {
+        let of = |&k: &usize| {
+            let (d, snubber) = (self.el(self.s.diodes[k]), &self.s.snubbers[k]);
+            let reverse = reverse_at_start(d, snubber, |c| self.el(c), trial, h, self.x)?;
+            Some((k, reverse))
+        };
+        bad.iter().filter_map(of).collect()
+    }
+
+    /// `settle_with` for the diodes of the part.
+    fn settle_with(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        probe: &Stage,
+        t: f64,
+        place: f64,
+        last: bool,
+    ) -> Result<bool, SimError> {
+        let mut waited = false;
         let start = self.diode_states();
         let n = start.len();
         let limit = 20 + 2 * n as u64;
@@ -5244,47 +6646,52 @@ impl PartCtx<'_> {
         let seen = |visited: &[i8], state: &[i8]| states_seen(visited, n, state);
         let mut changed = std::mem::take(&mut self.s.settle_changed);
         reset_flags(&mut changed, n);
+        let mut late = Vec::new();
         let mut single = false;
         let mut resolves = 0;
-        let t_probe = t + 1.0 / probe.alpha;
+        let mut waits: Option<Waits> = None;
         loop {
-            self.refresh(sh, links, probe.alpha, t)?;
-            self.port_currents(sh, links, probe);
-            {
-                let s = &mut *self.s;
-                let other = probe.alpha != sh.alpha_regular && !sh.layout.links.is_empty();
-                let mut run = PartRun {
-                    part: self.part,
-                    elements: self.elements,
-                    lu: self.lu,
-                    version: &mut self.version.0,
-                    boundary: if other {
-                        &s.boundary_other.1
-                    } else {
-                        &sh.boundary_regular[self.p]
-                    },
-                    alpha_regular: sh.alpha_regular,
-                    ports: &s.ports,
-                    index: self.p,
-                };
-                self.tally.part_solves += 1;
-                let result = run.stage(
-                    probe,
-                    t_probe,
-                    &s.port_b,
-                    self.b,
-                    self.x,
-                    &mut self.tally.counts,
-                );
-                if let Err(e) = result {
-                    return Err(self.error(sh, e, t_probe));
-                }
-            }
+            self.trial(sh, links, probe, t, place)?;
             resolves += 1;
             let tol = self.tolerance(sh);
             let mut bad = self.indices();
-            bad.extend((0..n).filter(|&k| self.inconsistent(self.s.diodes[k], &tol)));
+            let held = |k: usize| self.s.instant.is_pinned(k);
+            bad.extend((0..n).filter(|&k| !held(k) && self.inconsistent(self.s.diodes[k], &tol)));
+            if last {
+                waited |= gaps_last(&mut bad, |k| self.sparkover_instant(k));
+                // `!summed` changes no result so far: see `Simulator::settle_with`.
+                if sh.interpolated && !self.lu.summed {
+                    let of = |k: usize| self.el(self.s.diodes[k]);
+                    let forward = |k: usize| of(k).conduction_current(self.x) > 0.0;
+                    let (fires, ends) = (|k| of(k).may_fire(), |k| of(k).may_go_out());
+                    firing_first(&mut bad, &mut late, fires, ends, forward);
+                }
+            }
+            let may_wait = || !self.lu.summed && may_wait(sh.h, self.min_part(sh, t), t);
+            if waits.is_none() && !bad.is_empty() && may_wait() {
+                let diodes = self.waiting_among(&bad, probe, sh.h);
+                if !diodes.is_empty() {
+                    waits = Some(Waits::of(self.diode_states(), &mut bad, diodes));
+                }
+            }
             if bad.is_empty() {
+                if let Some(waits) = waits {
+                    let settled = self.diode_states();
+                    let states = waits.at_instant(&settled);
+                    if states != settled {
+                        self.return_to(sh, &states);
+                        self.s.instant.stale = true;
+                    }
+                    self.s.instant.waiting.extend(waits.diodes);
+                }
+                // `Simulator::settle_with`.
+                if place != 0.0 && tol.rounding != 0.0 {
+                    self.s.rounding_watch = true;
+                    for k in (0..n).filter(|&k| !self.s.instant.is_pinned(k)) {
+                        let e = self.s.diodes[k] - self.part.elements.start;
+                        self.elements[e].note_trial_hold(t, self.x, &tol);
+                    }
+                }
                 let stats = &mut self.s.stats;
                 stats.resolves += resolves;
                 stats.max_resolves_per_step = stats.max_resolves_per_step.max(resolves);
@@ -5292,7 +6699,7 @@ impl PartCtx<'_> {
                 self.give_states(start);
                 self.s.visited = visited;
                 self.s.settle_changed = changed;
-                return Ok(());
+                return Ok(waited);
             }
             if resolves >= limit {
                 return Err(self.not_settled(t, &changed, &bad, resolves));
@@ -5351,6 +6758,15 @@ impl PartCtx<'_> {
         }
     }
 
+    /// `Simulator::damp` for the part.
+    fn damp(&mut self, sh: &Shared, reason: Damping, t: f64, t1: f64) {
+        let until = reason.until(sh.method, t, t1, sh.h);
+        self.s.damp_until = self.s.damp_until.max(until);
+        if reason.of_gap() {
+            self.s.gap_until = self.s.gap_until.max(until);
+        }
+    }
+
     /// `diode_events` for the diodes of the part.
     fn diode_events(&mut self, sh: &Shared, t: f64, start: &[i8], current: &[f64]) {
         let end = self.diode_states();
@@ -5365,6 +6781,9 @@ impl PartCtx<'_> {
                 continue;
             }
             let i = self.s.diodes[k];
+            if now != 0 {
+                self.el_mut(i).closed_again(t);
+            }
             let e = &*self.elements[i - self.part.elements.start];
             let stats = &mut self.s.stats;
             if before != 0 {
@@ -5385,7 +6804,7 @@ impl PartCtx<'_> {
             }
         }
         if damp {
-            self.s.damp_until = self.s.damp_until.max(t + sh.h);
+            self.damp(sh, Damping::Sparkover, t, t + sh.h);
         }
     }
 
@@ -5420,6 +6839,66 @@ impl PartCtx<'_> {
             .any(|&i| self.el(i).would_switch(&s.preview))
     }
 
+    /// True when an element of the part would switch at the vertex `v` and also
+    /// half of `NO_WIDTH` before or after it, between `from` and `end`
+    /// (`Simulator::first_change`).
+    fn switches_about(&mut self, sh: &Shared, v: f64, from: f64, end: f64) -> bool {
+        let half = (0.5 * NO_WIDTH * sh.h).max(time_tolerance(sh.h, end));
+        self.would_switch(sh, v)
+            && (self.would_switch(sh, (v - half).max(from))
+                || self.would_switch(sh, (v + half).min(end)))
+    }
+
+    /// Puts the vertices of the carriers that the part previews between `ta`
+    /// and `end` into `vertices`; false when it has none.
+    fn find_vertices(&mut self, sh: &Shared, ta: f64, end: f64) -> bool {
+        let s = &mut *self.s;
+        let plan = s.preview_plan.as_ref();
+        if let Some(pc) = s.controls.as_ref() {
+            if !pc.has_preview_vertices() {
+                return false;
+            }
+            pc.vertices_part(ta, end, &mut s.vertices);
+        } else if !sh.controls.has_vertices() || !plan.is_none_or(PartPreview::has_vertices) {
+            return false;
+        } else if let Some(plan) = plan {
+            sh.controls.vertices_part(ta, end, &mut s.vertices, plan);
+        } else {
+            sh.controls.vertices(ta, end, &mut s.vertices);
+        }
+        true
+    }
+
+    /// `Simulator::defer_gates` for the part.
+    fn defer_gates(&mut self, sh: &Shared, ta: f64, t1: f64, min_part: f64) {
+        if !self.find_vertices(sh, ta, t1) {
+            self.s.vertices.clear();
+        }
+        let vertices = std::mem::take(&mut self.s.vertices);
+        let mut moved = std::mem::take(&mut self.s.moved);
+        moved.defer(ta, t1, min_part, &vertices, |t| {
+            self.ensure_preview(sh, t);
+            let switching = |&&i: &&usize| self.el(i).would_switch(&self.s.preview);
+            let readers = self.s.signal_readers.iter();
+            readers.filter(switching).copied().collect()
+        });
+        self.s.moved = moved;
+        self.s.vertices = vertices;
+    }
+
+    /// `Simulator::first_switching` for the part: the later of the two times.
+    fn first_switching(&mut self, sh: &Shared, mut lo: f64, mut hi: f64) -> f64 {
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if self.would_switch(sh, mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+
     /// `next_scheduled` for the part.
     fn next_scheduled(
         &mut self,
@@ -5429,10 +6908,11 @@ impl PartCtx<'_> {
         min_part: f64,
     ) -> Option<Scheduled> {
         let state = &mut *self.s;
+        let taken = state.taken.times_until(ta, min_part);
         while state
             .action_times
             .get(state.next_action)
-            .is_some_and(|&t| t <= ta + min_part)
+            .is_some_and(|&t| t <= taken)
         {
             state.next_action += 1;
         }
@@ -5441,54 +6921,43 @@ impl PartCtx<'_> {
             .get(state.next_action)
             .copied()
             .filter(|&t| t < t1 - min_part);
+        if at.is_some_and(|t| t <= ta + min_part) {
+            return Some(Scheduled { at: ta, gate: None });
+        }
         let mut gate = None;
         let has_controls = self.s.controls.is_some() || !sh.controls.is_empty();
         if !self.s.signal_readers.is_empty() && has_controls {
+            let from = self.s.taken.signals_from(ta);
             let mut end = at.unwrap_or(t1);
             let mut switches = self.would_switch(sh, end);
-            if !switches {
-                let has_part_vertices = if let Some(pc) = self.s.controls.as_ref() {
-                    pc.has_preview_vertices()
-                } else {
-                    sh.controls.has_vertices()
-                        && self
-                            .s
-                            .preview_plan
-                            .as_ref()
-                            .is_none_or(PartPreview::has_vertices)
-                };
-                if has_part_vertices {
-                    let mut vertices = std::mem::take(&mut self.s.vertices);
-                    if let Some(pc) = self.s.controls.as_ref() {
-                        pc.vertices_part(ta, end, &mut vertices);
-                    } else if let Some(plan) = self.s.preview_plan.as_ref() {
-                        sh.controls.vertices_part(ta, end, &mut vertices, plan);
-                    } else {
-                        sh.controls.vertices(ta, end, &mut vertices);
+            if !switches && self.find_vertices(sh, from, end) {
+                let vertices = std::mem::take(&mut self.s.vertices);
+                for &v in &vertices {
+                    if self.switches_about(sh, v, from, end) {
+                        end = v;
+                        switches = true;
+                        break;
                     }
-                    for &v in &vertices {
-                        if self.would_switch(sh, v) {
-                            end = v;
-                            switches = true;
-                            break;
-                        }
-                    }
-                    self.s.vertices = vertices;
                 }
+                self.s.vertices = vertices;
             }
             if switches {
-                let (mut lo, mut hi) = (ta, end);
-                for _ in 0..40 {
-                    let mid = 0.5 * (lo + hi);
-                    if self.would_switch(sh, mid) {
-                        hi = mid;
-                    } else {
-                        lo = mid;
+                let mut hi = self.first_switching(sh, from, end);
+                // See `Simulator::next_scheduled`.
+                if self.find_vertices(sh, from, hi) {
+                    let vertices = std::mem::take(&mut self.s.vertices);
+                    let before = hi - command_tolerance(sh.h, t1);
+                    let mut on = vertices.iter().take_while(|&&v| v < before);
+                    if let Some(&v) = on.find(|&&v| self.switches_about(sh, v, from, end)) {
+                        hi = self.first_switching(sh, from, v);
                     }
+                    self.s.vertices = vertices;
                 }
                 if hi < t1 - min_part {
                     gate = Some(hi);
                     at = Some(if hi <= ta + min_part { ta } else { hi });
+                } else if self.s.moved.widened(min_part) {
+                    self.defer_gates(sh, from, t1, min_part);
                 }
             }
         }
@@ -5502,7 +6971,7 @@ impl PartCtx<'_> {
         sh: &Shared,
         links: &mut Ends,
         t: f64,
-        t1: f64,
+        (rest, at_grid_point): (f64, bool),
         theta_max: Option<f64>,
         gate: Option<f64>,
         probe: &Stage,
@@ -5519,19 +6988,51 @@ impl PartCtx<'_> {
             self.s.instant_states.clone_from(&start);
         }
         let mut changed = false;
+        let mut acted = false;
         // What touched the zones since the last action (the diodes settled
         // after it) is not an action now.
         self.s.acted.fill(false);
         let mut reversed = self.indices();
+        let mut cut = false;
         let mut actions = std::mem::take(&mut self.s.actions);
+        let sparks_over = |&(f, _): &(usize, f64)| {
+            let e = self.el(self.s.crossings.function(f).0);
+            e.damps_after_closing() && e.conducting() == Some(false)
+        };
+        let mut due = self.s.located.iter().filter(|l| Some(l.1) <= theta_max);
+        let sparked = due.any(sparks_over);
+        if self.s.instant.again && self.s.located.iter().any(sparks_over) {
+            // See `Simulator::act`.
+            self.use_alpha(sh, probe.alpha)?;
+            self.trial(sh, links, probe, t, 0.0)?;
+        }
         if let Some(max) = theta_max {
             let located = std::mem::take(&mut self.s.located);
+            // See `Simulator::act`.
+            let mut now = self.indices();
+            let due = located.iter().filter(|l| l.1 <= max);
+            let due = due.map(|l| self.s.crossings.function(l.0).0);
+            now.extend(due.filter_map(|i| self.s.diodes.iter().position(|&d| d == i)));
+            gaps_last(&mut now, |k| self.sparkover_instant(k));
+            let due = located.iter().filter(|l| l.1 <= max);
+            let due = due.map(|l| self.el(self.s.crossings.function(l.0).0));
+            let wait = super::split::contacts_wait(self.s.crossings.contacts_last, due);
             for &(function, theta) in &located {
                 if theta <= max {
                     let (i, k) = self.s.crossings.function(function);
+                    if wait && self.el(i).conducting().is_none() {
+                        continue;
+                    }
                     let is_diode = if let Some(d) = self.s.diodes.iter().position(|&d| d == i) {
+                        if !now.contains(&d) {
+                            continue;
+                        }
                         if start[d] != 0 {
                             reversed.push(d);
+                        }
+                        if self.s.instant.again {
+                            self.s.instant.pin(d, start.len());
+                            self.s.crossings.held.push(function);
                         }
                         changed = true;
                         true
@@ -5540,22 +7041,31 @@ impl PartCtx<'_> {
                     };
                     let before = actions.len();
                     self.el_mut(i).take_event(k, &mut actions);
+                    cut |= !is_diode && actions.len() > before;
+                    changed |= actions.len() > before;
                     if is_diode || actions.len() > before {
+                        self.s.moved.told(i, t);
                         self.touch(sh, i);
                     }
                 }
             }
+            self.give_indices(now);
             self.s.located = located;
         }
         self.s.located.clear();
-        let tol = self.min_part(sh, t);
-        changed |= self.pre_step(sh, t, tol, &mut actions);
+        let tol = command_tolerance(sh.h, t);
+        let at_zero = actions.len();
+        if sh.interpolated {
+            acted |= self.pre_step(sh, t, tol, &mut actions);
+        }
+        acted |= actions.len() > at_zero;
+        cut |= acted;
         for (name, action) in actions.drain(..) {
-            changed = true;
             push_event(&mut self.s.stats, t, &name, action);
         }
         self.s.actions = actions;
         if let Some(tg) = gate {
+            self.s.taken.signals(tg);
             self.ensure_preview(sh, tg);
             let preview = std::mem::take(&mut self.s.preview);
             let n = self.s.signal_readers.len();
@@ -5565,15 +7075,19 @@ impl PartCtx<'_> {
                 if !e.would_switch(&preview) {
                     continue;
                 }
-                match e.read_signals(&preview) {
+                let response = e.read_signals(&preview);
+                self.s.moved.told(i, t);
+                let e = self.el_mut(i);
+                match response {
                     SignalResponse::Switched(action) => {
-                        changed = true;
+                        acted = true;
+                        cut = true;
                         let name = e.name().to_string();
                         push_event(&mut self.s.stats, t, &name, action);
                         self.touch(sh, i);
                     }
                     SignalResponse::Fired => {
-                        changed = true;
+                        acted = true;
                         self.acted_in(sh, i);
                     }
                     SignalResponse::ValueChanged => self.s.crossings.start_valid = false,
@@ -5586,13 +7100,21 @@ impl PartCtx<'_> {
             }
             self.s.preview = preview;
         }
+        changed |= acted;
+        if acted {
+            self.s.guard.acted(t);
+        }
+        self.s.instant.jumps = acted || sparked;
         let mut out = GridPoint {
             changed,
+            cut,
             ..GridPoint::default()
         };
         if changed {
+            self.follow(sh, Kink::Action, t);
             self.s.crossings.start_valid = false;
             self.s.stats.instants_within_steps += 1;
+            self.s.guard.watch(t, sh.h);
             self.after_action(sh, links);
             self.s.steady_off = true;
         } else {
@@ -5601,15 +7123,47 @@ impl PartCtx<'_> {
                 .invalidate_if_newly_watching_part(self.elements, self.part.elements.start);
         }
         if changed && !start.is_empty() {
-            self.use_alpha(sh, probe.alpha)?;
             if self.s.stage_history {
-                self.begin_part(links, t, t1, true);
+                self.begin_part(links, t, rest, at_grid_point);
             }
-            self.settle(sh, links, probe, t)?;
+            let taken = self.diode_states();
+            // See `Simulator::act`.
+            let again = self.s.instant.again;
+            let longest = sh.stages.probe_of_part(SAFE_PART).alpha;
+            let mut trial = *probe;
+            let settled = loop {
+                self.s.instant.again = again;
+                let settled = self
+                    .use_alpha(sh, trial.alpha)
+                    .and_then(|()| self.settle(sh, links, &trial, t));
+                match settled {
+                    Err(e)
+                        if e.is_refusal() && trial.alpha > longest && self.lu.forget_refusal() =>
+                    {
+                        self.return_to(sh, &taken);
+                        trial.alpha = (overshoot::SHORTER * trial.alpha).max(longest);
+                    }
+                    settled => break settled,
+                }
+            };
+            match settled {
+                Err(e) if e.is_refusal() => {
+                    // See `Simulator::act`.
+                    self.return_to(sh, &taken);
+                    if !at_grid_point {
+                        self.lu.forget_refusal();
+                    }
+                    self.settle(sh, links, &sh.stages.probe, t)?;
+                }
+                settled => settled?,
+            }
+            self.give_states(taken);
             out.fresh = true;
             self.diode_events(sh, t, &start, &start_current);
             let now = self.diode_states();
             out.opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
+            out.opened = super::split::opened(&self.s.instant_states, &now);
+            out.cut |= overshoot::closed(&start, &now);
             let first = self.part.elements.start;
             let elements: &[Box<dyn Element>] = self.elements;
             let s = &mut *self.s;
@@ -5630,8 +7184,102 @@ impl PartCtx<'_> {
         Ok(out)
     }
 
-    /// The step of the part with switching instants within it
-    /// (`step_split`).
+    /// `Simulator::start_again` for the part, whose controls keep no instants.
+    fn start_again(&mut self) {
+        self.s.crossings.start_valid = false;
+        self.s.located.clear();
+    }
+
+    /// `Simulator::solve_to_crossing` for the part.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_to_crossing(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        kind: StepKind,
+        (ta, mut t_star, min_part, mut theta_max): (f64, f64, f64, f64),
+        t1: f64,
+        known: bool,
+        looks: bool,
+        short_parts: bool,
+        save: &mut bool,
+    ) -> Result<Option<(f64, f64)>, SimError> {
+        let mut placed = None;
+        let mut located = std::mem::take(&mut self.s.located);
+        for round in 0..=PLACED_AGAIN {
+            let length = t_star - ta;
+            let mut part = sh.stages.part(kind, length / sh.h);
+            self.begin_part(links, ta, t_star, false);
+            let mut wide = length;
+            while let Err(e) = self.matrix(sh, links, part.alpha(), false, ta) {
+                if !e.is_refusal() || wide >= sh.h {
+                    return Err(e);
+                }
+                self.s.alpha = f64::NAN;
+                if short_parts && self.lu.forget_refusal() {
+                    // See `Simulator::solve_to_crossing`.
+                    self.start_again();
+                    self.s.located = located;
+                    return Ok(Some((ta, theta_max)));
+                }
+                wide = wider(wide, sh.h);
+                part = sh.stages.stiff_part(wide / sh.h);
+            }
+            let stiff = wide > length;
+            if stiff {
+                self.save(links, false);
+            }
+            // See `Simulator::solve_to_crossing`.
+            let waits = !known && !self.s.crossings.waiting.is_empty();
+            let look = (known || waits) && !stiff && round < PLACED_AGAIN;
+            let early = if waits { EARLY_CHARGE } else { EARLY };
+            self.s.crossings.start_valid = look;
+            self.s.crossings.earlier = look.then_some(min_part / length);
+            let found = self.attempt_guarded(
+                sh,
+                links,
+                &part,
+                (looks && !stiff).then_some(kind),
+                (ta, t_star, t1),
+                look,
+                known,
+                look.then_some(early),
+                (&mut *save, &[]),
+            );
+            self.s.crossings.earlier = None;
+            let found = found?;
+            if self.s.guard.divide {
+                break;
+            }
+            if stiff {
+                for e in self.elements.iter_mut() {
+                    e.keep_share(length / wide);
+                }
+                self.s.moved.stiff(ta, t_star, wide);
+                self.damp(sh, Damping::StiffPart, ta, t1);
+            }
+            let Some(theta) = found.filter(|&theta| theta < early) else {
+                break;
+            };
+            if *save {
+                self.save(links, true);
+            }
+            theta_max = theta + min_part / length;
+            let (after, wait) = (theta * length, WAIT * sh.h);
+            if (self.s.crossings).ends_too_soon(&self.s.located, theta, after, wait) {
+                self.s.crossings.start_valid = false;
+                return Ok(Some((ta, theta_max)));
+            }
+            t_star = ta + theta * length;
+            placed = Some((t_star, theta_max));
+            std::mem::swap(&mut located, &mut self.s.located);
+        }
+        self.s.located = located;
+        self.s.crossings.start_valid = false;
+        Ok(placed)
+    }
+
+    /// `Simulator::step_split` for the part: a step that `is_quiet`, or its parts.
     fn split(
         &mut self,
         sh: &Shared,
@@ -5639,13 +7287,164 @@ impl PartCtx<'_> {
         step: u64,
         point: GridPoint,
     ) -> Result<(), SimError> {
+        let t0 = step as f64 * sh.h;
+        let quiet = !point.changed
+            && self.s.guard.ladder.is_none()
+            && !self.damping(sh, t0)
+            && !self.follows(sh, t0)
+            && !self.s.guard.follows(t0, sh.h);
+        let found = if quiet {
+            self.quiet_step(sh, links, t0, (step + 1) as f64 * sh.h)?
+        } else {
+            Quiet::No(First::default())
+        };
+        match found {
+            Quiet::Solved => Ok(()),
+            Quiet::No(first) => self.parts_of_step(sh, links, step, point, first, false),
+            Quiet::Overshot(first) => self.parts_of_step(sh, links, step, point, first, true),
+        }
+    }
+
+    /// `Simulator::watch_reversals` for the part. (A thyristor reads its gate signal, and a
+    /// part with such an element is never solved by `plain_step` with `interpolated`.)
+    #[inline(always)]
+    fn watch_reversals(&mut self, sh: &Shared, ta: f64, te: f64) {
+        if self.s.reversals_due {
+            self.tell_reversals(sh, ta, te);
+        } else {
+            debug_assert!(!self
+                .s
+                .reversals
+                .iter()
+                .any(|&e| self.el(e).awaits_reversal()));
+        }
+    }
+
+    #[inline(never)]
+    fn tell_reversals(&mut self, sh: &Shared, ta: f64, te: f64) {
+        self.s.reversals_due = false;
+        let run = if sh.peaks_by_part {
+            self.s.run_peaks
+        } else {
+            sh.peaks
+        };
+        let peak_v = run.0.max(self.s.peaks.0);
+        for &e in &self.s.reversals {
+            let e = self.elements[e - self.part.elements.start].as_mut();
+            self.s.reversals_due |= watch_reversal(e, ta, te, self.x, peak_v);
+        }
+    }
+
+    /// `Simulator::quiet_step` for the part.
+    #[inline(always)]
+    fn quiet_step(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        t0: f64,
+        t1: f64,
+    ) -> Result<Quiet, SimError> {
+        if sh.interpolated {
+            let scheduled = self.next_scheduled(sh, t0, t1, command_tolerance(sh.h, t1));
+            if scheduled.is_some() {
+                return Ok(Quiet::No(First {
+                    scheduled: Some(scheduled),
+                    ..First::default()
+                }));
+            }
+        }
+        let crossings = &mut self.s.crossings;
+        let locate = crossings.any_watching_part(self.elements, self.part.elements.start);
+        crossings.start_solved = false;
+        crossings.near_action = false;
+        crossings.contacts_last = false;
+        let regular = &sh.stages.regular;
+        let looks = self.s.guard.looks(StepKind::Regular, t0, sh.h, 1.0);
+        let min_part = if locate || looks {
+            self.min_part(sh, t1)
+        } else {
+            0.0
+        };
+        self.matrix(sh, links, regular[0].alpha, false, t0)?;
+        let stop = 1.0 - min_part / (t1 - t0);
+        if locate && self.s.stage_history {
+            self.save(links, false);
+        }
+        let mut start = Vec::new();
+        let found = if looks {
+            self.note_segments(sh, StepKind::Regular);
+            start = std::mem::take(&mut self.s.x_start);
+            start.clear();
+            start.extend_from_slice(self.x);
+            let mut saved = locate && self.s.stage_history;
+            let found = self.attempt_guarded(
+                sh,
+                links,
+                &sh.stages.part(StepKind::Regular, 1.0),
+                Some(StepKind::Regular),
+                (t0, t1, t1),
+                locate,
+                true,
+                Some(stop),
+                (&mut saved, &start),
+            )?;
+            if std::mem::take(&mut self.s.guard.divide) {
+                self.x.copy_from_slice(&start);
+                self.s.x_start = start;
+                self.start_again();
+                return Ok(Quiet::Overshot(First {
+                    min_part: Some(min_part),
+                    ..First::default()
+                }));
+            }
+            found
+        } else {
+            self.attempt(sh, links, regular, t0, t1, t1, locate, true, Some(stop))?
+        };
+        if found.is_some_and(|theta| theta < stop) {
+            return Ok(Quiet::No(First {
+                scheduled: Some(None),
+                crossing: found,
+                start,
+                min_part: Some(min_part),
+            }));
+        }
+        if !start.is_empty() {
+            self.s.x_start = start;
+        }
+        self.watch_reversals(sh, t0, t1);
+        self.s.instant.moves_on();
+        self.s.crossings.held.clear();
+        Ok(Quiet::Solved)
+    }
+
+    /// The step of the part with switching instants within it
+    /// (`parts_of_step`).
+    fn parts_of_step(
+        &mut self,
+        sh: &Shared,
+        links: &mut Ends,
+        step: u64,
+        point: GridPoint,
+        mut first: First,
+        overshot: bool,
+    ) -> Result<(), SimError> {
         let h = sh.h;
         let stages = sh.stages;
         let t0 = step as f64 * h;
         let t1 = (step + 1) as f64 * h;
-        let min_part = self.min_part(sh, t1);
-        let probe_at = |t: f64| {
-            if t == t0 {
+        let min_part = first.min_part.unwrap_or_else(|| self.min_part(sh, t1));
+        // See `Simulator::step_split`.
+        let summed = self.lu.summed;
+        // The end of the part that starts at t, and whether it is t1.
+        let rest_at = |t: f64, ladder: &Option<Ladder>| {
+            let end = ladder.map_or(t1, |l| l.next(t, t1));
+            (end, end == t1)
+        };
+        let probe_at = |t: f64, ladder: &Option<Ladder>| {
+            if let Some(l) = ladder {
+                stages.probe_of_part((l.next(t, t1) - t).max(2.0 * min_part) / h)
+            } else if t == t0 || summed && is_short(t1 - t, min_part) {
                 stages.probe
             } else {
                 stages.probe_of_part(((t1 - t) / h).max(SAFE_PART))
@@ -5653,25 +7452,59 @@ impl PartCtx<'_> {
         };
         let mut after_action = point.changed;
         let mut opened_at_zero = point.opened_at_zero;
+        let mut opened = point.opened;
+        let mut cut = point.cut;
         let mut dirty = point.changed && !point.fresh;
         let limit = self.s.instant_limit;
         let stage_history = self.s.stage_history;
         let mut instants = 0;
         let mut ta = t0;
+        // The solution that settled the states at `ta` has the sources of `ta`.
+        let mut start_solved = false;
+        // A part of this step was discarded at its very start.
+        let mut taken_again = false;
+        // See `Simulator::step_split`.
+        let mut refused = (f64::NAN, 0.0);
+        let mut ladder = self.s.guard.ladder.take();
+        if overshot {
+            self.tally.counts.overshoots += 1;
+            ladder = Some(Ladder::new(h, min_part));
+        }
+        if ladder.is_some() {
+            self.s.guard.watch(t0, h);
+            self.s.guard.follow(t1, h, sh.method);
+        }
+        // See `Simulator::parts_of_step`.
+        let mut start = std::mem::take(&mut first.start);
+        // Some 1,000 parts at most, each with up to 9 coefficients, for every command in the step.
+        let mut turns = 0usize;
         loop {
+            turns += 1;
+            debug_assert!(
+                turns <= 100_000 + limit as usize,
+                "step {step} does not end at {ta:e}"
+            );
             let placing = instants < limit;
             let mut te = t1;
             let mut gate = None;
-            if placing {
-                if let Some(s) = self.next_scheduled(sh, ta, t1, min_part) {
+            if placing && sh.interpolated {
+                let scheduled = match first.scheduled.take() {
+                    Some(scheduled) => scheduled,
+                    None => self.next_scheduled(sh, ta, t1, command_tolerance(h, t1)),
+                };
+                if let Some(s) = scheduled {
                     if s.at <= ta {
-                        let probe = probe_at(ta);
-                        let r = self.act(sh, links, ta, t1, None, s.gate, &probe)?;
+                        let probe = probe_at(ta, &ladder);
+                        let r =
+                            self.act(sh, links, ta, rest_at(ta, &ladder), None, s.gate, &probe)?;
                         instants += 1;
                         after_action |= r.changed;
                         opened_at_zero |= r.opened_at_zero;
+                        cut |= r.cut;
                         if r.changed {
+                            opened = r.opened;
                             dirty = !r.fresh;
+                            start_solved = false;
                         }
                         continue;
                     }
@@ -5683,90 +7516,308 @@ impl PartCtx<'_> {
                 self.tally.limit = true;
                 instants += 1;
             }
+            let mut rung = false;
+            if let Some(l) = &ladder {
+                let next = l.next(ta, t1);
+                // A part that ends just before an instant would move it here.
+                if next < te - min_part {
+                    te = next;
+                    gate = None;
+                    rung = true;
+                }
+            }
             let whole = ta == t0 && te == t1;
             let length = te - ta;
-            let kind = self.kind(sh, ta, after_action, opened_at_zero);
-            let part = stages.part(kind, if whole { 1.0 } else { length / h });
-            if !whole {
+            let short = !whole && is_short(length, min_part);
+            // See `Simulator::step_split`.
+            let open = opened_at_zero || short && opened;
+            let half_steps = |l: &Ladder| l.is_shortest(length) || self.damping_of_gap(sh, ta);
+            let kind = match &ladder {
+                Some(l) if half_steps(l) => StepKind::HalfSteps,
+                Some(_) => StepKind::Graded,
+                None => self.kind(sh, ta, after_action, open, cut),
+            };
+            // How long the trapezoidal rule takes half steps after a part that is
+            // solved with the stage coefficient of a longer one: its derivatives
+            // are those of a solution that lies ahead, and must not go on.
+            let reason = || {
+                if te == t1 {
+                    Damping::ShortRest
+                } else {
+                    Damping::StiffPart
+                }
+            };
+            let (part, stiff, stop) = if whole {
+                (stages.part(kind, 1.0), false, 1.0 - min_part / length)
+            } else {
                 self.tally.split = true;
-            }
-            if !whole || (stage_history && instants > 0) {
+                if summed && short {
+                    refused = (ta, h);
+                    self.damp(sh, reason(), ta, t1);
+                }
+                let stiff = ta == refused.0 && length < refused.1;
+                let (part, reach) = if stiff {
+                    (stages.stiff_part(refused.1 / h), refused.1)
+                } else {
+                    (stages.part(kind, length / h), length)
+                };
+                (part, stiff, latest_crossing(min_part, length, reach, h))
+            };
+            let stop = self
+                .s
+                .crossings
+                .latest_with_waits(stop, min_part / length, rung);
+            if !whole || (stage_history && (instants > 0 || ladder.is_some())) {
                 self.begin_part(links, ta, te, te == t1);
             }
-            self.matrix(sh, links, part.alpha(), dirty, ta)?;
-            dirty = false;
+            // See `Simulator::step_split`.
+            let near = !whole && is_short(length, SAFE_PART * h) && self.part.guard.floated();
+            if after_action && te == t1 && (short || near) {
+                self.damp(sh, Damping::ShortRest, ta, t1);
+            }
             let locate = placing
                 && self
                     .s
                     .crossings
                     .any_watching_part(self.elements, self.part.elements.start);
             let stages_now = part.stages();
-            let save = locate
-                && (stage_history || stages_now[..stages_now.len() - 1].iter().any(|s| s.commit));
-            if save {
+            let share = if whole { 1.0 } else { length / h };
+            let looks = ladder.is_none() && !stiff && self.s.guard.looks(kind, ta, h, share);
+            let kept = short || stiff || ladder.is_some();
+            let mut save = kept
+                || locate
+                    && (stage_history
+                        || stages_now[..stages_now.len() - 1].iter().any(|s| s.commit));
+            if save && first.crossing.is_none() {
                 self.save(links, false);
             }
-            let stop = 1.0 - min_part / length;
-            let found = self.attempt(
-                sh,
-                links,
-                stages_now,
-                ta,
-                te,
-                t1,
-                locate,
-                !after_action,
-                Some(stop),
-            )?;
+            if first.crossing.is_none() && (kept || looks) {
+                start.clear();
+                start.extend_from_slice(self.x);
+            }
+            self.s.crossings.start_solved = after_action && start_solved;
+            let near = !whole && after_action && length < SAFE_PART * h;
+            self.s.crossings.near_action =
+                near && ladder.as_ref().is_none_or(|l| l.is_shortest(length));
+            self.s.crossings.contacts_last =
+                near || !whole && ladder.is_some() && length < SAFE_PART * h;
+            if stiff {
+                self.s.row_share = Some(length / refused.1);
+            }
+            let known = !after_action || start_solved;
+            self.note_segments(sh, kind);
+            self.s.guard.short_parts = ladder.is_some();
+            // A short part had too large an error.
+            let mut again = false;
+            let mut refusal = false;
+            let solved = if let Err(e) = self.matrix(sh, links, part.alpha(), dirty, ta) {
+                refusal = true;
+                Err(e)
+            } else if first.crossing.is_some() {
+                Ok(first.crossing.take())
+            } else if let Some(l) = ladder.as_mut().filter(|_| !stiff) {
+                let at = (ta, te, t1);
+                let tried = self.attempt_short(sh, links, stages_now, l, at, locate, known, stop);
+                tried.map(|found| {
+                    again = found.is_none();
+                    found.flatten()
+                })
+            } else {
+                self.attempt_guarded(
+                    sh,
+                    links,
+                    &part,
+                    looks.then_some(kind),
+                    (ta, te, t1),
+                    locate,
+                    known,
+                    Some(stop),
+                    (&mut save, &start),
+                )
+            };
+            if stiff {
+                self.s.row_share = None;
+            }
+            dirty = false;
+            let found = match solved {
+                Ok(found) => found,
+                Err(e)
+                    if rung
+                        && !stiff
+                        && e.is_refusal()
+                        && self.lu.forget_refusal()
+                        && ladder.as_mut().is_some_and(|l| {
+                            l.too_short(length, sh.method == openkeito_model::Method::Trapezoidal)
+                        }) =>
+                {
+                    self.save(links, true);
+                    self.x.copy_from_slice(&start);
+                    self.start_again();
+                    self.s.guard.follow_no_more();
+                    self.s.alpha = f64::NAN;
+                    dirty = true;
+                    continue;
+                }
+                Err(_) if !whole && (kept || refusal) && !(stiff && refused.1 >= h) => {
+                    // See `Simulator::step_split`.
+                    if ladder.is_some() {
+                        self.lu.forget_refusal();
+                    }
+                    if kept {
+                        self.save(links, true);
+                        self.x.copy_from_slice(&start);
+                    }
+                    self.start_again();
+                    self.s.alpha = f64::NAN;
+                    dirty = true;
+                    let before = if stiff { refused.1 } else { length };
+                    refused = (ta, wider(before, h));
+                    self.damp(sh, reason(), ta, t1);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if std::mem::take(&mut self.s.guard.divide) {
+                self.tally.counts.overshoots += 1;
+                self.s.guard.follow(t1, h, sh.method);
+                ladder = Some(Ladder::new(h, min_part));
+                again = true;
+            }
+            if again {
+                self.x.copy_from_slice(&start);
+                self.start_again();
+                continue;
+            };
             match found {
                 Some(theta) if theta < stop => {
                     if save {
                         self.save(links, true);
                     }
                     let mut t_star = ta;
+                    // As in `Simulator::step_split`: in a part shorter than the
+                    // shortest one, `min_part` reaches past its end.
+                    let mut theta_max = if short {
+                        theta.max(0.0)
+                    } else {
+                        theta + min_part / length
+                    };
                     if theta * length > min_part {
                         t_star = ta + theta * length;
+                    }
+                    if t_star > ta {
                         self.tally.split = true;
-                        let first = stages.part(kind, (t_star - ta) / h);
-                        self.begin_part(links, ta, t_star, false);
-                        self.matrix(sh, links, first.alpha(), false, ta)?;
-                        self.attempt(
+                        let places = (ta, t_star, min_part, theta_max);
+                        let known = !after_action;
+                        let short_parts = ladder.is_some();
+                        let placed = self.solve_to_crossing(
                             sh,
                             links,
-                            first.stages(),
-                            ta,
-                            t_star,
+                            kind,
+                            places,
                             t1,
-                            false,
-                            false,
-                            None,
+                            known,
+                            looks,
+                            short_parts,
+                            &mut save,
                         )?;
+                        if std::mem::take(&mut self.s.guard.divide) {
+                            self.tally.counts.overshoots += 1;
+                            self.s.guard.follow(t1, h, sh.method);
+                            ladder = Some(Ladder::new(h, min_part));
+                            self.x.copy_from_slice(&start);
+                            self.start_again();
+                            continue;
+                        }
+                        if let Some(earlier) = placed {
+                            (t_star, theta_max) = earlier;
+                        }
+                    }
+                    let again = t_star == ta;
+                    if !again {
                         after_action = false;
                         opened_at_zero = false;
+                        cut = false;
                     }
-                    let theta_max = theta + min_part / length;
-                    let probe = probe_at(t_star);
-                    let r = self.act(sh, links, t_star, t1, Some(theta_max), None, &probe)?;
+                    taken_again |= again;
+                    if !again {
+                        self.watch_reversals(sh, ta, t_star);
+                        self.s.instant.moves_on();
+                        self.s.crossings.moves_on();
+                    }
+                    self.s.instant.again = again;
+                    let probe = probe_at(t_star, &ladder);
+                    let r = self.act(
+                        sh,
+                        links,
+                        t_star,
+                        rest_at(t_star, &ladder),
+                        Some(theta_max),
+                        None,
+                        &probe,
+                    )?;
                     instants += 1;
                     after_action |= r.changed;
                     opened_at_zero |= r.opened_at_zero;
+                    cut |= r.cut;
                     if r.changed {
+                        opened = r.opened;
                         dirty = !r.fresh;
+                    }
+                    self.s.instant.again = false;
+                    if r.changed {
+                        start_solved = r.fresh && again;
                     }
                     ta = t_star;
                 }
                 _ => {
+                    if stiff {
+                        for e in self.elements.iter_mut() {
+                            e.keep_share(length / refused.1);
+                        }
+                        self.s.moved.stiff(ta, te, refused.1);
+                    }
+                    self.watch_reversals(sh, ta, te);
+                    self.s.instant.moves_on();
+                    self.s.crossings.moves_on();
                     if te == t1 {
+                        if let Some(l) = ladder {
+                            let (rest, lost) = l.end_step(h);
+                            self.s.guard.ladder = rest;
+                            self.tally.counts.unresolved += u64::from(lost);
+                        }
                         break;
                     }
-                    let probe = probe_at(te);
-                    let r = self.act(sh, links, te, t1, found.map(|_| 1.0), gate, &probe)?;
+                    if rung && found.is_none() {
+                        start_solved = false;
+                        after_action = false;
+                        opened_at_zero = false;
+                        (opened, cut) = (false, false);
+                        ta = te;
+                        continue;
+                    }
+                    let probe = probe_at(te, &ladder);
+                    let r = self.act(
+                        sh,
+                        links,
+                        te,
+                        rest_at(te, &ladder),
+                        found.map(|_| 1.0),
+                        gate,
+                        &probe,
+                    )?;
                     instants += 1;
                     after_action = r.changed;
                     opened_at_zero = r.opened_at_zero;
+                    opened = r.opened;
+                    cut = r.cut;
                     if r.changed {
                         dirty = !r.fresh;
                     }
+                    if taken_again && !r.changed && !self.after_corner(sh, te) {
+                        // See `Simulator::step_split`.
+                        self.damp(sh, Damping::SettledAgain, te, t1);
+                    }
+                    start_solved = false;
                     ta = te;
                 }
             }
@@ -6286,6 +8337,16 @@ mod tests {
 
     /// `run_way` with the simulator after the run.
     fn run_kept(model: &Value, way: Way) -> (String, RunStats, Simulator) {
+        run_searching(model, way, None)
+    }
+
+    /// `run_kept` with the search for the threads as often as `search`, or
+    /// as a run that does not say.
+    fn run_searching(
+        model: &Value,
+        way: Way,
+        search: Option<ThreadSearch>,
+    ) -> (String, RunStats, Simulator) {
         let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
         let mut sim = Simulator::from_model(&loaded.model)
             .expect("circuit builds")
@@ -6294,6 +8355,9 @@ mod tests {
             sim.use_threads(way.threads);
         } else {
             sim.set_threads(way.threads);
+        }
+        if let Some(search) = search {
+            sim.set_thread_search(search);
         }
         FORCED_SCHEDULE.with(|f| f.set(way.schedule));
         FORCED_BALANCE.with(|f| f.set(way.balance));
@@ -6374,6 +8438,130 @@ mod tests {
                 assert!(report.searches > 10, "{report:?}");
                 assert!(report.candidates.len() > 1);
             }
+        }
+    }
+
+    #[test]
+    fn a_search_made_once_holds_its_choice() {
+        let mut c = choice(&[1, 2, 4, 8], 2, 1_000_000);
+        c.once = true;
+        let times = table(&[(1, 40.0), (2, 30.0), (4, 20.0), (8, 21.0)]);
+        drive(&mut c, 1, |n, _| times(n));
+        assert_eq!(c.threads, 4);
+        for _ in 0..3 * ThreadChoice::HOLD {
+            assert_eq!(c.begin(), None);
+            assert_eq!(c.threads, 4);
+        }
+        // Chunks of steps neither, and new weights leave the candidates.
+        for _ in 0..3 {
+            assert_eq!(c.holding_steps(), u64::MAX);
+            c.advance_hold(ThreadChoice::HOLD as u64);
+        }
+        c.reladder(vec![1, 2]);
+        assert_eq!(c.begin(), None);
+        let report = c.report().expect("a search");
+        assert_eq!((report.searches, report.threads), (1, 4));
+        assert_eq!(report.candidates, [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn how_often_the_threads_are_searched_changes_nothing() {
+        // A hold of 3 steps, so that a run that searches again does so many
+        // times.
+        let model = ring(12);
+        let forced = Schedule {
+            warmup: 0,
+            settle: 0,
+            hold: 3,
+            seg_min: 2,
+            seg_max: 2,
+            seg_time: 0.0,
+        };
+        let run = |search| {
+            let way = Way {
+                threads: usize::MAX,
+                exact: false,
+                schedule: Some(forced),
+                balance: Some(7),
+                order: 0,
+            };
+            let (rows, stats, _) = run_searching(&model, way, search);
+            (rows, stats)
+        };
+        let (unsaid, default) = run(None);
+        let (repeat, repeated) = run(Some(ThreadSearch::Repeat));
+        let (once, single) = run(Some(ThreadSearch::Once));
+        let (off, fixed) = run(Some(ThreadSearch::Off));
+        assert!(unsaid == repeat && once == repeat && off == repeat);
+        assert_eq!(fixed.thread_choice, None);
+        assert_eq!(fixed.threads, crate::available_threads().min(fixed.parts));
+        if crate::available_threads() > 1 {
+            // A run that does not say repeats the search.
+            assert!(default.thread_choice.expect("a search").searches > 10);
+            assert!(repeated.thread_choice.expect("a search").searches > 10);
+            assert_eq!(single.thread_choice.expect("a search").searches, 1);
+        }
+    }
+
+    /// The run of `model` on up to `threads` threads, searched as often as
+    /// `search`, with the steps over the whole circuit or part by part.
+    fn run_asked(model: &Value, threads: usize, search: ThreadSearch, whole: bool) -> RunStats {
+        let loaded = openkeito_model::load_str(&model.to_string()).expect("valid model");
+        let mut sim = Simulator::from_model(&loaded.model)
+            .expect("circuit builds")
+            .with_whole_switching(whole);
+        sim.set_threads(threads);
+        sim.set_thread_search(search);
+        let (stats, result) = sim.run_with_stats(|_, _| Ok(()));
+        result.expect("the run completes");
+        stats
+    }
+
+    /// Without a search every step is solved on the threads asked for, but
+    /// on no more than one per logical processor and one per part.
+    #[test]
+    fn without_a_search_the_machine_and_the_parts_still_limit_the_threads() {
+        let cores = crate::available_threads();
+        let mut model = ring((cores + 1).max(4));
+        model["simulation"]["end_time_s"] = 1e-3.into();
+        for whole in [false, true] {
+            let run = |threads| run_asked(&model, threads, ThreadSearch::Off, whole);
+            let all = run(usize::MAX);
+            assert!(all.parts > cores);
+            assert_eq!(all.threads, cores);
+            assert_eq!(run(cores + 7).threads, cores);
+            assert_eq!(run(2).threads, cores.min(2));
+        }
+    }
+
+    /// Without a search the threads asked for solve the steps also when the
+    /// parts are too small for them to pay off, where a run that may choose
+    /// takes one.
+    #[test]
+    fn without_a_search_small_parts_take_the_threads_asked_for() {
+        let mut model = ring(4);
+        model["simulation"]["end_time_s"] = 1e-3.into();
+        let run = |search| run_asked(&model, 2, search, true);
+        assert_eq!(run(ThreadSearch::Repeat).threads, 1);
+        assert_eq!(run(ThreadSearch::Once).threads, 1);
+        let two = crate::available_threads().min(2);
+        assert_eq!(run(ThreadSearch::Off).threads, two);
+    }
+
+    /// W301 is about the circuit, not about the search: threads asked for in
+    /// a circuit of one part are told in every way.
+    #[test]
+    fn a_circuit_of_one_part_warns_of_its_threads_with_and_without_a_search() {
+        let mut model = ring(4);
+        model["simulation"]["end_time_s"] = 1e-4.into();
+        model["simulation"]["partitioning"] = "off".into();
+        for search in [ThreadSearch::Repeat, ThreadSearch::Once, ThreadSearch::Off] {
+            let warned = |threads| {
+                let stats = run_asked(&model, threads, search, false);
+                assert_eq!((stats.parts, stats.threads), (1, 1));
+                stats.warnings.iter().any(|w| w.code == "W301")
+            };
+            assert!(warned(2) && !warned(1), "{search:?}");
         }
     }
 
@@ -6898,6 +9086,7 @@ mod tests {
         let mut w = Work {
             b: vec![0.0; n],
             x: vec![0.0; n],
+            x_start: Vec::new(),
             row: vec![0.0; sim.probes.len()],
             measured: vec![0.0; sim.measurements.len()],
             out_times: Vec::new(),
@@ -7032,9 +9221,61 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_kept_after_the_search_for_deferred_gates_is_of_its_time() {
+        // The gate of S rises at 0.7 of the first step. What is kept of the
+        // signals after `defer_gates` is taken for those of `preview_time`.
+        let h = 1e-5;
+        let model = json!({
+            "format": "openkeito-model", "version": "0.24",
+            "simulation": {"time_step_s": h, "end_time_s": 1e-4, "switching": "interpolated",
+                           "partitioning": "every_line", "initialization": "none"},
+            "controls": [
+                {"type": "triangle_wave", "name": "tri", "frequency_hz": 5e3, "minimum": 0.0,
+                 "maximum": 1.0, "phase_deg": 180.0 - 360.0 * 5e3 * 1.2 * h},
+                {"type": "constant", "name": "level", "value": 1.0 - 5e3 * h},
+                {"type": "comparator", "name": "g", "inputs": ["tri", "level"]}
+            ],
+            "components": [
+                {"type": "voltage_source", "name": "E", "nodes": ["s", "gnd"],
+                 "waveform": {"type": "dc", "value": 100.0}},
+                {"type": "switch", "name": "S", "nodes": ["s", "a"], "command": "g"},
+                {"type": "resistor", "name": "RA", "nodes": ["a", "gnd"], "resistance_ohm": 1e3},
+                {"type": "bergeron_line", "name": "LINE", "nodes": [["a"], ["b"]], "length_km": 20.0,
+                 "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.2]],
+                            "inductance_h_per_km": [[1.3e-3]], "capacitance_f_per_km": [[9e-9]]}},
+                {"type": "resistor", "name": "RB", "nodes": ["b", "gnd"], "resistance_ohm": 380.0}
+            ],
+            "outputs": [{"type": "node_voltage", "node": "b"}]
+        });
+        let (mut sim, stages, mut matrix, mut w, _, _) = setup_step_by_step(&model);
+        let mut acc = std::mem::take(&mut sim.each_mut().acc);
+        let checked = std::sync::atomic::AtomicUsize::new(0);
+        sim.for_each_part(
+            &mut matrix,
+            &mut w,
+            &stages,
+            &mut acc,
+            true,
+            |ctx, sh, _| {
+                if ctx.s.signal_readers.is_empty() {
+                    return;
+                }
+                ctx.defer_gates(sh, 0.0, h, 1e-6 * h);
+                let (at, kept) = (ctx.s.preview_time, ctx.s.preview.clone());
+                assert!((at - 0.7 * h).abs() < 1e-9 * h, "{at}");
+                ctx.s.preview_time = f64::NAN;
+                ctx.ensure_preview(sh, at);
+                assert_eq!(ctx.s.preview, kept);
+                checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+        assert_eq!(checked.into_inner(), 1);
+    }
+
+    #[test]
     fn dynamic_damp_watch_promotes_grid_part_and_matches_whole_switching() {
         // 1) A gapped arrester sparking over mid-run (and at t = 0+) adds
-        // `damp_watch` and updates `damp_until_max`, while passive flanking
+        // `damp_watch` and updates `special_until_max`, while passive flanking
         // parts stay excluded from `grid_parts`, matching whole switching bit
         // for bit.
         for (method, switching, step_start_s) in [
@@ -7057,8 +9298,8 @@ mod tests {
                     "{method}/{switching}: gap must spark over"
                 );
                 assert!(
-                    sim.each().damp_until_max > 0.0,
-                    "{method}/{switching}: damp_until_max updated"
+                    sim.each().special_until_max > 0.0,
+                    "{method}/{switching}: special_until_max updated"
                 );
                 assert_eq!(
                     (rows, events),
@@ -7070,7 +9311,7 @@ mod tests {
 
         // 2) Dynamically adding a `damp_watch` to a passive part mid-run
         // promotes that part into `grid_parts` in sorted order without
-        // duplicates and updates `damp_until_max`, staying bit-exact with
+        // duplicates and updates `special_until_max`, staying bit-exact with
         // whole-circuit switching.
         let model = divided_gapped_arrester("2s-dirk", "grid", 5e-7);
         let whole = run_whole_bits(&model);
@@ -8357,6 +10598,7 @@ mod tests {
             let mut w = Work {
                 b: vec![0.0; n],
                 x: vec![0.0; n],
+                x_start: Vec::new(),
                 row: vec![0.0; sim.probes.len()],
                 measured: vec![0.0; sim.measurements.len()],
                 out_times: Vec::new(),
@@ -10561,5 +12803,81 @@ mod tests {
             "interp chunk search: {interp_report:?}"
         );
         assert!(interp_report.decisions[0].stopped.contains(&1));
+    }
+
+    /// A diode that still waits at the end of a step is one whose voltage is known there:
+    /// what `settle` found at the command is forgotten, on both paths. The charge takes
+    /// 0.012 of a step, of which 0.01 is left after the command.
+    #[test]
+    fn no_diode_is_kept_waiting_after_the_part() {
+        for divided in [false, true] {
+            let mut components = serde_json::json!([
+                {"type": "voltage_source", "name": "E", "nodes": ["p", "gnd"], "waveform": {"type": "dc", "value": 400.0}},
+                {"type": "switch", "name": "S", "nodes": ["p", "a"], "initially_closed": true,
+                 "open_at_current_zero": false, "open_time_s": 1.99e-5},
+                {"type": "diode", "name": "D", "nodes": ["gnd", "a"]},
+                {"type": "capacitor", "name": "C", "nodes": ["a", "gnd"], "capacitance_f": 6e-9, "initial_voltage_v": 400.0},
+                {"type": "inductor", "name": "L", "nodes": ["a", "gnd"], "inductance_h": 1.0, "initial_current_a": 20.0}]);
+            if divided {
+                let all = components.as_array_mut().unwrap();
+                all.push(serde_json::json!({"type": "voltage_source", "name": "EX", "nodes": ["x1", "gnd"],
+                    "waveform": {"type": "dc", "value": 1.0}}));
+                all.push(serde_json::json!({"type": "bergeron_line", "name": "LX", "nodes": [["x1"], ["x2"]],
+                    "length_km": 60.0, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]],
+                    "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-8]]}}));
+                all.push(serde_json::json!({"type": "resistor", "name": "RX", "nodes": ["x2", "gnd"], "resistance_ohm": 300.0}));
+            }
+            let model = serde_json::json!({"format": "openkeito-model", "version": "0.24",
+                "simulation": {"time_step_s": 1e-5, "end_time_s": 2e-5, "method": "2s-dirk",
+                               "switching": "interpolated", "partitioning": "every_line"},
+                "components": components});
+            let loaded = openkeito_model::load_str(&model.to_string()).unwrap();
+            let mut sim = Simulator::from_model(&loaded.model).unwrap();
+            let mut stats = RunStats::default();
+            sim.run_loop(&mut |_, _| Ok(()), &mut stats).unwrap();
+            assert_eq!(stats.switching_by_parts, divided);
+            assert_eq!(stats.instants_within_steps, 1);
+            assert_eq!(stats.events.len(), 1);
+            assert!(sim.crossings.waiting.is_empty());
+            let parts = sim.each.iter().flat_map(|e| &e.parts);
+            assert!(parts.into_iter().all(|s| s.crossings.waiting.is_empty()));
+        }
+    }
+
+    /// ADR 0016, decision 2: what an instant pinned is free again when time moves
+    /// on, on both paths. The diode is pinned at the voltage zero at 210.9 us.
+    #[test]
+    fn nothing_stays_pinned_after_the_instant() {
+        for divided in [false, true] {
+            let far = if divided {
+                r#", {"type": "voltage_source", "name": "EX", "nodes": ["x1", "gnd"], "waveform": {"type": "dc", "value": 1.0}},
+          {"type": "bergeron_line", "name": "LX", "nodes": [["x1"], ["x2"]], "length_km": 60.0,
+           "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]],
+                      "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-8]]}},
+          {"type": "resistor", "name": "RX", "nodes": ["x2", "gnd"], "resistance_ohm": 300.0}"#
+            } else {
+                ""
+            };
+            let text = format!(
+                r#"{{"format": "openkeito-model", "version": "0.24",
+        "simulation": {{"time_step_s": 1e-5, "end_time_s": 2.6e-4, "method": "2s-dirk",
+                       "switching": "interpolated", "partitioning": "every_line"}},
+        "components": [
+          {{"type": "voltage_source", "name": "E1", "nodes": ["a", "gnd"], "waveform":
+            {{"type": "table", "times_s": [0.0, 208e-6, 211e-6, 213e-6, 214e-6],
+             "values": [-60.0, -60.0, 2.0, 2.0, -100.0]}}}},
+          {{"type": "diode", "name": "D1", "nodes": ["a", "k"]}},
+          {{"type": "resistor", "name": "R1", "nodes": ["k", "gnd"], "resistance_ohm": 10.0}},
+          {{"type": "capacitor", "name": "C1", "nodes": ["k", "gnd"], "capacitance_f": 1e-8}}{far}]}}"#
+            );
+            let loaded = openkeito_model::load_str(&text).unwrap();
+            let mut sim = Simulator::from_model(&loaded.model).unwrap();
+            let mut stats = RunStats::default();
+            sim.run_loop(&mut |_, _| Ok(()), &mut stats).unwrap();
+            assert_eq!(stats.switching_by_parts, divided);
+            assert!(!sim.instant.is_pinned(0));
+            let parts = sim.each.iter().flat_map(|e| &e.parts);
+            assert!(parts.into_iter().all(|s| !s.instant.is_pinned(0)));
+        }
     }
 }

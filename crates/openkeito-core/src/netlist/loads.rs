@@ -119,6 +119,7 @@ pub(super) fn three_phase_current_source(
                 offset: 0.0,
             },
             stepped: false,
+            share: 1.0,
         }));
         currents.push(Quantity {
             suffix: format!(".{ph}"),

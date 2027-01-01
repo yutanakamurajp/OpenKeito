@@ -52,7 +52,10 @@ use std::f64::consts::PI;
 
 use openkeito_model::{self as model, Diagnostic};
 
-use super::{inject, phasor, volt, Element, Followed, Node, OperatingPoint, SignalResponse, Stage};
+use super::{
+    all_part_way, both_rhs, inject, part_way, phasor, volt, Element, Followed, Node,
+    OperatingPoint, SignalResponse, Stage, State,
+};
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::{SimError, Stages};
 
@@ -1928,12 +1931,14 @@ impl Element for SynchronousMachine {
     fn structure(&self, m: &mut dyn Stamp) {
         stamp_sequences(m, &self.bus, 2.0, 1.0);
     }
-    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
-        let red = self.reduced(stage.alpha);
-        let e = self.solve(t, stage, &red, self.guess(t, stage));
-        let j = self.sources(&red, &e, stage);
-        for p in 0..3 {
-            inject(b, self.bus[p], None, self.i_base * j[p]);
+    both_rhs! {
+        fn rhs(&self, t, stage, b) {
+            let red = self.reduced(stage.alpha);
+            let e = self.solve(t, stage, &red, self.guess(t, stage));
+            let j = self.sources(&red, &e, stage);
+            for p in 0..3 {
+                inject(b, self.bus[p], None, self.i_base * j[p]);
+            }
         }
     }
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
@@ -1943,6 +1948,10 @@ impl Element for SynchronousMachine {
     }
     fn has_operating_point(&self) -> bool {
         true
+    }
+    fn forget_operating_point(&mut self) {
+        self.pinned = (f64::NAN, 0.0, 0.0);
+        self.sensitivity = [[0.0; 2]; 2];
     }
     fn update_operating_point(&mut self, t: f64, stage: &Stage, x: &[f64]) -> OperatingPoint {
         let guess = self.guess(t, stage);
@@ -2001,6 +2010,32 @@ impl Element for SynchronousMachine {
         self.last_change = change;
         self.guess = [guess[0] + step[0], guess[1] + step[1]];
         OperatingPoint::RhsChanged
+    }
+    fn has_states(&self) -> bool {
+        true
+    }
+    /// The phase currents of the stator.
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        for k in 0..STATES - IA {
+            let (start, f_prev) = (self.y[IA + k], self.f_prev[IA + k]);
+            give(true, self.i_base * start, self.i_base * f_prev);
+        }
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        // As in `advance`.
+        let red = self.reduced(stage.alpha);
+        let e = self.solve(self.pinned.0, stage, &red, self.guess);
+        let i = self.currents(&red, &e, stage, x);
+        for (k, end) in i.into_iter().enumerate() {
+            let (start, f_prev) = (self.y[IA + k], self.f_prev[IA + k]);
+            give(State {
+                is_current: true,
+                start: self.i_base * start,
+                end: self.i_base * end,
+                f_prev: self.i_base * f_prev,
+                f: self.i_base * (stage.alpha * (end - start) - stage.c * f_prev),
+            });
+        }
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         // `update_operating_point` precedes every `advance`: the guess and
@@ -2133,6 +2168,15 @@ impl Element for SynchronousMachine {
         if let Some(shaft) = &mut self.shaft {
             shaft.saved = (shaft.y, shaft.f_prev, shaft.out);
         }
+    }
+    fn keep_share(&mut self, share: f64) {
+        all_part_way(&self.saved.0, &mut self.y, share);
+        if let Some(shaft) = &mut self.shaft {
+            all_part_way(&shaft.saved.0, &mut shaft.y, share);
+        }
+    }
+    fn share_of_current(&self, k: usize, i: f64, share: f64) -> f64 {
+        part_way(self.i_base * self.y[IA + k], i, share)
     }
     fn restore(&mut self) {
         (self.y, self.f_prev, self.out) = self.saved;
@@ -2568,5 +2612,48 @@ mod tests {
         assert_eq!((guess, order), (polynomial(5, 7.0), 4));
         // Without any point there is no guess.
         assert!(predict(&Points::default(), t, H, 2).is_none());
+    }
+
+    #[test]
+    fn a_share_of_a_part_is_kept_of_the_machine_and_its_shaft() {
+        // From y0 to y1 over the longer part: y0 + share (y1 - y0) is kept of
+        // every state, of the windings and of the masses of the shaft.
+        let catalog = model::component_catalog();
+        let info = catalog
+            .iter()
+            .find(|c| c.type_name == "synchronous_machine");
+        let mut example = info.unwrap().example.clone();
+        example.as_object_mut().unwrap().remove("type");
+        let m: model::SynchronousMachine = serde_json::from_value(example).unwrap();
+        let shaft: model::Shaft = serde_json::from_value(serde_json::json!({
+            "masses": [{"inertia_h_s": 1.5, "torque_share": 1.0}, {}],
+            "stiffness_pu_per_electrical_rad": [50.0],
+        }))
+        .unwrap();
+        let mut machine = SynchronousMachine::new(
+            &m,
+            [Some(0), Some(1), Some(2)],
+            [None; 2],
+            Some((&shaft, 1)),
+        );
+        let (y0, y1) = (
+            |k: usize| 1.0 + 0.25 * k as f64,
+            |k: usize| 3.0 - 0.5 * k as f64,
+        );
+        let share = 0.3;
+        let set = |machine: &mut SynchronousMachine, y: &dyn Fn(usize) -> f64| {
+            let shaft = machine.shaft.as_mut().unwrap();
+            let all = machine.y.iter_mut().chain(shaft.y.iter_mut());
+            all.enumerate().for_each(|(k, v)| *v = y(k));
+        };
+        set(&mut machine, &y0);
+        machine.save();
+        set(&mut machine, &y1);
+        machine.keep_share(share);
+        let shaft = machine.shaft.as_ref().unwrap();
+        for (k, &y) in machine.y.iter().chain(&shaft.y).enumerate() {
+            let expected = (1.0 - share) * y0(k) + share * y1(k);
+            assert!((y - expected).abs() < 1e-12, "state {k}: {y} {expected}");
+        }
     }
 }

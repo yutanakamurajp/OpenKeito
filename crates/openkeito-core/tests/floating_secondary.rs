@@ -201,36 +201,113 @@ fn a_thyristor_on_a_floating_secondary_opens_at_its_current_zero() {
     }
 }
 
-#[test]
-fn a_thyristor_held_by_the_rounding_of_its_own_potentials_is_reported() {
-    // The secondary starts at 1e5 V (every stray capacitance charged to it):
-    // the rounding of the potentials of the terminals of the thyristor is
-    // then 1e-14 times 7.3e9 times about 1e5 V, about 7 V, above the forward
-    // voltage of 3 V. It stays blocking from its gate on, and W274 says why.
-    let mut model = secondary(2e-14, false, "2s-dirk", "grid");
+/// `secondary` with every stray capacitance charged to 1e5 V.
+fn charged(c: f64, method: &str) -> Value {
+    let mut model = secondary(c, false, method, "grid");
     for c in model["components"].as_array_mut().unwrap() {
         if c["type"] == "capacitor" {
             c["initial_voltage_v"] = 1e5.into();
         }
     }
-    let out = run_model(&model);
-    let w: Vec<_> = out
-        .stats
-        .warnings
-        .iter()
-        .filter(|w| w.code == "W274")
-        .collect();
-    println!("{w:#?}");
-    assert_eq!(w.len(), 1, "{:?}", out.stats.warnings);
-    assert_eq!(w[0].path, "T1");
-    assert!(
-        w[0].message.contains("from t = 2.01e-3 s"),
-        "{}",
-        w[0].message
-    );
-    assert!(w[0].hint.contains("resistance to gnd"), "{}", w[0].hint);
-    let c = closings(&out);
-    assert!(c.first().is_none_or(|&t| t > 2.1e-3), "{c:?}");
+    model
+}
+
+#[test]
+fn a_thyristor_on_a_charged_floating_secondary_fires_at_its_gate() {
+    // The secondary starts at 1e5 V. The equation of its charge (#310) keeps
+    // the rounding of that potential out of the voltage of the thyristor:
+    // before it, about 7 V of rounding hid the forward voltage of 3 V.
+    for method in ["2s-dirk", "trapezoidal"] {
+        let out = run_model(&charged(2e-14, method));
+        let c = closings(&out);
+        assert!((c[0] - 2e-3).abs() < 1e-9, "{method}: {c:?}");
+        let w = &out.stats.warnings;
+        assert!(w.iter().all(|w| w.code != "W274"), "{method}: {w:?}");
+        let grounded = run_model(&secondary(0.0, true, method, "grid"));
+        let k = out.col("I(T1)");
+        let peak = grounded.rows.iter().fold(0.0_f64, |m, r| m.max(r[k].abs()));
+        for (a, b) in out.rows.iter().zip(&grounded.rows) {
+            assert!((a[k] - b[k]).abs() < 1e-6 * peak, "{method}");
+        }
+    }
+}
+
+#[test]
+fn a_thyristor_on_a_secondary_held_at_a_high_potential_fires_at_its_gate() {
+    // 1e10 ohm hold the secondary at 1e5 V, so that it does not float and no
+    // equation is replaced (#310). At 2 ms the forward voltage is 5 V times
+    // sin(36 deg), 2.94 V, below 1e-14 times the condition times 1e5 V, but the
+    // rounding of that voltage itself is far below it (#391), and the thyristor
+    // fires as on the secondary held at gnd.
+    //
+    // Its current, 5 V / 2 ohm at the most, is the voltage across its 1e-3 ohm.
+    // Each of the two potentials is known to 1e5 V times the epsilon of a double:
+    // 4.4e-8 A. The 1e10 ohm take at most 5 V / 1e10 ohm, 5e-10 A.
+    let peak = 5.0 / 2.0;
+    let tolerance = 2.0 * 1e5 * f64::EPSILON / 1e-3 + 5.0 / 1e10;
+    for method in ["2s-dirk", "trapezoidal"] {
+        let one_ohm = |mut model: Value| {
+            for c in model["components"].as_array_mut().unwrap() {
+                if c["name"] == "R2" || c["name"] == "Rd" {
+                    c["resistance_ohm"] = 1.0.into();
+                }
+            }
+            model
+        };
+        let mut held = one_ohm(charged(2e-16, method));
+        let components = held["components"].as_array_mut().unwrap();
+        components.push(
+            json!({"type": "voltage_source", "name": "EG", "nodes": ["h", "gnd"],
+            "waveform": {"type": "dc", "value": 1e5}}),
+        );
+        components.push(
+            json!({"type": "resistor", "name": "RG", "nodes": ["h", "q"],
+            "resistance_ohm": 1e10}),
+        );
+        let held = run_model(&held);
+        let grounded = run_model(&one_ohm(secondary(0.0, true, method, "grid")));
+        // The rounding from the condition would hide the 3 V.
+        assert!(1e-14 * held.stats.max_condition_estimate * 1e5 > 5.0);
+        assert_eq!(closings(&held), [2e-3], "{method}");
+        assert_eq!(closings(&grounded), [2e-3], "{method}");
+        assert_eq!(openings(&held), openings(&grounded), "{method}");
+        let w = &held.stats.warnings;
+        assert!(w.iter().all(|w| w.code != "W274"), "{method}: {w:?}");
+        let d = difference(&held, &grounded);
+        assert!(d * peak < tolerance, "{method}: {d:e}");
+    }
+}
+
+#[test]
+fn a_thyristor_on_a_secondary_at_a_high_potential_fires_at_its_gate() {
+    // The secondary starts at 1e5 V (every stray capacitance charged to it):
+    // 1e-14 times the condition estimate of 7.3e9 times 1e5 V is about 7 V, above
+    // the forward voltage of 2.94 V, and the thyristor stayed blocking (#309). The
+    // rounding of that voltage itself is far below it (#391, ADR 0032), and the
+    // thyristor fires at 2 ms, as on the secondary held at gnd.
+    for divide in [false, true] {
+        let build = |grounded| {
+            let mut m = secondary(2e-14, grounded, "2s-dirk", "grid");
+            for c in m["components"].as_array_mut().unwrap() {
+                if c["type"] == "capacitor" {
+                    c["initial_voltage_v"] = 1e5.into();
+                }
+            }
+            if divide {
+                divided(m)
+            } else {
+                m
+            }
+        };
+        let (floating, grounded) = (run_model(&build(false)), run_model(&build(true)));
+        assert_eq!(closings(&floating), [2e-3], "divided {divide}");
+        assert_eq!(closings(&grounded), [2e-3], "divided {divide}");
+        assert_eq!(openings(&floating), openings(&grounded), "divided {divide}");
+        let d = difference(&floating, &grounded);
+        assert!(d < 1e-9, "divided {divide}: {d:e}");
+        let warnings = &floating.stats.warnings;
+        assert!(warnings.iter().all(|w| w.code != "W274"), "{warnings:?}");
+    }
 }
 
 /// Three sources of 200 V (their sum 0) in a delta, each behind 1e-5 ohm and

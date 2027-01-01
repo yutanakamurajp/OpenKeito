@@ -818,3 +818,119 @@ fn excluded_60hz_source_before_included_50hz_source_does_not_override_init_frequ
     let di = r.departure("I(C1)", i_c, 2e-2);
     assert!(di < 0.005, "I(C1) departed from 50 Hz steady state: {di}");
 }
+
+// ------------------------------------------ small resistances (#515)
+
+/// A source of 126 kV (peak at t = 0) and a chain of branches in series to gnd:
+/// ohms and henries of each. The nodes are n0 (the source), n1, ..., and `stub`
+/// is a resistance from n2 to a node of its own. Returns the first rows, the
+/// largest departure of every node voltage from the phasors of the chain over
+/// t = 0 and over the run, relative to the source, and the warnings.
+fn departures_of_a_chain(
+    method: &str,
+    h: f64,
+    chain: &[(f64, f64)],
+    stub: Option<f64>,
+) -> (f64, f64, Vec<&'static str>) {
+    const PEAK: f64 = 126e3;
+    let node = |k: usize| match k == chain.len() {
+        true => "gnd".to_string(),
+        false => format!("n{k}"),
+    };
+    let mut components = vec![
+        json!({"type": "voltage_source", "name": "E", "nodes": ["n0", "gnd"],
+        "waveform": {"type": "sine", "amplitude": PEAK, "frequency_hz": 50.0, "phase_deg": 90.0}}),
+    ];
+    for (k, &(ohms, henries)) in chain.iter().enumerate() {
+        assert!((ohms == 0.0) != (henries == 0.0));
+        let mut c = json!({"name": format!("B{k}"), "nodes": [node(k), node(k + 1)]});
+        if ohms > 0.0 {
+            c["type"] = "resistor".into();
+            c["resistance_ohm"] = ohms.into();
+        } else {
+            c["type"] = "inductor".into();
+            c["inductance_h"] = henries.into();
+        }
+        components.push(c);
+    }
+    let z =
+        |b: &[(f64, f64)]| -> Complex64 { b.iter().map(|&(r, l)| Complex64::new(r, W * l)).sum() };
+    let current = PEAK / 2.0_f64.sqrt() / z(chain);
+    let mut expected: Vec<(String, Complex64)> = (1..chain.len())
+        .map(|k| (format!("n{k}"), current * z(&chain[k..])))
+        .collect();
+    if let Some(ohms) = stub {
+        components.push(
+            json!({"type": "resistor", "name": "STUB", "nodes": ["n2", "stub"],
+            "resistance_ohm": ohms}),
+        );
+        expected.push(("stub".into(), current * z(&chain[2..])));
+    }
+    let outputs: Vec<Value> = (expected.iter())
+        .map(|(n, _)| json!({"type": "node_voltage", "node": n}))
+        .collect();
+    let m = model(
+        method,
+        h,
+        100.0 * h,
+        "steady_state",
+        json!(components),
+        json!(outputs),
+    );
+    let r = run(&m);
+    let largest = |until: f64| {
+        (expected.iter())
+            .map(|(n, v)| r.departure(&format!("V({n})"), *v, until) / PEAK)
+            .fold(0.0, f64::max)
+    };
+    let codes = r.stats.warnings.iter().map(|w| w.code).collect();
+    (largest(0.0), largest(f64::INFINITY), codes)
+}
+
+/// Behind a reactor, a resistance R of some micro-ohms and a leakage lie 1.1e-16
+/// V/R of rounding in the current of the reactor, which the 1e-6 h of t = 0+
+/// turn into about 1 % of the voltage (1.4 % in the first circuit without
+/// refined phasors). The voltages are those of the voltage divider, over the run
+/// to the (w h)^2 of the method.
+#[test]
+fn a_small_resistance_leaves_the_first_row_at_the_phasors() {
+    let h = 1e-5;
+    for method in ["2s-dirk", "trapezoidal"] {
+        for (ohms, leakage) in [
+            (1e-6, 1e8),
+            (1e-5, 1e9),
+            (5e-5, 1e10),
+            (1e-3, 1e10),
+            (1.0, 1e6),
+        ] {
+            let chain = [
+                (0.1, 0.0),
+                (0.0, 5e-3),
+                (0.0, 0.1),
+                (ohms, 0.0),
+                (leakage, 0.0),
+            ];
+            let (first, run, codes) = departures_of_a_chain(method, h, &chain, None);
+            let what = format!("{method}, {ohms} ohm: {first:.1e}, {run:.1e}, {codes:?}");
+            assert!(first < 1e-5 && run < (W * h).powi(2), "{what}");
+            assert!(codes.is_empty(), "{what}");
+        }
+    }
+}
+
+/// The same where t = 0+ is solved over a wider interval (W222): two reactors
+/// and two small resistances (0.5 % without refined phasors).
+#[test]
+fn a_small_resistance_leaves_a_widened_start_at_the_phasors() {
+    let chain = [
+        (2.367, 0.0),
+        (0.0, 0.2198),
+        (7.626e-5, 0.0),
+        (0.0, 2.669e-4),
+        (5.287e-6, 0.0),
+        (1.81e9, 0.0),
+    ];
+    let (first, run, codes) = departures_of_a_chain("trapezoidal", 2e-6, &chain, Some(2.581e-6));
+    assert_eq!(codes, ["W222"]);
+    assert!(first < 1e-5 && run < 1e-5, "{first:.1e}, {run:.1e}");
+}

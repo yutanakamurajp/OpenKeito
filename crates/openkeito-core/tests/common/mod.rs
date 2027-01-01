@@ -15,6 +15,7 @@
 
 pub mod convergence;
 pub mod metamorphic;
+pub mod one_way;
 pub mod phasors;
 pub mod proptest_support;
 pub mod random_rings;
@@ -121,6 +122,37 @@ pub fn run_whole_switching(model: &Value) -> Run {
 /// Runs a model as it is.
 pub fn run_model(model: &Value) -> Run {
     try_run(model).unwrap_or_else(|e| panic!("run fails: {:?}", e.to_diagnostic()))
+}
+
+/// `ohms` from `node` to gnd, and a source that takes the current back. The two
+/// change nothing, but a set of nodes with `node` in it is then not one that
+/// something weak alone holds: it gets no sum of its equations.
+pub fn taken_back(node: &str, ohms: f64) -> [Value; 2] {
+    [
+        json!({"type": "resistor", "name": format!("Ztb_{node}"), "nodes": [node, "gnd"], "resistance_ohm": ohms}),
+        json!({"type": "vccs", "name": format!("Gtb_{node}"), "control": [node, "gnd"], "output": [node, "gnd"],
+            "transconductance_s": -1.0 / ohms}),
+    ]
+}
+
+/// Two coils of 0.1 H, joined by 1 nohm, from `source` through 1 kohm to gnd,
+/// for steps of `h`: once ZX has opened at 1.5 steps, the potential between them
+/// hangs on the coils alone. The matrix of a part of a step up to about 0.05 of
+/// it is then singular to rounding, that of a whole step is not. On an ideal
+/// source the island leaves the rest of the circuit as it is.
+pub fn island(source: &str, h: f64) -> Vec<Value> {
+    let mut c = vec![
+        json!({"type": "inductor", "name": "Z1", "nodes": [source, "z1"], "inductance_h": 0.1,
+            "initial_current_a": 0.0}),
+        json!({"type": "resistor", "name": "ZM", "nodes": ["z1", "z2"], "resistance_ohm": 1e-9}),
+        json!({"type": "inductor", "name": "Z2", "nodes": ["z2", "z3"], "inductance_h": 0.1,
+            "initial_current_a": 0.0}),
+        json!({"type": "resistor", "name": "ZR", "nodes": ["z3", "gnd"], "resistance_ohm": 1e3}),
+        json!({"type": "switch", "name": "ZX", "nodes": ["z2", "gnd"], "initially_closed": true,
+            "open_time_s": 1.5 * h, "open_at_current_zero": false, "off_resistance_ohm": 1e9}),
+    ];
+    c.extend(taken_back("z2", 1.0));
+    c
 }
 
 /// Runs a model with the given `simulation.switching`.

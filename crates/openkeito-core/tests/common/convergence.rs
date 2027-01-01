@@ -77,6 +77,7 @@ pub fn observed_orders(errors: &[f64]) -> Vec<f64> {
 /// The table of a study: step, error, ratio to the step before and observed
 /// order.
 pub fn table(steps: &[f64], errors: &[f64]) -> String {
+    // spaced on purpose: the header of the columns of the table.
     let mut s = String::from("h            error        ratio    order\n");
     for (k, (h, e)) in steps.iter().zip(errors).enumerate() {
         if k == 0 {

@@ -290,7 +290,7 @@ fn growth_time_constant(r: &[Vec<f64>], x: &[Vec<f64>], omega: f64) -> Option<f6
     );
     let (lambda, _) = crate::matrix::jacobi(&a);
     let least = lambda.iter().copied().fold(f64::INFINITY, f64::min);
-    (least < 0.0).then(|| 1.0 / (-least * omega))
+    (least < 0.0).then_some(1.0 / (-least * omega))
 }
 
 /// The branches of one single-phase unit as the solver builds it: the

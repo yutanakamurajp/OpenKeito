@@ -146,7 +146,16 @@ pub fn dc_part(model: &Model) -> DcPart {
         } else if let Some([a, b]) = converter_dc_nodes(c) {
             vec![(a.clone(), b.clone())]
         } else {
-            c.spec().connections()
+            match c {
+                // `connections` leaves it out when its characteristic has a
+                // segment of constant current, where it does not hold its
+                // nodes. It carries a direct current all the same (#358). An
+                // open series gap does not.
+                Component::NonlinearResistor(r) if r.sparkover_voltage_v.is_none() => {
+                    vec![(r.nodes[0].clone(), r.nodes[1].clone())]
+                }
+                _ => c.spec().connections(),
+            }
         };
         pairs.push(p);
     }

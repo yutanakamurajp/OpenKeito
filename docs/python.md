@@ -60,7 +60,11 @@ batch = openkeito.run_batch({"a": model_a, "b": model_b}, jobs=8)
 
 `run` and `scan` write the files of the command too when given `out` (`run(..., threads=N)`
 overrides `simulation.threads`, as `openkeito run --threads N`; it takes a number, and
-`"auto"` is written in the model). Invalid models and
+`"auto"` is written in the model; `thread_search="once"` or `"off"` measures the number of
+threads that pays off once or not at all, as
+[`--thread-search`](model.md#what-a-summaryjson-means); `"once"` is not recommended, as it can
+keep a slow number to the end: use `threads=N, thread_search="off"` when the fast number is
+known, otherwise the default). Invalid models and
 failed runs raise `openkeito.OpenKeitoError`, whose `diagnostics` are the errors of the
 summary (code, path, message, hint); the warnings found beside them are in its `warnings`,
 and `summary` is the whole document. With `check=False`, `run` and `scan` return the failed
@@ -85,6 +89,13 @@ model file that cannot be read (E300, its path after the case name), or
 threads that the system refuses to start (E302; `jobs=1` starts none) raise
 `OpenKeitoError` before anything runs.
 
+`run(..., output_thread=True)` lets a thread of its own write the rows and `events.csv`, and
+keep the rows, for runs whose steps must all be short. It needs a free processor beside those of
+the solver; with `result_format="binary"` a gain could be measured only where a circuit switches
+often
+([`--output-thread`](model.md#writing-the-rows-on-a-thread-of-their-own)). A `controller` is
+still called on the thread that called `run`.
+
 ### Binary results and `load_result`
 
 `run`, `scan` and `run_batch` take `result_format="csv"` (the default) or `"binary"`: with
@@ -101,6 +112,11 @@ with openkeito.load_result("out/buck", mmap=True) as result:   # no copy of the 
     result.time, result["V(out)"]                              # numpy views of the file
     frame = result.to_pandas(copy=False)                       # a DataFrame over the same memory
 ```
+
+A long run needs both, `out` and `keep_rows=False`, for a memory that does not grow with its
+length. Without `out` the summary holds every switching event (`all_events`), about 0.9 KB of
+memory for each while the run returns; with `out` they go to `events.csv` during the run. With
+`keep_rows=True` the rows stay in memory also when they are written into `out`.
 
 `openkeito.load_result(path, *, mmap=False, allow_partial=False)` reads a run or a scan back as a
 `Result`: from the output directory (`summary.json` and whichever of `result.okbin`,
@@ -129,7 +145,7 @@ values of the result (writing into it writes into the result; for a mapped resul
 is read-only and keeps the file mapped for as long as it is referenced, also after
 `close()`).
 
-Copies from the file to the arrays (measured: [performance.md](performance.md#binary-result-files)):
+Copies from the file to the arrays (measured: [performance.md](performance.md#binary-result-files-issue-25)):
 
 | Path | `result.time`, `result[column]` | `to_pandas(copy=False)` | `to_pandas()` |
 |---|---|---|---|
@@ -1345,7 +1361,7 @@ from openkeito.line_constants import fit_frequencies, fit_line, frequency_table
 
 table = frequency_table(conductors, fit_frequencies())     # 0.1 Hz to 1 MHz, 10 per decade, + 50 Hz and 10 kHz
 line = fit_line(table, length_km=50.0)                       # or fit_line((f_hz, z, y), 50.0), arrays F x N x N
-line.within_tolerance                                        # every error <= 1e-3
+line.within_tolerance                                        # errors <= 1e-3, between the points too; delays >= 0.99 length/c
 [(m.characteristic_admittance.order, m.propagation.order) for m in line.modes]
 component = line.component("LINE1", nodes=[["b1.a", "b1.b", "b1.c"], ["b2.a", "b2.b", "b2.c"]])
 ```
@@ -1365,29 +1381,101 @@ component = line.component("LINE1", nodes=[["b1.a", "b1.b", "b1.c"], ["b2.a", "b
   the left half plane, complex pairs allowed), each with the fewest poles from 0 to
   `max_poles` (default 30) whose error is within `tolerance` (default 1e-3,
   `FIT_TOLERANCE`): relative for Yc, absolute for A (|A| ≤ 1 and small at high frequencies).
-  P has no constant when it has poles. τ is searched below the phase delay ℓ·Im γ/ω at the
-  highest frequency, on a logarithmic grid of shortfalls from 1e-4 to 0.2 and then by golden
-  sections, for the smallest error of a fit of 16 poles (or of a constant, for a line
-  without losses).
+  P has no constant when it has poles; a number of poles with |A| > 1 somewhere is passed
+  over.
+- **Between the points of the table (#340).** The errors, for the choice and in the record
+  (`propagation_error`, `characteristic_admittance_error`), are the largest at the points
+  *and between them*. There R, L, G/ω and C are interpolated in log f through the six nearest
+  points and Yc and A computed from them, at 16 frequencies or more per turn of the phase
+  between the two ends of the search of τ, at least 4 in every interval, and around every
+  complex pole of the fit. Fits up to 0.39 met the tolerance at the points and could miss it
+  between them. No point is added to the table: what the interpolation itself leaves open
+  (six points against four, `interpolation_doubt`: below 1e-4 at 10 points per decade on the
+  lines tried) is taken off the errors, and above the tolerance it is a warning and
+  `within_tolerance` is false. Five points per decade were enough for lines up to 200 km. With
+  fewer than five points (close ones counted once, the one at 0 Hz of
+  `fit_phase_domain_line` not at all) nothing can be compared, and the doubt is infinite.
+  Of points closer together than a quarter of the gaps beside them (50 Hz and the 50.12 Hz
+  of 10 points per decade) the interpolation takes one: through both it would multiply the
+  rounding of the table by 46, where an even table multiplies it by 1.4 (3.1 at its ends). The fit itself and the check at the points keep every point.
+- **A table that is not smooth in a part of the band (#440).** Where a table has a kink,
+  noise or too few digits at low frequencies, every number of poles misses the tolerance
+  there by about the same, and the largest error over the band says nothing of the rest.
+  When Yc misses the tolerance, its number of poles is therefore chosen again: at a point that
+  lies off the polynomial through its neighbours by more than 0.1 of the tolerance the
+  tolerance is larger by three times the excess (by up to 300 times when no number of poles
+  meets that), elsewhere it stays, and no fit is taken that is anywhere further off the table
+  than five times the smallest error of the first choice. (That is against the numbers of the
+  table. Where these are wrong, the fit can follow a wrong point more closely than before, and
+  be further than five times off the line that the table stands for.) The weight of the
+  fundamental stays, also when its own point is rough: Yc there is that of the table. On 240
+  random lines with kinks of 1e-5 to 1e-3 below 0.5 to 60 Hz the error of Yc above the kink was
+  over 1.05e-3 on 58 before, up to 11 %, and on none since. A table that is rough at most of its
+  points, the highest frequency among them, is left as it is: it is too coarse, or has too few
+  digits, as a whole. So is a fit that is off by more than ten times what the points lie off
+  that polynomial. Either it lacks poles, and a larger `max_poles` helps, or the numbers are off
+  by an amount that changes gently with the frequency (a slow step or a hump over some points),
+  which more poles hardly mend and no warning places: when more poles do not help, doubt the
+  table. When the fit then taken still misses the tolerance, the warnings give every rough
+  stretch, for Yc and for A apart, up to the smooth points beside it, and the largest error
+  everywhere else (`rough_bands_hz` and `errors_away` of the mode), and `within_tolerance` is
+  false. A second choice that meets the tolerance, as a few do where the kink is small, gives no
+  warning, and `within_tolerance` can be true where it would have been false. Mend the numbers
+  there, or start the table above the stretch (end it below, where the stretch is at its top).
+  Leaving out the rows of the stretch alone mostly does not help, for the gap is then too wide.
+  **A is not chosen this way** and can stay far off: up to 0.45 % above the kink on the lines
+  above, but up to 14 % where the attenuation at low frequencies had been put to nearly 0, and
+  up to 87 % with wrong numbers in the middle or at the top of the band. Read its error. Three
+  limits. A smooth table of fewer than 10 points per decade can still count as rough when
+  `max_poles` is 12 or less, and then gets other poles than a choice by the largest error alone
+  (with 5 to 7 points mostly; two of the lines tried came out worse, by up to 1.8 times). Where
+  the resistance alone is off by 3 to 37 % below a step, Yc above the stretch can come out worse
+  than by the largest error alone: 19 of 3593 modes did, all of them outside the tolerance
+  either way, by 1.2 to 3.8 times (at 3.8 from 0.74 % to 2.8 %), mostly up to 40 times the
+  frequency of the step; `errors_away` shows it. And a wrong number in the row of the
+  fundamental alone, where that row stands beside a point of the grid (50 Hz beside 50.12 Hz),
+  is not found: Yc then stays off at high frequencies too, with W232 but without the place.
+- **Delay.** τ is searched below the phase delay ℓ·Im γ/ω at the highest frequency, on a
+  logarithmic grid of shortfalls from 1e-4 to 0.2 and then by golden sections, for the
+  smallest error of a fit of 16 poles (or of a constant, for a line without losses), and
+  **not below ℓ/c**: no wave is faster than light. A shorter delay can fit the band of an
+  overhead line as well, but its front comes too early, which shows above the band. Only
+  when no fit with ℓ/c or more meets the tolerance are delays from 1e-5 to 1e-2 below ℓ/c
+  tried, and the first that meets it is taken; if none does, the fit with ℓ/c or more stays,
+  with the warning. Tables rounded to four or five digits, constants that make the wave a
+  little faster than light, and losses that turn no phase can need this. A cable is slower
+  than the whole search, and the limit says nothing there.
+- **A table faster than light (#368).** Where the wave of the table itself is faster than
+  light, the search starts at the delay of the table, and a fit whose delay is below
+  0.99·ℓ/c is returned as it is, with a warning and `within_tolerance` false. Holding the
+  delay at 0.99·ℓ/c instead makes such fits far worse (on 12 tables 2 % too fast off by up to
+  0.98 in the band, where they are within 1.4e-3 as they are). **The JSON does not say it**:
+  its `fit` records the errors, which are small, so the validation (W232) is quiet. Read
+  `within_tolerance` or the warning when the line is made.
 - **Fundamental.** The point at `fundamental_frequency_hz` (default 50 Hz; `None` for no
   weight) has the weight `fundamental_weight` (default 100) in every least-squares problem,
   so that the steady state is close; the errors there are recorded. For the lines of
   `python/tests/test_fd_line.py` the weight brings the errors at 50 Hz from 1e-5 to 3e-4
-  down to below 1e-6 (for the three phases and the ground wire 4.6e-9 to 4.0e-7, for all
-  four lines 4.6e-9 to 4.9e-7) and moves the largest error over the band by less than 10 %.
+  down to below 1e-6 (for the three phases and the ground wire 2.8e-8 to 4.0e-7, for all
+  four lines 2.4e-8 to 4.9e-7) and moves the largest error over the band by less than 10 %.
 - **Warnings.** A fit that misses the tolerance with `max_poles`, or that fails the
   conditions of a passive mode on a dense grid from 1e-3 times the lowest to 1e3 times the
-  highest frequency (Re Yc ≤ 0 or |A| > 1), gives a Python warning; the validation repeats
-  both checks on the JSON (W232, W233). These conditions are necessary for the passivity
-  of the line, not sufficient (that depends on the admittances Yc·(1 ∓ A)/(1 ± A) of the
-  two-port), and nothing is done to enforce passivity.
+  highest frequency (Re Yc ≤ 0 or |A| > 1 + 1e-9), gives a Python warning; the validation
+  repeats both checks on the JSON (W232, W233). The conditions of a passive mode are
+  necessary for the passivity of the line, not sufficient (that depends on the admittances
+  Yc·(1 ∓ A)/(1 ± A) of the two-port), and nothing is done to enforce passivity. Three more
+  warnings are given in Python only: a table that is not smooth in a part of the band (above; it
+  comes with a fit that misses the tolerance), a table too coarse between its points, or with
+  too few digits (more points per decade, or more digits), and a delay over 1 % shorter than ℓ/c
+  (above), mostly from a wrong unit (Z and Y are per km). With all three `within_tolerance` is
+  false.
 - **dc (#160).** `fit_line` fits the band of the table (from 0.1 Hz with
   `fit_frequencies()`) and nothing holds the value at 0 Hz (the 0 Hz point of
   `fit_frequencies(dc=True)` is for `fit_phase_domain_line`). The dc resistance of the
   fitted line is therefore off: 12.29 Ω for the true 6 Ω of the one conductor of
   `python/tests/test_fd_line.py`, reached about 100 s after a dc voltage is applied;
-  11.4 to 11.5 Ω for the three phases and 15.3 to 16.2 Ω with the ground wire as a
-  conductor (after 30 s; numbers in [model.md](model.md#frequency-dependent-line)).
+  11.6 to 13.1 Ω for the three phases and 17.3 to 17.6 Ω with the ground wire as a
+  conductor (after 30 s, one phase at a time; numbers in [model.md](model.md#frequency-dependent-line)).
   Transients above about 0.1 Hz and the steady state at 50 Hz do not see it. For dc
   transmission or a long dc component, fit the line with `fit_phase_domain_line` and
   `fit_frequencies(dc=True)` (6.00 Ω on the same line, [below](#line-in-the-phase-domain)).
@@ -1404,7 +1492,9 @@ fourth conductor, and three phases with the ground wire eliminated (50 km, 100 o
 within 1e-3 with at most 16 poles per function, within 2e-3 at 40 points per decade between
 the points of the fit, Re Yc > 0 and |A| < 1 on the dense grid, and within 1e-6 at 50 Hz; a lossless table gives a constant
 and a delay without poles (to 1e-12); a table without the reference or fundamental
-frequency is refused. In the time domain these lines, energized at one conductor, follow the
+frequency is refused. Short lines from formulas (80 to 300 m, to 30 and 100 MHz) and a cable
+are within 1.05e-3 of their exact A between the points, and the delay of an overhead line is
+not below ℓ/c, nor more than 1 % below it from a rounded table. In the time domain these lines, energized at one conductor, follow the
 solution in the frequency domain (numbers in
 [numerical-method.md](numerical-method.md#frequency-dependent-lines)).
 
@@ -1452,7 +1542,7 @@ component = line.component("L", nodes=[[...N nodes...], [...N nodes...]])
 - **The point at 0 Hz.** `line_constants` at 0 Hz gives the dc resistances (no earth
   return, no reactance), and `fit_frequencies(dc=True)` puts 0 Hz first. That point has the
   weight 100 and the fundamental 10 in the fits, and the dc resistance of the fitted line is
-  then within 1.3e-6 of the true one, relative to the largest entry (3 phases of 1 and
+  then within 2.8e-7 of the true one, relative to the largest entry (3 phases of 1 and
   50 km, the double circuit of 1 km). Without it, a band from 0.1 Hz gave 2 to 4 times the
   dc resistance in our tests. A table without 0 Hz gets the point by a straight line
   through its two lowest points (`dc_extrapolated`; within 1e-3 for 3 phases of 1 km).
@@ -1464,12 +1554,26 @@ component = line.component("L", nodes=[[...N nodes...], [...N nodes...]])
   there is no support in the literature for taking them from all entries at once, so the
   fit records its error instead (`characteristic_admittance_error`, relative to
   √|Yc_ii·Yc_jj|, at most 4.9e-4 in the 60 random lines below).
+- **Between the points of the table (#371).** The errors of Yc and H, for the choice and in the
+  record, are the largest at the points and between them, from Z and Y interpolated as for
+  [`fit_line`](#frequency-dependent-line) (above 0 Hz; the grid from the search of the
+  delays, 0.05 of the longest). `interpolation_doubt` is what the table leaves open: above
+  1e-3 it is a warning and `within_rule` is false. So it is for a table whose fastest wave is
+  over 1 % faster than light at the highest frequency (as with `fit_line`, the JSON does not
+  say it: W236 reads the errors).
 - **H.** The modes whose delays at the highest frequency differ by less than 0.5 µs (or,
   in the second grouping tried, 0.1 µs) from the next form a group (the idea of [Morched,
   Gustavsen, Tartibi 1999], whose criterion is a phase angle at the top of the band). The
   poles of a group come from its modal functions e^{−γ_k ℓ}·e^{sτ}, and its delay τ is the
   one below the least phase delay of its modes at the highest frequency that gives the least
-  error (a logarithmic grid of shortfalls from 1e-5 to 0.05, then golden sections). The
+  error (a logarithmic grid of shortfalls from 1e-5 to 0.05, then golden sections), and **not
+  below ℓ/c** (#380): a shorter delay fits the band as well, for the poles make up for it, but
+  its front comes too early, which shows above the band. The limit holds for the fastest mode
+  of a group; the slower ones differ from the delay of the group by what the poles carry, as
+  before. Only when no candidate meets the rule below is the limit lowered, to 0.9999, 0.999
+  and 0.99 ℓ/c in turn: with the front exactly at ℓ/c a short line can ask for a correction of
+  the passivity far beyond the rule. (`fit_line` lowers it in seven steps; here every step
+  tries all the candidates.) A table faster than light keeps its own delay. The
   residues of all groups are then solved together in the phase domain [Gustavsen, Nordstrom
   2008, (8)], dropping the singular values below 1e-6 of the largest. [Gustavsen, Nordstrom
   2008, IV-C] drop small singular values to reduce the number of poles; here they keep the
@@ -1497,11 +1601,17 @@ component = line.component("L", nodes=[[...N nodes...], [...N nodes...]])
 - **The rule.** Candidates (the two groupings × 8 to `max_poles` (default 30) poles per
   group × equal weights or weights 1/√min_k|1 − e^{−γ_k ℓ}|) are tried in the order of the
   number of poles, and the first that meets all of these is taken: H within 1e-3
-  (absolute), |R/p| ≤ 10, the open and shorted halves at 0 Hz and at the fundamental within
-  3e-3 (2-norm, relative), the correction at most 1e-5 of ‖Yc(∞)‖, and the trapped charge
-  within 1 % of the leakage. Every number of the rule, and of the grouping (0.5 and 0.1 µs)
+  (absolute, at the points of the table and between them), |R/p| ≤ 10, the open and shorted
+  halves at 0 Hz and at the fundamental within 3e-3 (2-norm, relative), the correction at most 1e-5 of ‖Yc(∞)‖, and the trapped charge
+  within 1 % of the leakage. Of the candidates that meet it at one limit of the delay, the
+  first whose charging current is within 1 % is taken (`charging_error`: the admittance of one
+  end with the other open, with the correction, 2-norm, at the points of the table from 5 Hz
+  to 1 kHz), or the one with the least error. That is a choice and not a condition: a line
+  over 1 % is within the rule without a warning, and the limit of the delay is not lowered for
+  it (below, "Limit"). Every number of the rule, and of the grouping (0.5 and 0.1 µs)
   and of the cut of the singular values (1e-6), was set by measurement on lines of our own
-  while the fit was developed, not taken from the literature. The keywords
+  while the fit was developed, not taken from the literature. A number of poles that the
+  table does not determine (28 of them on 24 points) is passed over. The keywords
   `grouping_us`, `singular_value_cutoff` and `enforce_passivity` are there to show what each
   part does; the defaults are the rule.
 - **Trapped charge.** A line open at both ends after being charged keeps its charge except
@@ -1512,19 +1622,30 @@ component = line.component("L", nodes=[[...N nodes...], [...N nodes...]])
   three-phase direction, with all conductors at one voltage and the least and most over
   all directions are given in %. Without this condition the rule took fits that lost 35 to
   92 % of a charge on 3 phases of 1 to 5 km in a second (found while the rule was set).
-- **Outside the rule.** When no candidate meets the rule, the closest is returned (the
-  least of the worst ratio to its limit) with a warning that gives the errors, the
-  correction and the losses of a trapped charge; `within_rule` is false, and the validation
-  of the component gives W236 from the record in `fit`.
+- **Outside the rule.** When no candidate meets the rule, the closest is returned (the least
+  of the worst ratio to its limit) with a warning that gives the errors, the correction, the
+  losses of a trapped charge, the error of the charging current and the shortest delay;
+  `within_rule` is false, and the validation of the component gives W236 where an error, the
+  correction or the trapped charge recorded in `fit` is above its limit. A fit that is outside
+  the rule only for its delay gives no W236: the JSON does not record that reason, so only the
+  warning of Python and `within_rule` tell it (as for a table faster than light or too coarse).
+  A candidate is passed over when its correction, made with the finer grid, is above
+  1e-3 of Yc (100 times the limit of the rule): on some lines of tens to hundreds of metres
+  the finer grid finds a violation above the band that asks for a correction of up to many
+  times Yc, which all but shorts the line. Only where none is left are fits with a delay
+  below 0.99 ℓ/c looked at, always as outside the rule; and where none of these is usable
+  either, the one with the least correction is returned with a second warning that gives it.
 - `component(name, nodes=..., buses=...)` writes the JSON with `fit` (the record that W236
   reads). The numbers are written in full, the shortest text that reads back to the same
   double. **Keep ten significant digits or more** when the JSON is written by other means:
   the dc resistance of a fitted line moves with the digits of its poles and residues (3
-  phases of 1 km: 1.3e-5 with ten digits, 7.2e-4 with eight, 0.12 with six; the double
-  circuit of 1 km: 1.9e-4, 1.8e-2 and 1.8, relative to the largest entry).
+  phases of 1 km: 1.2e-5 with ten digits, 1.5e-3 with eight, 0.17 with six; the double
+  circuit of 1 km: 1.6e-4, 9.9e-3 and 1.1, relative to the largest entry).
 - One fit takes a few seconds to about 20 s (median 2 s and at most 7.7 s in the random
   lines below; 19 s for a long line of 6 conductors in a separate check, under load), most of it
-  the fine grid of the passivity of long lines.
+  the fine grid of the passivity of long lines. A line for which the limit of the delay has to
+  be lowered, or whose charging current no candidate brings within 1 %, tries all the
+  candidates of a limit and takes several times as long.
 - `examples/double_circuit_line.json` energizes one circuit of the untransposed double
   circuit of the tests (100 km, Carson's integral, 100 Ω·m) and shows the voltage induced on
   the other, open one: Yc 18 poles, 3 groups of 12 poles, passive without a correction.
@@ -1542,58 +1663,67 @@ ground wires eliminated, over 100 Ω·m):
   the table (37 points per decade) Yc and H are within 2e-3.
 - In the solver, against the exact solution (rms in % of the largest value of each column,
   both ends, 1 V behind 300 Ω on one conductor, the rest open): the double circuit of 200 km
-  0.027 at 0.2 µs (condition 0.2); 3 phases of 50 km 0.172 at 0.2 µs and 0.700 at 1 µs
+  0.028 at 0.2 µs (condition 0.2); 3 phases of 50 km 0.118 at 0.2 µs and 0.651 at 1 µs
   (conditions 0.5 and 1.5), where the `frequency_dependent_line` of `fit_line` on the same
-  table gives 0.220 and 0.662.
+  table gives 0.190 and 0.655.
 - A trapped charge (the line charged through 300 Ω and opened at 5 ms, 1 s at
   min(20 µs, τ/1.3)): lost from 0.105 to 0.995 s in the three-phase direction and with all
-  conductors at one voltage 2.727 and 2.873 % on 3 phases of 50 km (the fitted functions
-  2.757 and 2.909 %), 2.926 and 3.061 % on the double circuit of 200 km (2.965 and 3.098 %);
+  conductors at one voltage 2.869 and 3.027 % on 3 phases of 50 km (the fitted functions
+  2.903 and 3.075 %), 2.924 and 3.047 % on the double circuit of 200 km (2.963 and 3.083 %);
   the condition is 0.5 point from the functions and from 2.96 %.
 - Two-ports of the lines of 5 km and less (5 Hz to 1 kHz, 300 points, three-phase voltages
-  at one end): the currents with the far end shorted within 0.066 % and with it open
-  (charging) within 0.52 % of the exact ones (conditions 0.2 and 1 %).
+  at one end): the currents with the far end shorted within 0.059 % and with it open
+  (charging) within 0.44 % of the exact ones (conditions 0.2 and 1 %).
+- Above the band (1 to 10 MHz) H of 3 phases of 1 and 3 km and of the double circuit of 1 km is
+  within 0.1 of the exact one, where delays of 0.971 to 0.990 ℓ/c were off by 0.89 to 1.03. A
+  1.2/50 µs surge behind 400 Ω on conductor 1 of the 3 phases of 1 km (400 Ω at the other ends,
+  steps of 10 ns) induces the voltages of the exact solution within 0.7 % of their largest
+  value at every instant (9 % before).
 - Each part of the rule: the dc resistance within 1e-3 with the point at 0 Hz; ten digits
   hold it, six do not; without the correction 3 phases of 50 km are not passive (W237);
   without the cut of the singular values or with every mode in its own group the double
   circuit of 200 km over 1000 Ω·m meets the rule with no candidate of up to 12 poles.
-- A line outside the rule (3 phases of 3.8 km over 3000 Ω·m, losing 1.59 % more of a
-  trapped charge than the leakage): the warning and W236. Eight random lines of a fixed seed
+- A line outside the rule (3 phases of 3.8 km over 3000 Ω·m with `max_poles=12`, too few,
+  losing 6.1 % more of a trapped charge than the leakage): the warning and W236. Eight random
+  lines of a fixed seed
   meet the rule or say how far they are.
 
 On 60 random lines of seeds not used to set the rule (one or two circuits, 1 to 385 km,
-10 to 3000 Ω·m, 0 to 2 ground wires): 59 meet the rule; the one that does not is the line
-above. Of the 59: H within 8.9e-4, |R/p| at most 4.2, the correction at most 6.3e-6 of Yc,
-the departure of a trapped charge at most 0.98 % (median 0.13 %), passive on the fine grid
-of the fit, and the energization from three phases bounded over 20,000 steps. The step of 1 V at
-min(1 µs, τ/4) is within 1 % of the exact solution on 21 of the 60 (median 1.35 %, largest
-6.5 %, all above 1 % at 79 km or less); at a tenth of that step 37 of these 39 are within 1 %
-(median 0.42 %; 1.07 and 1.17 % on lines of 1.5 and 1.2 km). **Short lines need short
+10 to 3000 Ω·m, 0 to 2 ground wires): all 60 meet the rule, with H within 9.0e-4, |R/p| at
+most 7.4, the correction at most 6.8e-6 of Yc, the departure of a trapped charge at most
+0.84 % (median 0.09 %), passive on the fine grid of the fit, and the energization from three
+phases bounded over 20,000 steps. The shortest delay is 0.993 ℓ/c. The step of 1 V at
+min(1 µs, τ/4) is within 1 % of the exact solution on 23 of the 60 (median 1.30 %, largest
+6.7 %, all above 1 % at 68 km or less); at a tenth of that step 35 of these 37 are within 1 %
+(median 0.34 %; 1.19 and 1.29 % on lines of 1.5 and 1.2 km). **Short lines need short
 steps**: below about 30 km take 0.1 µs or less for fronts. The short-circuit currents of
 the lines of 5 km and less (22 lines, three-phase voltages, 5 Hz to 1 kHz) are within
-0.1 %, and their charging currents within 1 % except on three (2.33, 1.24 and 1.21 % on
-1.4, 3.8 and 1.0 km, the largest at 5 Hz). The cause is the passivity correction: without
-it the charging currents of these 22 lines and of the six of the tests are within 0.09 to
-0.19 % (a separate check), and with the exact Yc and the fitted H, or the fitted Yc and
-the exact H, within 0.14 and 0.056 %. The correction is a conductance (band-pass from 12 to
-144 Hz up to 0.7 to 9 kHz, with gain left at 5 Hz) against the small susceptance ωCℓ of a
-short line: 2.3 % at 5 Hz and 0.37 % at 50 Hz on the line of 1.4 km. The rule does not see
-this: its check of the two-port at 0 Hz and the fundamental is made before the correction
-(records of 6e-6 to 9e-6; with the correction the open half at 50 Hz is off by 3.1e-3 to
-3.6e-3 on the lines of 1.0 and 1.4 km and on the 3 phases of 1 km of the tests, against the
-3e-3 of the rule).
+0.07 %, and their charging currents within 1 % except on one (1.07 % at 5 Hz and 0.11 % at
+50 Hz, 2.3 km). The cause is the passivity correction: without it the charging currents of
+these 22 lines are within 0.12 %. The correction is a conductance (a band-pass with gain left
+at 5 Hz) against the small susceptance ωCℓ of a short line. The rule does not see this: its
+check of the two-port at 0 Hz and the fundamental is made before the correction.
 
-**Limit: the charging current of short lines.** On 210 random lines (the 60 above and 150 of
-other seeds, 90 of 1 to 385 km and 60 of 0.5 to 5 km), 198 meet the rule; of
-the 111 lines of 5 km and less, the charging current (three-phase direction, 5 Hz to 1 kHz)
-is more than 1 % off on 12, 10 of them within the rule, up to 2.51 % (3 phases of 2.3 km
-over 100 Ω·m), the largest near 5 Hz; the short-circuit currents are within 0.104 %. The
-cause is the passivity correction, as above. A rule that checks the two-port with the
-correction was tried and not taken: 189 of the 210 meet it and 7 of the 111 are more than
-1 % off (5 within the rule, still up to 2.51 %); the 9 lines it puts outside the rule (0.5
-to 1.3 km) had charging currents within 0.24 to 0.79 %, and it does not see 5 Hz. Where the
-charging current of a line below about 5 km matters, compare `admittance(s)` with the line
-constants at the frequencies of interest.
+**Limit: the charging current of short lines (#395).** On 210 random lines (the 60 above and 150 of
+other seeds, 90 of 1 to 364 km and 60 of 0.5 to 5 km), 196 meet the rule (194 before the
+limit of the delay; three came in, and one of 6 conductors, 540 m over 3000 Ω·m, that had met
+it with 0.954 ℓ/c went out: with 0.99 ℓ/c or more its trapped charge is 3.2 % off). Of the 110 lines of 5 km and less, the charging current of three-phase
+voltages (5 Hz to 1 kHz) is more than 1 % off on 4 within the rule, up to 1.46 %, the largest
+at 5 Hz (16, up to 3.4 %, before a closer candidate was preferred); the short-circuit currents
+are within 0.16 %. `charging_error` counts every direction of the voltages and is larger: above
+1 % on 18 of the 99 lines within the rule, up to 5.4 %, and on lines of 20 to 500 m it can be
+tens of per cent. The cause is the passivity correction, as above. **It is no condition of the
+rule**: that would reject these correct lines for what the correction does and not the fit. (A
+check of the two-port at 0 Hz and the fundamental with the correction was tried too and not
+taken: it does not see 5 Hz.) Where the charging current of a line below about 5 km matters,
+read `charging_error`, and compare `admittance(s)` with the line constants at the frequencies
+of interest.
+
+**Limit: above the band (#394)** nothing is promised, as with `fit_line`. The limit at ℓ/c takes away
+the largest errors there on overhead lines: of the 210, H is off by more than 0.3 between 1 and
+10 MHz on 7 (60 before), 3 of them within the rule. It says nothing for a wave slower than
+light: a cable, a transposed line, a group of slower modes. Take the table to the highest
+frequency that the fronts of the study reach.
 
 References: [Morched, Gustavsen, Tartibi 1999], [Gustavsen, Nordstrom 2008],
 [Gustavsen 2008], [Deschrijver, Gustavsen, Dhaene 2009] and [Gustavsen 2013] as in

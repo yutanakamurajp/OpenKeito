@@ -21,15 +21,34 @@
 //! by iterative refinement (`linalg::refine`), which also tells a system
 //! that cannot be solved from one that can.
 
+mod lasting;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use super::operating_point::Rounds;
 use super::{Equations, RunStats, SimError, Simulator, MAX_OPERATING_POINT_ITERATIONS};
-use crate::element::{volt, DcBranch, Node, OperatingPoint, Tolerance};
-use crate::linalg::{refine, Complex64, FactorError, Scales, Solver, Stamp};
+use crate::element::nonlinear::ROUNDING as SEGMENT_ROUNDING;
+use crate::element::{volt, DcBranch, DcState, Node, OperatingPoint, Segmented, Tolerance};
+use crate::linalg::{
+    beyond, refine, residual_and_terms, AddTo, Compensated, Complex64, FactorError, Factors,
+    Scales, Solver, Stamp,
+};
 use crate::sparse::Triplets;
+use crate::sums::{self, Term, WeakSet};
+use openkeito_model::Diagnostic;
 
 /// The refinement of the linear solution must end with a correction below
 /// this, relative to the largest voltage or current of the connected set;
 /// otherwise the equations are singular to working precision.
 const REFINED: f64 = 1e-9;
+
+/// Voltages on the way of a dc solution (`Path`) are the same point where they are no
+/// farther apart than `REFINED` of the largest of their connected set. Where that finds
+/// no solution, and the run would stop, they are taken as the same within this part of
+/// it (`Simulator::dc_again`): an element at its breakpoint can go back and forth over it
+/// by a little more than `REFINED`.
+const SAME_POINT: f64 = 10.0 * REFINED;
 
 /// A voltage or a current of a diode below this fraction of the largest one
 /// of its connected set counts as zero: with refinement, and without it.
@@ -72,9 +91,16 @@ pub(super) const ROUNDING: f64 = 1e-9;
 /// capacitor joins to a higher one keeps its own scale down to this fraction.
 pub(super) const LEAST_BESIDE_CAPACITORS: f64 = 1e-2;
 
-/// The column sums of the node equations of a set below this fraction of
-/// their largest entry count as 0: the conductances between its own nodes
-/// cancel there, up to the rounding of their sum.
+/// Solutions along the path from the last solution of an iteration that did
+/// not settle (`Path`), for every segment of the characteristics. Each of them
+/// crosses one breakpoint; circuits made to need the path took up to 1.42 for a
+/// segment. No bound is proven, and this number ends a search that goes on.
+const PATH_SOLUTIONS_PER_SEGMENT: u64 = 3;
+
+/// The column sums of what leaves a set of nodes below this fraction of their
+/// largest entry count as 0: a dependent source whose gain cancels a
+/// conductance, up to the rounding of the sum. What joins the nodes of the set
+/// to each other is not in it.
 const CANCEL: f64 = 64.0 * f64::EPSILON;
 
 /// A set of node voltages that only capacitors join to the rest (#145): the
@@ -83,6 +109,209 @@ const CANCEL: f64 = 64.0 * f64::EPSILON;
 struct Island {
     row: usize,
     nodes: Vec<usize>,
+}
+
+/// How an attempt at the dc solution (`Simulator::dc_attempt`) starts again
+/// where its first solutions, from blocking diodes, do not settle.
+#[derive(Clone, Copy, PartialEq)]
+enum DcStart {
+    /// With conducting diodes, the converters at their rated voltage and the
+    /// nonlinear resistors in the segment of the origin, then in those in which
+    /// the first solutions left them. After that comes the path.
+    Origin,
+    /// The nonlinear resistors go on with their searches as they are, and the
+    /// range that each has found stays. After that comes the path.
+    Kept,
+    /// At once along the path, from the first solution with conducting diodes
+    /// and the converters at their rated voltage. They keep these states until
+    /// the path arrives. With a diode that blocks, a converter alone can hold
+    /// its node, as a negative conductance, and then the two sides of a
+    /// breakpoint can point at each other for ever.
+    Path,
+    /// From the states as they are, which are those of a solution nearby
+    /// (`Simulator::dc_search`): every solution is refined, and the iteration
+    /// does not start again from others.
+    Near,
+}
+
+/// Times ε² of the terms of an equation by which the residual of a solution of twice
+/// the precision may be off: a product and a sum in it are each rounded by ε² of
+/// their size, with a margin.
+const PRECISE_ROUNDING: f64 = 16.0;
+
+/// How often `Simulator::leave_steeper` puts an element into a flatter segment.
+/// Those left over keep the segments they have, and W227 says so.
+const MAX_FLATTER: usize = MAX_OPERATING_POINT_ITERATIONS as usize;
+
+/// W227: no try was left for the element `name` and `more` others.
+fn untried_warning(name: &str, more: usize) -> Diagnostic {
+    let others = match more {
+        0 => String::new(),
+        _ => format!(" and up to {more} more nonlinear resistors"),
+    };
+    Diagnostic::warning(
+        "W227",
+        "simulation.initialization",
+        format!(
+            "the dc solution ended its search after {MAX_FLATTER} tries of a flatter segment: it holds \
+             {name}{others} at a breakpoint by the steeper segment, although the steady state can \
+             lie elsewhere"
+        ),
+        "Compare the voltages of these components at t = 0 with those expected. Where a source \
+         fixes the voltage at the breakpoint (a load at its rated voltage), or the charge of the \
+         capacitors does in a part without a resistance to gnd, the start is right. Otherwise make \
+         the resistances to gnd smaller until this warning is gone, and add one to a part that has \
+         none: the steeper the segment, the smaller they must be, in inverse proportion to its \
+         slope. Or run parts of the circuit that do not touch as models of their own.",
+    )
+}
+
+/// W229: the solution of twice the precision puts the element `name` and `more` others
+/// into another segment than the one that the start keeps.
+fn wrong_side_warning(name: &str, more: usize) -> Diagnostic {
+    let others = match more {
+        0 => String::new(),
+        _ => format!(" and {more} more nonlinear resistors"),
+    };
+    Diagnostic::warning(
+        "W229",
+        "simulation.initialization",
+        format!(
+            "the dc solution holds {name}{others} at a breakpoint by the steeper segment, although \
+             the equations put it on the other side: no segments were found that agree with \
+             them, and voltages at t = 0 can be wrong"
+        ),
+        "Compare the voltages of these components at t = 0 with those expected. Make the resistances \
+         to gnd smaller until this warning is gone: the steeper the segment, the smaller they \
+         must be, in inverse proportion to its slope.",
+    )
+}
+
+/// What an attempt at the dc solution found, with every element in agreement.
+struct Settled {
+    solution: DcSolution,
+    /// The current of each inductor, with its element.
+    currents: Vec<(usize, f64)>,
+    /// The elements whose solution lies beyond the end of their segment, on the side of
+    /// a flatter one, each with that one: the solution of twice the precision tells it,
+    /// also where the voltage rounds to the breakpoint.
+    beyond: Vec<(usize, usize)>,
+    /// How many of them, from the first, that solution tells. The others are at the
+    /// breakpoint within the rounding of the voltage.
+    sure: usize,
+}
+
+/// A solution of twice the precision, x + lo.
+struct Precise<'a> {
+    lu: &'a Factors<f64>,
+    x: &'a [f64],
+    lo: Vec<f64>,
+    /// The largest correction of the last step to `lo`.
+    last: f64,
+    /// The sum of the magnitudes of the terms of every equation.
+    terms: Vec<f64>,
+}
+
+/// The equations of the dc solution.
+struct Equation {
+    matrix: Triplets<f64>,
+    islands: Vec<Island>,
+    /// The sets of nodes that little joins to the rest (`sums::weak_sets`):
+    /// the equation of `row` is the sum of theirs, in which the conductances
+    /// within the set cancel before they are rounded (#433).
+    sums: Vec<WeakSet>,
+    /// The node equations as the elements wrote them, where `sums` replace
+    /// some.
+    written: Option<Triplets<f64>>,
+}
+
+/// The phasor solution, and what one attempt at the dc solution leaves for the
+/// next: the states of the elements change between them, the circuit does not.
+struct Phasors<'a> {
+    x: &'a [Complex64],
+    shape: RefCell<Option<Rc<Shape>>>,
+    /// The positions of the entries that the last sparse solver was made for:
+    /// they alone decide the order of its columns.
+    order: RefCell<Option<Order>>,
+    /// How far apart the voltages of one point of a path are, relative to the largest one
+    /// of their connected set.
+    same_point: Cell<f64>,
+    /// A path has ended without a solution.
+    path_ended: Cell<bool>,
+}
+
+impl Phasors<'_> {
+    fn new(x: &[Complex64]) -> Phasors<'_> {
+        Phasors {
+            x,
+            shape: RefCell::new(None),
+            order: RefCell::new(None),
+            same_point: Cell::new(REFINED),
+            path_ended: Cell::new(false),
+        }
+    }
+}
+
+type Order = (Vec<(usize, usize)>, Rc<Solver>);
+
+/// What the states of the elements do not change.
+struct Shape {
+    inductors: Rc<Inductors>,
+    at_rest: Vec<bool>,
+    scales: Scales,
+    /// `Simulator::dc_sets`.
+    unknown_of: Vec<Option<usize>>,
+    group: Vec<usize>,
+}
+
+impl Shape {
+    /// The connected set of the element `i`.
+    fn set_of(&self, i: usize) -> Option<usize> {
+        self.unknown_of[i].map(|u| self.scales.set[u])
+    }
+}
+
+/// Collects the entries of every element on its own.
+struct Each<'a> {
+    entries: Vec<(usize, usize, f64)>,
+    /// The first entry of every element that wrote one.
+    starts: Vec<usize>,
+    /// The element that writes, set by the caller.
+    element: &'a std::cell::Cell<usize>,
+    last: usize,
+}
+
+impl Stamp for Each<'_> {
+    fn add(&mut self, row: usize, col: usize, value: f64) {
+        if self.last != self.element.get() {
+            self.last = self.element.get();
+            self.starts.push(self.entries.len());
+        }
+        self.entries.push((row, col, value));
+    }
+}
+
+/// The way from the last solution of an iteration that did not settle to an
+/// operating point, one breakpoint after the other (Katzenelson 1965).
+struct Path {
+    /// The solution reached.
+    point: Vec<f64>,
+    /// The breakpoints crossed at this point: the element and the place of the
+    /// breakpoint among those of its characteristic. Several elements can be at
+    /// a breakpoint at the same point, and the rounding of the solutions could
+    /// send them back and forth in turn for ever.
+    crossed: Vec<(usize, usize)>,
+}
+
+impl Path {
+    /// The voltages of the point have moved, each unknown of `by` by so much. It is another
+    /// point where one has moved farther than the width of its connected set
+    /// (`Simulator::path_widths`).
+    fn moved(&mut self, mut by: impl Iterator<Item = (usize, f64)>, widths: &[f64], set: &[usize]) {
+        if by.any(|(u, by)| by.abs() > widths[set[u]]) {
+            self.crossed.clear();
+        }
+    }
 }
 
 /// Disjoint sets of 0..n.
@@ -387,8 +616,9 @@ impl Inductors {
         }
     }
 
-    fn stamp(&self, m: &mut dyn Stamp) {
+    fn stamp(&self, m: &mut dyn Stamp, element: &std::cell::Cell<usize>, elements: usize) {
         for (k, l) in self.list.iter().enumerate() {
+            element.set(elements + k);
             let k = self.first + k;
             crate::element::stamp_branch_current(m, l.a, l.b, k, l.flux.is_none());
             for &(j, share) in l.flux.iter().flatten() {
@@ -407,19 +637,47 @@ impl Simulator {
         inductors: &Inductors,
         at_rest: &[bool],
         touched: &mut [bool],
-    ) -> (Triplets<f64>, Vec<Island>) {
-        let mut t = Triplets {
+    ) -> Equation {
+        let element = std::cell::Cell::new(0);
+        let mut each = Each {
             entries: Vec::with_capacity(8 * touched.len()),
+            starts: Vec::new(),
+            element: &element,
+            last: usize::MAX,
         };
         self.layout
-            .assemble_indexed(&self.elements, &mut t, |idx, e, m| {
+            .assemble_indexed(&self.elements, &mut each, |idx, e, m| {
                 if self.dc_part[idx] {
+                    element.set(idx);
                     e.stamp_dc(m);
                 }
             });
-        inductors.stamp(&mut t);
-        t.entries
-            .retain(|&(row, col, _)| !at_rest[row] && !at_rest[col]);
+        inductors.stamp(&mut each, &element, self.elements.len());
+        let Each {
+            entries, starts, ..
+        } = each;
+        let mut is_node = vec![false; touched.len()];
+        for &u in &self.voltage_unknowns {
+            is_node[u] = true;
+        }
+        let mut terms = Vec::with_capacity(starts.len() + touched.len());
+        let mut t = Triplets {
+            entries: Vec::with_capacity(entries.len() + touched.len()),
+        };
+        for (k, &from) in starts.iter().enumerate() {
+            let to = starts.get(k + 1).copied().unwrap_or(entries.len());
+            let first = t.entries.len();
+            t.entries.extend(
+                (entries[from..to].iter()).filter(|&&(r, c, _)| !at_rest[r] && !at_rest[c]),
+            );
+            // The node equations and the others apart: a value that one of
+            // each holds with opposite signs does not cancel in a sum of nodes.
+            let own = &mut t.entries[first..];
+            own.sort_by_key(|&(row, ..)| !is_node[row]);
+            let nodes = own.partition_point(|&(row, ..)| is_node[row]);
+            sums::terms(&own[..nodes], &mut terms);
+            sums::terms(&own[nodes..], &mut terms);
+        }
         for &(row, col, _) in &t.entries {
             touched[row] = true;
             touched[col] = true;
@@ -427,9 +685,32 @@ impl Simulator {
         for (u, &seen) in touched.iter().enumerate() {
             if !seen {
                 t.entries.push((u, u, 1.0));
+                terms.push(Term::to_gnd(u, 1.0));
             }
         }
-        let islands = self.islands(&t.entries, touched);
+        let mut islands = self.islands(&t.entries, touched, &terms);
+        let mut sums = sums::weak_sets(&terms, &is_node);
+        if !sums.is_empty() && !islands.is_empty() {
+            // An island is a set that nothing joins to gnd. Taken as one that
+            // something does join, its sum gets the row that the sums within
+            // leave to it.
+            let written = terms.len();
+            terms.extend((islands.iter()).map(|i| Term::to_gnd(i.row, f64::MIN_POSITIVE)));
+            sums = sums::weak_sets(&terms, &is_node);
+            terms.truncate(written);
+            for island in &mut islands {
+                let widest = (0..sums.len())
+                    .filter(|&k| sums[k].nodes.contains(&island.row))
+                    .max_by_key(|&k| sums[k].nodes.len());
+                if let Some(k) = widest {
+                    island.row = sums.remove(k).row;
+                }
+            }
+        }
+        let written = (!sums.is_empty()).then(|| {
+            let (entries, _) = sums::system(&terms, &[], &sums, touched.len());
+            std::mem::replace(&mut t, Triplets { entries })
+        });
         for island in &islands {
             t.entries.retain(|&(row, ..)| row != island.row);
             let mut charge = Vec::new();
@@ -452,7 +733,12 @@ impl Simulator {
             }
             t.entries.extend(charge);
         }
-        (t, islands)
+        Equation {
+            matrix: t,
+            islands,
+            sums,
+            written,
+        }
     }
 
     /// The sets of node voltages whose node equations add up to 0 in every
@@ -462,7 +748,12 @@ impl Simulator {
     /// output of a `vcvs`) does not join the nodes it reads. A current that
     /// its own equation alone fixes (that of an open switch) joins nothing,
     /// and its column does not count.
-    fn islands(&self, entries: &[(usize, usize, f64)], touched: &[bool]) -> Vec<Island> {
+    fn islands(
+        &self,
+        entries: &[(usize, usize, f64)],
+        touched: &[bool],
+        terms: &[Term],
+    ) -> Vec<Island> {
         let size = touched.len();
         let mut is_voltage = vec![false; size];
         for &u in &self.voltage_unknowns {
@@ -476,17 +767,32 @@ impl Simulator {
         }
         let fixed = |u: usize| !coupled[u] && !is_voltage[u];
         let mut sets = Sets::new(size);
-        for &(row, col, value) in entries {
-            if value != 0.0 && is_voltage[row] && !fixed(col) {
-                sets.join(row, col);
+        // What a current from one node to another depends on does not join
+        // them: a dependent source in an island reads another system.
+        for t in terms {
+            match t.both_rows() {
+                Some((p, q)) => {
+                    if is_voltage[p] && is_voltage[q] && t.columns().any(|c| !fixed(c)) {
+                        sets.join(p, q);
+                    }
+                }
+                None => {
+                    for (row, col, _) in t.leaving(&[]) {
+                        if is_voltage[row] && !fixed(col) {
+                            sets.join(row, col);
+                        }
+                    }
+                }
             }
         }
         let set: Vec<usize> = (0..size).map(|u| sets.find(u)).collect();
         // The sum and the largest entry of every column over the node
-        // equations of a set.
+        // equations of a set, of what leaves the set: a value that an element
+        // wrote with both signs within the set is none, however small what is
+        // left beside it (#433).
         let mut sums: std::collections::HashMap<(usize, usize), (f64, f64)> =
             std::collections::HashMap::new();
-        for &(row, col, value) in entries {
+        for (row, col, value) in terms.iter().flat_map(|t| t.leaving(&set)) {
             if is_voltage[row] && !fixed(col) {
                 let s = sums.entry((set[row], col)).or_default();
                 s.0 += value;
@@ -639,63 +945,250 @@ impl Simulator {
         x_ac: &[Complex64],
         stats: &mut RunStats,
     ) -> Result<DcSolution, SimError> {
-        let n = self.labels.len();
         for i in 0..self.elements.len() {
             if self.dc_part[i] {
                 let e = &mut self.elements[i];
                 self.layout.with(i, x_ac, |x| e.take_dc_power(x));
             }
         }
+        let ac = &Phasors::new(x_ac);
+        let states: Vec<DcState> = self.elements.iter().map(|e| e.dc_state()).collect();
+        let warnings = stats.warnings.len();
+        let Settled {
+            solution, currents, ..
+        } = match self.dc_settled(ac, stats) {
+            Ok(found) => {
+                let found = self.leave_steeper(found, ac, stats);
+                self.dc_start_warnings(&found.solution.x, ac, stats);
+                found
+            }
+            Err(error @ SimError::DcOperatingPoint { .. }) => {
+                // The run would stop here (E206).
+                let reported = stats.warnings.split_off(warnings);
+                if let Some(found) = self.dc_search(ac, stats) {
+                    let searched = self.dc_search_warning(&found.solution.x);
+                    stats.warnings.extend(searched);
+                    found
+                } else if let Some(found) = self.dc_again(&states, ac, stats) {
+                    self.dc_start_warnings(&found.solution.x, ac, stats);
+                    found
+                } else {
+                    stats.warnings.extend(reported);
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        for i in 0..self.elements.len() {
+            if self.dc_part[i] {
+                let e = &mut self.elements[i];
+                self.layout.with(i, &solution.x, |x| e.init_from_dc(x));
+                if let Some(w) = self.layout.with(i, &solution.x, |x| e.dc_warning(x)) {
+                    stats.warnings.push(w);
+                }
+            }
+        }
+        for (element, current) in currents {
+            self.elements[element].add_dc_current(current);
+        }
+        Ok(solution)
+    }
+
+    /// The first of the attempts at `dc_solution` that settles.
+    fn dc_settled(&mut self, ac: &Phasors, stats: &mut RunStats) -> Result<Settled, SimError> {
+        let states: Vec<DcState> = self.elements.iter().map(|e| e.dc_state()).collect();
+        let warnings = stats.warnings.len();
+        let error = match self.dc_attempt(DcStart::Origin, None, ac, stats) {
+            Err(e @ SimError::DcOperatingPoint { .. }) => e,
+            result => return result,
+        };
+        // The run would stop here (E206).
+        let reported = stats.warnings.split_off(warnings);
+        for &start in self.other_dc_starts() {
+            for (e, state) in self.elements.iter_mut().zip(&states) {
+                e.set_dc_state(state);
+            }
+            if let Ok(solution) = self.dc_attempt(start, None, ac, stats) {
+                return Ok(solution);
+            }
+            stats.warnings.truncate(warnings);
+        }
+        stats.warnings.extend(reported);
+        Err(error)
+    }
+
+    /// The starts that can lead elsewhere than `DcStart::Origin`. They differ in
+    /// the segments of the nonlinear resistors, and in the diodes and the
+    /// converters that decide where these go; `DcStart::Kept` differs only
+    /// where a diode makes the iteration start again.
+    fn other_dc_starts(&self) -> &'static [DcStart] {
+        let any = |of: fn(&DcState) -> bool| {
+            (self.elements.iter().zip(&self.dc_part)).any(|(e, &on)| on && of(&e.dc_state()))
+        };
+        if !any(|s| matches!(s, DcState::Search(_))) {
+            &[]
+        } else if any(|s| matches!(s, DcState::Diode(_))) {
+            &[DcStart::Kept, DcStart::Path]
+        } else if any(|s| matches!(s, DcState::Converter(_))) {
+            &[DcStart::Path]
+        } else {
+            &[]
+        }
+    }
+
+    fn dc_shape(&self, ac: &Phasors) -> Result<Rc<Shape>, SimError> {
+        if let Some(shape) = &*ac.shape.borrow() {
+            return Ok(shape.clone());
+        }
+        let inductors = Inductors::new(self, &[])?;
+        let size = self.labels.len() + inductors.list.len();
+        let (set, unknown_of, group) = self.dc_sets(&inductors, size);
+        let mut is_voltage = vec![false; size];
+        for &i in &self.voltage_unknowns {
+            is_voltage[i] = true;
+        }
+        let shape = Rc::new(Shape {
+            inductors: Rc::new(inductors),
+            at_rest: self.dc_unknowns_at_rest(size),
+            scales: Scales { set, is_voltage },
+            unknown_of,
+            group,
+        });
+        *ac.shape.borrow_mut() = Some(shape.clone());
+        Ok(shape)
+    }
+
+    /// The solver for `matrix`: the last one where the entries have the same places.
+    fn dc_solver(&self, matrix: &Triplets<f64>, size: usize, ac: &Phasors) -> Rc<Solver> {
+        let places = || matrix.entries.iter().map(|&(row, col, _)| (row, col));
+        let sparse = self.linear_solver.is_sparse(size);
+        if let Some((of, solver)) = &*ac.order.borrow() {
+            if of.len() == matrix.entries.len() && places().eq(of.iter().copied()) {
+                return solver.clone();
+            }
+        }
+        let solver = Rc::new(Solver::new(sparse, size, |s| {
+            for &(row, col, value) in &matrix.entries {
+                s.add(row, col, value);
+            }
+        }));
+        if sparse {
+            *ac.order.borrow_mut() = Some((places().collect(), solver.clone()));
+        }
+        solver
+    }
+
+    /// One attempt at `dc_solution`, from the states of the elements. It changes
+    /// nothing that outlives it but what `Element::dc_state` holds and the counts
+    /// and warnings of `stats`. `tried`: the element that `leave_steeper` has put
+    /// into the flatter segment, and whether it was above.
+    fn dc_attempt(
+        &mut self,
+        start: DcStart,
+        mut tried: Option<(usize, bool)>,
+        ac: &Phasors,
+        stats: &mut RunStats,
+    ) -> Result<Settled, SimError> {
+        let n = self.labels.len();
         // The outputs left out of the forest of the inductors.
         let mut without: Vec<usize> = Vec::new();
-        let mut inductors = Inductors::new(self, &without)?;
+        let shape = self.dc_shape(ac)?;
+        let (at_rest, scales) = (&shape.at_rest, &shape.scales);
+        let mut inductors = shape.inductors.clone();
         let size = n + inductors.list.len();
         // Without an inductor the matrix is that of the resistances alone,
-        // which the run solves in the same way: it needs no refinement.
+        // which the run solves in the same way: it needs no refinement, unless
+        // an element is in doubt about its segment. Where only large
+        // resistances hold a node, the error of the solution can exceed the
+        // rounding that a segment in doubt may miss its voltage by, and the
+        // iteration would not end.
         let refined = !inductors.list.is_empty();
+        let trying = tried.is_some();
+        let mut doubted = false;
         let coils: Vec<usize> = inductors.list.iter().map(|l| l.element).collect();
         let label = |sim: &Simulator, k: usize| match k.checked_sub(n) {
             None => sim.labels[k].clone(),
             Some(l) => format!("I({})", sim.elements[coils[l]].name()),
         };
         let mut touched = vec![false; size];
-        let at_rest = self.dc_unknowns_at_rest(size);
-        let (pattern, _) = self.dc_entries(&inductors, &at_rest, &mut touched);
-        let new_solver = |pattern: &Triplets<f64>| {
-            Solver::new(self.linear_solver.is_sparse(size), size, |s| {
-                for &(row, col, value) in &pattern.entries {
-                    s.add(row, col, value);
-                }
-            })
-        };
-        let mut solver = new_solver(&pattern);
+        // The first solution takes these equations, unless the elements start
+        // from other states.
+        let equation = self.dc_entries(&inductors, at_rest, &mut touched);
+        let mut solver = self.dc_solver(&equation.matrix, size, ac);
+        let mut ready = (start != DcStart::Path).then_some(equation);
         // The error of the loops released, where their release fails too.
         let mut released: Option<SimError> = None;
-        let (set, unknown_of, group) = self.dc_sets(&inductors, size);
-        let mut is_voltage = vec![false; size];
-        for &i in &self.voltage_unknowns {
-            is_voltage[i] = true;
-        }
-        let scales = Scales { set, is_voltage };
         // A sine below this is the rounding of the phasor solution.
         let no_sine =
-            ZERO_SINE * (self.voltage_unknowns.iter()).fold(0.0_f64, |a, &i| a.max(x_ac[i].norm()));
+            ZERO_SINE * (self.voltage_unknowns.iter()).fold(0.0_f64, |a, &i| a.max(ac.x[i].norm()));
         let mut x = vec![0.0; size];
         let mut moved: Vec<usize> = Vec::new();
         // The iteration starts from blocking diodes. A converter behind one
         // then sees the resistance of the blocking diode, from which it cannot
         // draw its power: where the iteration does not settle, it starts once
         // more from conducting diodes.
+        //
+        // The nonlinear resistors then start from the segment of the origin,
+        // and, where that does not settle either, from the segments in which the
+        // first start left them. An arrester left far up its characteristic
+        // feeds a current back at a lower voltage; a limiter at the origin draws
+        // far too much at a higher one.
         let mut solutions = MAX_OPERATING_POINT_ITERATIONS;
+        if start == DcStart::Path {
+            solutions = 1;
+            for (e, _) in self.elements.iter_mut().zip(&self.dc_part).filter(|e| *e.1) {
+                e.restart_dc();
+            }
+        }
         let mut solution = 0;
+        // Once the iteration has not settled. From then on every solution is
+        // refined: the rounding of the others can send a diode without a
+        // current, or an element at a breakpoint, back and forth for ever
+        // (#387).
+        let mut unsettled = start == DcStart::Near;
+        let mut path: Option<Path> = None;
+        let mut left: Vec<(usize, usize)> = Vec::new();
+        let mut rounds = Rounds::new();
         while solution < solutions {
-            if solution == MAX_OPERATING_POINT_ITERATIONS {
-                for (e, _) in self.elements.iter_mut().zip(&self.dc_part).filter(|e| *e.1) {
+            let first = solution == MAX_OPERATING_POINT_ITERATIONS && path.is_none();
+            let second = solution == 2 * MAX_OPERATING_POINT_ITERATIONS && !left.is_empty();
+            if first || second {
+                // None are at hand here, so no test fails without this line.
+                // They come from a solution that releases a loop of inductors,
+                // which moves no element, and only one that moves some raises
+                // `solutions`: the 50th or 100th ends the iteration if it
+                // releases a loop. With `DcStart::Path` the limit is raised
+                // earlier, but then there is a path, and no restart. The line
+                // stays for a change of these limits: the equations would be
+                // those of the states before the restart.
+                ready = None;
+                for i in (0..self.elements.len()).filter(|&i| self.dc_part[i]) {
+                    let e = &mut self.elements[i];
+                    let segment = e.segmented().map(|s| s.segment());
+                    if start != DcStart::Origin && segment.is_some() {
+                        continue;
+                    }
                     e.restart_dc();
+                    if first && segment != e.segmented().map(|s| s.segment()) {
+                        left.extend(segment.map(|k| (i, k)));
+                    }
+                }
+            }
+            if second {
+                for (i, segment) in left.drain(..) {
+                    if let Some(e) = self.elements[i].segmented_mut() {
+                        e.set_segment(segment);
+                    }
                 }
             }
             solution += 1;
-            let (matrix, islands) = self.dc_entries(&inductors, &at_rest, &mut touched);
+            let Equation {
+                matrix,
+                islands,
+                sums,
+                written,
+            } = (ready.take())
+                .unwrap_or_else(|| self.dc_entries(&inductors, at_rest, &mut touched));
             let singular = |sim: &Simulator, k: usize| SimError::DcOperatingPoint {
                 unknown: Some(label(sim, k)),
                 components: Vec::new(),
@@ -745,36 +1238,43 @@ impl Simulator {
                 }
             }
             let mut b = vec![0.0; size];
-            for part in &self.layout.parts {
-                let b = &mut b[part.unknowns.clone()];
-                for idx in part.elements.clone() {
-                    if self.dc_part[idx] {
-                        self.elements[idx].rhs_dc(b);
-                    }
-                }
+            let sources = self.dc_sources();
+            for &(u, v) in &sources {
+                b[u] += v;
             }
             // An island has a steady state only without a direct current into
             // it; the equation of its charge has no source.
-            for island in &islands {
-                let into: f64 = island.nodes.iter().map(|&u| b[u]).sum();
+            let mut unbalanced: Vec<(&Island, f64)> = Vec::new();
+            // A source within a set cancels in its sum as the conductances do.
+            // Two islands are apart, so an unknown is in one.
+            let mut island_of = vec![None; size];
+            for (k, island) in islands.iter().enumerate() {
+                island.nodes.iter().for_each(|&u| island_of[u] = Some(k));
+            }
+            let sets_of = sums::sets_of(&sums, size);
+            let mut into_island = vec![Compensated::default(); islands.len()];
+            let mut into_set = vec![Compensated::default(); sums.len()];
+            for &(u, v) in &sources {
+                island_of[u]
+                    .into_iter()
+                    .for_each(|k: usize| into_island[k].add(v));
+                sets_of[u].iter().for_each(|&k| into_set[k].add(v));
+            }
+            for (k, island) in islands.iter().enumerate() {
+                let into = if sums.is_empty() {
+                    island.nodes.iter().map(|&u| b[u]).sum()
+                } else {
+                    into_island[k].value()
+                };
                 let size: f64 = island.nodes.iter().map(|&u| b[u].abs()).sum();
                 if into.abs() > CANCEL * size {
-                    let names: Vec<&str> = island
-                        .nodes
-                        .iter()
-                        .map(|&u| self.labels[u].as_str())
-                        .collect();
-                    return Err(SimError::DcOperatingPoint {
-                        unknown: Some(self.labels[island.row].clone()),
-                        components: Vec::new(),
-                        detail: format!(
-                            "a direct current of {:e} A flows into {}, which only capacitors \
-                             join to the rest",
-                            into.abs(),
-                            names.join(", ")
-                        ),
-                    });
+                    unbalanced.push((island, into));
                 }
+            }
+            for (s, sum) in sums.iter().zip(&into_set) {
+                b[s.row] = sum.value();
+            }
+            for island in &islands {
                 b[island.row] = 0.0;
             }
             // A node that only capacitors reach has no dc voltage; a direct
@@ -791,8 +1291,9 @@ impl Simulator {
             }
             lu.solve(&b, &mut x);
             stats.solves += 1;
-            if refined {
-                let r = refine(&lu, &matrix.entries, &b, &mut x, &scales);
+            let refining = refined || doubted || unsettled || trying || !sums.is_empty();
+            if refining {
+                let r = refine(&lu, &matrix.entries, &b, &mut x, scales);
                 stats.solves += r.solves;
                 if let Some((k, correction)) = r.stopped {
                     if correction.is_nan() || correction > REFINED {
@@ -807,15 +1308,109 @@ impl Simulator {
                     detail: format!("{} is not a finite number", label(self, k)),
                 });
             }
+            if let Some((i, above)) = tried.take() {
+                into_set.fill(Compensated::default());
+                let e = self.elements[i].segmented().expect("with segments");
+                let voltage = |x: &[f64]| self.layout.with(i, &x[..n], |x| e.branch_voltage(x));
+                // Back over the breakpoint while the others stay: it is at it.
+                let (v, k, ends) = (voltage(&x), e.segment(), e.curve().breakpoints());
+                let back = if above { v > ends[k] } else { v < ends[k - 1] };
+                // The voltage of the branch from 1 A into it, with the sums as in `b`,
+                // where it is not back.
+                let (mut at, mut unit) = (vec![0.0; n], vec![0.0; size]);
+                let mut into = vec![0.0; islands.len()];
+                for u in 0..n {
+                    at[u] = 1.0;
+                    let side = voltage(&at);
+                    at[u] = 0.0;
+                    unit[u] += side;
+                    island_of[u]
+                        .into_iter()
+                        .for_each(|k: usize| into[k] += side);
+                    sets_of[u].iter().for_each(|&k| into_set[k].add(side));
+                }
+                sums.iter()
+                    .zip(&into_set)
+                    .for_each(|(s, sum)| unit[s.row] = sum.value());
+                islands.iter().for_each(|island| unit[island.row] = 0.0);
+                // Into an island only capacitors take that current. They are the limit of
+                // conductances above 0, however small: their charge tells the side.
+                let flatter = back || into.iter().any(|&into| into != 0.0) || {
+                    let mut y = vec![0.0; size];
+                    lu.solve(&unit, &mut y);
+                    stats.solves += 1 + refine(&lu, &matrix.entries, &unit, &mut y, scales).solves;
+                    voltage(&y) > 0.0
+                };
+                if back || !flatter {
+                    return Err(self.unsettled(&[i], solution));
+                }
+            }
             let largest = scales.largest(&x);
             let zero = if refined { ZERO_REFINED } else { ZERO };
             moved.clear();
+            // A nonlinear resistor in a segment of constant current leaves an
+            // island too. The voltage of the island follows the current into
+            // it to the nearest end of such a segment (#358), one island at a
+            // time. All are judged first: one that can go no further has no
+            // steady state, whatever the others do.
+            let at = path.as_ref().map_or(&x, |p| &p.point);
+            let mut first = None;
+            for &(island, into) in &unbalanced {
+                let Some(end) = self.nearest_end(island, into > 0.0, &at[..n]) else {
+                    return Err(self.island_current(island, into));
+                };
+                first.get_or_insert((island, into, end));
+            }
+            let mut crossing = None;
+            if let Some((island, into, (i, next, reach))) = first {
+                crossing = Some((i, next));
+                if let Some(p) = &mut path {
+                    for &u in &island.nodes {
+                        p.point[u] += if into > 0.0 { reach } else { -reach };
+                    }
+                    let widths = self.path_widths(&x, &shape, ac);
+                    p.moved(
+                        island.nodes.iter().map(|&u| (u, reach)),
+                        &widths,
+                        &scales.set,
+                    );
+                }
+            } else if let Some(p) = &mut path {
+                // To the first breakpoint on the way to the solution.
+                let found = self.first_crossing(p, &x, &shape, ac);
+                let part = found.map_or(1.0, |f| f.2);
+                let by: Vec<(usize, f64)> = (self.voltage_unknowns.iter())
+                    .map(|&u| (u, part * (x[u] - p.point[u])))
+                    .collect();
+                for (p, x) in p.point.iter_mut().zip(&x) {
+                    *p += part * (x - *p);
+                }
+                p.moved(
+                    by.into_iter(),
+                    &self.path_widths(&x, &shape, ac),
+                    &scales.set,
+                );
+                crossing = found.map(|(i, next, _)| (i, next));
+            }
+            if let Some((i, next)) = crossing {
+                let e = self.elements[i].segmented_mut();
+                let e = e.expect("an element with segments");
+                if let Some(p) = &mut path {
+                    p.crossed.push((i, next.min(e.segment())));
+                }
+                e.set_segment(next);
+                moved.push(i);
+            }
+            // Where one has moved, `x` is no solution for the others to judge.
+            let judged = moved.is_empty();
             let mut switching = None;
             for i in 0..self.elements.len() {
-                if self.dc_part[i] {
+                // On the path the segments have been judged above.
+                let on_path = path.is_some() && self.elements[i].segmented().is_some();
+                if self.dc_part[i] && judged && !on_path {
                     let e = &mut self.elements[i];
                     let of = |voltage: bool| {
-                        unknown_of[i]
+                        shape.unknown_of[i]
                             .map_or(0.0, |u| largest[2 * scales.set[u] + usize::from(voltage)])
                     };
                     let tol = Tolerance {
@@ -824,6 +1419,7 @@ impl Simulator {
                         rounding: 0.0,
                     };
                     let op = self.layout.with(i, &x[..n], |x| e.update_dc(x, &tol));
+                    doubted |= op == OperatingPoint::Doubtful;
                     if op != OperatingPoint::Consistent {
                         moved.push(i);
                     }
@@ -832,7 +1428,7 @@ impl Simulator {
                         ..tol
                     };
                     let (e, layout) = (&self.elements[i], &self.layout);
-                    if layout.with(i, x_ac, |ac| {
+                    if layout.with(i, ac.x, |ac| {
                         layout.with(i, &x[..n], |x| e.sine_switches(ac, x, &tol))
                     }) {
                         switching.get_or_insert(i);
@@ -842,8 +1438,40 @@ impl Simulator {
             if !moved.is_empty() {
                 let diodes = (0..self.elements.len())
                     .any(|i| self.dc_part[i] && self.elements[i].conducting().is_some());
-                if solution == MAX_OPERATING_POINT_ITERATIONS && diodes {
+                let again = diodes && start != DcStart::Near;
+                if solution == MAX_OPERATING_POINT_ITERATIONS && again {
                     solutions = 2 * MAX_OPERATING_POINT_ITERATIONS;
+                }
+                if solution == 2 * MAX_OPERATING_POINT_ITERATIONS && !left.is_empty() {
+                    solutions = 3 * MAX_OPERATING_POINT_ITERATIONS;
+                }
+                // Elements that move together can go round the same segments for
+                // ever. One at a time, along the way from the last solution,
+                // they do not (Katzenelson 1965).
+                if solution == solutions && !unsettled {
+                    unsettled = true;
+                    for i in (0..self.elements.len()).filter(|&i| self.dc_part[i]) {
+                        if let Some(e) = self.elements[i].segmented_mut() {
+                            let v = self.layout.with(i, &x[..n], |x| e.branch_voltage(x));
+                            e.set_segment(e.curve().segment_of(v));
+                            let segments = e.curve().breakpoints().len() as u64 + 1;
+                            solutions += PATH_SOLUTIONS_PER_SEGMENT * segments;
+                            path.get_or_insert_with(|| Path {
+                                point: x.clone(),
+                                crossed: Vec::new(),
+                            });
+                        } else if start == DcStart::Path {
+                            self.elements[i].restart_dc();
+                        }
+                    }
+                    // Without such an element the iteration goes on.
+                    if path.is_none() {
+                        solutions += MAX_OPERATING_POINT_ITERATIONS;
+                    }
+                }
+                if path.is_none() && solution % MAX_OPERATING_POINT_ITERATIONS != 0 {
+                    let states = || Some(self.elements.iter().map(|e| e.dc_state()).collect());
+                    solution += rounds.left_out(solution, doubted, &x, states);
                 }
                 continue;
             }
@@ -858,12 +1486,14 @@ impl Simulator {
                     without.extend(inductors.list[k].outputs.iter().copied());
                 }
                 match Inductors::new(self, &without) {
-                    Ok(found) => inductors = found,
+                    Ok(found) => inductors = Rc::new(found),
                     Err(_) => return Err(error),
                 }
                 released = Some(error);
-                let (pattern, _) = self.dc_entries(&inductors, &at_rest, &mut touched);
-                solver = new_solver(&pattern);
+                rounds = Rounds::new();
+                let equation = self.dc_entries(&inductors, at_rest, &mut touched);
+                solver = self.dc_solver(&equation.matrix, size, ac);
+                ready = Some(equation);
                 continue;
             }
             if let Some(i) = switching {
@@ -889,36 +1519,80 @@ impl Simulator {
                     components: vec![name],
                 });
             }
-            for i in 0..self.elements.len() {
-                if self.dc_part[i] {
-                    let e = &mut self.elements[i];
-                    self.layout.with(i, &x[..n], |x| e.init_from_dc(x));
-                    if let Some(w) = self.layout.with(i, &x[..n], |x| e.dc_warning(x)) {
-                        stats.warnings.push(w);
-                    }
+            // How near an element is to a breakpoint only an accurate solution tells.
+            let near = self.steeper_ends(&x[..n]);
+            let mut judged = x[..n].to_vec();
+            let mut beyond_end = Vec::new();
+            if !near.is_empty() {
+                // What `b` leaves out by rounding.
+                let mut lost = vec![Compensated::default(); size];
+                for (u, v) in sources.iter().copied().chain(self.dc_source_roundings()) {
+                    lost[u].add(v);
+                    let summed = sets_of[u].iter().map(|&k| sums[k].row);
+                    summed
+                        .filter(|&row| row != u)
+                        .for_each(|row| lost[row].add(v));
+                }
+                lost.iter_mut().zip(&b).for_each(|(lost, b)| lost.add(-b));
+                let mut lost: Vec<f64> = lost.iter().map(Compensated::value).collect();
+                islands.iter().for_each(|island| lost[island.row] = 0.0);
+                let solves = &mut stats.solves;
+                if let Some((lo, last)) = beyond(&lu, &matrix.entries, &b, &lost, &x, solves) {
+                    judged.iter_mut().zip(&lo).for_each(|(x, lo)| *x += lo);
+                    let precise = Precise {
+                        lu: &lu,
+                        terms: residual_and_terms(&matrix.entries, &b, &x).1,
+                        x: &x,
+                        lo,
+                        last: last.iter().fold(0.0_f64, |m, v| m.max(v.abs())),
+                    };
+                    beyond_end = near;
+                    beyond_end.retain(|&(i, next)| {
+                        stats.solves += 1;
+                        self.crosses(i, next, &precise)
+                    });
+                } else if !refining {
+                    let mut y = x.clone();
+                    stats.solves += refine(&lu, &matrix.entries, &b, &mut y, scales).solves;
+                    judged.copy_from_slice(&y[..n]);
                 }
             }
-            for (l, &i) in inductors.list.iter().zip(&x[n..]) {
-                self.elements[l.element].add_dc_current(i);
+            let sure = beyond_end.len();
+            // Those at the breakpoint within the rounding of their voltage come after.
+            for end in self.ends_within_rounding(&judged) {
+                if !beyond_end.contains(&end) {
+                    beyond_end.push(end);
+                }
             }
             let sets = self.dc_voltage_sets(
                 &inductors,
-                &matrix,
+                written.as_ref().unwrap_or(&matrix),
                 &islands,
                 &scales.set,
-                &group,
+                &shape.group,
                 &x,
                 &touched,
             );
-            x.truncate(n);
+            let currents = coils.iter().copied().zip(x.drain(n..)).collect();
             touched.truncate(n);
-            return Ok(DcSolution { x, touched, sets });
+            return Ok(Settled {
+                solution: DcSolution { x, touched, sets },
+                currents,
+                sure,
+                beyond: beyond_end,
+            });
         }
+        ac.path_ended.set(ac.path_ended.get() || path.is_some());
+        Err(self.unsettled(&moved, solutions))
+    }
+
+    /// The error of the elements `moved` that still move after `solutions`.
+    fn unsettled(&self, moved: &[usize], solutions: u64) -> SimError {
         let names: Vec<String> = moved
             .iter()
             .map(|&i| self.elements[i].name().to_string())
             .collect();
-        Err(SimError::DcOperatingPoint {
+        SimError::DcOperatingPoint {
             unknown: None,
             detail: format!(
                 "the operating points of {} did not settle after {} solutions",
@@ -926,7 +1600,312 @@ impl Simulator {
                 solutions
             ),
             components: names,
-        })
+        }
+    }
+
+    /// The rounding of the voltage of the element `i`, `e`, in the solution `x`.
+    fn branch_rounding(&self, i: usize, e: &dyn Segmented, x: &[f64]) -> f64 {
+        let terminals = self.layout.with(i, x, |x| e.terminal_voltages(x));
+        SEGMENT_ROUNDING * f64::EPSILON * terminals
+    }
+
+    /// Whether the voltage of the element `i` in the solution `precise` lies in the segment
+    /// `next` beside its own, by more than that solution can miss: by the rounding of
+    /// its residual, carried to the voltage by one solution with the transposed
+    /// factors, by its last correction and by the rounding of `lo`.
+    fn crosses(&self, i: usize, next: usize, precise: &Precise) -> bool {
+        let Some(e) = self.elements[i].segmented() else {
+            return false;
+        };
+        let (n, size) = (self.labels.len(), precise.x.len());
+        let (mut at, mut c, mut y) = (vec![0.0; n], vec![0.0; size], vec![0.0; size]);
+        for u in 0..n {
+            at[u] = 1.0;
+            c[u] = self.layout.with(i, &at, |x| e.branch_voltage(x));
+            at[u] = 0.0;
+        }
+        precise.lu.solve_transpose(&c, &mut y);
+        let terms = y.iter().zip(&precise.terms).map(|(y, t)| (y * t).abs());
+        let of = |x: &[f64]| self.layout.with(i, &x[..n], |x| e.terminals_of(x));
+        let ([a, b], [c, d]) = (of(precise.x), of(&precise.lo));
+        let missed = PRECISE_ROUNDING * f64::EPSILON * f64::EPSILON * terms.sum::<f64>()
+            + 2.0 * precise.last
+            + SEGMENT_ROUNDING * f64::EPSILON * (c.abs() + d.abs());
+        let end = e.curve().breakpoints()[next.min(e.segment())];
+        let mut off = Compensated::default();
+        [a, -b, -end, c, -d]
+            .into_iter()
+            .for_each(|part| off.add(part));
+        let off = off.value();
+        off.abs() > missed && (off > 0.0) == (next > e.segment())
+    }
+
+    /// The elements of `steeper_ends` that the rounding of their voltage alone keeps from
+    /// the flatter segment or puts into it.
+    fn ends_within_rounding(&self, x: &[f64]) -> Vec<(usize, usize)> {
+        let mut near = self.steeper_ends(x);
+        near.retain(|&(i, next)| {
+            let e = self.elements[i].segmented().expect("with segments");
+            let v = self.layout.with(i, x, |x| e.branch_voltage(x));
+            e.curve()
+                .flatter_beside(e.segment(), v, self.branch_rounding(i, e, x))
+                == Some(next)
+        });
+        near
+    }
+
+    /// What the sources of `dc_sources` leave out by rounding.
+    fn dc_source_roundings(&self) -> Vec<(usize, f64)> {
+        self.dc_written(|e, b| e.rhs_dc_rounding(b))
+    }
+
+    /// The elements near an end of their segment with a flatter one beside it, each with
+    /// that one: within the distance in which a search is doubtful.
+    fn steeper_ends(&self, x: &[f64]) -> Vec<(usize, usize)> {
+        let beside = |i: usize| {
+            let e = self.elements[i].segmented().filter(|_| self.dc_part[i])?;
+            let v = self.layout.with(i, x, |x| e.branch_voltage(x));
+            let rounding = e.curve().doubtful_within();
+            let next = e.curve().flatter_beside(e.segment(), v, rounding)?;
+            Some((i, next))
+        };
+        (0..self.elements.len()).filter_map(beside).collect()
+    }
+
+    /// Whether a dependent source is in the dc part.
+    fn dc_beside_dependent_source(&self) -> bool {
+        let mut of_dc = self.elements.iter().zip(&self.dc_part);
+        of_dc.any(|(e, &on)| on && e.is_dependent_source())
+    }
+
+    /// The dc solution beyond `found`, in which an element may stand at the end of
+    /// its segment only because that is the steeper of two (#446). Each such one is
+    /// put into the flatter, one at a time. Where it comes back or the way from there
+    /// finds no solution, that of before stays.
+    ///
+    /// The flatter one tells the side of the breakpoint where its conductance and that
+    /// of the circuit, the others held in their segments, add up to more than 0. A
+    /// converter that draws power can prevent that (`dc_attempt` looks). Beside a
+    /// dependent source none is tried: a circuit with one can pass that look, which is
+    /// at the dc voltage of one element, and still be unstable (ADR 0050).
+    fn leave_steeper(&mut self, mut found: Settled, ac: &Phasors, stats: &mut RunStats) -> Settled {
+        let segments = |sim: &Simulator| -> Vec<Option<usize>> {
+            (sim.elements.iter())
+                .map(|e| Some(e.segmented()?.segment()))
+                .collect()
+        };
+        // The segments of the solutions so far. None is taken twice, which ends the search.
+        let mut seen = vec![segments(self)];
+        let (mut tries, mut after) = (0, 0);
+        if self.dc_beside_dependent_source() {
+            self.wrong_sides(&found.beyond[..found.sure], stats);
+            return found;
+        }
+        'found: loop {
+            let states: Vec<DcState> = self.elements.iter().map(|e| e.dc_state()).collect();
+            let warnings = stats.warnings.len();
+            // Those that the precise solution tells come first. In each group on from the
+            // element that has moved: those before it have had their turn.
+            let mut ends = found.beyond.clone();
+            let (sure, unsure) = ends.split_at_mut(found.sure);
+            for part in [sure, unsure] {
+                let passed = part.partition_point(|&(i, _)| i < after);
+                part.rotate_left(passed);
+            }
+            for (k, &(i, next)) in ends.iter().enumerate() {
+                if tries == MAX_FLATTER {
+                    let name = self.elements[i].name();
+                    (stats.warnings).push(untried_warning(name, ends.len() - k - 1));
+                    return found;
+                }
+                let Some(e) = self.elements[i].segmented_mut() else {
+                    continue;
+                };
+                let above = e.segment() > next;
+                tries += 1;
+                e.set_segment(next);
+                if let Ok(beyond) = self.dc_attempt(DcStart::Kept, Some((i, above)), ac, stats) {
+                    let now = segments(self);
+                    if !seen.contains(&now) {
+                        seen.push(now);
+                        after = i + 1;
+                        found = beyond;
+                        continue 'found;
+                    }
+                }
+                stats.warnings.truncate(warnings);
+                for (e, state) in self.elements.iter_mut().zip(&states) {
+                    e.set_dc_state(state);
+                }
+            }
+            self.wrong_sides(&ends[..found.sure], stats);
+            return found;
+        }
+    }
+
+    /// W229 for `ends`, which the start leaves on the wrong side.
+    fn wrong_sides(&self, ends: &[(usize, usize)], stats: &mut RunStats) {
+        if let Some(&(i, _)) = ends.first() {
+            let name = self.elements[i].name();
+            (stats.warnings).push(wrong_side_warning(name, ends.len() - 1));
+        }
+    }
+
+    /// The dc sources of every element, each on its own.
+    fn dc_sources(&self) -> Vec<(usize, f64)> {
+        self.dc_written(|e, b| e.rhs_dc(b))
+    }
+
+    /// What `write` of every element of the dc part adds, each on its own.
+    fn dc_written(
+        &self,
+        write: impl Fn(&dyn crate::element::Element, &mut dyn AddTo<f64>),
+    ) -> Vec<(usize, f64)> {
+        let mut written = Vec::new();
+        struct Own<'a> {
+            first: usize,
+            written: &'a mut Vec<(usize, f64)>,
+        }
+        impl AddTo<f64> for Own<'_> {
+            fn add_to(&mut self, k: usize, v: f64) {
+                self.written.push((self.first + k, v));
+            }
+            fn take_from(&mut self, k: usize, v: f64) {
+                self.written.push((self.first + k, -v));
+            }
+        }
+        for part in &self.layout.parts {
+            for idx in part.elements.clone() {
+                if self.dc_part[idx] {
+                    let mut own = Own {
+                        first: part.unknowns.start,
+                        written: &mut written,
+                    };
+                    write(self.elements[idx].as_ref(), &mut own);
+                }
+            }
+        }
+        written
+    }
+
+    /// The nonlinear resistors that join the island to other nodes, each with
+    /// 1 when the voltage of its branch goes with that of the island, -1 when
+    /// it goes against it.
+    fn joining(&self, island: &Island) -> Vec<(usize, f64)> {
+        let mut inside = vec![0.0; self.labels.len()];
+        for &u in &island.nodes {
+            inside[u] = 1.0;
+        }
+        (0..self.elements.len())
+            .filter(|&i| self.dc_part[i])
+            .filter_map(|i| {
+                let e = self.elements[i].segmented()?;
+                let side = self.layout.with(i, &inside, |x| e.branch_voltage(x));
+                (side != 0.0).then_some((i, side))
+            })
+            .collect()
+    }
+
+    /// The element whose segment of constant current ends first when the
+    /// voltage of the island goes `up` (or down) from the solution `x`, and
+    /// the segment beyond. `None` when none ends that way.
+    fn nearest_end(&self, island: &Island, up: bool, x: &[f64]) -> Option<(usize, usize, f64)> {
+        let ends = self.joining(island).into_iter().filter_map(|(i, side)| {
+            let e = self.elements[i].segmented()?;
+            let (k, curve) = (e.segment(), e.curve());
+            if curve.line(k).0 != 0.0 {
+                return None;
+            }
+            let v = self.layout.with(i, x, |x| e.branch_voltage(x));
+            let (next, reach) = if (side > 0.0) == up {
+                (k + 1, curve.breakpoints().get(k)? - v)
+            } else {
+                let next = k.checked_sub(1)?;
+                (next, v - curve.breakpoints()[next])
+            };
+            Some((i, next, reach))
+        });
+        ends.min_by(|a, b| a.2.total_cmp(&b.2))
+    }
+
+    /// How far apart two solutions on the path can be and still be the same
+    /// point: the rounding of the solution `x`, for every connected set a fraction
+    /// of its own largest voltage. That of a circuit that does not touch it says
+    /// nothing of its rounding (#453).
+    fn path_widths(&self, x: &[f64], shape: &Shape, ac: &Phasors) -> Vec<f64> {
+        let mut widths = vec![0.0_f64; shape.scales.set.len()];
+        for &u in &self.voltage_unknowns {
+            let width = &mut widths[shape.scales.set[u]];
+            *width = width.max(ac.same_point.get() * x[u].abs());
+        }
+        widths
+    }
+
+    /// The first element that leaves its segment on the way from the point of
+    /// `path` to `x`, the segment beyond, and the part of the way to it. An
+    /// element that comes back through a breakpoint it crossed at this point is
+    /// at that breakpoint: only rounding tells its two sides apart.
+    fn first_crossing(
+        &self,
+        path: &Path,
+        x: &[f64],
+        shape: &Shape,
+        ac: &Phasors,
+    ) -> Option<(usize, usize, f64)> {
+        let n = self.labels.len();
+        let widths = self.path_widths(x, shape, ac);
+        let crossing = (0..self.elements.len())
+            .filter(|&i| self.dc_part[i])
+            .filter_map(|i| {
+                let e = self.elements[i].segmented()?;
+                let (k, curve) = (e.segment(), e.curve());
+                let [from, to] =
+                    [&path.point, x].map(|x| self.layout.with(i, &x[..n], |x| e.branch_voltage(x)));
+                if curve.holds(k, to, self.branch_rounding(i, e, &x[..n]), 0.0) {
+                    return None;
+                }
+                let up = curve.breakpoints().get(k).is_some_and(|&end| to > end);
+                let next = if up { k + 1 } else { k - 1 };
+                let end = curve.breakpoints()[next.min(k)];
+                let width = shape.set_of(i).map_or(0.0, |set| widths[set]);
+                if path.crossed.contains(&(i, next.min(k))) && (to - end).abs() <= width {
+                    return None;
+                }
+                let part = ((end - from) / (to - from)).clamp(0.0, 1.0);
+                Some((i, next, if part.is_nan() { 0.0 } else { part }))
+            });
+        crossing.min_by(|a, b| a.2.total_cmp(&b.2))
+    }
+
+    /// The error of a direct current into an island that nothing carries.
+    fn island_current(&self, island: &Island, into: f64) -> SimError {
+        let names: Vec<&str> = (island.nodes.iter())
+            .map(|&u| self.labels[u].as_str())
+            .collect();
+        let nodes = names.join(", ");
+        let components: Vec<String> = (self.joining(island).into_iter())
+            .map(|(i, _)| self.elements[i].name().to_string())
+            .collect();
+        let amperes = into.abs();
+        let detail = if components.is_empty() {
+            format!(
+                "a direct current of {amperes:e} A flows into {nodes}, which only capacitors \
+                 join to the rest"
+            )
+        } else {
+            let way = if into > 0.0 { "into" } else { "out of" };
+            format!(
+                "the direct current {way} {nodes} is {amperes:e} A more than {} can carry: at \
+                 any voltage beyond, the characteristic there gives a constant current, and \
+                 only capacitors join {nodes} to the rest besides",
+                components.join(" and ")
+            )
+        };
+        SimError::DcOperatingPoint {
+            unknown: Some(self.labels[island.row].clone()),
+            components,
+            detail,
+        }
     }
 
     /// The node voltages of the dc part by connected sets.
@@ -998,5 +1977,89 @@ impl Simulator {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn simulator() -> Simulator {
+        let text = r#"{
+          "format": "openkeito-model", "version": "0.24",
+          "simulation": { "time_step_s": 1e-5, "end_time_s": 1e-4, "linear_solver": "sparse" },
+          "components": [
+            { "type": "resistor", "name": "r", "nodes": ["a", "gnd"], "resistance_ohm": 1.0 }
+          ],
+          "outputs": [ { "type": "node_voltage", "node": "a" } ]
+        }"#;
+        let model = openkeito_model::load_str(text).unwrap().model;
+        Simulator::from_model(&model).unwrap()
+    }
+
+    fn solution(solver: &Solver, matrix: &Triplets<f64>, b: &[f64]) -> Vec<f64> {
+        let lu = solver
+            .factor(|m| {
+                for &(row, col, value) in &matrix.entries {
+                    m.add(row, col, value);
+                }
+            })
+            .unwrap();
+        let mut x = vec![0.0; b.len()];
+        lu.solve(b, &mut x);
+        x
+    }
+
+    /// The unknowns 0 and 1 are a set of small voltages, 2 is in a circuit of a large one.
+    #[test]
+    fn a_point_has_moved_by_the_width_of_the_set_that_moves() {
+        let (widths, set) = ([1e-6, 1e3], [0, 0, 1]);
+        let still_crossed = |by: [f64; 3]| {
+            let mut path = Path {
+                point: vec![0.0; 3],
+                crossed: vec![(7, 0)],
+            };
+            path.moved(by.into_iter().enumerate(), &widths, &set);
+            !path.crossed.is_empty()
+        };
+        assert!(still_crossed([1e-6, -1e-6, -1e3]));
+        assert!(!still_crossed([0.0, -2e-6, 0.0]));
+        assert!(!still_crossed([0.0, 0.0, 2e3]));
+    }
+
+    /// The column order depends on the places of the entries and on their
+    /// sequence, not on the values: it is the last one only where both agree.
+    #[test]
+    fn the_column_order_is_kept_only_for_the_same_places_in_the_same_sequence() {
+        let sim = simulator();
+        let ac = Phasors::new(&[]);
+        let matrix = |entries: &[(usize, usize, f64)]| Triplets {
+            entries: entries.to_vec(),
+        };
+        // Row 0 joins the unknowns 0 and 1.
+        let first = matrix(&[(0, 0, 2.0), (1, 1, 1.0), (2, 2, 1.0), (0, 1, 1.0)]);
+        let solver = sim.dc_solver(&first, 3, &ac);
+        assert_eq!(solution(&solver, &first, &[4.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
+
+        let values = matrix(&[(0, 0, 4.0), (1, 1, 2.0), (2, 2, 8.0), (0, 1, -2.0)]);
+        let kept = sim.dc_solver(&values, 3, &ac);
+        assert!(Rc::ptr_eq(&solver, &kept), "only the values differ");
+        assert_eq!(solution(&kept, &values, &[0.0, 4.0, 8.0]), [1.0, 2.0, 1.0]);
+
+        // As many entries: row 2 joins the unknowns 2 and 0.
+        let places = matrix(&[(0, 0, 2.0), (1, 1, 1.0), (2, 2, 1.0), (2, 0, 1.0)]);
+        let other = sim.dc_solver(&places, 3, &ac);
+        assert!(!Rc::ptr_eq(&solver, &other), "one entry is elsewhere");
+        assert_eq!(solution(&other, &places, &[2.0, 2.0, 4.0]), [1.0, 2.0, 3.0]);
+
+        let sequence = matrix(&[(2, 0, 1.0), (0, 0, 2.0), (1, 1, 1.0), (2, 2, 1.0)]);
+        let again = sim.dc_solver(&sequence, 3, &ac);
+        assert!(!Rc::ptr_eq(&other, &again), "the sequence differs");
+
+        // One entry more, after the same ones.
+        let mut longer = sequence.entries.clone();
+        longer.push((1, 0, 1.0));
+        let longest = sim.dc_solver(&matrix(&longer), 3, &ac);
+        assert!(!Rc::ptr_eq(&again, &longest), "one entry more");
     }
 }

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use openkeito_core::clock::Stopwatch;
 use openkeito_core::{FrequencyScanner, Simulator};
@@ -21,9 +22,12 @@ use sha2::{Digest, Sha256};
 pub mod binary;
 mod fault;
 pub mod output;
+mod writer;
 pub use binary::ResultFormat;
 use fault::Op;
+pub use openkeito_core::ThreadSearch;
 use output::{FORMAT_VERSION, RUN_SUMMARY, SCAN_SUMMARY};
+use writer::RowTarget;
 
 pub const EXIT_FAILED: u8 = 1;
 pub const EXIT_INVALID: u8 = 2;
@@ -458,7 +462,16 @@ pub fn compare_with_netlist(
 
 /// Shortest text that reads back as exactly the same number.
 pub fn number(v: f64) -> String {
-    format!("{v:e}")
+    let mut text = String::new();
+    push_number(&mut text, v);
+    text
+}
+
+/// Appends the text of `number` to `line`, without a string of its own for
+/// each value: a result file has one per column and row.
+fn push_number(line: &mut String, v: f64) {
+    use std::fmt::Write;
+    write!(line, "{v:e}").expect("a string takes any text");
 }
 
 /// Where the text of a result file goes: into the file (and its path), or
@@ -557,7 +570,15 @@ fn write_text(
 }
 
 fn write_events(w: &mut Sink, events: &[openkeito_core::SwitchEvent]) -> std::io::Result<()> {
-    writeln!(w, "time_s,component,action,interrupted_current_a")?;
+    write_events_header(w)?;
+    write_event_rows(w, events)
+}
+
+fn write_events_header(w: &mut Sink) -> std::io::Result<()> {
+    writeln!(w, "time_s,component,action,interrupted_current_a")
+}
+
+fn write_event_rows(w: &mut Sink, events: &[openkeito_core::SwitchEvent]) -> std::io::Result<()> {
     for e in events {
         let current = e.interrupted_current_a.map(number).unwrap_or_default();
         writeln!(
@@ -570,6 +591,68 @@ fn write_events(w: &mut Sink, events: &[openkeito_core::SwitchEvent]) -> std::io
         )?;
     }
     Ok(())
+}
+
+/// The switching events of a run as they come: what the summary says of
+/// them, and with an output directory events.csv, so that a long run does not
+/// keep them all in memory (ADR 0014). One thread at a time has it: that of
+/// the solver, or the one that writes the rows.
+#[derive(Default)]
+struct EventLog {
+    /// The first events (`SUMMARY_EVENTS`).
+    first: Vec<openkeito_core::SwitchEvent>,
+    count: usize,
+    counts: BTreeMap<String, BTreeMap<&'static str, u64>>,
+    /// events.csv, once it is made, or why it could not be written.
+    file: Option<std::io::Result<Sink>>,
+}
+
+impl EventLog {
+    /// Counts the next events of the run.
+    fn count(&mut self, events: &[openkeito_core::SwitchEvent]) {
+        let room = SUMMARY_EVENTS - self.first.len();
+        self.first
+            .extend_from_slice(&events[..events.len().min(room)]);
+        self.count += events.len();
+        for e in events {
+            if !self.counts.contains_key(&e.component) {
+                self.counts.insert(e.component.clone(), BTreeMap::new());
+            }
+            let of_component = self.counts.get_mut(&e.component).expect("inserted");
+            *of_component.entry(e.action).or_default() += 1;
+        }
+    }
+
+    /// Writes the next events into `path`. The first call makes the file, so
+    /// a run whose events never fill the buffer of the solver makes it after
+    /// its end. After a failure nothing more is written.
+    fn write(&mut self, path: &Path, events: &[openkeito_core::SwitchEvent]) {
+        let file = self.file.get_or_insert_with(|| {
+            let mut sink = Sink::create(path)?;
+            write_events_header(&mut sink)?;
+            Ok(sink)
+        });
+        if let Ok(sink) = file {
+            if let Err(e) = write_event_rows(sink, events) {
+                *file = Err(e);
+            }
+        }
+    }
+
+    /// Events that come during the run: an error ends it. The error itself
+    /// stays in `file` for the document of the failed run.
+    fn receive(
+        &mut self,
+        path: &Path,
+        events: &[openkeito_core::SwitchEvent],
+    ) -> std::io::Result<()> {
+        self.count(events);
+        self.write(path, events);
+        match &self.file {
+            Some(Err(e)) => Err(std::io::Error::new(e.kind(), e.to_string())),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Phasors of the steady state: name, unit, rms magnitude, angle (cosine
@@ -607,6 +690,15 @@ pub struct RunOptions {
     /// of the model: `--threads` of `openkeito run`, and 1 for the cases of
     /// a batch that runs several cases at the same time.
     pub threads: Option<usize>,
+    /// Whether the run measures how many of those threads pay off, and how
+    /// often (`--thread-search`). The rows, events and counts are the same.
+    pub thread_search: ThreadSearch,
+    /// Let a thread of its own write the rows, so that the solver does not
+    /// write them itself, and `events.csv` with them. The files are the same
+    /// byte for byte.
+    /// On one processor, or when the system refuses the thread, the thread
+    /// of the run writes them as without it. `scan` does not use it.
+    pub output_thread: bool,
     /// The folder that the paths of dll blocks are relative to: that of the
     /// model file. `None`: the current directory.
     pub model_dir: Option<PathBuf>,
@@ -958,11 +1050,11 @@ impl Table {
                 }
             } else {
                 self.line.clear();
-                self.line.push_str(&number(axis));
+                push_number(&mut self.line, axis);
                 for v in values.clone() {
                     self.line.push(',');
                     if let Some(v) = v {
-                        self.line.push_str(&number(v));
+                        push_number(&mut self.line, v);
                     }
                 }
                 self.line.push('\n');
@@ -998,10 +1090,89 @@ impl Table {
     }
 }
 
+/// What becomes of the rows of a run: the result file and the rows in
+/// memory, the statistics of the columns and the time of the last row. The
+/// row at which the file fails counts in none of them. In a binary file the
+/// rows before it in the same chunk are lost too: `Table::written` leaves them
+/// out, but the statistics, the time of the last row and the rows in memory
+/// keep them, also when the last chunk fails after the run.
+struct RowConsumer {
+    table: Table,
+    statistics: Statistics,
+    last_time: Option<f64>,
+    events: EventsFile,
+}
+
+/// events.csv of the output directory, and what becomes of its events.
+type EventsFile = Option<(PathBuf, Arc<Mutex<EventLog>>)>;
+
+fn receive_events(
+    file: &EventsFile,
+    events: &[openkeito_core::SwitchEvent],
+) -> std::io::Result<()> {
+    let (path, log) = file.as_ref().expect("events are sent into a directory");
+    let mut log = log.lock().expect("one thread at a time writes");
+    log.receive(path, events)
+}
+
+/// Lets the events of the run go into `file` while it goes on: from the
+/// thread that writes the rows, when there is one, or else from that of the
+/// solver.
+fn send_events<T: RowTarget>(
+    simulator: &mut Simulator,
+    sink: &mut writer::RowSink<T>,
+    file: EventsFile,
+) {
+    if file.is_none() {
+        return;
+    }
+    match sink.events() {
+        Some(mut over) => simulator.send_events_to(move |events| over.give(events)),
+        None => simulator.send_events_to(move |events| receive_events(&file, &events)),
+    }
+}
+
+impl RowConsumer {
+    fn new(table: Table, columns: usize, events: EventsFile) -> RowConsumer {
+        RowConsumer {
+            table,
+            statistics: Statistics::new(columns),
+            last_time: None,
+            events,
+        }
+    }
+}
+
+impl RowTarget for RowConsumer {
+    fn row(&mut self, t: f64, values: &[f64]) -> std::io::Result<()> {
+        self.table.row(t, values.iter().copied().map(Some))?;
+        self.statistics.add(values);
+        self.last_time = Some(t);
+        Ok(())
+    }
+
+    fn events(&mut self, events: Vec<openkeito_core::SwitchEvent>) -> std::io::Result<()> {
+        receive_events(&self.events, &events)
+    }
+}
+
 /// Thin wrapper around the production result writer (`Table`) for benchmark
 /// examples that compare compute-only runs against OKBIN v1 and CSV output.
 #[doc(hidden)]
-pub struct ResultWriter(Table);
+pub struct ResultWriter {
+    table: Table,
+    columns: usize,
+}
+
+impl RowTarget for ResultWriter {
+    fn row(&mut self, t: f64, values: &[f64]) -> std::io::Result<()> {
+        self.table.row(t, values.iter().copied().map(Some))
+    }
+
+    fn events(&mut self, _: Vec<openkeito_core::SwitchEvent>) -> std::io::Result<()> {
+        unreachable!("the benchmark keeps its events")
+    }
+}
 
 impl ResultWriter {
     /// Creates `result.csv` or `result.okbin` in `out` using the same writer,
@@ -1015,17 +1186,35 @@ impl ResultWriter {
     ) -> Result<Self, Vec<Diagnostic>> {
         let dir = OutDir::prepare(out, force)?;
         let table = Table::create(Some(&dir), format, false, columns, names, false, false)?;
-        Ok(Self(table))
+        Ok(Self {
+            table,
+            columns: names.len(),
+        })
     }
 
     /// Writes one time-domain result row.
     pub fn row(&mut self, time_s: f64, values: &[f64]) -> std::io::Result<()> {
-        self.0.row(time_s, values.iter().copied().map(Some))
+        RowTarget::row(self, time_s, values)
+    }
+
+    /// Runs `solve`, whose rows a thread of their own writes, as
+    /// `RunOptions::output_thread`. Returns what `solve` returned, the error
+    /// of the thread, and `timing.output_thread` of the summary (null when
+    /// the system refused the thread).
+    pub fn run_on_thread<R>(
+        &mut self,
+        solve: impl FnOnce(&mut dyn FnMut(f64, &[f64]) -> std::io::Result<()>) -> R,
+    ) -> (R, Option<std::io::Error>, Value) {
+        let columns = self.columns;
+        let driven = writer::drive(self, columns, true, |sink| {
+            solve(&mut |t, values| sink.row(t, values))
+        });
+        (driven.result, driven.error, json!(driven.report))
     }
 
     /// Flushes and closes the result file.
     pub fn finish(&mut self) -> std::io::Result<()> {
-        self.0.finish().map(|_| ())
+        self.table.finish().map(|_| ())
     }
 }
 
@@ -1158,6 +1347,7 @@ where
     if let Some(threads) = opts.threads {
         simulator.set_threads(threads);
     }
+    simulator.set_thread_search(opts.thread_search);
     let build_s = build_started.elapsed_s();
 
     let dir = match opts
@@ -1172,7 +1362,7 @@ where
     let columns = simulator.columns().to_vec();
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let columns_json = json!(columns);
-    let mut table = match Table::create(
+    let table = match Table::create(
         dir.as_ref(),
         opts.result_format,
         false,
@@ -1185,39 +1375,45 @@ where
         Err(e) => return RunOutput::invalid(RUN_SUMMARY, label, e),
     };
     let mut texts = Vec::new();
-    let mut last_time = None;
-    let mut stats_cols = Statistics::new(names.len());
+    let log = Arc::new(Mutex::new(EventLog::default()));
+    let events_file: EventsFile = (dir.as_ref()).map(|d| (d.path("events.csv"), Arc::clone(&log)));
+    let mut consumer = RowConsumer::new(table, names.len(), events_file.clone());
 
     let started = Stopwatch::start();
-    let (stats, result) = match controller {
-        ControllerArg::None => simulator.run_with_stats(|t, values| {
-            table.row(t, values.iter().copied().map(Some))?;
-            stats_cols.add(values);
-            last_time = Some(t);
-            Ok(())
-        }),
-        ControllerArg::Some {
-            interval_steps,
-            mut controller,
-        } => {
-            let signal_names = simulator.signal_names().to_vec();
-            let col_names = names.clone();
-            simulator.run_with_stats_and_controller(
-                |t, values| {
-                    table.row(t, values.iter().copied().map(Some))?;
-                    stats_cols.add(values);
-                    last_time = Some(t);
-                    Ok(())
-                },
+    let threaded = opts.output_thread && openkeito_core::available_threads() > 1;
+    let driven = writer::drive(&mut consumer, names.len(), threaded, |sink| {
+        send_events(&mut simulator, sink, events_file);
+        match controller {
+            ControllerArg::None => simulator.run_with_stats(|t, values| sink.row(t, values)),
+            ControllerArg::Some {
                 interval_steps,
-                move |t, columns, signals, updates| {
-                    controller(&col_names, &signal_names, t, columns, signals, updates)
-                },
-            )
+                mut controller,
+            } => {
+                let signal_names = simulator.signal_names().to_vec();
+                let col_names = names.clone();
+                simulator.run_with_stats_and_controller(
+                    |t, values| sink.row(t, values),
+                    interval_steps,
+                    move |t, columns, signals, updates| {
+                        controller(&col_names, &signal_names, t, columns, signals, updates)
+                    },
+                )
+            }
         }
+    });
+    let (stats, result) = driven.result;
+    let result = match driven.error {
+        Some(e) => Err(openkeito_core::SimError::Output(e)),
+        None => result,
     };
     // The rows written before a failure stay in result.csv.
     // The text kept in memory comes back after a failure too.
+    let RowConsumer {
+        mut table,
+        statistics,
+        last_time,
+        events: _,
+    } = consumer;
     let finished = table
         .finish()
         .map(|text| texts.extend(text.map(|t| ("result.csv", t))));
@@ -1231,14 +1427,9 @@ where
     };
     let mut warnings = loaded.warnings.clone();
     warnings.extend(stats.warnings.iter().cloned());
-    let mut counts: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
-    for e in &stats.events {
-        *counts
-            .entry(e.component.as_str())
-            .or_default()
-            .entry(e.action)
-            .or_default() += 1;
-    }
+    // The events not sent during the run: without a directory, all of them.
+    let mut log = std::mem::take(&mut *log.lock().expect("the run has ended"));
+    log.count(&stats.events);
     let mut summary = json!({
         "format": RUN_SUMMARY,
         "format_version": FORMAT_VERSION,
@@ -1270,7 +1461,7 @@ where
             "last_time_s": last_time,
             "time_column": "time_s",
             "columns": columns,
-            "statistics": stats_cols.to_json(&names),
+            "statistics": statistics.to_json(&names),
         },
         "warnings": warnings,
         "elapsed_s": elapsed_s,
@@ -1326,14 +1517,27 @@ where
             "run_s": stats.timing.total_s,
             "action_steps_s": stats.timing.action_steps_s,
         },
-        "events": &stats.events[..stats.events.len().min(SUMMARY_EVENTS)],
-        "event_count": stats.events.len(),
-        "events_truncated": stats.events.len() > SUMMARY_EVENTS,
-        "event_counts": counts,
+        "events": log.first,
+        "event_count": log.count,
+        "events_truncated": log.count > SUMMARY_EVENTS,
+        "event_counts": log.counts,
     });
     let object = summary.as_object_mut().expect("summary is an object");
     if !stats.artificial_lines.is_empty() {
         object["solver"]["artificial_lines"] = json!(stats.artificial_lines);
+    }
+    if let Some(moved) = &stats.moved_instants {
+        // The switching instants that an ill-conditioned matrix moved away
+        // from their commands (W276).
+        object.insert("moved_instants".into(), json!(moved));
+    }
+    if opts.thread_search != ThreadSearch::Repeat {
+        // Asked for by the caller, as `simulation.threads`.
+        object["simulation"]["thread_search"] = json!(opts.thread_search.as_str());
+    }
+    if let Some(report) = &driven.report {
+        // Only a run whose rows a thread of their own wrote.
+        object["timing"]["output_thread"] = json!(report);
     }
     if let Some(choice) = &stats.thread_choice {
         // How the run chose the threads of its steps solved part by part
@@ -1419,7 +1623,9 @@ where
     match &dir {
         Some(d) => {
             let path = d.path("events.csv");
-            if let Err(e) = write_text(Some(&path), |w| write_events(w, &stats.events)) {
+            log.write(&path, &stats.events);
+            let file = log.file.take().expect("made by the write");
+            if let Err(e) = file.and_then(Sink::finish) {
                 return RunOutput::failed(
                     RUN_SUMMARY,
                     label,
@@ -1578,3 +1784,72 @@ fn scan_to(
 /// files (the browser).
 #[cfg(feature = "native")]
 pub mod batch;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers of a row have the characters that `{:e}` gives each of
+    /// them alone, and read back as the same bits.
+    #[test]
+    fn the_numbers_of_a_row_are_the_shortest_texts_that_read_back() {
+        let mut values = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.1,
+            1e21,
+            5e-324,
+            -5e-324,
+            f64::MIN_POSITIVE,
+            f64::from_bits(f64::MIN_POSITIVE.to_bits() - 1),
+            f64::MAX,
+            f64::MIN,
+            f64::EPSILON,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        // Every bit pattern, by the generator splitmix64.
+        let mut state = 1u64;
+        for _ in 0..100_000 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            values.push(f64::from_bits(z ^ (z >> 31)));
+        }
+        let mut line = String::new();
+        for row in values.chunks(7) {
+            line.clear();
+            for &v in row {
+                push_number(&mut line, v);
+                line.push(',');
+            }
+            for (&v, text) in row.iter().zip(line.split(',')) {
+                assert_eq!(text, format!("{v:e}"));
+                assert_eq!(text, number(v));
+                let back: f64 = text.parse().unwrap();
+                assert!(back.to_bits() == v.to_bits() || (v.is_nan() && back.is_nan()));
+            }
+        }
+    }
+
+    /// A row of a CSV file, with the empty cell of a value that does not
+    /// exist.
+    #[test]
+    fn a_row_of_a_csv_file_leaves_a_missing_value_empty() {
+        let names = ["a", "b", "c"].map(String::from);
+        let format = ResultFormat::Csv;
+        let mut table =
+            Table::create(None, format, false, &json!([]), &names, false, true).unwrap();
+        let row = [Some(-0.0), None, Some(1.5e-7)];
+        table.row(2e-5, row.into_iter()).unwrap();
+        table
+            .row(3.0, [None, None, Some(f64::NAN)].into_iter())
+            .unwrap();
+        let text = table.finish().unwrap().unwrap();
+        assert_eq!(text, "time_s,a,b,c\n2e-5,-0e0,,1.5e-7\n3e0,,,NaN\n");
+    }
+}

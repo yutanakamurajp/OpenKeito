@@ -788,3 +788,112 @@ fn a_capacitor_across_the_output_of_a_vcvs_starts_without_current() {
         }
     }
 }
+
+fn arrester(name: &str, a: &str, b: &str, table: [[f64; 2]; 2]) -> Value {
+    json!({"type": "nonlinear_resistor", "name": name, "nodes": [a, b],
+        "characteristic": {"type": "table", "symmetric": true,
+            "voltage_v": [table[0][0], table[1][0]], "current_a": [table[0][1], table[1][1]]}})
+}
+
+/// Nodes that a small resistance joins, that only inductors hold at t = 0+, with
+/// an arrester below its dead band (#425): in every rotation of the components and
+/// with both linear solvers the voltage of `node` is `exact(t)`, within 1e-9 of
+/// `volts`, in the row of t = 0 and the `steps` after it. In some of the rotations the
+/// first interval is widened (W222), which only `at_any_interval` leaves comparable.
+fn check_below_the_dead_band(
+    components: &[Value],
+    simulation: (&str, f64, u32),
+    node: &str,
+    volts: f64,
+    at_any_interval: bool,
+    exact: &dyn Fn(f64) -> f64,
+) {
+    let (method, h, steps) = simulation;
+    let (mut off, mut compared) = (Vec::new(), 0);
+    for solver in ["dense", "sparse"] {
+        for first in 0..components.len() {
+            let mut components = components.to_vec();
+            components.rotate_left(first);
+            let r = run_model(&json!({
+                "format": "openkeito-model", "version": "0.16",
+                "simulation": {"time_step_s": h, "end_time_s": f64::from(steps.max(1)) * h,
+                    "method": method, "linear_solver": solver},
+                "components": components}));
+            let warnings = &r.stats.warnings;
+            assert!(warnings.iter().all(|w| w.code == "W222"), "{warnings:?}");
+            if !(at_any_interval || warnings.is_empty()) {
+                continue;
+            }
+            compared += 1;
+            let v = r.col(&format!("V({node})"));
+            for (row, &t) in r.rows.iter().zip(&r.t).take(steps as usize + 1) {
+                if (row[v] - exact(t)).abs() > 1e-9 * volts {
+                    off.push((solver, first, t, row[v], exact(t)));
+                }
+            }
+        }
+    }
+    assert!(compared >= components.len(), "{compared} runs compared");
+    assert!(
+        off.is_empty(),
+        "solver, first component, time, voltage, expected: {off:?}"
+    );
+}
+
+/// 125.7 kV behind a reactor, and an arrester that conducts from 147.371 kV on: no
+/// current flows, and the node is at the voltage of the source. It was at the end of
+/// the dead band in the first row.
+#[test]
+fn an_arrester_behind_a_reactor_starts_below_its_dead_band() {
+    let circuit = [
+        resistor("R", "a", "b", 0.0003429),
+        source("E", "s", "gnd", 125.7e3),
+        arrester("Z", "b", "gnd", [[147_371.0, 0.0], [176_800.0, 58.51]]),
+        inductor("L", "s", "a", 91.51),
+    ];
+    let run = ("2s-dirk", 5e-5, 0);
+    check_below_the_dead_band(&circuit, run, "b", 125.7e3, true, &|_| 125.7e3);
+}
+
+/// The load is behind a second reactor, and holds nothing at t = 0+: over the
+/// interval eps of the first row the voltage divides as L / eps + R. It was at the
+/// other end of the dead band, -750 kV in place of 30.3 kV.
+#[test]
+fn a_load_behind_a_reactor_does_not_turn_the_sign_of_the_first_row() {
+    let (h, volts) = (1e-6, 500e3);
+    let circuit = [
+        resistor("R3", "b", "c", 1.577e-5),
+        arrester("Z", "a", "gnd", [[750e3, 0.0], [825e3, 277.1]]),
+        resistor("R2", "a", "b", 1e-6),
+        inductor("L1", "r", "a", 1.548),
+        resistor("RL", "d", "gnd", 5213.0),
+        inductor("L2", "c", "d", 0.1),
+        resistor("R1", "s", "r", 100.0),
+        source("E", "s", "gnd", volts),
+    ];
+    let eps = 1e-6 * h;
+    let (above, below) = (100.0 + 1.548 / eps, 0.1 / eps + 5213.0 + 1.677e-5);
+    let first = volts * below / (above + below);
+    assert!((first - 30_339.807).abs() < 1e-3);
+    check_below_the_dead_band(&circuit, ("2s-dirk", h, 0), "a", volts, false, &|_| first);
+}
+
+/// No current flows here either: every node follows the source. Under the trapezoidal
+/// rule the wrong first row, 122.263 kV, came back in every second row to the end.
+#[test]
+fn a_wrong_first_row_does_not_swing_on_under_the_trapezoidal_rule() {
+    let volts = 125.7e3;
+    let circuit = [
+        resistor("R1", "s", "r", 1.991),
+        resistor("R2", "a", "b", 1.256e-5),
+        resistor("R3", "b", "c", 1.523e-5),
+        inductor("L", "r", "a", 0.03459),
+        json!({"type": "voltage_source", "name": "E", "nodes": ["s", "gnd"],
+            "waveform": {"type": "sine", "amplitude": volts, "frequency_hz": 50.0,
+                "phase_deg": 90.0}}),
+        arrester("Z", "b", "gnd", [[129_137.0, 0.0], [155e3, 89.82]]),
+    ];
+    let source = |t: f64| volts * (std::f64::consts::TAU * 50.0 * t).cos();
+    let run = ("trapezoidal", 1e-5, 50);
+    check_below_the_dead_band(&circuit, run, "a", volts, true, &source);
+}

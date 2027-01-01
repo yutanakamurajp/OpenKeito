@@ -6,27 +6,31 @@
 use openkeito_model::Diagnostic;
 
 use super::{
-    inject, instant, phasor, stamp_conductance, volt, Element, Node, OperatingPoint, Stage,
-    Tolerance,
+    both_rhs, inject, instant, part_way, phasor, stamp_conductance, volt, DcState, Element, Node,
+    OperatingPoint, Stage, State, Tolerance,
 };
-use crate::linalg::{Complex64, Stamp};
+use crate::linalg::{AddTo, Compensated, Complex64, Stamp};
 
 /// A piecewise-linear function y(x) through points with strictly increasing
 /// x, continued beyond both ends with the outermost segments. Segment k
 /// lies between the points k and k + 1; in it y = slope[k] x + intercept[k].
 #[derive(Clone)]
-pub(crate) struct Piecewise {
+pub struct Piecewise {
     /// Upper end of every segment but the last.
     bounds: Vec<f64>,
     slope: Vec<f64>,
     intercept: Vec<f64>,
-    /// By how much x may lie outside a segment and still count as inside:
-    /// rounding of a solution that lies on a breakpoint must not move the
-    /// segment. 1e-12 of the largest |x| of the points.
+    /// The points of the table.
+    points: Vec<[f64; 2]>,
+    /// The most by which x may lie outside a segment and still count as inside:
+    /// 1e-12 of the largest |x| of the points. What counts is the rounding of x
+    /// (`holds`): beside a steep segment of a long table this alone is a current
+    /// that shows (#364).
     tight: f64,
-    /// The same when the search contradicts itself, which rounding of a
-    /// badly conditioned solution on a breakpoint does: 1e-6 of the largest
-    /// |x|, the relative threshold of the diode states.
+    /// Within this of a breakpoint a search that contradicts itself is
+    /// `OperatingPoint::Doubtful`, which rounding of a badly conditioned
+    /// solution can do: 1e-6 of the largest |x|, the relative threshold of
+    /// the diode states.
     loose: f64,
 }
 
@@ -47,9 +51,72 @@ impl Piecewise {
             bounds: points[1..n].iter().map(|p| p[0]).collect(),
             slope,
             intercept,
+            points: points.to_vec(),
             tight: 1e-12 * scale,
             loose: 1e-6 * scale,
         }
+    }
+
+    /// y(x) = slope x + intercept in segment `k`.
+    #[inline]
+    pub fn line(&self, k: usize) -> (f64, f64) {
+        (self.slope[k], self.intercept[k])
+    }
+
+    /// The slopes as conductances from `a` to `b`, the least no more than `least`.
+    fn range(&self, a: Node, b: Node, least: f64) -> super::Range {
+        super::Range {
+            a,
+            b,
+            least: self.slope.iter().fold(least, |s, &g| s.min(g)),
+            most: self.slope.iter().fold(0.0, |s, &g| s.max(g.abs())),
+        }
+    }
+
+    /// What the intercept of segment `k` leaves out of the line through the end of the
+    /// segment that carries less: with a steep segment the intercept is large, and its
+    /// rounding is a current that shows beside a large resistance (#448).
+    pub fn intercept_rounding(&self, k: usize) -> f64 {
+        let (a, b) = (self.points[k], self.points[k + 1]);
+        let [x, y] = if a[1].abs() <= b[1].abs() { a } else { b };
+        let (g, j) = (self.slope[k], self.intercept[k]);
+        let p = g * x;
+        let e = g.mul_add(x, -p);
+        let mut s = Compensated::default();
+        for v in [y, -p, -j, -e] {
+            s.add(v);
+        }
+        s.value()
+    }
+
+    /// Whether x lies in segment k or misses it by no more than its rounding `own`
+    /// (at most `Piecewise::tight`) and `allowed` beyond that.
+    #[inline]
+    pub fn holds(&self, k: usize, x: f64, own: f64, allowed: f64) -> bool {
+        self.outside(k, x, self.tight.min(own) + allowed).is_none()
+    }
+
+    /// The distance from a breakpoint within which a contradicted search is
+    /// doubtful.
+    pub fn doubtful_within(&self) -> f64 {
+        self.loose
+    }
+
+    /// The flatter neighbour of segment k, where `x`, known to within `rounding`,
+    /// lies at the breakpoint between them. With the line of the steeper one a
+    /// solution stays at the breakpoint, however far that of the circuit lies on
+    /// the other side; with the line of the flatter one it goes further (#446).
+    /// This only chooses what is tried, so it keeps the whole of `tight`.
+    pub fn flatter_beside(&self, k: usize, x: f64, rounding: f64) -> Option<usize> {
+        let slack = self.tight + rounding;
+        let below = (k > 0 && x <= self.lower(k) + slack).then(|| k - 1);
+        let above = (k < self.last() && x >= self.upper(k) - slack).then_some(k + 1);
+        (below.into_iter().chain(above)).find(|&j| self.slope[j] < self.slope[k])
+    }
+
+    /// The breakpoints, in increasing order.
+    pub fn breakpoints(&self) -> &[f64] {
+        &self.bounds
     }
 
     #[inline]
@@ -121,15 +188,27 @@ impl Piecewise {
 ///
 /// With several such elements in one circuit the others move at the same
 /// time and the range of one can be wrong. It then contradicts itself and is
-/// opened again; the solver stops with E205 if that never ends.
-pub(crate) struct Search {
+/// opened again; where that never ends, the solver searches for the segments
+/// of all of them together (`sim/segments.rs`).
+#[derive(Clone, PartialEq)]
+pub struct Search {
     /// The present segment.
     pub segment: usize,
     lo: usize,
     hi: usize,
     /// Moves since the element last agreed with a solution.
     moves: u32,
+    /// Added to the bounds in the next comparison
+    /// (`Segmented::allow`).
+    rounding: f64,
+    /// Whether the search was ever doubtful in the dc initialization.
+    doubted_dc: bool,
 }
+
+/// Roundings of the terminal voltages by which the voltage of a branch may
+/// miss its segment, and once more where that was doubtful: one for each of the
+/// two voltages and for their difference, with a margin.
+pub(crate) const ROUNDING: f64 = 4.0;
 
 impl Search {
     pub fn new(curve: &Piecewise, segment: usize) -> Search {
@@ -138,6 +217,8 @@ impl Search {
             lo: 0,
             hi: curve.last(),
             moves: 0,
+            rounding: 0.0,
+            doubted_dc: false,
         }
     }
 
@@ -147,11 +228,25 @@ impl Search {
         self.moves = 0;
     }
 
-    /// Compares the segment with the value `x` of a stage solution and
-    /// moves it when they disagree.
-    pub fn update(&mut self, curve: &Piecewise, x: f64) -> OperatingPoint {
+    /// `update` for the initialization, which has no common search to ask: a
+    /// doubtful segment is solved again. The search has forgotten its range, so
+    /// it moves at the next solution, unless x misses the bounds of the segment by
+    /// no more than `rounding`, that of the terminal voltages, once more.
+    pub fn update_dc(&mut self, curve: &Piecewise, x: f64, rounding: f64) -> OperatingPoint {
+        if self.doubted_dc {
+            self.rounding = rounding;
+        }
+        let found = self.update(curve, x, rounding);
+        self.doubted_dc |= found == OperatingPoint::Doubtful;
+        found
+    }
+
+    /// Compares the segment with the value `x` of a stage solution, of which `own`
+    /// is the rounding, and moves it when they disagree.
+    pub fn update(&mut self, curve: &Piecewise, x: f64, own: f64) -> OperatingPoint {
         let k = self.segment;
-        let Some(above) = curve.outside(k, x, curve.tight) else {
+        let slack = curve.tight.min(own) + std::mem::take(&mut self.rounding);
+        let Some(above) = curve.outside(k, x, slack) else {
             self.reset(curve);
             return OperatingPoint::Consistent;
         };
@@ -163,11 +258,12 @@ impl Search {
         }
         if self.lo > self.hi {
             // The solution was above a segment and is now below one that is
-            // not lower (or the reverse). On a breakpoint that is rounding,
-            // and both segments give the same current there.
+            // not lower (or the reverse). Close to a breakpoint that can be
+            // rounding, and then both segments give the same current. It can
+            // also be the move of another element, and then they do not.
             if curve.outside(k, x, curve.loose).is_none() {
                 self.reset(curve);
-                return OperatingPoint::Consistent;
+                return OperatingPoint::Doubtful;
             }
             // Otherwise the circuit around the element changed with the
             // segments of other elements: start again from here.
@@ -190,6 +286,35 @@ impl Search {
         } else {
             OperatingPoint::RhsChanged
         }
+    }
+}
+
+/// A branch with a piecewise-linear characteristic i = y(s v + d) that does
+/// not decrease, as the common search over the segments of a part sees it.
+pub trait Segmented {
+    fn curve(&self) -> &Piecewise;
+    fn search(&self) -> &Search;
+    fn segment(&self) -> usize {
+        self.search().segment
+    }
+    /// Moves to segment `k` and forgets the range of the search.
+    fn set_segment(&mut self, k: usize);
+    /// Widens the bounds of the next comparison by `rounding`.
+    fn allow(&mut self, rounding: f64);
+    /// The voltage of the branch in a solution.
+    fn branch_voltage(&self, x: &[f64]) -> f64;
+    /// The sum of the magnitudes of the voltages of its two terminals.
+    fn terminal_voltages(&self, x: &[f64]) -> f64;
+    /// The voltages of its two terminals.
+    fn terminals_of(&self, x: &[f64]) -> [f64; 2];
+    /// (s, d): the argument of the characteristic is s v + d in `stage`.
+    fn argument(&self, stage: &Stage) -> (f64, f64);
+    /// The rounding of that argument in a solution that is exact but for the
+    /// rounding of the node voltages: no refinement of the solution gives the
+    /// difference of two of them better than that.
+    fn own_rounding(&self, stage: &Stage, x: &[f64]) -> f64 {
+        let (s, d) = self.argument(stage);
+        ROUNDING * f64::EPSILON * (s.abs() * self.terminal_voltages(x) + d.abs())
     }
 }
 
@@ -228,7 +353,40 @@ impl NonlinearResistor {
     }
 }
 
+impl Segmented for NonlinearResistor {
+    fn curve(&self) -> &Piecewise {
+        &self.curve
+    }
+    fn search(&self) -> &Search {
+        &self.search
+    }
+    fn set_segment(&mut self, k: usize) {
+        self.search = Search::new(&self.curve, k);
+    }
+    fn allow(&mut self, rounding: f64) {
+        self.search.rounding = rounding;
+    }
+    fn branch_voltage(&self, x: &[f64]) -> f64 {
+        self.voltage(x)
+    }
+    fn terminal_voltages(&self, x: &[f64]) -> f64 {
+        volt(x, self.a).abs() + volt(x, self.b).abs()
+    }
+    fn terminals_of(&self, x: &[f64]) -> [f64; 2] {
+        [volt(x, self.a), volt(x, self.b)]
+    }
+    fn argument(&self, _stage: &Stage) -> (f64, f64) {
+        (1.0, 0.0)
+    }
+}
+
 impl Element for NonlinearResistor {
+    fn segmented(&self) -> Option<&dyn Segmented> {
+        Some(self)
+    }
+    fn segmented_mut(&mut self) -> Option<&mut dyn Segmented> {
+        Some(self)
+    }
     fn acts_at_steps(&self) -> bool {
         false
     }
@@ -238,11 +396,16 @@ impl Element for NonlinearResistor {
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, self.curve.slope[self.search.segment]);
     }
+    fn conductance_range(&self) -> Option<super::Range> {
+        Some(self.curve.range(self.a, self.b, f64::INFINITY))
+    }
     fn structure(&self, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, 1.0);
     }
-    fn rhs(&self, _t: f64, _stage: &Stage, b: &mut [f64]) {
-        inject(b, self.a, self.b, self.curve.intercept[self.search.segment]);
+    both_rhs! {
+        fn rhs(&self, _t, _stage, b) {
+            inject(b, self.a, self.b, self.curve.intercept[self.search.segment]);
+        }
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
         let k = self.search.segment;
@@ -251,9 +414,13 @@ impl Element for NonlinearResistor {
     fn has_operating_point(&self) -> bool {
         true
     }
-    fn update_operating_point(&mut self, _t: f64, _stage: &Stage, x: &[f64]) -> OperatingPoint {
-        let v = self.voltage(x);
-        self.search.update(&self.curve, v)
+    fn update_operating_point(&mut self, _t: f64, stage: &Stage, x: &[f64]) -> OperatingPoint {
+        let (v, own) = (self.voltage(x), self.own_rounding(stage, x));
+        self.search.update(&self.curve, v, own)
+    }
+    fn curve(&self) -> Option<(f64, f64)> {
+        let k = self.search.segment;
+        Some((self.curve.slope[k], self.curve.intercept[k]))
     }
     fn stamp_phasor(&self, _omega: f64, m: &mut dyn Stamp<Complex64>) {
         let g = Complex64::new(self.curve.slope[self.origin], 0.0);
@@ -267,12 +434,35 @@ impl Element for NonlinearResistor {
         self.steady_peak = Some(std::f64::consts::SQRT_2 * v.norm());
         self.search = Search::new(&self.curve, self.curve.segment_of(instant(v)));
     }
-    fn rhs_dc(&self, b: &mut [f64]) {
+    fn rhs_dc(&self, b: &mut dyn AddTo<f64>) {
         inject(b, self.a, self.b, self.curve.intercept[self.search.segment]);
+    }
+    fn rhs_dc_rounding(&self, b: &mut dyn AddTo<f64>) {
+        inject(
+            b,
+            self.a,
+            self.b,
+            self.curve.intercept_rounding(self.search.segment),
+        );
     }
     fn update_dc(&mut self, x: &[f64], _tol: &Tolerance) -> OperatingPoint {
         let v = self.voltage(x);
-        self.search.update(&self.curve, v)
+        let rounding = ROUNDING * f64::EPSILON * self.terminal_voltages(x);
+        self.search.update_dc(&self.curve, v, rounding)
+    }
+    /// The iteration can end with a segment far above the solution, whose line
+    /// feeds a current into the circuit at a lower voltage: it would turn the
+    /// diodes off again that this start turns on.
+    fn restart_dc(&mut self) {
+        self.search = Search::new(&self.curve, self.origin);
+    }
+    fn dc_state(&self) -> DcState {
+        DcState::Search(self.search.clone())
+    }
+    fn set_dc_state(&mut self, state: &DcState) {
+        if let DcState::Search(search) = state {
+            self.search = search.clone();
+        }
     }
     fn steady_state_warning(&self) -> Option<Diagnostic> {
         let peak = self.steady_peak?;
@@ -338,8 +528,13 @@ pub(crate) struct GappedResistor {
     /// Current at the end of the last completed step. It is kept as a value:
     /// a discarded solution can have moved the segment.
     i_last: f64,
-    /// `i_last` stored by `save`.
-    saved: f64,
+    /// Voltage at the end of the last completed step, and the last one before
+    /// it that lay below the sparkover voltage.
+    v_last: [f64; 2],
+    /// `i_last` and `v_last` stored by `save`.
+    saved: (f64, [f64; 2]),
+    /// Counts the solutions in which rounding alone kept its state (W274).
+    hold: super::RoundingWatch,
 }
 
 impl GappedResistor {
@@ -366,13 +561,24 @@ impl GappedResistor {
             v_seen: 0.0,
             steady_peak: None,
             i_last: 0.0,
-            saved: 0.0,
+            v_last: [0.0; 2],
+            saved: (0.0, [0.0; 2]),
+            hold: super::RoundingWatch::default(),
         }
     }
 
     #[inline]
     fn voltage(&self, x: &[f64]) -> f64 {
         volt(x, self.a) - volt(x, self.b)
+    }
+
+    fn seen(&self, x: &[f64], trial: bool) -> super::GapSeen {
+        super::GapSeen {
+            direction: if self.on { self.direction() } else { 0 },
+            sparkover_v: self.sparkover,
+            terminals: (volt(x, self.a), volt(x, self.b)),
+            trial,
+        }
     }
 
     /// The current of the resistor in its present segment.
@@ -383,7 +589,44 @@ impl GappedResistor {
     }
 }
 
+impl Segmented for GappedResistor {
+    fn curve(&self) -> &Piecewise {
+        &self.curve
+    }
+    fn search(&self) -> &Search {
+        &self.search
+    }
+    fn set_segment(&mut self, k: usize) {
+        self.search = Search::new(&self.curve, k);
+    }
+    fn allow(&mut self, rounding: f64) {
+        self.search.rounding = rounding;
+    }
+    fn branch_voltage(&self, x: &[f64]) -> f64 {
+        self.voltage(x)
+    }
+    fn terminal_voltages(&self, x: &[f64]) -> f64 {
+        volt(x, self.a).abs() + volt(x, self.b).abs()
+    }
+    fn terminals_of(&self, x: &[f64]) -> [f64; 2] {
+        [volt(x, self.a), volt(x, self.b)]
+    }
+    fn argument(&self, _stage: &Stage) -> (f64, f64) {
+        (1.0, 0.0)
+    }
+}
+
 impl Element for GappedResistor {
+    fn segmented(&self) -> Option<&dyn Segmented> {
+        self.on.then_some(self as &dyn Segmented)
+    }
+    fn segmented_mut(&mut self) -> Option<&mut dyn Segmented> {
+        if self.on {
+            Some(self)
+        } else {
+            None
+        }
+    }
     fn acts_at_steps(&self) -> bool {
         false
     }
@@ -395,12 +638,17 @@ impl Element for GappedResistor {
             stamp_conductance(m, self.a, self.b, self.curve.slope[self.search.segment]);
         }
     }
+    fn conductance_range(&self) -> Option<super::Range> {
+        Some(self.curve.range(self.a, self.b, 0.0))
+    }
     fn structure(&self, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, 1.0);
     }
-    fn rhs(&self, _t: f64, _stage: &Stage, b: &mut [f64]) {
-        if self.on {
-            inject(b, self.a, self.b, self.curve.intercept[self.search.segment]);
+    both_rhs! {
+        fn rhs(&self, _t, _stage, b) {
+            if self.on {
+                inject(b, self.a, self.b, self.curve.intercept[self.search.segment]);
+            }
         }
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
@@ -416,13 +664,17 @@ impl Element for GappedResistor {
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         if stage.commit {
             self.i_last = self.conduction_current(x);
+            if self.v_last[0].abs() < self.sparkover {
+                self.v_last[1] = self.v_last[0];
+            }
+            self.v_last[0] = self.voltage(x);
         }
     }
     fn save(&mut self) {
-        self.saved = self.i_last;
+        self.saved = (self.i_last, self.v_last);
     }
     fn restore(&mut self) {
-        self.i_last = self.saved;
+        (self.i_last, self.v_last) = self.saved;
     }
     fn last_current(&self) -> f64 {
         self.i_last
@@ -430,11 +682,12 @@ impl Element for GappedResistor {
     fn has_operating_point(&self) -> bool {
         true
     }
-    fn update_operating_point(&mut self, _t: f64, _stage: &Stage, x: &[f64]) -> OperatingPoint {
+    fn update_operating_point(&mut self, _t: f64, stage: &Stage, x: &[f64]) -> OperatingPoint {
         let v = self.voltage(x);
         self.v_seen = v;
         if self.on {
-            self.search.update(&self.curve, v)
+            let own = self.own_rounding(stage, x);
+            self.search.update(&self.curve, v, own)
         } else {
             OperatingPoint::Consistent
         }
@@ -464,11 +717,41 @@ impl Element for GappedResistor {
             1
         }
     }
+    fn terminals(&self) -> Option<(Node, Node)> {
+        Some((self.a, self.b))
+    }
+    fn note_rounding_hold(&mut self, t: f64, x: &[f64], tol: &Tolerance) {
+        self.hold.note_gap(t, self.seen(x, false), tol);
+    }
+    fn note_trial_hold(&mut self, t: f64, x: &[f64], tol: &Tolerance) {
+        self.hold.note_gap(t, self.seen(x, true), tol);
+    }
+    fn rounding_hold(&self) -> Option<super::RoundingHold> {
+        self.hold.gap_hold()
+    }
     fn damps_after_closing(&self) -> bool {
         true
     }
     fn gap_voltage(&self, x: &[f64]) -> f64 {
         self.voltage(x)
+    }
+    fn sparkover_instant(&self, x: &[f64]) -> Option<f64> {
+        if self.on {
+            return None;
+        }
+        let v = self.voltage(x);
+        let [last, before] = self.v_last.map(|u| u * v.signum());
+        let within = |from: f64, to: f64| (self.sparkover - from) / (to - from);
+        Some(if last < self.sparkover && last < v.abs() {
+            within(last, v.abs())
+        } else if before < last {
+            within(before, last) - 1.0
+        } else {
+            -1.0
+        })
+    }
+    fn turn(&mut self, direction: i8) {
+        self.sign = f64::from(direction);
     }
     fn sparkover_voltage(&self) -> f64 {
         self.sparkover
@@ -600,7 +883,40 @@ impl NonlinearInductor {
     }
 }
 
+impl Segmented for NonlinearInductor {
+    fn curve(&self) -> &Piecewise {
+        &self.curve
+    }
+    fn search(&self) -> &Search {
+        &self.search
+    }
+    fn set_segment(&mut self, k: usize) {
+        self.search = Search::new(&self.curve, k);
+    }
+    fn allow(&mut self, rounding: f64) {
+        self.search.rounding = rounding;
+    }
+    fn branch_voltage(&self, x: &[f64]) -> f64 {
+        self.voltage(x)
+    }
+    fn terminal_voltages(&self, x: &[f64]) -> f64 {
+        volt(x, self.a).abs() + volt(x, self.b).abs()
+    }
+    fn terminals_of(&self, x: &[f64]) -> [f64; 2] {
+        [volt(x, self.a), volt(x, self.b)]
+    }
+    fn argument(&self, stage: &Stage) -> (f64, f64) {
+        (1.0 / stage.alpha, self.history(stage))
+    }
+}
+
 impl Element for NonlinearInductor {
+    fn segmented(&self) -> Option<&dyn Segmented> {
+        Some(self)
+    }
+    fn segmented_mut(&mut self) -> Option<&mut dyn Segmented> {
+        Some(self)
+    }
     fn acts_at_steps(&self) -> bool {
         // Acts only at the times of its schedule.
         !self.changes.is_empty()
@@ -637,10 +953,12 @@ impl Element for NonlinearInductor {
     fn structure(&self, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, 1.0);
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        let k = self.search.segment;
-        let i = self.curve.slope[k] * self.history(stage) + self.curve.intercept[k];
-        inject(b, self.a, self.b, i);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            let k = self.search.segment;
+            let i = self.curve.slope[k] * self.history(stage) + self.curve.intercept[k];
+            inject(b, self.a, self.b, i);
+        }
     }
     fn current(&self, _k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
         let k = self.search.segment;
@@ -650,8 +968,29 @@ impl Element for NonlinearInductor {
         true
     }
     fn update_operating_point(&mut self, _t: f64, stage: &Stage, x: &[f64]) -> OperatingPoint {
-        let flux = self.flux(stage, x);
-        self.search.update(&self.curve, flux)
+        let (flux, own) = (self.flux(stage, x), self.own_rounding(stage, x));
+        self.search.update(&self.curve, flux, own)
+    }
+    fn has_states(&self) -> bool {
+        true
+    }
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        let k = self.search.segment;
+        let slope = self.curve.slope[k];
+        let start = slope * self.flux_start + self.curve.intercept[k];
+        give(true, start, slope * self.f_prev);
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        // The state is the flux: as a current, by the present segment.
+        let k = self.search.segment;
+        let slope = self.curve.slope[k];
+        give(State {
+            is_current: true,
+            start: slope * self.flux_start + self.curve.intercept[k],
+            end: self.current(0, 0.0, stage, x),
+            f_prev: slope * self.f_prev,
+            f: slope * self.voltage(x),
+        });
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let flux = self.flux(stage, x);
@@ -671,6 +1010,17 @@ impl Element for NonlinearInductor {
     }
     fn restore(&mut self) {
         (self.flux_start, self.f_prev) = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        self.flux_start = part_way(self.saved.0, self.flux_start, share);
+    }
+    fn share_of_current(&self, _k: usize, i: f64, share: f64) -> f64 {
+        // The state is the flux; the current follows the characteristic.
+        let on = |k: usize| (self.curve.slope[k], self.curve.intercept[k]);
+        let (slope, intercept) = on(self.search.segment);
+        let flux = part_way(self.flux_start, (i - intercept) / slope, share);
+        let (slope, intercept) = on(self.curve.segment_of(flux));
+        slope * flux + intercept
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
         let y = self.curve.slope[self.origin] / Complex64::new(0.0, omega);
@@ -826,8 +1176,10 @@ impl Element for Activation {
         super::stamp_branch_current(m, self.a, self.b, self.k, true);
         m.add(self.k, self.k, -self.slope);
     }
-    fn rhs(&self, _t: f64, _stage: &Stage, b: &mut [f64]) {
-        b[self.k] += self.voltage(self.i0) - self.slope * self.i0;
+    both_rhs! {
+        fn rhs(&self, _t, _stage, b) {
+            b.add_to(self.k, self.voltage(self.i0) - self.slope * self.i0);
+        }
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
         x[self.k]
@@ -841,17 +1193,113 @@ impl Element for Activation {
     fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
         x[self.k]
     }
-    fn rhs_dc(&self, b: &mut [f64]) {
-        b[self.k] += self.voltage(self.i0) - self.slope * self.i0;
+    fn rhs_dc(&self, b: &mut dyn AddTo<f64>) {
+        b.add_to(self.k, self.voltage(self.i0) - self.slope * self.i0);
     }
     fn update_dc(&mut self, x: &[f64], _tol: &Tolerance) -> OperatingPoint {
         self.update(x[self.k])
+    }
+    fn dc_state(&self) -> DcState {
+        DcState::Line(self.i0, self.slope, self.kept_slope)
+    }
+    fn set_dc_state(&mut self, state: &DcState) {
+        if let DcState::Line(i0, slope, kept) = *state {
+            (self.i0, self.slope, self.kept_slope) = (i0, slope, kept);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Segments whose slopes and intercepts are not doubles: with the part that the
+    /// intercept leaves out, the line goes through its two points.
+    #[test]
+    fn the_rounding_of_an_intercept_completes_the_line_through_its_points() {
+        let points = [
+            [0.0, 0.0],
+            [440.1, 0.0],
+            [528.1, 244400.0],
+            [660.1, 4888000.0],
+        ];
+        let curve = Piecewise::new(&points);
+        for k in 0..3 {
+            let (g, j, lost) = (
+                curve.slope[k],
+                curve.intercept[k],
+                curve.intercept_rounding(k),
+            );
+            let [x, y] = points[k];
+            let p = g * x;
+            let mut off = Compensated::default();
+            for v in [p, g.mul_add(x, -p), j, lost, -y] {
+                off.add(v);
+            }
+            assert!(
+                off.value().abs() <= 1e-15 * lost.abs(),
+                "{k}: {:e}",
+                off.value()
+            );
+            assert_eq!(lost == 0.0, k == 0, "{k}");
+            assert!(
+                lost.abs() <= f64::EPSILON * (p.abs() + j.abs()),
+                "{k}: {lost:e}"
+            );
+        }
+    }
+
+    /// Iterations that go round (`sim/operating_point.rs`) are known by the states of
+    /// their elements: whatever a search goes on from counts.
+    #[test]
+    fn searches_that_differ_in_anything_are_not_the_same() {
+        use crate::element::DcState;
+        let curve = Piecewise::new(&[[0.0, 0.0], [1.0, 1.0], [2.0, 3.0], [3.0, 9.0]]);
+        let search = Search::new(&curve, 1);
+        assert!(search == search.clone());
+        let changes: [fn(&mut Search); 6] = [
+            |s| s.segment += 1,
+            |s| s.lo += 1,
+            |s| s.hi -= 1,
+            |s| s.moves += 1,
+            |s| s.rounding = 1e-15,
+            |s| s.doubted_dc = true,
+        ];
+        for (k, change) in changes.iter().enumerate() {
+            let mut other = search.clone();
+            change(&mut other);
+            assert!(search != other, "{k}");
+            assert!(DcState::Search(search.clone()) != DcState::Search(other));
+        }
+        assert!(DcState::Diode(true) != DcState::Diode(false));
+        assert!(DcState::Converter(1.0) != DcState::Converter(2.0));
+        let line = || DcState::Line(1.0, 2.0, false);
+        assert!(line() == line());
+        for other in [(3.0, 2.0, false), (1.0, 3.0, false), (1.0, 2.0, true)] {
+            assert!(line() != DcState::Line(other.0, other.1, other.2));
+        }
+    }
+
+    #[test]
+    fn the_range_of_a_characteristic_holds_in_every_segment() {
+        // Slopes 1, -5 and 0.5: the falling one writes the largest entry.
+        let falling = [[0.0, 0.0], [1.0, 1.0], [2.0, -4.0], [3.0, -3.5]];
+        let rising = [[0.0, 0.0], [1.0, 0.25], [2.0, 4.25]];
+        let range = |points: &[[f64; 2]], gap: bool| {
+            let (name, a, b) = ("N".to_string(), Some(0), None);
+            let r = if gap {
+                GappedResistor::new(name, a, b, points, 1.0).conductance_range()
+            } else {
+                NonlinearResistor::new(name, a, b, points).conductance_range()
+            };
+            let r = r.unwrap();
+            (r.least, r.most)
+        };
+        assert_eq!(range(&falling, false), (-5.0, 5.0));
+        assert_eq!(range(&rising, false), (0.25, 4.0));
+        // A gap that has not sparked over conducts nothing.
+        assert_eq!(range(&rising, true), (0.0, 4.0));
+    }
 
     /// The number of moves until the search agrees, for a source `e` behind
     /// a resistance `r` across the characteristic i(v): v + r i(v) = e.
@@ -861,7 +1309,7 @@ mod tests {
         for n in 0..=curve.slope.len() as u32 {
             let k = search.segment;
             let v = (e - r * curve.intercept[k]) / (1.0 + r * curve.slope[k]);
-            if search.update(curve, v) == OperatingPoint::Consistent {
+            if search.update(curve, v, f64::INFINITY) == OperatingPoint::Consistent {
                 let k = curve.segment_of(v);
                 let i = curve.slope[k] * v + curve.intercept[k];
                 let residual = v + r * i - e;
@@ -914,16 +1362,48 @@ mod tests {
         // Rounding beyond the tight slack: the search goes up, comes back
         // below the same breakpoint and accepts instead of going down again.
         let mut s = Search::new(&c, 0);
-        assert_eq!(s.update(&c, 1.0 + 1e-8), OperatingPoint::MatrixChanged);
+        assert_eq!(
+            s.update(&c, 1.0 + 1e-8, f64::INFINITY),
+            OperatingPoint::MatrixChanged
+        );
         assert_eq!(s.segment, 1);
-        assert_eq!(s.update(&c, 1.0 - 1e-8), OperatingPoint::Consistent);
+        assert_eq!(
+            s.update(&c, 1.0 - 1e-8, f64::INFINITY),
+            OperatingPoint::Doubtful
+        );
         assert_eq!(s.segment, 1);
         // Far below it, the circuit has changed: the search starts again.
         let mut s = Search::new(&c, 0);
-        assert_eq!(s.update(&c, 1.5), OperatingPoint::MatrixChanged);
-        assert_eq!(s.update(&c, 0.5), OperatingPoint::MatrixChanged);
+        assert_eq!(
+            s.update(&c, 1.5, f64::INFINITY),
+            OperatingPoint::MatrixChanged
+        );
+        assert_eq!(
+            s.update(&c, 0.5, f64::INFINITY),
+            OperatingPoint::MatrixChanged
+        );
         assert_eq!(s.segment, 0);
-        assert_eq!(s.update(&c, 0.5), OperatingPoint::Consistent);
+        assert_eq!(s.update(&c, 0.5, f64::INFINITY), OperatingPoint::Consistent);
+    }
+
+    #[test]
+    fn the_dc_initialization_widens_the_bounds_only_after_a_doubt_and_only_by_the_rounding() {
+        // The breakpoint at 1 V between terminals at 100 kV: 4 roundings of
+        // the two potentials are 1.8e-10 V, the narrow bounds 2e-12 V.
+        let points = [[0.0, 0.0], [1.0, 1.0], [2.0, 5.0]];
+        let mut d = NonlinearResistor::new("D".into(), Some(0), Some(1), &points);
+        let none = Tolerance {
+            voltage: 0.0,
+            current: 0.0,
+            rounding: 0.0,
+        };
+        let mut at = |v: f64| d.update_dc(&[1e5 + v, 1e5], &none);
+        // No doubt yet: what the element did before stays to the last bit.
+        assert_eq!(at(1.0 + 1e-10), OperatingPoint::MatrixChanged);
+        assert_eq!(at(1.0 - 1e-10), OperatingPoint::Doubtful);
+        assert_eq!(at(1.0 - 1e-10), OperatingPoint::Consistent);
+        // More than the rounding is another segment.
+        assert_eq!(at(1.0 - 1e-9), OperatingPoint::MatrixChanged);
     }
 
     #[test]

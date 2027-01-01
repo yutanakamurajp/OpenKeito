@@ -21,10 +21,14 @@
 
 use super::dc::Sets;
 use super::operating_point::MAX_OPERATING_POINT_ITERATIONS;
-use super::parts::{factor_error, Counts, Doubt, Entry, PartError, PartRun, Slot};
-use crate::element::Stage;
-use crate::linalg::{refine, Scales, Solver, Stamp};
+use super::parts::{
+    factor_error, Common, Counts, Doubt, Entry, Part, PartError, PartLu, PartRun, RunStart,
+    Settled, Slot, Solved, WentOn,
+};
+use crate::element::{Element, Stage};
+use crate::linalg::{refine, FactorError, Scales, Solver, Stamp};
 use crate::sparse::Triplets;
+use crate::sums;
 
 /// The refinement must end with a correction below this, relative to the
 /// largest voltage or current of the connected set; otherwise the solution
@@ -70,6 +74,148 @@ const JUMP: f64 = 1e-3;
 /// interval and by the rounding that `agree` lets pass.
 const JUMP_OVER_NONE: f64 = 1e3;
 
+/// The second solution of a part as every element and link wrote it, each on
+/// its own (`crate::sums`).
+struct Written {
+    terms: Vec<sums::Term>,
+    /// The right-hand side of the elements.
+    rhs: Vec<(usize, f64)>,
+    /// The unknowns of the part and the currents of the capacitances.
+    size: usize,
+}
+
+impl Written {
+    fn new(
+        part: &Part,
+        elements: &[Box<dyn Element>],
+        boundary: &[Entry],
+        stage: &Stage,
+        t: f64,
+    ) -> Self {
+        let n = part.unknowns.len();
+        let size = n + elements.iter().map(|e| e.capacitances()).sum::<usize>();
+        let (mut terms, mut rhs) = (Vec::new(), Vec::new());
+        for entry in boundary {
+            sums::terms(std::slice::from_ref(entry), &mut terms);
+        }
+        let (mut first, mut own_b) = (n, vec![0.0; size]);
+        let mut own = Triplets {
+            entries: Vec::new(),
+        };
+        for e in elements {
+            let branches = e.capacitances();
+            if branches == 0 {
+                e.stamp(stage.alpha, &mut own);
+                e.rhs(t, stage, &mut own_b[..n]);
+            } else {
+                e.stamp_start(t, stage, first, &mut own, &mut own_b);
+                first += branches;
+            }
+            sums::terms(&own.entries, &mut terms);
+            own.entries.clear();
+            for (k, v) in own_b.iter_mut().enumerate().filter(|(_, v)| **v != 0.0) {
+                rhs.push((k, std::mem::take(v)));
+            }
+        }
+        Written { terms, rhs, size }
+    }
+
+    fn weak_sets(&self, part: &Part) -> Vec<sums::WeakSet> {
+        let mut is_node = part.is_voltage.clone();
+        is_node.resize(self.size, false);
+        sums::weak_sets(&self.terms, &is_node)
+    }
+}
+
+/// The system of the second solution, and the currents of the capacitances
+/// that belong to the solution of the stage.
+type Second = (System, Vec<f64>);
+
+/// How a stage at t = 0+ ends. The fields are private to this module: a stage
+/// ends in one of the three ways below, or with an error.
+mod answer {
+    use super::{PartError, PartLu, RunStart, Second, Settled, System};
+
+    pub(super) struct Answer {
+        settled: Settled,
+        second: Option<Second>,
+    }
+
+    impl Answer {
+        /// With the second solution `y` of `system`, which becomes the solution
+        /// `x` of the stage.
+        pub(super) fn second(
+            settled: Settled,
+            system: System,
+            mut y: Vec<f64>,
+            x: &mut [f64],
+        ) -> Answer {
+            let currents = y.split_off(x.len());
+            x.copy_from_slice(&y);
+            Answer {
+                settled,
+                second: Some((system, currents)),
+            }
+        }
+
+        /// With the solution of the nodal equations that `x` holds, which the
+        /// second solution confirms (`agree`). Never in a part where a matrix
+        /// of t = 0+ was refused and sums took its place (`PartLu::refusal`):
+        /// there rounding alone fixes that solution, and the refusal is the
+        /// answer.
+        pub(super) fn confirmed(
+            lu: &PartLu,
+            settled: Settled,
+            second: Second,
+        ) -> Result<Answer, PartError> {
+            match &lu.refusal {
+                Some(refused) => Err(PartError::NotUnique(refused.clone())),
+                None => Ok(Answer {
+                    settled,
+                    second: Some(second),
+                }),
+            }
+        }
+
+        /// With the solution of the nodal equations that `x` holds and that
+        /// nothing confirms: only in the first start of a run, and not where
+        /// `confirmed` refuses. A second start was refused before, and that
+        /// refusal is the answer (`RunStart::Second`).
+        pub(super) fn nodal(
+            lu: &PartLu,
+            settled: Settled,
+            second: Option<Second>,
+        ) -> Result<Answer, PartError> {
+            if let Some(refused) = &lu.refusal {
+                return Err(PartError::NotUnique(refused.clone()));
+            }
+            match &lu.nodal_start {
+                Some(RunStart::First | RunStart::Unrefined) => Ok(Answer { settled, second }),
+                Some(RunStart::Second(refused)) => Err(PartError::NotUnique(refused.clone())),
+                None => unreachable!("t = 0+ is solved with the factors of Lu::nodal_start"),
+            }
+        }
+
+        pub(super) fn into_parts(self) -> (Settled, Option<Second>) {
+            (self.settled, self.second)
+        }
+    }
+}
+use answer::Answer;
+
+/// Says that `PartRun::take` made the second solution the solution of the
+/// stage.
+pub(super) struct SecondTaken(());
+
+/// An error of the second solution for a part of `n` unknowns: those after them
+/// are the currents of the capacitances, which the part has no name for.
+fn within(e: PartError, n: usize) -> PartError {
+    match e {
+        PartError::Singular(k) => PartError::Singular(k.min(n.saturating_sub(1))),
+        e => e,
+    }
+}
+
 impl PartRun<'_> {
     /// `stage` for a stage at t = 0+: where the rounding of the capacitances
     /// shows in its solution, the second solution takes its place, and the
@@ -83,15 +229,18 @@ impl PartRun<'_> {
         b: &mut [f64],
         x: &mut [f64],
         counts: &mut Counts,
-    ) -> Result<(), PartError> {
-        let solved = self.start_solution(stage, t, port_b, b, x, counts)?;
-        self.watch_jump(stage, x, solved);
-        Ok(())
+    ) -> Result<Settled, PartError> {
+        self.lu.doubted = false;
+        let answer = self.start_solution(stage, t, port_b, b, x, counts)?;
+        let (settled, solution) = answer.into_parts();
+        self.lu.doubted = false;
+        self.watch_jump(stage, x, solution);
+        Ok(settled)
     }
 
     /// The solution of `start_stage` in `x`, with the system of the second
-    /// solution and the currents of the capacitances in the solution taken;
-    /// `None` without a second solution.
+    /// solution and the currents of the capacitances in the solution taken,
+    /// where there is a second solution.
     fn start_solution(
         &mut self,
         stage: &Stage,
@@ -100,11 +249,14 @@ impl PartRun<'_> {
         b: &mut [f64],
         x: &mut [f64],
         counts: &mut Counts,
-    ) -> Result<Option<(System, Vec<f64>)>, PartError> {
+    ) -> Result<Answer, PartError> {
         self.follow_node_voltages();
-        let unsettled = match self.stage(stage, t, port_b, b, x, counts) {
-            Ok(()) => None,
-            Err(e @ PartError::NotConverged { .. }) => Some(e),
+        // Without the common search: the second solution settles what the
+        // rounding of the nodal equations does not. A doubtful segment counts
+        // as not settled.
+        let nodal = match self.stage_with(Common::Never, stage, t, port_b, b, x, counts) {
+            Ok(settled) => Ok(settled),
+            Err(e @ PartError::NotConverged { .. }) => Err(e),
             Err(e) => return Err(e),
         };
         let (mut y, system) = match self.second_solution(stage, t, port_b, counts) {
@@ -117,44 +269,184 @@ impl PartRun<'_> {
             // is not reported, and at the widest interval the nodal equations
             // stay.
             Err(PartError::Singular(k)) if self.lu.second_needed => {
-                return Err(PartError::Singular(k.min(x.len().saturating_sub(1))));
+                return Err(within(PartError::Singular(k), x.len()));
             }
-            _ => return unsettled.map_or(Ok(None), Err),
+            other => {
+                let why = match other {
+                    Err(PartError::Singular(k)) => {
+                        format!("its matrix is singular{}", self.beside(stage, t, k))
+                    }
+                    _ => "its refinement does not converge".to_string(),
+                };
+                let settled = match nodal {
+                    Ok(settled) => settled,
+                    Err(e) => self.stage_again(e, stage, t, port_b, b, x, counts)?,
+                };
+                let answer = Answer::nodal(self.lu, settled, None)?;
+                counts.passed_over.add(WentOn::Start, t, &why);
+                return Ok(answer);
+            }
         };
-        let given = self.capacitance_currents(t, stage, x);
-        if unsettled.is_none()
-            && !(stage.commit && self.lu.take_second)
-            && agree(&system, &y, x, &given, stage.alpha / self.alpha_regular)
-        {
-            return Ok(Some((system, given)));
-        }
-        for iterations in 0..MAX_OPERATING_POINT_ITERATIONS {
-            self.take(&y, x);
-            let (any_moved, matrix_changed) = self.move_operating_points(t, stage, x);
-            if !any_moved {
-                counts.iterations += iterations;
-                counts.max_iterations = counts.max_iterations.max(iterations);
-                let currents = y.split_off(x.len());
-                return Ok(Some((system, currents)));
-            }
-            if matrix_changed {
-                *self.version += 1;
-                self.refresh(stage.alpha, t, counts)?;
-            }
+        // Rounding alone fixed the solution of the nodal equations, and the
+        // operating points followed it: they start again from the states, and
+        // have to be moved to a solution before the elements advance.
+        let iterated = !self.part.operating_points.is_empty();
+        if let Some(refused) = self.lu.refusal.clone().filter(|_| iterated) {
+            self.forget_operating_points();
             match self.second_solution(stage, t, port_b, counts) {
                 Ok(Some((next, _))) => y = next,
-                Err(e @ PartError::NotUnique(_)) => return Err(e),
-                _ => break,
+                Ok(None) => return Err(PartError::NotUnique(refused)),
+                Err(e) => return Err(within(e, x.len())),
             }
         }
-        // Back to the nodal equations.
-        self.follow_node_voltages();
-        if let Some(e) = unsettled {
-            return Err(e);
-        }
-        self.stage(stage, t, port_b, b, x, counts)?;
         let given = self.capacitance_currents(t, stage, x);
-        Ok(Some((system, given)))
+        let mut unsettled = match nodal {
+            Ok(settled) => {
+                if self.lu.refusal.is_none()
+                    && !(stage.commit && self.lu.take_second)
+                    && agree(&system, &y, x, &given, stage.alpha / self.alpha_regular)
+                    && self.in_segments(stage, &y)
+                {
+                    return Answer::confirmed(self.lu, settled, (system, given));
+                }
+                None
+            }
+            Err(e) => Some(e),
+        };
+        let settled = loop {
+            // False where the second solution gave no answer on the way.
+            let mut answered = true;
+            for iterations in 0..MAX_OPERATING_POINT_ITERATIONS {
+                let solved = self.take(&y, x);
+                let moved = match self.move_operating_points(t, stage, x, solved) {
+                    Ok(settled) => {
+                        counts.iterations += iterations;
+                        counts.max_iterations = counts.max_iterations.max(iterations);
+                        return Ok(Answer::second(settled, system, y, x));
+                    }
+                    // A doubtful branch has forgotten its range: it moves
+                    // at the next check.
+                    Err(moved) => moved,
+                };
+                if moved.matrix {
+                    *self.version += 1;
+                    self.refresh(stage.alpha, t, counts)?;
+                }
+                match self.second_solution(stage, t, port_b, counts) {
+                    Ok(Some((next, _))) => y = next,
+                    Err(e @ PartError::NotUnique(_)) => return Err(e),
+                    // Not back to the nodal equations: these are singular.
+                    Err(PartError::Singular(_)) if self.lu.widens && self.lu.second_needed => {
+                        return Err(PartError::Singular(0));
+                    }
+                    Err(e) if self.lu.refusal.is_some() => return Err(within(e, x.len())),
+                    _ => {
+                        answered = false;
+                        break;
+                    }
+                }
+            }
+            // The solution of the nodal equations of a part solved by sums is
+            // rounding alone, and operating points that agree with it say
+            // nothing: only another second solution ends its stage.
+            if answered && self.lu.refusal.is_some() && unsettled.is_none() {
+                let solved = self.take(&y, x);
+                let iterations = MAX_OPERATING_POINT_ITERATIONS;
+                let settled = self.collect_not_converged(t, stage, x, solved, iterations)?;
+                counts.iterations += iterations;
+                counts.max_iterations = counts.max_iterations.max(iterations);
+                return Ok(Answer::second(settled, system, y, x));
+            }
+            // Back to the nodal equations.
+            self.follow_node_voltages();
+            let Some(e) = unsettled.take() else {
+                break self.stage_with(self.common(), stage, t, port_b, b, x, counts)?;
+            };
+            let settled = self.stage_again(e, stage, t, port_b, b, x, counts)?;
+            if self.lu.refusal.is_some() {
+                self.forget_operating_points();
+            }
+            // Neither settled on its own: once more from the segments that the
+            // common search found.
+            match self.second_solution(stage, t, port_b, counts) {
+                Ok(Some((next, _))) => y = next,
+                Err(e) if self.lu.refusal.is_some() => return Err(within(e, x.len())),
+                Err(PartError::Singular(_)) if self.lu.widens && self.lu.second_needed => {
+                    return Err(PartError::Singular(0));
+                }
+                _ => {
+                    self.follow_node_voltages();
+                    break settled;
+                }
+            }
+        };
+        let given = self.capacitance_currents(t, stage, x);
+        let answer = Answer::nodal(self.lu, settled, Some((system, given)))?;
+        let why = "its operating points do not settle";
+        counts.passed_over.add(WentOn::Start, t, why);
+        Ok(answer)
+    }
+
+    /// `stage` after one that did not settle and ended with the error
+    /// `unsettled` (E205), with the common search. Without it (`together`)
+    /// that error stays the answer, unless an operating point was doubtful
+    /// (`PartLu::doubted`; giving up there would end a trial that used to have an
+    /// answer): another iteration, from where the last one was left, could
+    /// settle where the run stopped before. The last
+    /// check of that stage moved the operating points, and the factors are
+    /// those of before.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_again(
+        &mut self,
+        unsettled: PartError,
+        stage: &Stage,
+        t: f64,
+        port_b: &[f64],
+        b: &mut [f64],
+        x: &mut [f64],
+        counts: &mut Counts,
+    ) -> Result<Settled, PartError> {
+        if !self.together && !self.lu.doubted {
+            return Err(unsettled);
+        }
+        self.follow_node_voltages();
+        *self.version += 1;
+        let again = match self.refresh(stage.alpha, t, counts) {
+            Ok(()) => self.stage_with(self.common(), stage, t, port_b, b, x, counts),
+            Err(e) => Err(e),
+        };
+        again.map_err(|e| match e {
+            PartError::NotConverged { .. } => e,
+            // A matrix that is singular on the way must not widen the
+            // interval of t = 0+ (`Simulator::solve_initial`).
+            _ => unsettled,
+        })
+    }
+
+    /// The operating points start again from the states: they followed a
+    /// solution that rounding alone fixed. The segments stay: they are only
+    /// where the search begins.
+    fn forget_operating_points(&mut self) {
+        for e in self.elements.iter_mut() {
+            e.forget_operating_point();
+        }
+    }
+
+    /// Whether every operating point agrees with the node voltages `x` too.
+    /// That two solutions agree (`agree`) does not say so: in a steep segment
+    /// the rounding of the nodal equations holds an element where the refined
+    /// solution puts it just outside (#425, ADR 0065).
+    fn in_segments(&self, stage: &Stage, x: &[f64]) -> bool {
+        let points = &self.part.operating_points;
+        points.iter().all(|&i| match self.elements[i].segmented() {
+            Some(e) => {
+                let (scale, offset) = e.argument(stage);
+                let at = scale * e.branch_voltage(x) + offset;
+                e.curve()
+                    .holds(e.segment(), at, e.own_rounding(stage, x), 0.0)
+            }
+            None => true,
+        })
     }
 
     /// The currents of the capacitances as the node voltages `x` give them.
@@ -171,7 +463,7 @@ impl PartRun<'_> {
     /// over the stage); the second stage compares its own with it (`jumped`).
     /// `solved` is what `start_solution` gave: without a second solution in
     /// both stages nothing is compared.
-    fn watch_jump(&mut self, stage: &Stage, x: &[f64], solved: Option<(System, Vec<f64>)>) {
+    fn watch_jump(&mut self, stage: &Stage, x: &[f64], solved: Option<Second>) {
         let first = self.lu.first.take();
         let Some((system, currents)) = solved else {
             return;
@@ -205,7 +497,7 @@ impl PartRun<'_> {
 
     /// Makes `y`, the node voltages and the currents of the capacitances, the
     /// solution of the stage.
-    fn take(&mut self, y: &[f64], x: &mut [f64]) {
+    fn take(&mut self, y: &[f64], x: &mut [f64]) -> Solved {
         let (nodes, mut currents) = y.split_at(x.len());
         x.copy_from_slice(nodes);
         for e in self.elements.iter_mut() {
@@ -215,6 +507,7 @@ impl PartRun<'_> {
             }
             currents = others;
         }
+        Solved::by_second_solution(SecondTaken(()))
     }
 
     /// The refined solution of `stage` with the currents of the capacitances
@@ -230,6 +523,10 @@ impl PartRun<'_> {
         port_b: &[f64],
         counts: &mut Counts,
     ) -> Result<Option<(Vec<f64>, System)>, PartError> {
+        #[cfg(test)]
+        if tests::unsettled(self.lu.refusal.is_some()) {
+            return Ok(None);
+        }
         let n = self.part.unknowns.len();
         let mut b = vec![0.0; n];
         for &(unknown, port) in &self.part.ports {
@@ -265,9 +562,33 @@ impl PartRun<'_> {
                 let sparse = matches!(self.part.solver, Solver::Sparse(_));
                 counts.factorizations += 1;
                 let mut doubt = None;
-                let factors = Solver::new(sparse, b.len(), assemble)
-                    .factor_unique(assemble, &mut doubt)
-                    .map_err(|e| self.second_error(e, stage, t))?;
+                let made =
+                    Solver::new(sparse, b.len(), assemble).factor_unique(assemble, &mut doubt);
+                let factors = match made {
+                    Ok(factors) => factors,
+                    Err(e) => {
+                        let refused = self.second_error(e, stage, t);
+                        // Without the sums of a floating set a wider interval
+                        // would have been taken before this solution
+                        // (`PartLu::widens`).
+                        if self.lu.widens && self.lu.second_needed {
+                            return Err(PartError::Singular(0));
+                        }
+                        // Singular to working precision is the same rounding
+                        // where another matrix of the part was refused.
+                        if self.lu.summed || matches!(refused, PartError::NotUnique(_)) {
+                            return self.solution_by_sums(
+                                stage,
+                                t,
+                                port_b,
+                                (entries, b),
+                                refused,
+                                counts,
+                            );
+                        }
+                        return Err(refused);
+                    }
+                };
                 if let Some(found) = doubt {
                     let name = self.capacitance_name(found.unknown);
                     counts.doubted(Doubt {
@@ -281,6 +602,8 @@ impl PartRun<'_> {
                     alpha: stage.alpha,
                     version: *self.version,
                     factors,
+                    refused: None,
+                    pass: super::accept::Pass::SECOND_SOLUTION,
                 }
             }
         };
@@ -293,6 +616,111 @@ impl PartRun<'_> {
         let settled = refined.stopped.is_none_or(|(_, c)| c <= REFINED);
         Ok((settled && y.iter().all(|v| v.is_finite()))
             .then_some((y, System { entries, b, scales })))
+    }
+
+    /// `second_solution` where its matrix is refused (`refused`, E208). The
+    /// equation of one node of every set of nodes that is weakly held is
+    /// replaced by the sum of the equations of the set, made from the values
+    /// that the elements wrote: what joins the nodes of the set cancels
+    /// before it is rounded (`crate::sums`). The solution counts only where
+    /// the new matrix is `unique::RESOLVED`; so must be the matrices of the
+    /// steps after it (`PartLu::summed`).
+    #[cold]
+    #[inline(never)]
+    fn solution_by_sums(
+        &mut self,
+        stage: &Stage,
+        t: f64,
+        port_b: &[f64],
+        (entries, b): (Vec<Entry>, Vec<f64>),
+        refused: PartError,
+        counts: &mut Counts,
+    ) -> Result<Option<(Vec<f64>, System)>, PartError> {
+        let size = b.len();
+        let mut written = Written::new(self.part, self.elements, self.boundary, stage, t);
+        let ports = self.part.ports.iter();
+        (written.rhs).extend(ports.map(|&(unknown, port)| (unknown, port_b[port])));
+        let sets = written.weak_sets(self.part);
+        if sets.is_empty() {
+            return Err(refused);
+        }
+        if matches!(self.lu.nodal_start, Some(RunStart::Unrefined)) {
+            if let PartError::NotUnique(e) = &refused {
+                self.lu.refused = Some(e.clone());
+            }
+            return Err(refused);
+        }
+        let (summed, summed_b) = sums::system(&written.terms, &written.rhs, &sets, size);
+        let assemble = |m: &mut dyn Stamp| {
+            for &(row, col, value) in &summed {
+                m.add(row, col, value);
+            }
+        };
+        let sparse = matches!(self.part.solver, Solver::Sparse(_));
+        counts.factorizations += 1;
+        let made = Solver::new(sparse, size, assemble).factor_unique_reusing(
+            assemble,
+            None,
+            None,
+            crate::unique::RESOLVED,
+            &mut None,
+        );
+        // Also where the sums are singular: a wider interval (W222) would
+        // hide what the examination found.
+        let Ok(factors) = made else {
+            return Err(refused);
+        };
+        let scales = scales(&entries, size, &self.part.is_voltage);
+        let mut y = vec![0.0; size];
+        factors.solve(&summed_b, &mut y);
+        let refined = refine(&factors, &summed, &summed_b, &mut y, &scales);
+        counts.solves += 1 + refined.solves;
+        let settled = refined.stopped.is_none_or(|(_, c)| c <= REFINED);
+        if !settled || !y.iter().all(|v| v.is_finite()) {
+            return Err(refused);
+        }
+        self.lu.summed = true;
+        if let PartError::NotUnique(refused) = refused {
+            self.lu.refusal.get_or_insert(refused);
+        }
+        for (k, v) in y.iter().enumerate().take(self.part.unknowns.len()) {
+            if self.part.is_voltage[k] && v.abs() > self.lu.largest.0 {
+                self.lu.largest = (v.abs(), k);
+            }
+        }
+        Ok(Some((y, System { entries, b, scales })))
+    }
+
+    /// The components in the equation of the unknown `k` of the second solution, for
+    /// a message: " at C1, R2, R3"; nothing where there are none.
+    #[cold]
+    fn beside(&self, stage: &Stage, t: f64, k: usize) -> String {
+        const NAMED: usize = 6;
+        let mut first = self.part.unknowns.len();
+        let mut names = Vec::new();
+        for e in self.elements.iter() {
+            let mut own = Triplets {
+                entries: Vec::new(),
+            };
+            let branches = e.capacitances();
+            if branches == 0 {
+                e.stamp(stage.alpha, &mut own);
+            } else {
+                let mut b = vec![0.0; first + branches];
+                e.stamp_start(t, stage, first, &mut own, &mut b);
+                first += branches;
+            }
+            if own.entries.iter().any(|&(row, _, v)| row == k && v != 0.0) {
+                names.push(e.name());
+            }
+        }
+        if names.is_empty() {
+            return String::new();
+        }
+        names.sort_unstable();
+        let more = if names.len() > NAMED { ", ..." } else { "" };
+        names.truncate(NAMED);
+        format!(" at {}{more}", names.join(", "))
     }
 
     /// The name of the current of a capacitance that an unknown of the second
@@ -316,7 +744,7 @@ impl PartRun<'_> {
     /// A failed factorization of the matrix of the second solution as an
     /// error of the part. An unknown after those of the part is the current
     /// of a capacitance, named after it.
-    fn second_error(&self, error: crate::linalg::FactorError, stage: &Stage, t: f64) -> PartError {
+    fn second_error(&self, error: FactorError, stage: &Stage, t: f64) -> PartError {
         let n = self.part.unknowns.len();
         // The first unknown of the currents of every element.
         let mut firsts = Vec::with_capacity(self.elements.len());
@@ -380,7 +808,7 @@ struct System {
 
 /// The connected sets of the system: what its entries join. The unknowns
 /// after those of the part are the currents of the capacitances.
-fn scales(entries: &[Entry], size: usize, is_voltage: &[bool]) -> Scales {
+pub(super) fn scales(entries: &[Entry], size: usize, is_voltage: &[bool]) -> Scales {
     let mut sets = Sets::new(size);
     for &(row, col, _) in entries {
         sets.join(row, col);
@@ -489,4 +917,46 @@ fn agree(system: &System, y: &[f64], x: &[f64], given: &[f64], longer: f64) -> b
     }) && (n..y.len()).zip(given).all(|(k, given)| {
         (given - y[k]).abs() <= CAPACITANCE * most[scales.set[k]] && !moves(k, *given)
     })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::ops::Range;
+
+    thread_local! {
+        /// The calls of `second_solution` on this thread so far, in parts that
+        /// sums have solved, and those that give no solution, as if the
+        /// refinement had not settled.
+        static CALLS: RefCell<(usize, Range<usize>)> = const { RefCell::new((0, 0..0)) };
+        /// The calls in every part count: a second start is under way. It does
+        /// not follow from what the parts know of it, which is under test.
+        static EVERY_PART: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Counts from 0 again; the calls in `none` give no solution.
+    pub(in crate::sim) fn give_none(none: Range<usize>) {
+        CALLS.set((0, none));
+        EVERY_PART.set(false);
+    }
+
+    /// From now on the calls in every part count.
+    pub(in crate::sim) fn second_start() {
+        EVERY_PART.set(true);
+    }
+
+    /// The calls since `give_none`.
+    pub(in crate::sim) fn calls() -> usize {
+        CALLS.with_borrow(|c| c.0)
+    }
+
+    pub(super) fn unsettled(summed: bool) -> bool {
+        if !summed && !EVERY_PART.get() {
+            return false;
+        }
+        CALLS.with_borrow_mut(|(calls, none)| {
+            *calls += 1;
+            none.contains(&(*calls - 1))
+        })
+    }
 }

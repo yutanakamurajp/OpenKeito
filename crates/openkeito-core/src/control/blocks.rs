@@ -1,9 +1,11 @@
 //! The first block types: constant, gain, sum, triangular carrier,
 //! comparator, PI controller and the measurements.
 
+use std::sync::Arc;
+
 use openkeito_model as model;
 
-use super::{apply_limits, Block, Bound, Build, Context};
+use super::{apply_limits, Block, Bound, Build, Context, NO_WIDTH};
 
 /// The output of a gain block. The expressions of this and the other plain
 /// blocks are functions of their own, which the blocks (`evaluate`,
@@ -206,22 +208,138 @@ impl Block for Triangle {
     }
 }
 
+/// The triangular carriers in the difference of the inputs of a comparator,
+/// with their tips cut off by what they cover in half of `NO_WIDTH`. A
+/// reference that is limited to the very end of its carrier would meet the tip
+/// of a sharp one, for no time at all, and rounding would decide whether it
+/// does. A pulse of `NO_WIDTH` or longer keeps its two edges as they are while
+/// the reference does not move, because the cut lies between them (ADR 0041).
+/// The signal of the carrier itself is not cut.
+#[derive(Debug)]
+pub(crate) struct Tips {
+    /// The most that the cuts change the difference by.
+    near: f64,
+    each: Vec<Tip>,
+}
+
+#[derive(Debug)]
+struct Tip {
+    frequency_hz: f64,
+    phase: f64,
+    /// `maximum - minimum`, times the factor of the carrier in the difference.
+    height: f64,
+    /// The cut, as a fraction of `maximum - minimum`.
+    cut: f64,
+}
+
+impl Tips {
+    /// 1 when `a` is above `b` at time `t`, otherwise 0, with the cut carriers.
+    #[inline]
+    pub fn compare(&self, a: f64, b: f64, t: f64) -> f64 {
+        let difference = a - b;
+        if difference.abs() <= self.near {
+            let change = self.each.iter().map(|c| {
+                let sharp = triangle(c.frequency_hz * t + c.phase);
+                c.height * (sharp.max(c.cut).min(1.0 - c.cut) - sharp)
+            });
+            let change: f64 = change.sum();
+            if change != 0.0 {
+                return compare(difference + change, 0.0);
+            }
+        }
+        compare(a, b)
+    }
+
+    /// The tips for every comparator of `controls` (`None` for the other
+    /// blocks) whose inputs hold a `triangle_wave`, as it is or through `gain`
+    /// and `sum` blocks, for the time step `h`. `plan` gives the order of
+    /// evaluation, `signal` the index of a signal among `count`.
+    pub fn of(
+        controls: &[model::Control],
+        plan: &[model::EvaluationGroup],
+        signal: impl Fn(&str) -> usize,
+        count: usize,
+        h: f64,
+    ) -> Vec<Option<Arc<Tips>>> {
+        let mut tips = vec![None; controls.len()];
+        // The carriers in every signal, each with its factor.
+        let mut within: Vec<Vec<(usize, f64)>> = vec![Vec::new(); count];
+        let add = |from: &[(usize, f64)], k: f64, to: &mut Vec<(usize, f64)>| {
+            for &(carrier, factor) in from {
+                match to.iter_mut().find(|c| c.0 == carrier) {
+                    Some(c) => c.1 += k * factor,
+                    None => to.push((carrier, k * factor)),
+                }
+            }
+        };
+        // The blocks of a loop too: it is cut only where an output does not
+        // depend on the input at the same instant (`evaluation_plan`), never at
+        // a `gain`, a `sum` or a `comparator`, so what these read comes before
+        // them in the order.
+        for &i in plan.iter().flat_map(|g| &g.blocks) {
+            let mut sum = Vec::new();
+            match &controls[i] {
+                model::Control::TriangleWave(_) => sum.push((i, 1.0)),
+                model::Control::Gain(g) => add(&within[signal(&g.input)], g.gain, &mut sum),
+                model::Control::Sum(s) => {
+                    for (name, sign) in s.inputs.iter().zip(&s.signs) {
+                        add(&within[signal(name)], *sign, &mut sum);
+                    }
+                }
+                model::Control::Comparator(c) => {
+                    for (name, sign) in c.inputs.iter().zip([1.0, -1.0]) {
+                        add(&within[signal(name)], sign, &mut sum);
+                    }
+                    let each = sum.iter().filter_map(|&(k, factor)| match &controls[k] {
+                        model::Control::TriangleWave(w) => Some(Tip {
+                            frequency_hz: w.frequency_hz,
+                            phase: w.phase_deg / 360.0,
+                            height: factor * (w.maximum - w.minimum),
+                            cut: (NO_WIDTH * w.frequency_hz * h).min(0.25),
+                        }),
+                        _ => None,
+                    });
+                    let each: Vec<Tip> = each.filter(|c| c.height != 0.0).collect();
+                    if !each.is_empty() {
+                        let near = each.iter().map(|c| c.height.abs() * c.cut).sum();
+                        tips[i] = Some(Arc::new(Tips { near, each }));
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+            within[signal(controls[i].name())] = sum;
+        }
+        tips
+    }
+}
+
 /// 1 when the first input is above the second, otherwise 0.
 #[derive(Clone)]
-pub(super) struct Comparator(usize, usize);
+pub(super) struct Comparator(usize, usize, Option<Arc<Tips>>);
 
 impl Comparator {
     pub fn new(c: &model::Comparator, b: &Build) -> Self {
-        Comparator(b.signal(&c.inputs[0]), b.signal(&c.inputs[1]))
+        let tips = b.tips.cloned();
+        Comparator(b.signal(&c.inputs[0]), b.signal(&c.inputs[1]), tips)
+    }
+
+    #[inline]
+    fn output(&self, t: f64, signals: &[f64]) -> f64 {
+        let (x, y) = (signals[self.0], signals[self.1]);
+        match &self.2 {
+            Some(tips) => tips.compare(x, y, t),
+            None => compare(x, y),
+        }
     }
 }
 
 impl Block for Comparator {
-    fn evaluate(&mut self, _ctx: &Context, signals: &[f64], out: &mut [f64]) {
-        out[0] = compare(signals[self.0], signals[self.1]);
+    fn evaluate(&mut self, ctx: &Context, signals: &[f64], out: &mut [f64]) {
+        out[0] = self.output(ctx.t, signals);
     }
-    fn preview(&self, _t: f64, signals: &[f64], out: &mut [f64]) {
-        out[0] = compare(signals[self.0], signals[self.1]);
+    fn preview(&self, t: f64, signals: &[f64], out: &mut [f64]) {
+        out[0] = self.output(t, signals);
     }
     fn has_preview(&self) -> bool {
         true

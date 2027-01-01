@@ -46,7 +46,10 @@ jobs:
           print("\n".join([*data["build-system"]["requires"], *project["dependencies"],
                            *(r for extra in extras for r in extra)]))
           PY
-      - run: pip-audit -r "$RUNNER_TEMP/requirements.txt"
+      # CVE-2026-137940 (Pillow up to 13.0.0, no fixed version yet): a crash in ImageMath with
+      # an integer division by -1. Pillow comes with matplotlib, which only the extra `paper`
+      # asks for, and nothing here uses ImageMath. Remove this once Pillow has a fix.
+      - run: pip-audit -r "$RUNNER_TEMP/requirements.txt" --ignore-vuln CVE-2026-137940
 
   miri:
     # Undefined behaviour in the `unsafe` of openkeito-core, interpreted by

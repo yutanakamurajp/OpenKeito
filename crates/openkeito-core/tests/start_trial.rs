@@ -495,6 +495,79 @@ fn the_examples_with_the_trapezoidal_rule_are_the_run_without_the_trial_unless_i
     );
 }
 
+/// The operating points of the trial do not settle (E205), while those of the
+/// run do: a source or a switch acts between the two. The trial then says
+/// nothing of that circuit, and it runs as without the trial. The common search
+/// over the segments (`sim/segments.rs`) would settle the trial: it must not
+/// work there, or it changes runs that never need it (half steps after t = 0,
+/// and voltages and currents other by up to half of the largest).
+///
+/// Each model also holds a circuit that nothing connects to the kinks, and
+/// that is judged on its own: its source charges a capacitor through a
+/// resistance, with a time constant below the step.
+#[test]
+fn a_trial_whose_operating_points_do_not_settle_changes_nothing() {
+    // The voltage of the capacitor at t: the source `volts` sin(wt + phase)
+    // behind the time constant tau, from `start` at t = 0.
+    let charged = |t: f64, tau: f64, volts: f64, w: f64, phase: f64, start: f64| {
+        let (size, lag) = (volts / (w * tau).hypot(1.0), (w * tau).atan());
+        let settled = |t: f64| size * (w * t + phase - lag).sin();
+        settled(t) + (start - settled(0.0)) * (-t / tau).exp()
+    };
+    let w = 1000.0 * std::f64::consts::PI;
+    let quarter = std::f64::consts::FRAC_PI_2;
+    // The column of that capacitor, its time constant and its source: 2000 V
+    // behind 0.1 ohm and 1 uF from 1000 V; -74.5 V sin(wt + 300 deg) behind 1
+    // ohm and 0.196 uF from rest (the controlled sources at that node carry no
+    // current that counts: solved without them the voltage is the same).
+    for (name, text, column, tau, source, start) in [
+        (
+            "coupled kinks and a capacitor",
+            include_str!("data/start_trial_unsettled.json"),
+            "V(cc)",
+            1e-7,
+            (2000.0, 0.0, quarter),
+            1000.0,
+        ),
+        (
+            "two groups of coupled kinks",
+            include_str!("data/start_trial_unsettled_mixed.json"),
+            "V(an3)",
+            1.96e-7,
+            (-74.5, w, 300.0f64.to_radians()),
+            0.0,
+        ),
+    ] {
+        let m: Value = serde_json::from_str(text).expect("valid JSON");
+        let mut with = run(&m, true);
+        let mut without = run(&m, false);
+        assert_eq!(with.stats.start_trial, Some(true), "{name}");
+        let k = with.columns.iter().position(|c| c == column).unwrap();
+        // What two half steps of backward Euler, and then the trapezoidal
+        // rule, leave of the first difference to the source.
+        let z = m["simulation"]["time_step_s"].as_f64().unwrap() / (2.0 * tau);
+        let (volts, w, phase) = source;
+        let mut left = (volts * phase.sin() - start).abs() / (1.0 + z).powi(2);
+        for (i, &t) in with.t.iter().enumerate().skip(1) {
+            let right = charged(t, tau, volts, w, phase, start);
+            let error = |run: &Run| (run.rows[i][k] - right).abs();
+            assert!(
+                error(&with) < 1.01 * left,
+                "{name}: {} at {t}",
+                error(&with)
+            );
+            assert!(error(&without) > 5.0 * left, "{name}: {}", error(&without));
+            left *= (1.0 - z).abs() / (1.0 + z);
+        }
+        // The kinks run as without the trial.
+        for run in [&mut with, &mut without] {
+            run.rows.iter_mut().for_each(|row| row[k] = 0.0);
+        }
+        with.stats.start_trial = Some(false);
+        assert_same_run(name, &with, &without);
+    }
+}
+
 /// The starts of the study that the trial sets right, as models of the
 /// repository run through the whole path: a run of the first, with the
 /// default, is the run with the trial.
@@ -503,4 +576,359 @@ fn the_default_run_makes_the_trial() {
     let (_, components, init) = bad_starts().remove(0);
     let m = model(&components, init, "trapezoidal", 5e-5, 100, 1);
     assert_eq!(run_model(&m).stats.start_trial, Some(true));
+}
+
+/// 10 V into 1 ohm and 10 nH from rest: 10 A after 10 ns, 19.9 and 0.1 A in
+/// turn under the trapezoidal rule at 10 us.
+fn fast_branch() -> Vec<Value> {
+    vec![
+        v("VF", "f", "gnd", dc(10.0)),
+        r("RF", "f", "g", 1.0),
+        l("LF", "g", "gnd", 1e-8),
+    ]
+}
+
+/// 10 kV that carries 3000 A from the start: at 5 % of these voltages and
+/// currents the whole of `fast_branch` is rounding.
+fn large_circuit() -> Vec<Value> {
+    let mut k = vec![
+        v("VB", "p", "gnd", dc(1e4)),
+        r("RB", "p", "q", 1e4 / 3000.0),
+        l("LB", "q", "gnd", 1e-2),
+    ];
+    k[2]["initial_current_a"] = json!(3000.0);
+    k
+}
+
+/// A capacitor across a sine voltage, whose current half steps would leave
+/// alternating (h/4 times its derivative), and a line that it feeds.
+fn line_circuit() -> Vec<Value> {
+    vec![
+        v("VL", "s", "gnd", sine(1e5, 0.0)),
+        c("CL", "s", "gnd", 1e-6),
+        json!({"type": "bergeron_line", "name": "LN", "nodes": [["s"], ["t"]], "length_km": 12.0,
+            "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.03]],
+                "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-8]]}}),
+        r("RL", "t", "gnd", 300.0),
+        c("CT", "t", "gnd", 1e-7),
+    ]
+}
+
+/// `run` with the switching steps of the parts or of the whole circuit, on
+/// `threads` threads.
+fn run_on(model: &Value, whole: bool, threads: usize) -> Run {
+    let loaded = openkeito_model::load_str(&model.to_string())
+        .unwrap_or_else(|e| panic!("model is valid: {e:#?}"));
+    let mut sim = Simulator::from_model(&loaded.model)
+        .expect("circuit builds")
+        .with_whole_switching(whole);
+    sim.set_threads(threads);
+    run_sim(sim, loaded.model.simulation.time_step_s)
+}
+
+/// The columns of `alone` have the same bits in `together`.
+fn assert_columns_kept(case: &str, together: &Run, alone: &Run) {
+    assert_eq!(together.t, alone.t, "{case}");
+    for (k, name) in alone.columns.iter().enumerate() {
+        let at = together.columns.iter().position(|n| n == name).unwrap();
+        for (i, (a, b)) in together.rows.iter().zip(&alone.rows).enumerate() {
+            assert_eq!(
+                a[at].to_bits(),
+                b[k].to_bits(),
+                "{case}: {name} at row {i}: {} for {}",
+                a[at],
+                b[k]
+            );
+        }
+    }
+}
+
+/// A circuit that nothing connects to another is judged, and takes half
+/// steps or not, as it does alone (#410): a large one beside it hid its
+/// alternation, and it gave its half steps to the other. By parts and over
+/// the whole circuit, on any number of threads.
+#[test]
+fn circuits_side_by_side_start_as_each_does_alone() {
+    let circuits = [
+        ("fast", fast_branch(), true),
+        ("large", large_circuit(), false),
+        ("line", line_circuit(), false),
+    ];
+    let of = |components: &[Value], switching: &str, partitioning: &str| {
+        // (`model` reads the nodes of components without phases)
+        let (lines, others): (Vec<Value>, Vec<Value>) =
+            (components.iter().cloned()).partition(|k| k["type"] == "bergeron_line");
+        let mut m = model(&others, None, "trapezoidal", 1e-5, 100, 1);
+        for line in lines {
+            let current = json!({"type": "branch_current", "component": line["name"]});
+            m["outputs"].as_array_mut().unwrap().push(current);
+            m["components"].as_array_mut().unwrap().push(line);
+        }
+        m["simulation"]["switching"] = switching.into();
+        m["simulation"]["partitioning"] = partitioning.into();
+        m
+    };
+    let mut all: Vec<Value> = Vec::new();
+    for (_, k, _) in &circuits {
+        all.extend(k.iter().cloned());
+    }
+    for switching in ["grid", "interpolated"] {
+        for partitioning in ["auto", "every_line"] {
+            let together = of(&all, switching, partitioning);
+            for (name, components, taken) in &circuits {
+                let alone = run(&of(components, switching, partitioning), true);
+                assert_eq!(alone.stats.start_trial, Some(*taken), "{name}");
+                for whole in [false, true] {
+                    for threads in [1, 2, 4, 8] {
+                        let case = format!(
+                            "{name}, {switching}, {partitioning}, whole {whole}, {threads} threads"
+                        );
+                        let run = run_on(&together, whole, threads);
+                        assert_eq!(run.stats.start_trial, Some(true), "{case}");
+                        assert_columns_kept(&case, &run, &alone);
+                    }
+                }
+            }
+            // 10 A, up to the (2 L / (R h))^2 = 4e-6 that two half steps leave.
+            let run = run(&together, true);
+            let k = run.columns.iter().position(|n| n == "I(LF)").unwrap();
+            for row in &run.rows[1..] {
+                assert!((row[k] - 10.0).abs() < 1e-4, "{}", row[k]);
+            }
+        }
+    }
+}
+
+/// A circuit whose operating points do not settle in the trial is not tried,
+/// but a circuit beside it is.
+#[test]
+fn a_trial_that_does_not_settle_in_one_circuit_judges_the_other() {
+    let text = include_str!("data/start_trial_unsettled.json");
+    let mut unsettled: Value = serde_json::from_str(text).expect("valid JSON");
+    // (without the capacitor beside the kinks)
+    (unsettled["components"].as_array_mut().unwrap())
+        .retain(|k| !["EC", "RC", "CC"].contains(&k["name"].as_str().unwrap()));
+    (unsettled["outputs"].as_array_mut().unwrap()).retain(|o| o["node"] != "cc");
+    assert_eq!(run(&unsettled, true).stats.start_trial, Some(false));
+    let h = unsettled["simulation"]["time_step_s"].as_f64().unwrap();
+    let mut beside = vec![
+        v("VF", "beside_f", "gnd", dc(10.0)),
+        r("RF", "beside_f", "beside_g", 1.0),
+        l("LF", "beside_g", "gnd", 1e-3 * h),
+    ];
+    let mut m = unsettled.clone();
+    let components = m["components"].as_array_mut().unwrap();
+    components.append(&mut beside);
+    m["outputs"] = json!([{"type": "branch_current", "component": "LF"}]);
+    for switching in ["grid", "interpolated"] {
+        m["simulation"]["switching"] = switching.into();
+        for whole in [false, true] {
+            let run = run_on(&m, whole, 1);
+            assert_eq!(run.stats.start_trial, Some(true), "{switching}, {whole}");
+            for row in &run.rows[1..] {
+                assert!((row[0] - 10.0).abs() < 1e-4, "{switching}: {}", row[0]);
+            }
+        }
+    }
+}
+
+/// The trial reads the currents of every component, whatever the model
+/// records: a start that only the current of an inductor shows takes the half
+/// steps, and a column has the same bits, with any choice of outputs.
+#[test]
+fn the_outputs_do_not_decide_the_start() {
+    // 10 A into 1 ohm beside 10 nH, on 1 Mohm to 10 kV that carries 100 A:
+    // the 10 V are small beside the 10 kV, and the current of the
+    // inductor is no unknown.
+    let mut components = vec![
+        v("VB", "p", "gnd", dc(1e4)),
+        r("RB", "p", "q", 100.0),
+        l("LB", "q", "gnd", 1e-2),
+        r("RM", "q", "a", 1e6),
+        j("JF", "gnd", "a", dc(10.0)),
+        r("RF", "a", "gnd", 1.0),
+        l("LF", "a", "gnd", 1e-8),
+    ];
+    components[2]["initial_current_a"] = json!(100.0);
+    let every = model(&components, None, "trapezoidal", 1e-5, 100, 1);
+    let all = run(&every, true);
+    assert_eq!(all.stats.start_trial, Some(true));
+    for output in every["outputs"].as_array().unwrap() {
+        let mut m = every.clone();
+        m["outputs"] = json!([output]);
+        let one = run(&m, true);
+        assert_eq!(one.stats.start_trial, Some(true), "{output}");
+        assert_columns_kept(&output.to_string(), &all, &one);
+    }
+}
+
+/// A component that starts from zero state gives half steps to its own
+/// circuit only; the others are tried.
+#[test]
+fn a_zero_state_start_leaves_the_circuit_beside_it_alone() {
+    let steady = consistent_starts().pop().unwrap().1;
+    let mut from_zero = vec![
+        v("VZ", "z", "gnd", sine(10.0, 90.0)),
+        r("RZ", "z", "y", 1.0),
+        l("LZ", "y", "gnd", 1e-2),
+    ];
+    from_zero[2]["initialization"] = "zero_state".into();
+    let init = Some("steady_state");
+    let of = |k: &[Value]| model(k, init, "trapezoidal", 5e-5, 100, 1);
+    let both = [steady.clone(), from_zero.clone()].concat();
+    let alone = run(&of(&steady), true);
+    assert_eq!(alone.stats.start_trial, Some(false));
+    assert_eq!(run(&of(&from_zero), true).stats.start_trial, None);
+    for whole in [false, true] {
+        let together = run_on(&of(&both), whole, 1);
+        assert_eq!(together.stats.start_trial, Some(false));
+        assert_columns_kept(&format!("whole {whole}"), &together, &alone);
+    }
+}
+
+/// Where the whole circuit takes the step after t = 0 together, a crossing in
+/// that step is still placed within it: a diode beside `fast_branch` whose
+/// current passes zero at 8 us.
+#[test]
+fn a_crossing_in_the_first_step_beside_a_damped_circuit_is_placed() {
+    let crossing = 8e-6 * 50.0 * 360.0;
+    let mut components = fast_branch();
+    components.extend([
+        v("VD", "d", "gnd", sine(1e4, 180.0 - crossing)),
+        json!({"type": "diode", "name": "D1", "nodes": ["d", "k"]}),
+        r("RD", "k", "gnd", 10.0),
+    ]);
+    let mut m = model(&components, None, "trapezoidal", 1e-5, 20, 1);
+    m["simulation"]["switching"] = "interpolated".into();
+    for whole in [false, true] {
+        let run = run_on(&m, whole, 1);
+        assert_eq!(run.stats.start_trial, Some(true));
+        let at: Vec<f64> = run.stats.events.iter().map(|e| e.time_s).collect();
+        // (it closes at t = 0)
+        assert_eq!(at.len(), 2, "whole {whole}: {at:?}");
+        assert!((at[1] - 8e-6).abs() < 1e-9, "whole {whole}: {at:?}");
+        let k = run.columns.iter().position(|n| n == "I(LF)").unwrap();
+        for row in &run.rows[1..] {
+            assert!((row[k] - 10.0).abs() < 1e-3, "whole {whole}: {}", row[k]);
+        }
+    }
+}
+
+/// The first step in which a crossing lies is solved again, from t = 0: the
+/// damped circuit has then taken its first half step already, and has to give
+/// it back. With a fast branch behind the source of the diode, that circuit
+/// takes the half steps itself and nothing is solved twice.
+#[test]
+fn a_first_step_solved_again_starts_from_the_states_of_t_0() {
+    let h = 1e-5;
+    let mut damped = [
+        v("VA", "a", "gnd", dc(10.0)),
+        r("RA", "a", "b", 1.0),
+        c("CA", "b", "gnd", 3.0 * h),
+        r("RA2", "b", "g", 0.5),
+        l("LA", "g", "gnd", 1e-3 * h),
+    ];
+    damped[2]["initial_voltage_v"] = json!(1.0);
+    let crossing = 8e-6 * 50.0 * 360.0;
+    let diode = [
+        v("VD", "d", "gnd", sine(1e4, 180.0 - crossing)),
+        json!({"type": "diode", "name": "D1", "nodes": ["d", "k"]}),
+        r("RD", "k", "gnd", 10.0),
+    ];
+    let of = |more: &[Value]| {
+        let all: Vec<Value> = damped.iter().chain(&diode).chain(more).cloned().collect();
+        let mut m = model(&all, None, "trapezoidal", h, 20, 1);
+        m["simulation"]["switching"] = "interpolated".into();
+        run_on(&m, true, 1)
+    };
+    // The same branch in both, so that the short parts after the diode has opened, whose
+    // lengths follow from every state in the matrix, are the same: once with a source of its
+    // own, once behind that of the diode.
+    let branch = |from: &str| [r("RF", from, "e", 1.0), l("LF", "e", "gnd", 1e-3 * h)];
+    let mut apart = vec![v("VF", "f", "gnd", sine(1e4, 180.0 - crossing))];
+    apart.extend(branch("f"));
+    let again = of(&apart);
+    let once = of(&branch("d"));
+    assert_eq!(again.stats.start_trial, Some(true));
+    for name in ["V(b)", "V(g)", "I(LA)", "V(k)"] {
+        let at = |run: &Run| run.columns.iter().position(|n| n == name).unwrap();
+        let (i, k) = (at(&again), at(&once));
+        for (a, b) in again.rows.iter().zip(&once.rows) {
+            assert!((a[i] - b[k]).abs() < 1e-6, "{name}: {} for {}", a[i], b[k]);
+        }
+    }
+}
+
+/// What lies at the other end of a line does not hide an alternation either:
+/// the two first steps end before a wave has crossed it. The two ends then
+/// take the half steps together.
+#[test]
+fn a_large_circuit_behind_a_line_does_not_hide_an_alternation() {
+    let mut components = large_circuit();
+    components.extend(fast_branch());
+    components.extend([r("RT", "f", "e", 300.0), c("CT", "e", "gnd", 1e-7)]);
+    let mut m = model(&components, None, "trapezoidal", 1e-5, 100, 1);
+    let line = json!({"type": "bergeron_line", "name": "LN", "nodes": [["q"], ["e"]],
+        "length_km": 12.0, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.03]],
+            "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-8]]}});
+    m["components"].as_array_mut().unwrap().push(line);
+    for partitioning in ["off", "auto", "every_line"] {
+        m["simulation"]["partitioning"] = partitioning.into();
+        for whole in [false, true] {
+            let run = run_on(&m, whole, 2);
+            let case = format!("{partitioning}, whole {whole}");
+            assert_eq!(run.stats.start_trial, Some(true), "{case}");
+            let k = run.columns.iter().position(|n| n == "I(LF)").unwrap();
+            for row in &run.rows[1..] {
+                assert!((row[k] - 10.0).abs() < 1e-3, "{case}: {}", row[k]);
+            }
+        }
+    }
+}
+
+/// The other end of a line from a circuit that the trial does not solve is
+/// not judged: what the line brings from there is not the solution. The source
+/// JD puts D on the flat part of its table in the first step, where the matrix
+/// cannot be used unless S has closed, which it does within that step, but not
+/// in the trial. The iteration ends there with V(d) at 1.5 V, where the circuit
+/// keeps 0.5 V, and so with V(q) = 2 V - 2 V(d) at -1 V for 1 V. The wave comes
+/// to p after one step: V(p) is -1, 0 and 1 V in the circuit, a change without
+/// an alternation, but -1, 0 and -1 V in the trial.
+#[test]
+fn the_other_end_of_a_line_from_an_unsolved_circuit_is_not_judged() {
+    let h = 1e-5;
+    let components = [
+        v("EP", "e", "gnd", dc(-2.0)),
+        r("RP", "e", "p", 1000.0),
+        v("EM", "m", "gnd", dc(2.0)),
+        e("EQ", ["q", "m"], ["d", "gnd"], -2.0),
+        json!({"type": "current_source", "name": "JD", "nodes": ["gnd", "c"], "waveform":
+            {"type": "table", "times_s": [0.0, 0.5 * h, h], "values": [0.5, 0.5, 1.5]}}),
+        r("RD", "c", "d", 1.0),
+        json!({"type": "nonlinear_resistor", "name": "D", "nodes": ["d", "gnd"],
+            "characteristic": {"type": "table", "voltage_v": [1.0, 2.0, 3.0],
+                "current_a": [1.0, 1.0, 2.0], "symmetric": true}}),
+        r("RH", "d", "gnd", 1e17),
+        json!({"type": "switch", "name": "S", "nodes": ["d", "w"], "close_time_s": 0.4 * h,
+            "on_resistance_ohm": 1e-3}),
+        r("RS", "w", "gnd", 0.499),
+    ];
+    let mut m = model(&components, None, "trapezoidal", h, 10, 1);
+    // One step long, 1000 ohm.
+    m["components"].as_array_mut().unwrap().push(
+        json!({"type": "bergeron_line", "name": "LN", "nodes": [["q"], ["p"]],
+        "length_km": 10.0, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]],
+            "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-9]]}}),
+    );
+    m["simulation"]["switching"] = json!("interpolated");
+    for partitioning in ["off", "auto", "every_line"] {
+        m["simulation"]["partitioning"] = partitioning.into();
+        let with = run(&m, true);
+        assert_eq!(with.stats.start_trial, Some(false), "{partitioning}");
+        assert_same_run(partitioning, &with, &run(&m, false));
+        let p = with.columns.iter().position(|n| n == "V(p)").unwrap();
+        for (row, volts) in with.rows.iter().zip([-1.0, 0.0, 1.0, 1.0]) {
+            assert!((row[p] - volts).abs() < 1e-9, "{partitioning}: {}", row[p]);
+        }
+    }
 }

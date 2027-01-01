@@ -1,6 +1,6 @@
 # 0011. The rounding part of the voltage threshold of a diode scales the potentials of its own terminals
 
-Status: Accepted
+Status: Accepted, changed by [0032](0032-measure-the-rounding-where-it-alone-holds-a-state.md)
 
 ## Context
 

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::clock::Stopwatch;
 use crate::element::SwitchAction;
 use crate::linalg::Complex64;
 
@@ -55,7 +56,8 @@ pub struct Timing {
     /// enabled).
     #[serde(skip)]
     pub control_preview_calls: u64,
-    /// Handing rows to the output sink (formatting and writing the CSV).
+    /// Handing rows and switching events to the output (formatting and writing
+    /// the files during the run).
     pub output_s: f64,
     pub total_s: f64,
     /// In a divided circuit: the steps that were not solved as steps
@@ -78,6 +80,45 @@ pub struct ThreadDecision {
     /// The numbers of threads whose measurement was stopped early because
     /// they were much slower than the best so far.
     pub stopped: Vec<usize>,
+}
+
+/// Whether and how often a run measures how many threads solve its steps
+/// part by part (`Simulator::set_thread_search`). The results are the same
+/// bit for bit; only the time of the steps differs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ThreadSearch {
+    /// Measure near the start, and again after every 16,384 steps on the
+    /// choice.
+    #[default]
+    Repeat,
+    /// Measure near the start only, and keep that choice to the end of the
+    /// run, also when the load of the parts changes later.
+    Once,
+    /// Never measure: solve every step on the threads asked for, at most
+    /// what the machine offers and one per part.
+    Off,
+}
+
+impl ThreadSearch {
+    /// The name in options and summaries: "repeat", "once" or "off".
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThreadSearch::Repeat => "repeat",
+            ThreadSearch::Once => "once",
+            ThreadSearch::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for ThreadSearch {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<ThreadSearch, String> {
+        [ThreadSearch::Repeat, ThreadSearch::Once, ThreadSearch::Off]
+            .into_iter()
+            .find(|s| s.as_str() == text)
+            .ok_or_else(|| format!("\"{text}\" is not one of \"repeat\", \"once\" and \"off\""))
+    }
 }
 
 /// How a run chose the threads that solve its steps part by part
@@ -193,6 +234,12 @@ pub struct RunStats {
     /// Steps in which the diode states came back to an earlier combination,
     /// after which only one diode was changed per solution.
     pub cycle_fallbacks: u64,
+    /// Steps, or parts of steps, that overshot into an element that keeps it
+    /// and were solved again in short parts (`sim/overshoot.rs`).
+    pub overshoots: u64,
+    /// Those of them in which an oscillation was too fast to be followed to the
+    /// end (W275).
+    pub unresolved: u64,
     /// Solutions of a stage beyond the first, made because an element moved
     /// its operating point (the segment of a piecewise-linear
     /// characteristic). 0 in a circuit without such elements.
@@ -251,6 +298,9 @@ pub struct RunStats {
     pub(super) inconclusive: u64,
     #[serde(skip)]
     pub(super) first_inconclusive: Option<Box<super::parts::Doubt>>,
+    /// What W226 tells of (`parts::PassedOver`). Not in the summary either.
+    #[serde(skip)]
+    pub(super) passed_over: super::parts::PassedOver,
     /// The control DLLs of the dll blocks.
     pub dlls: Vec<crate::dll::DllReport>,
     /// The loads that measure their frequency, each with the number of grid
@@ -260,6 +310,10 @@ pub struct RunStats {
     /// lines (`artificial_line: true`). Empty when none are used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artificial_lines: Vec<ArtificialLineReport>,
+    /// The switching instants that an ill-conditioned matrix moved away from
+    /// their commands (W276). `None` when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_instants: Option<super::MovedInstantsReport>,
 }
 
 /// The phasor of a recorded quantity.
@@ -315,6 +369,122 @@ pub struct SteadyStateReport {
     pub phasors: Vec<PhasorValue>,
 }
 
+/// The counts of `RunStats` that steps add to, at one moment of the run: a
+/// chunk of steps that ends early goes back to them (`Simulator::step_chunk`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RunCounts {
+    pub max_condition_estimate: f64,
+    pub steps: u64,
+    pub factorizations: u64,
+    pub solves: u64,
+    pub overshoots: u64,
+    pub unresolved: u64,
+    pub resolves: u64,
+    pub max_resolves_per_step: u64,
+    pub cycle_fallbacks: u64,
+    pub operating_point_iterations: u64,
+    pub max_operating_point_iterations: u64,
+    pub instants_within_steps: u64,
+    pub split_steps: u64,
+    pub steps_solved_by_parts: u64,
+    pub steps_with_actions: u64,
+    pub instant_limit_steps: u64,
+    pub control_loop_iterations: u64,
+}
+
+impl RunStats {
+    /// Every field is named here, so that a new one does not compile until it
+    /// is either a count, which a step that fails gives back, or not.
+    pub(super) fn counts(&self) -> RunCounts {
+        let RunStats {
+            max_condition_estimate,
+            steps,
+            factorizations,
+            solves,
+            overshoots,
+            unresolved,
+            resolves,
+            max_resolves_per_step,
+            cycle_fallbacks,
+            operating_point_iterations,
+            max_operating_point_iterations,
+            instants_within_steps,
+            split_steps,
+            steps_solved_by_parts,
+            steps_with_actions,
+            instant_limit_steps,
+            control_loop_iterations,
+            unknowns: _,
+            linear_solver: _,
+            parts: _,
+            largest_part_unknowns: _,
+            links: _,
+            threads: _,
+            thread_choice: _,
+            part_balance: _,
+            rows: _,
+            switching_by_parts: _,
+            switching_whole_reason: _,
+            controls_by_parts: _,
+            start_trial: _,
+            events: _,
+            timing: _,
+            initialization: _,
+            warnings: _,
+            inconclusive: _,
+            first_inconclusive: _,
+            passed_over: _,
+            dlls: _,
+            load_frequency_limits: _,
+            artificial_lines: _,
+            moved_instants: _,
+        } = self;
+        RunCounts {
+            max_condition_estimate: *max_condition_estimate,
+            steps: *steps,
+            factorizations: *factorizations,
+            solves: *solves,
+            overshoots: *overshoots,
+            unresolved: *unresolved,
+            resolves: *resolves,
+            max_resolves_per_step: *max_resolves_per_step,
+            cycle_fallbacks: *cycle_fallbacks,
+            operating_point_iterations: *operating_point_iterations,
+            max_operating_point_iterations: *max_operating_point_iterations,
+            instants_within_steps: *instants_within_steps,
+            split_steps: *split_steps,
+            steps_solved_by_parts: *steps_solved_by_parts,
+            steps_with_actions: *steps_with_actions,
+            instant_limit_steps: *instant_limit_steps,
+            control_loop_iterations: *control_loop_iterations,
+        }
+    }
+
+    /// The pattern has a place for every count: one that is left out does not
+    /// compile.
+    pub(super) fn set_counts(&mut self, counts: RunCounts) {
+        RunCounts {
+            max_condition_estimate: self.max_condition_estimate,
+            steps: self.steps,
+            factorizations: self.factorizations,
+            solves: self.solves,
+            overshoots: self.overshoots,
+            unresolved: self.unresolved,
+            resolves: self.resolves,
+            max_resolves_per_step: self.max_resolves_per_step,
+            cycle_fallbacks: self.cycle_fallbacks,
+            operating_point_iterations: self.operating_point_iterations,
+            max_operating_point_iterations: self.max_operating_point_iterations,
+            instants_within_steps: self.instants_within_steps,
+            split_steps: self.split_steps,
+            steps_solved_by_parts: self.steps_solved_by_parts,
+            steps_with_actions: self.steps_with_actions,
+            instant_limit_steps: self.instant_limit_steps,
+            control_loop_iterations: self.control_loop_iterations,
+        } = counts;
+    }
+}
+
 /// Something that keeps the events of a run, or of a part in a step.
 pub(super) trait Events {
     fn events(&mut self) -> &mut Vec<SwitchEvent>;
@@ -324,6 +494,77 @@ impl Events for RunStats {
     #[inline]
     fn events(&mut self) -> &mut Vec<SwitchEvent> {
         &mut self.events
+    }
+}
+
+/// Events that wait in [`RunStats::events`] before they go to the receiver
+/// of [`Simulator::send_events_to`](super::Simulator::send_events_to).
+pub(super) const EVENT_BUFFER: usize = 4096;
+
+/// Takes the next events of a run, in their order.
+type Receive = Box<dyn FnMut(Vec<SwitchEvent>) -> std::io::Result<()> + Send>;
+
+/// Where the events of a run go during the run.
+pub(super) struct EventReceiver {
+    pub(super) receive: Receive,
+    /// The number of waiting events at which they are handed over.
+    pub(super) buffer: usize,
+}
+
+/// How many of the `events` at a grid point no later step changes: all but
+/// those of the last instant. The next step can still cancel these
+/// (`cancel_reversals` looks at the end of the list): an element that closed
+/// at t = 0 can open again at the start of the first step.
+pub(super) fn settled(events: &[SwitchEvent]) -> usize {
+    let Some(last) = events.last() else {
+        return 0;
+    };
+    events
+        .iter()
+        .rposition(|e| e.time_s != last.time_s)
+        .map_or(0, |k| k + 1)
+}
+
+impl RunStats {
+    /// Between two steps: hands the settled events to `receiver` once enough
+    /// of them wait, and counts the time as output.
+    #[inline]
+    pub(super) fn send_events(&mut self, receiver: &mut EventReceiver) -> std::io::Result<()> {
+        if self.events.len() < receiver.buffer {
+            return Ok(());
+        }
+        let settled = settled(&self.events);
+        if settled == 0 {
+            return Ok(());
+        }
+        let started = Stopwatch::start();
+        let rest = self.events.split_off(settled);
+        let sent = (receiver.receive)(std::mem::replace(&mut self.events, rest));
+        self.timing.output_s += started.elapsed_s();
+        sent
+    }
+
+    /// `send_events` as it was at the start of the step at `t0`, after the
+    /// events of later steps came in (`Simulator::step_chunk`). An error
+    /// leaves the events that waited then.
+    #[inline]
+    pub(super) fn send_events_before(
+        &mut self,
+        t0: f64,
+        receiver: &mut EventReceiver,
+    ) -> std::io::Result<()> {
+        if self.events.len() < receiver.buffer {
+            return Ok(());
+        }
+        let mut later = self.events.split_off(self.events_before(t0));
+        self.send_events(receiver)?;
+        self.events.append(&mut later);
+        Ok(())
+    }
+
+    /// The number of kept events of the steps before the one at `t0`.
+    pub(super) fn events_before(&self, t0: f64) -> usize {
+        self.events.partition_point(|e| e.time_s < t0)
     }
 }
 

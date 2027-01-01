@@ -14,7 +14,7 @@ use openkeito_cli::output::{RUN_SUMMARY, SCAN_SUMMARY};
 use openkeito_cli::{
     batch, clear_stale_results, failed, load_file, load_text, run_loaded, scan_loaded,
     validate_report, validate_report_in, validate_schedule_report, ResultFormat, RunOptions,
-    EXIT_FAILED, EXIT_INVALID,
+    ThreadSearch, EXIT_FAILED, EXIT_INVALID,
 };
 use openkeito_model::{BATCH_FORMAT, SCHEDULE_FORMAT};
 use serde_json::{json, Value};
@@ -53,6 +53,26 @@ enum Command {
         /// machine offers, instead of `simulation.threads` of the model.
         #[arg(long, value_parser = parse_threads)]
         threads: Option<usize>,
+        /// How often to measure how many of the threads pay off: "repeat"
+        /// (near the start and after every 16,384 steps), "once" (near the
+        /// start only) or "off" (solve every step on --threads threads, at
+        /// most the processors and the parts). The results are the same;
+        /// "once" and "off" avoid the slower steps of a measurement later in
+        /// the run, but "once" can keep a slow number of threads to the end:
+        /// use "off" when the fast number is known, otherwise "repeat".
+        #[arg(long, value_parser = parse_thread_search, default_value = "repeat")]
+        thread_search: ThreadSearch,
+        /// Write the rows and events.csv on a thread of their own, so that
+        /// the solver does not write them itself. The files are the same. It
+        /// needs a free processor beside those of the solver: give the
+        /// solver fewer threads than there are processors. After a failed
+        /// write (E210) the solver may have gone on by up to about 2,300
+        /// recorded rows beyond the row that failed, and events.csv has the
+        /// switching events up to there. The events go ahead of their own
+        /// file by up to about 37,000, by more where thousands of them lie
+        /// at one instant.
+        #[arg(long)]
+        output_thread: bool,
         /// Format of the rows: "csv" (result.csv, text) or "binary"
         /// (result.okbin: 8 bytes per value, much smaller and faster).
         #[arg(long, value_parser = parse_result_format, default_value = "csv")]
@@ -137,12 +157,20 @@ fn parse_result_format(text: &str) -> Result<ResultFormat, String> {
     text.parse()
 }
 
+/// `--thread-search`: "repeat", "once" or "off".
+fn parse_thread_search(text: &str) -> Result<ThreadSearch, String> {
+    text.parse()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn file_command(
     model: &std::path::Path,
     out: PathBuf,
     force: bool,
     scan: bool,
     threads: Option<usize>,
+    thread_search: ThreadSearch,
+    output_thread: bool,
     result_format: ResultFormat,
 ) -> (Value, u8) {
     let label = model.display().to_string();
@@ -154,6 +182,8 @@ fn file_command(
                 keep_rows: false,
                 result_format,
                 threads,
+                thread_search,
+                output_thread,
                 model_dir: model.parent().map(Path::to_path_buf),
             };
             let o = if scan {
@@ -203,14 +233,34 @@ fn main() -> ExitCode {
             out,
             force,
             threads,
+            thread_search,
+            output_thread,
             result_format,
-        } => file_command(&model, out, force, false, threads, result_format),
+        } => file_command(
+            &model,
+            out,
+            force,
+            false,
+            threads,
+            thread_search,
+            output_thread,
+            result_format,
+        ),
         Command::Scan {
             model,
             out,
             force,
             result_format,
-        } => file_command(&model, out, force, true, None, result_format),
+        } => file_command(
+            &model,
+            out,
+            force,
+            true,
+            None,
+            ThreadSearch::Repeat,
+            false,
+            result_format,
+        ),
         Command::Batch {
             batch,
             out,

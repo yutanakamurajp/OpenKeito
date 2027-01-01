@@ -11,16 +11,24 @@
 //!   production OKBIN v1 writer (`ResultWriter`).
 //! - `--output-mode csv`: writes `result.csv` using `openkeito-cli`'s
 //!   production CSV writer (`ResultWriter`).
+//!
+//! `--output-thread` lets a thread of its own write the rows, as
+//! `RunOptions::output_thread`.
+//!
+//! `--step-records <path>` writes, after the run, one CSV line per step or
+//! chunk with its times and the number of switching events so far, so that the
+//! steps of a flush or of a growing event list can be told from the others.
 
 #![forbid(unsafe_code)]
 
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use openkeito_cli::{load_file, ResultFormat, ResultWriter};
 use openkeito_core::clock::Stopwatch;
-use openkeito_core::{available_threads, RunStats, Simulator, StepTimingRecord};
+use openkeito_core::{available_threads, RunStats, Simulator, StepTimingRecord, ThreadSearch};
 use openkeito_model::{Diagnostic, ValidatedModel};
 use serde_json::{json, Value};
 
@@ -74,31 +82,41 @@ impl ThreadsArg {
 struct Args {
     model: PathBuf,
     threads: Option<ThreadsArg>,
+    thread_search: Option<ThreadSearch>,
     max_chunk: Option<u64>,
     mode: BenchMode,
     output_mode: OutputMode,
     out: Option<PathBuf>,
+    output_thread: bool,
     force: bool,
     output_interval_steps: Option<u64>,
     warmup_steps: Option<u64>,
+    step_records: Option<PathBuf>,
     json_compact: bool,
     validate_only: bool,
 }
 
 fn usage() -> &'static str {
+    // spaced on purpose: the descriptions of the options are in a column.
     "Usage: realtime_bench --model <path> [options]\n\
      \n\
      Options:\n\
        --model <path>                 Model JSON file (required)\n\
        --threads <N|auto>             Fixed thread count N (use_threads) or \"auto\"\n\
+       --thread-search <repeat|once|off>\n\
+                                      Take --threads as the upper bound of openkeito run\n\
+                                      and search for the number so often\n\
        --max-chunk <N>                Cap windowed chunk length (1 disables chunking)\n\
        --mode <throughput|latency>    Benchmark mode (default: latency)\n\
        --output-mode <none|binary|csv> Result writer mode (default: none)\n\
        --out <dir>                    Output directory (required for binary/csv)\n\
+       --output-thread                Write the rows of --out on a thread of their own\n\
        --force                        Overwrite existing result files in --out\n\
        --output-interval-steps <K>    Override simulation.output_interval_steps (>= 1)\n\
        --warmup-steps <W>             Warm-up steps excluded from steady stats\n\
                                       (default: min(1000, steps / 20))\n\
+       --step-records <path>          Write the times of every step as CSV after the\n\
+                                      run (latency mode; replaces the file)\n\
        --validate-only                Validate the model and print JSON without running\n\
        --json                         Print compact JSON to stdout\n\
        -h, --help                     Print this help message"
@@ -108,13 +126,16 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut it = std::env::args().skip(1);
     let mut model: Option<PathBuf> = None;
     let mut threads: Option<ThreadsArg> = None;
+    let mut thread_search: Option<ThreadSearch> = None;
     let mut max_chunk: Option<u64> = None;
     let mut mode = BenchMode::Latency;
     let mut output_mode = OutputMode::None;
     let mut out: Option<PathBuf> = None;
+    let mut output_thread = false;
     let mut force = false;
     let mut output_interval_steps: Option<u64> = None;
     let mut warmup_steps: Option<u64> = None;
+    let mut step_records: Option<PathBuf> = None;
     let mut json_compact = false;
     let mut validate_only = false;
 
@@ -127,6 +148,13 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--model" => {
                 let v = it.next().ok_or("--model requires a path")?;
                 model = Some(PathBuf::from(v));
+            }
+            "--output-thread" => output_thread = true,
+            "--thread-search" => {
+                let v = it
+                    .next()
+                    .ok_or("--thread-search requires repeat, once or off")?;
+                thread_search = Some(v.parse().map_err(|e| format!("--thread-search: {e}"))?);
             }
             "--threads" => {
                 let v = it.next().ok_or("--threads requires <N|auto>")?;
@@ -199,6 +227,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                     .map_err(|_| format!("invalid --warmup-steps value: {v}"))?;
                 warmup_steps = Some(w);
             }
+            "--step-records" => {
+                let v = it.next().ok_or("--step-records requires a path")?;
+                step_records = Some(PathBuf::from(v));
+            }
             "--validate-only" => {
                 validate_only = true;
             }
@@ -215,16 +247,22 @@ fn parse_args() -> Result<Option<Args>, String> {
     if !validate_only && output_mode != OutputMode::None && out.is_none() {
         return Err("--out <dir> is required when --output-mode is binary or csv".to_string());
     }
+    if step_records.is_some() && mode != BenchMode::Latency {
+        return Err("--step-records requires --mode latency".to_string());
+    }
     Ok(Some(Args {
         model,
         threads,
+        thread_search,
         max_chunk,
         mode,
         output_mode,
         out,
+        output_thread,
         force,
         output_interval_steps,
         warmup_steps,
+        step_records,
         json_compact,
         validate_only,
     }))
@@ -371,6 +409,33 @@ fn summarize_window(records: &[StepTimingRecord], min_step: u64, h: f64) -> Valu
     })
 }
 
+/// Writes one line per record: its first step, its number of steps, its times
+/// and the switching events of the run up to its end. An event at a grid point
+/// counts to the record that ends there, also when the solver took it at the
+/// start of the next step, so the count can be one step early.
+fn write_step_records(
+    w: &mut impl Write,
+    records: &[StepTimingRecord],
+    event_times_s: &[f64],
+    h: f64,
+) -> std::io::Result<()> {
+    writeln!(w, "step,count,compute_ns,total_ns,events")?;
+    let mut events = 0;
+    for r in records {
+        // A millionth of a step: the rounding of the instants.
+        let end_s = ((r.step + r.count) as f64 + 1e-6) * h;
+        while event_times_s.get(events).is_some_and(|&t| t <= end_s) {
+            events += 1;
+        }
+        writeln!(
+            w,
+            "{},{},{},{},{events}",
+            r.step, r.count, r.compute_ns, r.total_ns
+        )?;
+    }
+    w.flush()
+}
+
 fn diagnostics_json(diags: &[Diagnostic]) -> Value {
     Value::Array(
         diags
@@ -432,7 +497,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let (doc, code) = bench(&args);
+    if let Some(doc) = doc {
+        print_json(&doc, args.json_compact);
+    }
+    ExitCode::from(code)
+}
 
+/// The document for the standard output and the exit code. Without a
+/// document nothing ran, and the reason is on the standard error stream.
+fn bench(args: &Args) -> (Option<Value>, u8) {
     let model_dir = args
         .model
         .parent()
@@ -449,8 +523,7 @@ fn main() -> ExitCode {
                 "errors": diagnostics_json(&errors),
                 "warnings": [],
             });
-            print_json(&doc, args.json_compact);
-            return ExitCode::from(2);
+            return (Some(doc), 2);
         }
     };
 
@@ -463,8 +536,7 @@ fn main() -> ExitCode {
             "errors": diagnostics_json(&dll_errors),
             "warnings": diagnostics_json(&loaded.warnings),
         });
-        print_json(&doc, args.json_compact);
-        return ExitCode::from(2);
+        return (Some(doc), 2);
     }
 
     let (validated, load_warnings): (ValidatedModel, Vec<Diagnostic>) =
@@ -484,8 +556,7 @@ fn main() -> ExitCode {
                         "errors": diagnostics_json(&errors),
                         "warnings": [],
                     });
-                    print_json(&doc, args.json_compact);
-                    return ExitCode::from(2);
+                    return (Some(doc), 2);
                 }
             }
         } else {
@@ -500,8 +571,7 @@ fn main() -> ExitCode {
             "model_name": validated.name,
             "warnings": diagnostics_json(&load_warnings),
         });
-        print_json(&doc, args.json_compact);
-        return ExitCode::SUCCESS;
+        return (Some(doc), 0);
     }
 
     let h = validated.simulation.time_step_s;
@@ -527,15 +597,19 @@ fn main() -> ExitCode {
                 "errors": diagnostics_json(&errors),
                 "warnings": diagnostics_json(&load_warnings),
             });
-            print_json(&doc, args.json_compact);
-            return ExitCode::from(2);
+            return (Some(doc), 2);
         }
     };
     if let Some(threads) = &args.threads {
         match *threads {
+            // With a search (or `off`) as `openkeito run` takes them.
+            ThreadsArg::Exact(n) if args.thread_search.is_some() => simulator.set_threads(n),
             ThreadsArg::Exact(n) => simulator.use_threads(n),
             ThreadsArg::Auto => simulator.set_threads(available_threads()),
         }
+    }
+    if let Some(search) = args.thread_search {
+        simulator.set_thread_search(search);
     }
     if let Some(max_chunk) = args.max_chunk {
         simulator = simulator.with_max_chunk(Some(max_chunk));
@@ -565,15 +639,38 @@ fn main() -> ExitCode {
                         "errors": diagnostics_json(&errors),
                         "warnings": diagnostics_json(&load_warnings),
                     });
-                    print_json(&doc, args.json_compact);
-                    return ExitCode::from(2);
+                    return (Some(doc), 2);
                 }
             }
         }
     };
 
+    // Before the run, so that a path that cannot be written costs no run;
+    // after the writer, which makes the directory of --out.
+    let step_records = match &args.step_records {
+        None => None,
+        Some(path) => match std::fs::File::create(path) {
+            Ok(file) => Some((path, file)),
+            Err(e) => {
+                eprintln!("error: cannot write {}: {e}", path.display());
+                return (None, 1);
+            }
+        },
+    };
+
     let run_started = Stopwatch::start();
+    let mut output_thread = Value::Null;
     let (stats, sim_result, records) = match writer.as_mut() {
+        Some(w) if args.output_thread => {
+            let ((stats, result, records), error, report) = w.run_on_thread(|row| {
+                run_with_sink(simulator, args.mode, expected_steps, |t, values| {
+                    row(t, values)
+                })
+            });
+            output_thread = report;
+            let error = error.map(openkeito_core::SimError::Output);
+            (stats, error.map_or(result, Err), records)
+        }
         Some(w) => run_with_sink(simulator, args.mode, expected_steps, |t, values| {
             w.row(t, values)
         }),
@@ -586,6 +683,18 @@ fn main() -> ExitCode {
     let run_result =
         sim_result.and_then(|()| finish_result.map_err(openkeito_core::SimError::Output));
     let wall_run_s = run_started.elapsed_s();
+
+    // The document of the run comes out also when its records cannot be
+    // written (a full disk).
+    let mut records_lost = false;
+    if let Some((path, file)) = step_records {
+        let times: Vec<f64> = stats.events.iter().map(|e| e.time_s).collect();
+        let written = write_step_records(&mut BufWriter::new(file), &records, &times, h);
+        if let Err(e) = written {
+            eprintln!("error: cannot write {}: {e}", path.display());
+            records_lost = true;
+        }
+    }
 
     let mut warnings = load_warnings;
     warnings.extend(stats.warnings.iter().cloned());
@@ -644,14 +753,10 @@ fn main() -> ExitCode {
         .unwrap_or(Value::Null);
 
     let (status, error_json, exit_code) = match &run_result {
-        Ok(()) => ("completed", Value::Null, ExitCode::SUCCESS),
+        Ok(()) => ("completed", Value::Null, u8::from(records_lost)),
         Err(e) => {
             let d = e.to_diagnostic();
-            (
-                "failed",
-                json!(format!("{}: {}", d.code, d.message)),
-                ExitCode::from(1),
-            )
+            ("failed", json!(format!("{}: {}", d.code, d.message)), 1)
         }
     };
 
@@ -707,6 +812,11 @@ fn main() -> ExitCode {
         "threads_requested".into(),
         json!(args.threads.as_ref().map(ThreadsArg::as_str)),
     );
+    map.insert(
+        "thread_search_requested".into(),
+        json!(args.thread_search.map(ThreadSearch::as_str)),
+    );
+    map.insert("output_thread".into(), output_thread);
     map.insert("threads_used".into(), json!(stats.threads));
     map.insert("max_chunk_requested".into(), json!(args.max_chunk));
     map.insert("timer_calibration_ns".into(), json!(timer_calibration_ns));
@@ -727,8 +837,149 @@ fn main() -> ExitCode {
     map.insert("timing".into(), timing_json);
     map.insert("solver".into(), solver_json);
     map.insert("warnings".into(), diagnostics_json(&warnings));
-    let doc = Value::Object(map);
+    (Some(Value::Object(map)), exit_code)
+}
 
-    print_json(&doc, args.json_compact);
-    exit_code
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_records_count_the_events_up_to_the_end_of_each_record() {
+        let record = |step, count| StepTimingRecord {
+            step,
+            count,
+            compute_ns: 10 * (step + 1),
+            total_ns: 10 * (step + 1) + 1,
+        };
+        // Steps 0 and 1 alone, then a chunk of 3 steps, then step 5. The
+        // instants: t = 0, within step 0, on the grid point 2 (with a
+        // rounding), within the chunk, on its end.
+        let records = [record(0, 1), record(1, 1), record(2, 3), record(5, 1)];
+        let h = 1e-5;
+        let times = [0.0, 0.4 * h, 2.0 * h * (1.0 + 1e-15), 3.5 * h, 5.0 * h];
+        let mut out = Vec::new();
+        write_step_records(&mut out, &records, &times, h).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "step,count,compute_ns,total_ns,events\n\
+             0,1,10,11,2\n\
+             1,1,20,21,3\n\
+             2,3,30,31,5\n\
+             5,1,60,61,5\n"
+        );
+    }
+    /// The instants within a step count to that step, not to the one before.
+    #[test]
+    fn an_event_within_a_step_counts_to_the_record_of_that_step() {
+        let record = |step, count| StepTimingRecord {
+            step,
+            count,
+            compute_ns: 1,
+            total_ns: 2,
+        };
+        let records = [record(0, 1), record(1, 1), record(2, 2), record(4, 1)];
+        let h = 1e-5;
+        let times = [1.5 * h, 2.5 * h, 4.5 * h];
+        let mut out = Vec::new();
+        write_step_records(&mut out, &records, &times, h).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "step,count,compute_ns,total_ns,events\n\
+             0,1,1,2,0\n\
+             1,1,1,2,1\n\
+             2,2,1,2,2\n\
+             4,1,1,2,3\n"
+        );
+    }
+
+    /// A directory of its own, removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir =
+            std::env::temp_dir().join(format!("openkeito-bench-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    /// A run of a converter that switches, with its rows in `out` and its
+    /// step records in `step_records`.
+    fn args(out: PathBuf, step_records: PathBuf) -> Args {
+        Args {
+            model: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/buck_interpolated.json"),
+            threads: Some(ThreadsArg::Exact(1)),
+            thread_search: None,
+            max_chunk: None,
+            output_thread: false,
+            mode: BenchMode::Latency,
+            output_mode: OutputMode::Csv,
+            out: Some(out),
+            force: false,
+            output_interval_steps: None,
+            warmup_steps: None,
+            step_records: Some(step_records),
+            json_compact: true,
+            validate_only: false,
+        }
+    }
+
+    /// The whole way from the run to the file: the records cover every step,
+    /// and their last count is that of the events of `openkeito run`.
+    #[test]
+    fn the_step_records_of_a_run_count_its_events() {
+        let dir = scratch("records");
+        let args = args(dir.0.join("out"), dir.0.join("out/steps.csv"));
+        let (doc, code) = bench(&args);
+        let doc = doc.expect("a document");
+        assert_eq!((code, &doc["status"]), (0, &json!("completed")));
+        let (loaded, sha256) = load_file(&args.model).unwrap();
+        let run = openkeito_cli::run_loaded("m", &loaded, &sha256, &Default::default());
+        let events = run.summary["event_count"].as_u64().unwrap();
+        assert!(events > 100);
+        let text = std::fs::read_to_string(dir.0.join("out/steps.csv")).unwrap();
+        let rows: Vec<Vec<u64>> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').map(|v| v.parse().unwrap()).collect())
+            .collect();
+        let mut next = 0;
+        for r in &rows {
+            assert_eq!(r[0], next);
+            next += r[1];
+        }
+        assert_eq!(json!(next), doc["steps"]);
+        assert_eq!(rows.last().unwrap()[4], events);
+        assert!(rows.windows(2).all(|r| r[0][4] <= r[1][4]));
+        assert!(rows[rows.len() / 2][4] < events);
+    }
+
+    /// A file that cannot be made is told before the run: no document, and
+    /// the result file has no row.
+    #[test]
+    fn step_records_that_cannot_be_made_stop_before_the_run() {
+        let dir = scratch("records-refused");
+        let (doc, code) = bench(&args(dir.0.join("out"), dir.0.join("none/steps.csv")));
+        assert_eq!((doc, code), (None, 1));
+        let csv = std::fs::read_to_string(dir.0.join("out/result.csv")).unwrap();
+        assert!(csv.lines().count() <= 1, "{csv}");
+    }
+
+    /// Records that cannot be written after the run fail the command, and
+    /// the document of the run comes out all the same.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn step_records_on_a_full_disk_leave_the_document() {
+        let dir = scratch("records-full");
+        let (doc, code) = bench(&args(dir.0.join("out"), PathBuf::from("/dev/full")));
+        assert_eq!((code, &doc.unwrap()["status"]), (1, &json!("completed")));
+    }
 }

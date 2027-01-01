@@ -17,7 +17,7 @@ use crate::fault::{self, Op};
 use crate::output::{self, FORMAT_VERSION};
 use crate::{
     clear_stale_results, failed_batch, load_file, load_text, number, request_error, run_loaded,
-    ResultFormat, RunOptions, RunOutput, EXIT_FAILED, EXIT_INVALID,
+    ResultFormat, RunOptions, RunOutput, ThreadSearch, EXIT_FAILED, EXIT_INVALID,
 };
 
 const SUMMARY_FILE: &str = "batch-summary.json";
@@ -226,6 +226,8 @@ fn run_cases_on(
                         // The cases share the threads of the batch: a case that
                         // runs beside others solves its parts on one thread.
                         threads: (jobs > 1 && cases.len() > 1).then_some(1),
+                        thread_search: ThreadSearch::Repeat,
+                        output_thread: false,
                         model_dir: Some(c.dir.clone()),
                     },
                 );

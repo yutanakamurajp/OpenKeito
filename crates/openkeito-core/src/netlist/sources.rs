@@ -29,6 +29,7 @@ pub(super) fn current_source(b: &mut Builder, s: &model::CurrentSource) -> Expan
         b: bb,
         waveform: s.waveform.clone(),
         stepped: false,
+        share: 1.0,
     }));
     Expansion::two_terminal(e, a, bb)
 }

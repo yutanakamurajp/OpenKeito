@@ -13,10 +13,10 @@
 use openkeito_model::{self as model, Waveform};
 
 use super::{
-    stamp_conductance, volt, Activation, DcBranch, Element, LimitedSignal, Node, OperatingPoint,
-    SignalResponse, Stage, Tolerance, VoltageSource,
+    stamp_conductance, volt, Activation, DcBranch, DcState, Element, LimitedSignal, Node,
+    OperatingPoint, SignalResponse, Stage, Tolerance, VoltageSource,
 };
-use crate::linalg::{Complex64, Stamp};
+use crate::linalg::{AddTo, Complex64, Keeping, Stamp};
 
 /// What the three elements share: the stack (for its coefficients at a
 /// temperature), the signal and its limits.
@@ -99,6 +99,7 @@ impl Element for StackResistor {
             SignalResponse::Unchanged
         } else {
             self.g = g;
+            self.limited.restamped += 1;
             SignalResponse::Restamped
         }
     }
@@ -149,13 +150,16 @@ impl Element for StackSource {
     fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
         self.source.rhs(t, stage, b);
     }
+    fn rhs_keeping(&self, t: f64, stage: &Stage, b: &mut Keeping) {
+        self.source.rhs_keeping(t, stage, b);
+    }
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
         self.source.current(k, t, stage, x)
     }
     fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
         self.source.rhs_phasor(omega, b);
     }
-    fn rhs_dc(&self, b: &mut [f64]) {
+    fn rhs_dc(&self, b: &mut dyn AddTo<f64>) {
         self.source.rhs_dc(b);
     }
     fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
@@ -214,6 +218,9 @@ impl Element for StackActivation {
     fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
         self.activation.rhs(t, stage, b);
     }
+    fn rhs_keeping(&self, t: f64, stage: &Stage, b: &mut Keeping) {
+        self.activation.rhs_keeping(t, stage, b);
+    }
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
         self.activation.current(k, t, stage, x)
     }
@@ -226,11 +233,17 @@ impl Element for StackActivation {
     fn current_phasor(&self, k: usize, omega: f64, x: &[Complex64]) -> Complex64 {
         self.activation.current_phasor(k, omega, x)
     }
-    fn rhs_dc(&self, b: &mut [f64]) {
+    fn rhs_dc(&self, b: &mut dyn AddTo<f64>) {
         self.activation.rhs_dc(b);
     }
     fn update_dc(&mut self, x: &[f64], tol: &Tolerance) -> OperatingPoint {
         self.activation.update_dc(x, tol)
+    }
+    fn dc_state(&self) -> DcState {
+        self.activation.dc_state()
+    }
+    fn set_dc_state(&mut self, state: &DcState) {
+        self.activation.set_dc_state(state);
     }
     fn reads_signals(&self) -> bool {
         true

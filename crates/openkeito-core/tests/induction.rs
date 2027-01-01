@@ -1075,5 +1075,13 @@ fn w331_gives_no_time_of_a_discarded_part() {
         a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-12),
         "{a:?} {b:?}"
     );
-    assert_eq!(of_diode, of_switch);
+    // The instant of the switch went through JSON: a unit in the last place.
+    let parts = |w: &str| {
+        let (before, rest) = w.split_once("t = ").unwrap();
+        let (t, after) = rest.split_once(' ').unwrap();
+        (format!("{before}{after}"), t.parse::<f64>().unwrap())
+    };
+    let ((a, ta), (b, tb)) = (parts(&of_diode), parts(&of_switch));
+    assert_eq!(a, b);
+    assert!((ta - tb).abs() < 1e-18, "{ta} {tb}");
 }

@@ -4,10 +4,10 @@
 use openkeito_model as model;
 
 use super::{
-    inject, instant, stamp_branch_current, DcBranch, Element, Node, SignalResponse, Stage,
-    SwitchAction,
+    both_rhs, inject, instant, stamp_branch_current, DcBranch, Element, Hold, Node, SignalResponse,
+    Stage, SwitchAction,
 };
-use crate::linalg::{Complex64, Stamp};
+use crate::linalg::{AddTo, Complex64, Stamp};
 use crate::sim::Stages;
 
 /// Rms phasor (cosine reference) of a waveform at angular frequency `omega`:
@@ -101,6 +101,9 @@ impl Element for VoltageSource {
         // Only a step waveform acts (`step_due`).
         matches!(self.waveform, model::Waveform::Step { .. })
     }
+    fn holds(&self) -> Option<(Node, Node, Hold)> {
+        Some((self.a, self.b, Hold::Source))
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -113,8 +116,10 @@ impl Element for VoltageSource {
     fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
         stamp_branch_current(m, self.a, self.b, self.k, true);
     }
-    fn rhs(&self, t: f64, _stage: &Stage, b: &mut [f64]) {
-        b[self.k] += waveform(&self.waveform, t, self.stepped);
+    both_rhs! {
+        fn rhs(&self, t, _stage, b) {
+            b.add_to(self.k, waveform(&self.waveform, t, self.stepped));
+        }
     }
     fn pre_step(&mut self, t: f64, tol: f64, actions: &mut Vec<(String, SwitchAction)>) {
         if step_due(&self.waveform, self.stepped, t, tol) {
@@ -137,8 +142,8 @@ impl Element for VoltageSource {
     fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
         b[self.k] += waveform_phasor(&self.waveform, omega);
     }
-    fn rhs_dc(&self, b: &mut [f64]) {
-        b[self.k] += waveform_dc(&self.waveform);
+    fn rhs_dc(&self, b: &mut dyn AddTo<f64>) {
+        b.add_to(self.k, waveform_dc(&self.waveform));
     }
     fn dc_branch(&self) -> Option<(Node, Node, DcBranch)> {
         let v = DcBranch::Voltage(waveform_dc(&self.waveform));
@@ -156,9 +161,14 @@ pub(crate) struct CurrentSource {
     pub waveform: model::Waveform,
     /// A step waveform has its value after the step.
     pub stepped: bool,
+    /// The part of its current in the dc solution (`Element::dc_share`).
+    pub share: f64,
 }
 
 impl Element for CurrentSource {
+    fn dc_share(&mut self) -> Option<&mut f64> {
+        Some(&mut self.share)
+    }
     fn acts_at_steps(&self) -> bool {
         // Only a step waveform acts (`step_due`).
         matches!(self.waveform, model::Waveform::Step { .. })
@@ -167,8 +177,10 @@ impl Element for CurrentSource {
         &self.name
     }
     fn stamp(&self, _alpha: f64, _m: &mut dyn Stamp) {}
-    fn rhs(&self, t: f64, _stage: &Stage, b: &mut [f64]) {
-        inject(b, self.a, self.b, waveform(&self.waveform, t, self.stepped));
+    both_rhs! {
+        fn rhs(&self, t, _stage, b) {
+            inject(b, self.a, self.b, waveform(&self.waveform, t, self.stepped));
+        }
     }
     fn current(&self, _k: usize, t: f64, _stage: &Stage, _x: &[f64]) -> f64 {
         waveform(&self.waveform, t, self.stepped)
@@ -191,8 +203,8 @@ impl Element for CurrentSource {
     fn rhs_phasor(&self, omega: f64, b: &mut [Complex64]) {
         inject(b, self.a, self.b, waveform_phasor(&self.waveform, omega));
     }
-    fn rhs_dc(&self, b: &mut [f64]) {
-        inject(b, self.a, self.b, waveform_dc(&self.waveform));
+    fn rhs_dc(&self, b: &mut dyn AddTo<f64>) {
+        inject(b, self.a, self.b, self.share * waveform_dc(&self.waveform));
     }
     fn current_phasor(&self, _k: usize, omega: f64, _x: &[Complex64]) -> Complex64 {
         waveform_phasor(&self.waveform, omega)
@@ -377,8 +389,10 @@ impl Element for ControlledVoltageSource {
         self.value.prepare(stages);
         Ok(())
     }
-    fn rhs(&self, t: f64, _stage: &Stage, b: &mut [f64]) {
-        b[self.k] += self.value.at(t);
+    both_rhs! {
+        fn rhs(&self, t, _stage, b) {
+            b.add_to(self.k, self.value.at(t));
+        }
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
         x[self.k]
@@ -427,8 +441,10 @@ impl Element for ControlledCurrentSource {
         self.value.prepare(stages);
         Ok(())
     }
-    fn rhs(&self, t: f64, _stage: &Stage, b: &mut [f64]) {
-        inject(b, self.a, self.b, self.value.at(t));
+    both_rhs! {
+        fn rhs(&self, t, _stage, b) {
+            inject(b, self.a, self.b, self.value.at(t));
+        }
     }
     fn current(&self, _k: usize, t: f64, _stage: &Stage, _x: &[f64]) -> f64 {
         self.value.at(t)

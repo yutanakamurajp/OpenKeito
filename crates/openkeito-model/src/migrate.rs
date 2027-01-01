@@ -307,12 +307,14 @@ fn priorities_keep(model: &Model, blockers: &mut Vec<MigrationBlocker>) {
                 rule: Some(VersionRule::SignalAsPriority),
                 path: format!("components[{i}].priority"),
                 reason: format!(
-                    "\"priority\": \"{word}\" of \"{}\" would also name the control block                      \"{word}\" from version {} on",
+                    "\"priority\": \"{word}\" of \"{}\" would also name the control block \
+                     \"{word}\" from version {} on",
                     g.name,
                     VersionRule::SignalAsPriority.since()
                 ),
                 hint: format!(
-                    "Give the block \"{word}\" another name (for example \"{word}_priority\"),                      then migrate again."
+                    "Give the block \"{word}\" another name (for example \"{word}_priority\"), \
+                     then migrate again."
                 ),
             });
         }

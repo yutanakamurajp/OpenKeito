@@ -1,0 +1,308 @@
+{
+ "format": "openkeito-model",
+ "version": "0.19",
+ "simulation": {
+  "time_step_s": 1e-06,
+  "end_time_s": 5.9999999999999995e-05,
+  "method": "2s-dirk",
+  "initialization": "none",
+  "switching": "grid"
+ },
+ "components": [
+  {
+   "type": "voltage_source",
+   "name": "E0",
+   "nodes": [
+    "s0",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "sine",
+    "amplitude": -34.5,
+    "frequency_hz": 5000.0,
+    "phase_deg": 120.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "Rg0",
+   "nodes": [
+    "s0",
+    "n0"
+   ],
+   "resistance_ohm": 50
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "D0",
+   "nodes": [
+    "n0",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     -10000.0,
+     0.0,
+     10000.0
+    ],
+    "current_a": [
+     -0.001,
+     0.0,
+     10000000.0
+    ]
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "E1",
+   "nodes": [
+    "s1",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "sine",
+    "amplitude": 55.5,
+    "frequency_hz": 5000.0,
+    "phase_deg": 120.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "Rg1",
+   "nodes": [
+    "s1",
+    "n1"
+   ],
+   "resistance_ohm": 500
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "D1",
+   "nodes": [
+    "n1",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     -10000.0,
+     0.0,
+     10000.0
+    ],
+    "current_a": [
+     -0.001,
+     0.0,
+     10000000.0
+    ]
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "E2",
+   "nodes": [
+    "s2",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "sine",
+    "amplitude": -99.5,
+    "frequency_hz": 5000.0,
+    "phase_deg": 240.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "Rg2",
+   "nodes": [
+    "s2",
+    "n2"
+   ],
+   "resistance_ohm": 100
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "D2",
+   "nodes": [
+    "n2",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     -10000.0,
+     0.0,
+     10000.0
+    ],
+    "current_a": [
+     -0.001,
+     0.0,
+     10000000.0
+    ]
+   }
+  },
+  {
+   "type": "vcvs",
+   "name": "T0_0",
+   "control": [
+    "n0",
+    "gnd"
+   ],
+   "output": [
+    "t0_0",
+    "gnd"
+   ],
+   "gain_v_per_v": 3
+  },
+  {
+   "type": "vcvs",
+   "name": "T0_1",
+   "control": [
+    "n1",
+    "gnd"
+   ],
+   "output": [
+    "t0_1",
+    "t0_0"
+   ],
+   "gain_v_per_v": -2
+  },
+  {
+   "type": "vcvs",
+   "name": "T0_2",
+   "control": [
+    "n2",
+    "gnd"
+   ],
+   "output": [
+    "t0_2",
+    "t0_1"
+   ],
+   "gain_v_per_v": 10
+  },
+  {
+   "type": "cccs",
+   "name": "F0_0",
+   "sense": [
+    "t0_2",
+    "x0_0"
+   ],
+   "output": [
+    "n0",
+    "gnd"
+   ],
+   "gain_a_per_a": 3
+  },
+  {
+   "type": "cccs",
+   "name": "F0_1",
+   "sense": [
+    "x0_0",
+    "x0_1"
+   ],
+   "output": [
+    "n1",
+    "gnd"
+   ],
+   "gain_a_per_a": -2
+  },
+  {
+   "type": "cccs",
+   "name": "F0_2",
+   "sense": [
+    "x0_1",
+    "x0_2"
+   ],
+   "output": [
+    "n2",
+    "gnd"
+   ],
+   "gain_a_per_a": 10
+  },
+  {
+   "type": "resistor",
+   "name": "RL0",
+   "nodes": [
+    "x0_2",
+    "gnd"
+   ],
+   "resistance_ohm": 10
+  },
+  {
+   "type": "capacitor",
+   "name": "C0",
+   "nodes": [
+    "n0",
+    "gnd"
+   ],
+   "capacitance_f": 1.43e-09
+  },
+  {
+   "type": "capacitor",
+   "name": "C1",
+   "nodes": [
+    "n1",
+    "gnd"
+   ],
+   "capacitance_f": 4.62e-09
+  },
+  {
+   "type": "capacitor",
+   "name": "C2",
+   "nodes": [
+    "n2",
+    "gnd"
+   ],
+   "capacitance_f": 4.32e-08
+  },
+  {
+   "type": "resistor",
+   "name": "Rs",
+   "nodes": [
+    "z",
+    "gnd"
+   ],
+   "resistance_ohm": 5
+  },
+  {
+   "type": "switch",
+   "name": "S1",
+   "nodes": [
+    "n2",
+    "z"
+   ],
+   "initially_closed": false,
+   "close_time_s": 9e-06,
+   "open_time_s": 2.9e-05,
+   "open_at_current_zero": false,
+   "on_resistance_ohm": 0.001,
+   "off_resistance_ohm": 1000000000.0
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "n0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n1"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n2"
+  },
+  {
+   "type": "branch_current",
+   "component": "D0"
+  },
+  {
+   "type": "branch_current",
+   "component": "D1"
+  },
+  {
+   "type": "branch_current",
+   "component": "D2"
+  }
+ ]
+}

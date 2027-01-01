@@ -67,7 +67,7 @@ output.free();                                    // releases the memory of the 
 | `setClock(fn?)`, `resetClock()` | See "Timing" |
 
 `Output`: `summary` (JSON text, the summary of a run without an output directory: no paths,
-and all events in `all_events`), `code` (the exit code of the command: 0, 1 or 2), `files`
+and all events in `all_events`, about 0.9 KB of memory for each), `code` (the exit code of the command: 0, 1 or 2), `files`
 (the names of the result files there are) and `file(name)` (the text of one, byte for byte
 what the command writes into its output directory; `undefined` when there is none). Read
 `summary.status` before the CSV, as with the command. The rows computed before a failure stay

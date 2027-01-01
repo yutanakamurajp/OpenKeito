@@ -62,8 +62,9 @@ __all__ = [
 #: Permeability of free space (H/m), the value 4 pi 1e-7 of line-constant
 #: programs (the SI value since 2019 differs by 5.5e-10 relative).
 MU0 = 4e-7 * math.pi
+_SPEED_OF_LIGHT = 299_792_458.0
 #: Permittivity of free space (F/m), 1 / (MU0 c^2).
-EPS0 = 1.0 / (MU0 * 299_792_458.0**2)
+EPS0 = 1.0 / (MU0 * _SPEED_OF_LIGHT**2)
 
 EARTH_METHODS = ("carson", "carson_series", "complex_depth", "perfect")
 
@@ -594,6 +595,52 @@ def frequency_table(
 #: (relative for the characteristic admittance, absolute for the
 #: propagation function, whose magnitude is at most 1).
 FIT_TOLERANCE = 1e-3
+#: The check between the points of the table (`_points_between`): at least
+#: `_PER_INTERVAL` frequencies in every interval, `_PER_TURN` in the band in
+#: which the phase between the two ends of the search of the delay turns
+#: once, and about `_MOST_BETWEEN` in all at most.
+_PER_INTERVAL = 4
+_PER_TURN = 16
+_MOST_BETWEEN = 100_000
+#: Points of the table closer together than this fraction of both gaps beside
+#: them count as one where it is interpolated (`_spread`).
+_TOO_CLOSE = 0.25
+#: The delay is searched down to this fraction below the phase delay at the
+#: highest frequency, and not below length/c.
+_DELAY_SEARCH = 0.2
+#: The fractions below length/c tried, in this order, when no delay of
+#: length/c or more gives a fit within the tolerance.
+_BELOW_LIGHT = np.geomspace(1e-5, 1e-2, 7)
+#: A delay below this times length/c is over 1 % faster than light: the fit
+#: does not count as within the tolerance (the margin is for the rounding of
+#: the last of `_BELOW_LIGHT`).
+_FASTEST = 0.99 * (1.0 - 1e-9)
+#: |A| up to this counts as at most 1: a line without losses has |A| = 1 up to
+#: rounding (the validation takes the same limit, W233).
+_PASSIVE_MAGNITUDE = 1.0 + 1e-9
+#: A point of the table is rough when it lies further than this times the
+#: tolerance from the polynomial through its neighbours (`_ModeBetween`): a
+#: smooth line of 10 points per decade is below 0.07 of 1e-3.
+_ROUGH = 0.1
+#: Rough points explain an error of the fit up to this times the largest of
+#: their distances from that polynomial. A larger one has another reason: too few
+#: poles, or numbers that are off by an amount that changes gently with the
+#: frequency (13 to 226 times). Sharp kinks gave up to 7.5 times but for one step of
+#: the resistance (18), smooth tables of 10 points per decade with too few poles
+#: 19 times and more.
+_EXPLAINED = 10.0
+#: In the second attempt for Yc of a table with rough points the tolerance is
+#: larger by this times what its distance from that polynomial has above that:
+#: the first of these with which some number of poles meets it (with the last
+#: the closest one is taken, when none does).
+_ALLOWANCES = (3.0, 10.0, 30.0, 100.0, 300.0)
+#: Of the fits that meet it the one with the fewest poles is taken whose plain
+#: error is within this of the smallest.
+_NEAR_BEST = 1.2
+#: No fit of the second attempt is further off the table (not: off the line that
+#: it stands for) anywhere than this times the smallest largest error of the
+#: first.
+_MOST_IN_ROUGH = 5.0
 #: The default band of `fit_frequencies` in Hz.
 FIT_BAND_HZ = (0.1, 1.0e6)
 
@@ -633,7 +680,9 @@ class FittedMode:
     characteristic_admittance: "RationalFunction"
     #: P(s) = A(s) exp(s tau), dimensionless.
     propagation: "RationalFunction"
-    #: Largest relative error of Yc and absolute error of A over the table.
+    #: Largest relative error of Yc and absolute error of A over the band: at
+    #: the points of the table and between them, where the table is
+    #: interpolated.
     characteristic_admittance_error: float
     propagation_error: float
     #: The same at the fundamental frequency.
@@ -645,6 +694,18 @@ class FittedMode:
     #: sufficient).
     least_conductance_ratio: float
     largest_propagation_magnitude: float
+    #: How far the table leaves Yc (relative) and A (absolute) open between
+    #: its points: the largest difference of its interpolation through six
+    #: and through four points. Above the tolerance the table is too coarse,
+    #: or its numbers have too few digits, for the errors to mean much
+    #: (infinite with fewer than five points).
+    interpolation_doubt: float = 0.0
+    #: Where the table is not smooth, when the fit that was taken misses the
+    #: tolerance: the stretches (the frequencies in Hz of the smooth points beside them, or
+    #: the end of the table) for Yc and for A, and the largest error of each
+    #: outside its own (None where it has none).
+    rough_bands_hz: tuple[Sequence[tuple[float, float]], Sequence[tuple[float, float]]] = ((), ())
+    errors_away: tuple[float | None, float | None] = (None, None)
 
 
 @dataclass
@@ -667,8 +728,14 @@ class FittedLine:
 
     @property
     def within_tolerance(self) -> bool:
+        """Whether every mode follows the table within `tolerance`, the table
+        says enough between its points, and no delay is over 1 % shorter than
+        length/c."""
         return all(
-            m.characteristic_admittance_error <= self.tolerance and m.propagation_error <= self.tolerance
+            m.characteristic_admittance_error <= self.tolerance
+            and m.propagation_error <= self.tolerance
+            and m.interpolation_doubt <= self.tolerance
+            and not _too_fast(m.travel_time_s, self.length_km)
             for m in self.modes
         )
 
@@ -765,6 +832,278 @@ def _index_of(f: np.ndarray, value: float, what: str) -> int:
     return k
 
 
+def _interpolate(x: np.ndarray, v: np.ndarray, q: np.ndarray, points: int) -> np.ndarray:
+    """The values `v` (F x ...) given at the ascending `x`, at `q`: the
+    polynomial through the `points` nearest points (as many on each side;
+    one-sided at the ends)."""
+    m = min(points, len(x))
+    first = np.clip(np.searchsorted(x, q) - m // 2, 0, len(x) - m)
+    at = first[:, None] + np.arange(m)
+    out = np.zeros((len(q),) + v.shape[1:])
+    for i in range(m):
+        w = np.ones(len(q))
+        for j in range(m):
+            if j != i:
+                w *= (q - x[at[:, j]]) / (x[at[:, i]] - x[at[:, j]])
+        out += w.reshape((-1,) + (1,) * (v.ndim - 1)) * v[at[:, i]]
+    return out
+
+
+def _spread(x: np.ndarray) -> np.ndarray:
+    """The indices of the ascending points `x` through which a table is
+    interpolated: of points that stand closer together than `_TOO_CLOSE` of
+    the gap on either side (50 Hz beside 50.12 Hz of a grid) one stays, the
+    one that leaves the more even gaps, and the ends always stay.
+
+    A polynomial through two points d apart, with the others h apart,
+    multiplies the rounding of their numbers by about h / (2 d): by 46 for
+    that pair with 10 points per decade, so that numbers of four digits (up
+    to 5e-4 off) leave the table open by more than 1e-3. An even table
+    multiplies it by 1.4, and by 3.1 at its ends; a pair a quarter of the
+    gaps apart by 3.2. Without the point the gap is at most a quarter wider,
+    so the interpolation loses little. The fit keeps every point."""
+    gap = np.concatenate([[math.inf], np.diff(x), [math.inf]])
+    end, keep, k = len(x) - 1, [], 0
+    while k <= end:
+        last = k
+        for j in range(k + 1, end + 1):
+            wide = x[j] - x[k]
+            if wide >= _TOO_CLOSE * gap[k]:
+                break
+            if wide < _TOO_CLOSE * gap[j + 1] and (k, j) != (0, end):
+                last = j
+        if last in (k, end):
+            keep.append(last)
+        elif k == 0:
+            keep.append(0)
+        else:
+            keep.append(min(range(k, last + 1), key=lambda i: max(x[i] - x[k - 1], x[last + 1] - x[i])))
+        k = last + 1
+    return np.array(keep)
+
+
+def _points_between(f: np.ndarray, delay_range_s: float) -> np.ndarray:
+    """Frequencies between the points `f` (> 0) of a table at which a fit is
+    checked. Fits with the two ends of a search of the delay over
+    `delay_range_s` turn against each other once per 1 / delay_range_s: they
+    can agree at points about that far apart and differ between them. So
+    every interval gets `_PER_TURN` points per turn, and at least
+    `_PER_INTERVAL` for the parts that vary with log f."""
+    count = np.maximum(np.ceil(np.diff(f) * delay_range_s * _PER_TURN), _PER_INTERVAL)
+    if count.sum() > _MOST_BETWEEN:
+        count = np.maximum(np.floor(count * (_MOST_BETWEEN / count.sum())), _PER_INTERVAL)
+    return np.concatenate([np.geomspace(a, b, int(n) + 2)[1:-1] for a, b, n in zip(f[:-1], f[1:], count)])
+
+
+def _around_poles(poles: np.ndarray, low_hz: float, high_hz: float) -> np.ndarray:
+    """Frequencies around the complex poles in the band: a pole close to the
+    imaginary axis makes a peak narrower than any grid chosen beforehand."""
+    pairs = poles[poles.imag > 0]
+    f = pairs.imag[:, None] + pairs.real[:, None] * np.array([-4, -2, -1, -0.5, 0, 0.5, 1, 2, 4])
+    f = f.ravel() / (2.0 * math.pi)
+    return f[(f > low_hz) & (f < high_hz)]
+
+
+def _doubt(points: int, *differences: np.ndarray) -> float:
+    """The largest difference of the interpolations through six and through
+    four of the `points` of a table: how far it leaves its values open. With
+    four points or fewer both are the same polynomial and say nothing."""
+    return float(max(d.max() for d in differences)) if points > 4 else math.inf
+
+
+class _ModeBetween:
+    """One mode between the points of the table, and the errors of its fits
+    there. Re Z, Im Z / omega, Re Y / omega and Im Y / omega vary slowly with
+    log f and are interpolated through six points; Yc and A, whose phase
+    turns fast, are computed from them. The difference from four points is
+    the doubt of the table, which is taken off the errors: what the table
+    does not say is not held against a fit."""
+
+    def __init__(self, f, zk, yk, length_km: float, delay_range_s: float):
+        w = 2.0 * math.pi * f
+        self.f, self.length_km = f, length_km
+        keep = _spread(np.log(f))
+        self.log_f = np.log(f)[keep]
+        self.values = np.stack([zk.real, zk.imag / w, yk.real / w, yk.imag / w], axis=1)[keep]
+        self.grid = self._reference(_points_between(f, delay_range_s))
+        self.doubt = _doubt(len(keep), self.grid[3], self.grid[4])
+        self.points = f
+        self.roughness = self._roughness(np.log(f))
+
+    def _roughness(self, log_f):
+        """How far Yc (relative) and A (absolute) of every point of the table lie
+        from the polynomial through the six points beside it, without it
+        (F x 2), and not less than the doubt of the interpolation next to it,
+        which is all that the ends have. The larger one of a point and its two
+        neighbours counts: a fit cannot turn sharply beside a kink either."""
+        x, v, n = self.log_f, self.values, len(self.log_f)
+        if n < 8:
+            return np.zeros((len(log_f), 2))
+        w = 2.0 * math.pi * np.exp(x)
+        others = v.copy()
+        for i in range(1, n - 1):
+            rest = np.arange(n) != i
+            others[i] = _interpolate(x[rest], v[rest], x[i : i + 1], 6)[0]
+        (yc, _, a), (yo, _, ao) = (
+            _mode_functions(q[:, 0] + 1j * w * q[:, 1], w * (q[:, 2] + 1j * q[:, 3]), self.length_km) for q in (v, others)
+        )
+        own = np.stack([np.abs(yo - yc) / np.abs(yc), np.abs(ao - a)], axis=1)
+        doubt = np.zeros((n - 1, 2))
+        interval = np.searchsorted(x, np.log(self.grid[0].imag / (2.0 * math.pi))) - 1
+        np.maximum.at(doubt, np.clip(interval, 0, n - 2), np.stack(self.grid[3:], axis=1))
+        own[:-1], own[1:] = np.maximum(own[:-1], doubt), np.maximum(own[1:], doubt)
+        own = np.maximum(own, np.maximum(np.vstack([own[1:], own[-1:]]), np.vstack([own[:1], own[:-1]])))
+        # A point that was left out (`_spread`) takes the larger of the two beside it.
+        low = np.clip(np.searchsorted(x, log_f + 1e-9) - 1, 0, n - 1)
+        high = np.clip(np.searchsorted(x, log_f - 1e-9), 0, n - 1)
+        return np.maximum(own[low], own[high])
+
+    def rough_bands(self, which: int, tolerance: float, error: float) -> list[tuple[float, float]]:
+        """The stretches in which Yc (0) or A (1) of the table is rough, each
+        from the smooth point below it to the one above (or to the end of the
+        table); stretches that touch are one. None when the highest frequency
+        and most of the points are rough: such a table is too coarse, or its
+        numbers have too few digits, for the whole band. None either when the
+        roughness does not explain the `error` of the fit."""
+        rough = self.roughness[:, which] > _ROUGH * tolerance
+        if rough[-1] and 2 * np.count_nonzero(rough) > len(rough):
+            return []
+        if error > _EXPLAINED * self.roughness[:, which].max():
+            return []
+        edges = np.flatnonzero(np.diff(np.concatenate([[False], rough, [False]]).astype(int)))
+        bands: list[tuple[float, float]] = []
+        for first, after in zip(edges[::2], edges[1::2]):
+            low, high = float(self.points[max(first - 1, 0)]), float(self.points[min(after, len(rough) - 1)])
+            if bands and low <= bands[-1][1]:
+                low = bands.pop()[0]
+            bands.append((low, high))
+        return bands
+
+    def only_outside(self, bands_hz):
+        """For the errors outside `bands_hz`: infinite allowance within them, 1
+        elsewhere. The points at their ends are outside, but for the first and
+        the last of the table: these belong to a stretch that reaches them."""
+        ends = self.points[0], self.points[-1]
+
+        def slack(f):
+            within = np.zeros(np.shape(f), bool)
+            for low, high in bands_hz:
+                above = f >= low * (1.0 - 1e-9) if low == ends[0] else f > low * (1.0 + 1e-9)
+                below = f <= high * (1.0 + 1e-9) if high == ends[1] else f < high * (1.0 - 1e-9)
+                within |= above & below
+            return np.where(within, math.inf, 1.0)
+
+        return slack
+
+    def slack_yc(self, f, tolerance: float, allowance: float):
+        """The factor of the tolerance of Yc at `f`: 1 where the table is smooth."""
+        rough = np.maximum(self.roughness[:, 0] - _ROUGH * tolerance, 0.0)
+        last = len(rough) - 1
+        low = np.clip(np.searchsorted(self.points, f * (1.0 + 1e-9)) - 1, 0, last)
+        high = np.clip(np.searchsorted(self.points, f * (1.0 - 1e-9)), 0, last)
+        return 1.0 + allowance * np.maximum(rough[low], rough[high]) / tolerance
+
+    def _functions(self, f, points):
+        w = 2.0 * math.pi * f
+        r, l, g, c = _interpolate(self.log_f, self.values, np.log(f), points).T
+        return _mode_functions(r + 1j * w * l, w * (g + 1j * c), self.length_km)
+
+    def _reference(self, f):
+        """s, Yc and A at `f`, and their doubts."""
+        yc, _, a = self._functions(f, 6)
+        yc4, _, a4 = self._functions(f, 4)
+        return 2j * math.pi * f, yc, a, np.abs(yc4 - yc) / np.abs(yc), np.abs(a4 - a)
+
+    def _at(self, fit):
+        """The grid, and the frequencies around the complex poles of `fit`."""
+        yield self.grid
+        f = _around_poles(fit.poles, self.f[0], self.f[-1])
+        if len(f):
+            yield self._reference(f)
+
+    def yc_error(self, fit, slack=None) -> float:
+        slack = slack or (lambda f: 1.0)
+        return max(
+            float(np.max((np.abs(fit(s) - yc) / np.abs(yc) - e) / slack(s.imag / (2.0 * math.pi))))
+            for s, yc, _, e, _ in self._at(fit)
+        )
+
+    def a_error(self, fit, tau: float, slack=None) -> float:
+        slack = slack or (lambda f: 1.0)
+        return max(
+            float(np.max((np.abs(fit(s) * np.exp(-s * tau) - a) - e) / slack(s.imag / (2.0 * math.pi))))
+            for s, _, a, _, e in self._at(fit)
+        )
+
+
+def _too_fast(delay_s: float, length_km: float) -> bool:
+    """Whether a wave that takes `delay_s` is over 1 % faster than light."""
+    return delay_s < _FASTEST * length_km * 1e3 / _SPEED_OF_LIGHT
+
+
+def _rough_part(what: str, bands_hz, error: float) -> str:
+    """The warning for a table whose `what` is not smooth in `bands_hz`."""
+    where = ", ".join(f"{a:.3g} to {b:.3g} Hz" for a, b in bands_hz[:4]) + (", ..." if len(bands_hz) > 4 else "")
+    return (
+        f"{what} of the table is not smooth ({where}): its points lie off the curve through their neighbours (a kink, "
+        f"rounding or noise), and no fit follows them there; everywhere else the largest error of {what} is {error:.2e}. "
+        "Mend the numbers of the table there, or start the table above them (end it below them, where they are at its "
+        "top) when the study does not need the frequencies left out; a gap in the table does not help"
+    )
+
+
+def _faster_than_light(delay_s: float, length_km: float, high_hz: float) -> str | None:
+    """The warning for a table whose wave, with the phase delay `delay_s` at
+    its highest frequency, is over 1 % faster than light."""
+    if not _too_fast(delay_s, length_km):
+        return None
+    light = length_km * 1e3 / _SPEED_OF_LIGHT
+    return (
+        f"the wave of the table is {light / delay_s:.4g} times as fast as light at {high_hz:g} Hz; check the units "
+        "of the table (ohm and S per km) and its frequencies (Hz)"
+    )
+
+
+def _open_between(doubt: float, tolerance: float) -> str | None:
+    """The warning for a table that leaves its values between the points open
+    by `doubt`, more than `tolerance`."""
+    if doubt <= tolerance:
+        return None
+    if math.isinf(doubt):
+        return (
+            "the table has too few points to tell what the line does between them (five above 0 Hz that are not close "
+            "together are the least); give more points per decade (fit_frequencies(per_decade=...))"
+        )
+    return (
+        f"the table does not say what the line does between its points (its interpolation is open by {doubt:.2e}, "
+        f"the tolerance is {tolerance:g}); give more points per decade (fit_frequencies(per_decade=...)), or more "
+        "digits if the numbers are rounded or measured"
+    )
+
+
+def _mode_functions(zk, yk, length_km: float):
+    """Yc, the propagation constant per km and A of a mode, from its series
+    impedance and shunt admittance per km."""
+    yc, gamma = np.sqrt(yk / zk), np.sqrt(zk * yk)
+    yc = np.where(yc.real < 0, -yc, yc)
+    gamma = np.where(gamma.real < 0, -gamma, gamma)
+    return yc, gamma, np.exp(-gamma * length_km)
+
+
+def _second_choice(fits, loose, plain, tolerance: float):
+    """Of the `fits` (pairs of the same number of poles, fewest first: with the
+    weights of the first attempt, and with less weight on the rough part of
+    the table) the first of the former that meets the tolerance as `loose`
+    measures it. When none does, of all that meet it the one with the fewest
+    poles among those whose `plain` error is near the smallest; None when no
+    fit meets it."""
+    meet = [(q, usual) for q, usual in fits if loose(q) <= tolerance]
+    if any(usual for _, usual in meet):
+        return next(q for q, usual in meet if usual)
+    errors = [plain(q) for q, _ in meet]
+    return next((q for (q, _), e in zip(meet, errors) if e <= _NEAR_BEST * min(errors)), None)
+
+
 def fit_line(
     table,
     length_km: float,
@@ -786,14 +1125,25 @@ def fit_line(
     mode k has Yc = sqrt(Y_k / Z_k) and A = exp(-sqrt(Z_k Y_k) length); Yc
     and P = A exp(s tau) are fitted by vector fitting [Gustavsen and
     Semlyen 1999] with the fewest poles (0 to `max_poles`) that keep the
-    error within `tolerance`. The delay tau is searched below the phase
-    delay at the highest frequency for the smallest error of P. The point
-    at `fundamental_frequency_hz` (None: no weight) has the weight
+    error within `tolerance`, at the points of the table and between them,
+    where the table is interpolated. The delay tau is searched below the
+    phase delay at the highest frequency for the smallest error of P, down
+    to length/c (up to 1 % less only when that meets the tolerance and
+    length/c does not). The point at `fundamental_frequency_hz` (None: no weight) has the weight
     `fundamental_weight` in the least-squares problems, so that the steady
     state is close; its errors are recorded. A fit that misses the
     tolerance, or is not passive (Re Yc <= 0 or |A| > 1 somewhere: these
     are necessary conditions of passivity, not sufficient), gives a
-    warning."""
+    warning, and so do a table too coarse to be interpolated within the
+    tolerance and a delay over 1 % shorter than length/c, which a table whose
+    wave is faster than light asks for. Such a fit is returned as it is, but
+    `within_tolerance` is false.
+
+    A fit of a table that is not smooth in a part of the band (a kink,
+    rounding or noise at low frequencies) can miss the tolerance there with any
+    number of poles. Yc is then chosen by its error where the table is smooth.
+    When Yc or A still misses the tolerance, the warnings give its rough
+    stretches and the largest error everywhere else."""
     import warnings
 
     from .rational import fit_order, vector_fit
@@ -826,24 +1176,56 @@ def fit_line(
     modes = []
     for k in range(n):
         zk, yk = zm[:, k, k], ym[:, k, k]
-        yc = np.sqrt(yk / zk)
-        yc = np.where(yc.real < 0, -yc, yc)
-        gamma = np.sqrt(zk * yk)
-        gamma = np.where(gamma.real < 0, -gamma, gamma)
-        a = np.exp(-gamma * length_km)
+        yc, gamma, a = _mode_functions(zk, yk, length_km)
+        tau_top = float(length_km * gamma[-1].imag / omega[-1])
+        between = _ModeBetween(f, zk, yk, length_km, _DELAY_SEARCH * tau_top)
 
-        def yc_error(fit, yc=yc):
-            return float(np.max(np.abs(fit(s) - yc) / np.abs(yc)))
+        def yc_error(fit, slack=None, yc=yc, between=between):
+            at = slack(f) if slack else 1.0
+            return max(float(np.max(np.abs(fit(s) - yc) / np.abs(yc) / at)), between.yc_error(fit, slack))
 
-        yc_fit, yc_err, _ = fit_order(s, yc, yc_error, tolerance, max_poles, weight / np.abs(yc))
+        yc_fit, yc_err, met = fit_order(s, yc, yc_error, tolerance, max_poles, weight / np.abs(yc))
+        first_err = yc_err
+        if not met and between.rough_bands(0, tolerance, yc_err):
+            # The largest error of every order is that of the rough part of
+            # the table, and says nothing of the rest: allow it there, and see
+            # that the rest meets the tolerance. The weight of the fundamental
+            # stays, also when its point is rough: the steady state follows the
+            # table there, as in the first attempt.
+            def allowed(allowance, between=between):
+                return lambda q: between.slack_yc(q, tolerance, allowance)
+
+            less = weight / allowed(_ALLOWANCES[0])(f)
+            if k_fund is not None:
+                less[k_fund] = weight[k_fund]
+            fits = [
+                (vector_fit(s, yc, order, w_fit / np.abs(yc)), w_fit is weight)
+                for order in range(max_poles + 1)
+                for w_fit in (weight, less)
+            ]
+            fits = [q for q in fits if q[0].constant > 0.0 and np.min(q[0](dense).real) > 0.0]
+            # A pair of poles close to the axis can make a peak in the rough
+            # part, where the allowance lets it through.
+            fits = [q for q in fits if yc_error(q[0]) <= _MOST_IN_ROUGH * yc_err]
+            for allowance in _ALLOWANCES:
+                slack = allowed(allowance)
+                new = _second_choice(fits, lambda q, slack=slack: yc_error(q, slack), yc_error, tolerance)
+                if new is not None:
+                    break
+            else:
+                new = min((q for q, _ in fits), key=lambda q: yc_error(q, slack), default=yc_fit)
+            yc_fit, yc_err = new, yc_error(new)
 
         def p_of(tau, a=a):
             return a * np.exp(s * tau)
 
-        def p_error(fit, tau, a=a):
-            return float(np.max(np.abs(fit(s) * np.exp(-s * tau) - a)))
+        def p_error(fit, tau, slack=None, a=a, between=between):
+            at = slack(f) if slack else 1.0
+            return max(float(np.max(np.abs(fit(s) * np.exp(-s * tau) - a) / at)), between.a_error(fit, tau, slack))
 
-        tau_top = float(length_km * gamma[-1].imag / omega[-1])
+        def magnitude(fit):
+            return float(max(np.max(np.abs(fit(dense))), abs(fit.constant)))
+
         search_order = min(max_poles, 16)
 
         def trial(shortfall):
@@ -856,31 +1238,62 @@ def fit_line(
                 p_error(vector_fit(s, p, search_order, weight, constant=False), tau),
             )
 
+        def fit_propagation(tau):
+            # The fewest poles within the tolerance and with |A| <= 1.
+            def error(fit):
+                e = p_error(fit, tau)
+                largest = magnitude(fit) if e <= tolerance else 0.0
+                return e if largest <= _PASSIVE_MAGNITUDE else tolerance * largest
+
+            return tau, *fit_order(s, p_of(tau), error, tolerance, max_poles, weight, constant=False)
+
         # The delay lies below the phase delay at the highest frequency by a
-        # fraction that ranges over decades (1e-4 for a line mode to 0.1
-        # for the earth mode): a logarithmic grid, then golden sections
-        # between the neighbours of the best point.
-        grid = [0.0] + list(np.logspace(-4.0, math.log10(0.2), 27))
-        errors = [trial(x) for x in grid]
-        best = int(np.argmin(errors))
-        lo, hi = grid[max(best - 1, 0)], grid[min(best + 1, len(grid) - 1)]
-        g = (math.sqrt(5.0) - 1.0) / 2.0
-        x1, x2 = hi - g * (hi - lo), lo + g * (hi - lo)
-        e1, e2 = trial(x1), trial(x2)
-        for _ in range(20):
-            if e1 <= e2:
-                hi, x2, e2 = x2, x1, e1
-                x1 = hi - g * (hi - lo)
-                e1 = trial(x1)
-            else:
-                lo, x1, e1 = x1, x2, e2
-                x2 = lo + g * (hi - lo)
-                e2 = trial(x2)
-        tau = tau_top * (1.0 - min([(errors[best], grid[best]), (e1, x1), (e2, x2)])[1])
-        p_fit, p_err, _ = fit_order(
-            s, p_of(tau), lambda fit, tau=tau: p_error(fit, tau), tolerance, max_poles, weight, constant=False
-        )
+        # fraction that ranges over decades (1e-4 for a line mode to 0.1 for
+        # the earth mode): a logarithmic grid, then golden sections between
+        # the neighbours of the best point. No wave is faster than light, so
+        # the search ends at length/c: a shorter delay can fit the band as
+        # well, but above the band its front comes too early. (A cable is
+        # slower than the whole search.)
+        light = length_km * 1e3 / _SPEED_OF_LIGHT
+        widest = min(max(1.0 - light / tau_top, 0.0), _DELAY_SEARCH)
+        grid = [0.0] + [x for x in np.logspace(-4.0, math.log10(_DELAY_SEARCH), 27) if x < widest] + [widest]
+        tau, p_fit, _, met = fit_propagation(tau_top * (1.0 - _golden(trial, grid, 20)))
+        if not met and widest < _DELAY_SEARCH:
+            # The numbers of a table can ask for a delay a little below
+            # length/c: a line rounded to few digits, a permittivity or a
+            # speed of light rounded down, losses that turn no phase. The
+            # first that meets the tolerance is taken; if none does, the
+            # fit with length/c or more stays, for a shorter delay then only
+            # bends the fit above the band.
+            for less in _BELOW_LIGHT:
+                other = fit_propagation(min(light, tau_top) * (1.0 - less))
+                if other[3]:
+                    tau, p_fit = other[:2]
+                    break
+        # What decided above may be |A| in place of the error.
+        p_err = p_error(p_fit, tau)
+        # The delay of the fit is never above that of the table, so this is
+        # said of every table that is too fast, and of one nearly so whose fit
+        # takes a shorter delay.
+        if _too_fast(tau, length_km):
+            too_fast = _faster_than_light(tau_top, length_km, f[-1]) or (
+                f"the delay of the fit is that of a wave {light / tau:.4g} times as fast as light (the wave of the table "
+                f"{light / tau_top:.4g} times at {f[-1]:g} Hz); check the units of the table (ohm and S per km) and its "
+                "numbers"
+            )
+            warnings.warn(f"mode {k + 1}: {too_fast}", stacklevel=2)
         yc_dense = yc_fit(dense)
+        # A second choice of Yc that meets the tolerance is as good as a first
+        # one that does, and nothing is said of it. Whether the roughness explains
+        # the error is asked of the first choice, as above.
+        bands = (
+            between.rough_bands(0, tolerance, first_err) if yc_err > tolerance else [],
+            between.rough_bands(1, tolerance, p_err) if p_err > tolerance else [],
+        )
+        away = (
+            yc_error(yc_fit, between.only_outside(bands[0])) if bands[0] else None,
+            p_error(p_fit, tau, between.only_outside(bands[1])) if bands[1] else None,
+        )
         modes.append(
             FittedMode(
                 travel_time_s=tau,
@@ -897,9 +1310,10 @@ def fit_line(
                 least_conductance_ratio=float(
                     min(np.min(yc_dense.real / np.abs(yc_dense)), 1.0 if yc_fit.constant > 0 else -1.0)
                 ),
-                largest_propagation_magnitude=float(
-                    max(np.max(np.abs(p_fit(dense))), abs(p_fit.constant))
-                ),
+                largest_propagation_magnitude=magnitude(p_fit),
+                interpolation_doubt=between.doubt,
+                rough_bands_hz=bands,
+                errors_away=away,
             )
         )
     line = FittedLine(
@@ -916,10 +1330,17 @@ def fit_line(
         if m.characteristic_admittance_error > tolerance or m.propagation_error > tolerance:
             warnings.warn(
                 f"mode {k}: the fit misses the tolerance {tolerance:g} with {max_poles} poles "
-                f"(Yc {m.characteristic_admittance_error:.2e}, A {m.propagation_error:.2e})",
+                f"(Yc {m.characteristic_admittance_error:.2e}, A {m.propagation_error:.2e}, at the points of the table "
+                "and between them)",
                 stacklevel=2,
             )
-        if m.least_conductance_ratio <= 0.0 or m.largest_propagation_magnitude > 1.0:
+        for what, bands, error in zip(("Yc", "A"), m.rough_bands_hz, m.errors_away):
+            if bands:
+                warnings.warn(f"mode {k}: {_rough_part(what, bands, error)}", stacklevel=2)
+        too_open = _open_between(m.interpolation_doubt, tolerance)
+        if too_open:
+            warnings.warn(f"mode {k}: {too_open}", stacklevel=2)
+        if m.least_conductance_ratio <= 0.0 or m.largest_propagation_magnitude > _PASSIVE_MAGNITUDE:
             warnings.warn(
                 f"mode {k}: the fit is not passive (least Re Yc/|Yc| {m.least_conductance_ratio:.2e}, "
                 f"largest |A| {m.largest_propagation_magnitude:.6f})",
@@ -934,12 +1355,24 @@ def fit_line(
 # lines of our own while the fit was developed, not taken from the
 # literature.
 #: The largest error of Yc (relative to sqrt(|Yc_ii Yc_jj|)) and of H
-#: (absolute) over the table.
+#: (absolute), at the points of the table and between them.
 PHASE_DOMAIN_TOLERANCE = 1e-3
+#: The delay of a group is searched down to this fraction below the phase
+#: delay of its fastest mode at the highest frequency.
+_GROUP_DELAY_SEARCH = 0.05
+#: No delay is searched below this times length/c: no wave is faster than
+#: light, and above the band the front of a shorter delay comes too early. The
+#: next is tried only when no candidate with the one before meets the rule:
+#: with the front exactly at length/c a short line can ask for a correction far
+#: beyond the rule, and 1e-4 less is mostly enough. (Four steps where
+#: `fit_line` has seven, for every step tries all the candidates.)
+_LEAST_DELAYS = (1.0, 1.0 - 1e-4, 1.0 - 1e-3, 0.99)
 _RESIDUE_OVER_POLE = 10.0  # largest |R| / |p| of H
 _TWO_PORT = 3e-3  # open and shorted halves at dc and the fundamental (2-norm, relative)
 _CORRECTION = 1e-5  # largest ||passivity correction|| / ||Yc(inf)||
 _TRAPPED_CHARGE = 1e-2  # largest departure of the trapped charge from the leakage
+_USABLE_CORRECTION = 1e-3  # a fit outside the rule with a larger correction is passed over
+_CHARGING = 1e-2  # largest `charging_error` of the fit that is preferred; not in the rule
 _SINGULAR_VALUES = 1e-6  # dropped below this in the residues of H [GN08 IV-C]
 _GROUPING_US = (0.5, 0.1)  # modes whose delays differ by less join a group
 _LEAKAGE_TIME_CONSTANT_S = 30.0  # G = C/T [G08] (17)
@@ -997,6 +1430,9 @@ class FittedPhaseDomainLine:
     weighted: bool
     grouping_us: float
     candidates_tried: int
+    #: Largest error of Yc (relative to sqrt(|Yc_ii Yc_jj|)) and of H
+    #: (absolute) of the entries over the band: at the points of the table and
+    #: between them, where the table is interpolated (above 0 Hz).
     characteristic_admittance_error: float
     propagation_error: float
     two_port_error: float
@@ -1010,6 +1446,16 @@ class FittedPhaseDomainLine:
     within_rule: bool
     #: Whether Z at 0 Hz was extrapolated (the table has no 0 Hz point).
     dc_extrapolated: bool = False
+    #: How far the table leaves Yc (relative) and H (absolute) open between
+    #: its points (as in :class:`FittedMode`); above 1e-3 the rule does not
+    #: hold.
+    interpolation_doubt: float = 0.0
+    #: Largest relative error (2-norm) of the admittance of one end with the
+    #: other open, with the correction, at the points of the table from 5 Hz to
+    #: 1 kHz (nan without any): how far the charging current can be off. Not in
+    #: the rule, and not in the JSON: on lines of some km and less the
+    #: correction can put it above 1e-2.
+    charging_error: float = math.nan
 
     def propagation_at(self, s) -> np.ndarray:
         """H(s) at the points `s` (len(s) x N x N)."""
@@ -1140,7 +1586,12 @@ class _Table:
         # C from the first point above 0 Hz (Y = j omega C).
         cap = y[1].imag / (2.0 * math.pi * f[1])
         self.capacitance_f_per_km = 0.5 * (cap + cap.T)
-        y = y + self.capacitance_f_per_km / leakage_s
+        self.leakage_s_per_km = self.capacitance_f_per_km / leakage_s
+        w = 2.0 * math.pi * f[1:, None, None]
+        keep = _spread(np.log(f[1:]))
+        self.log_f = np.log(f[1:])[keep]
+        self.values = np.stack([z[1:].real, z[1:].imag / w, y[1:].real / w, y[1:].imag / w], axis=1)[keep]
+        y = y + self.leakage_s_per_km
         self.f, self.s, self.n, self.length = f, 2j * math.pi * f, n, float(length_km)
         self.k_fund = None if fundamental_hz is None else _index_of(f, fundamental_hz, "fundamental frequency")
         lam, t = np.linalg.eig(y @ z)
@@ -1160,6 +1611,10 @@ class _Table:
         self.h = np.einsum("fij,fj,fjk->fik", t, np.exp(-g * self.length), ti)
         self.modal = np.exp(-g * self.length)
         self.f_low = 0.2 * f[1]
+        delays = g[-1].imag / self.s[-1].imag * self.length
+        self.least_delay = float(delays.min())
+        self.grid = self._reference(_points_between(f[1:], _GROUP_DELAY_SEARCH * float(delays.max())))
+        self.doubt = _doubt(len(keep), self.grid[4], self.grid[5])
 
     def starting_poles(self, order: int) -> np.ndarray:
         """Real poles spaced logarithmically from a fifth of the lowest
@@ -1178,6 +1633,45 @@ class _Table:
             else:
                 out.append([int(b)])
         return out
+
+    def _functions(self, f: np.ndarray, points: int) -> tuple[np.ndarray, np.ndarray]:
+        """Yc and H at `f` > 0, from Z and Y interpolated as in
+        :class:`_ModeBetween`."""
+        w = 2.0 * math.pi * f[:, None, None]
+        r, l, g, c = np.moveaxis(_interpolate(self.log_f, self.values, np.log(f), points), 1, 0)
+        z, y = r + 1j * w * l, w * (g + 1j * c) + self.leakage_s_per_km
+        lam, t = np.linalg.eig(y @ z)
+        gamma = np.sqrt(lam)
+        gamma = np.where(gamma.real < 0, -gamma, gamma)
+        ti = np.linalg.inv(t)
+        yc = np.einsum("fij,fj,fjk->fik", t, gamma, ti) @ np.linalg.inv(z)
+        return yc, np.einsum("fij,fj,fjk->fik", t, np.exp(-gamma * self.length), ti)
+
+    def _reference(self, f: np.ndarray):
+        """s, Yc, the scale of its entries and H at `f`, and the doubts of Yc
+        and H."""
+        yc, h = self._functions(f, 6)
+        yc4, h4 = self._functions(f, 4)
+        d = np.sqrt(np.abs(np.einsum("fii->fi", yc)))
+        scale = np.einsum("fi,fj->fij", d, d)
+        return 2j * math.pi * f, yc, scale, h, np.abs(yc4 - yc) / scale, np.abs(h4 - h)
+
+    def _at(self, poles: np.ndarray):
+        """The grid between the points, and the frequencies around the
+        complex ones of `poles`."""
+        yield self.grid
+        f = _around_poles(poles, self.f[1], self.f[-1])
+        if len(f):
+            yield self._reference(f)
+
+    def yc_error(self, fit) -> float:
+        """The largest error of a fit of Yc between the points, less the
+        doubt of the table."""
+        return max(float(np.max(np.abs(fit(s) - yc) / d - e)) for s, yc, d, _, e, _ in self._at(fit.poles))
+
+    def h_error(self, fit, poles: np.ndarray) -> float:
+        """The same of a fit of H with `poles`."""
+        return max(float(np.max(np.abs(fit(s) - h) - e)) for s, _, _, h, _, e in self._at(poles))
 
     def halves(self, yc: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The open (A + B) and shorted (A - B) halves of the two-port."""
@@ -1208,10 +1702,18 @@ def _golden(fun, grid, iterations: int) -> float:
     return best[1]
 
 
+def _opened(halves, extra=0.0) -> np.ndarray:
+    """The admittance of one end of a line whose other end is open, from the
+    halves A + B and A - B of its two-port and an admittance at each end."""
+    a, b = 0.5 * (halves[0] + halves[1]) + extra, 0.5 * (halves[0] - halves[1])
+    return a - b @ np.linalg.solve(a, b)
+
+
 def _fit_characteristic_admittance(c: _Table, order: int):
     """Yc with poles common to the entries of the upper triangle, the dc
     point weighted 100 and the fundamental 10, relative to
-    sqrt(|Yc_ii Yc_jj|); returns the fit and its largest relative error."""
+    sqrt(|Yc_ii Yc_jj|); returns the fit and its largest relative error, at
+    the points of the table and between them."""
     from .rational import RationalMatrix, _basis, _scaled_lstsq, _stack, _unpack, common_poles
 
     s, yc, n = c.s, c.yc, c.n
@@ -1232,16 +1734,17 @@ def _fit_characteristic_admittance(c: _Table, order: int):
         res[:, i, j] = res[:, j, i] = _unpack(x[:-1], poles)
         d[i, j] = d[j, i] = x[-1]
     fit = RationalMatrix(d, poles, res)
-    return fit, float(np.max(np.abs(fit(s) - yc) / scale))
+    return fit, max(float(np.max(np.abs(fit(s) - yc) / scale)), c.yc_error(fit))
 
 
 class _Candidate:
     """H fitted with one grouping, number of poles per group and weight:
     the poles of every group from its modes (delay searched for the least
-    error), then the residues of all groups together in the phase domain
+    error, not below `least_delay_s`: no mode of the group is faster than
+    light), then the residues of all groups together in the phase domain
     ([GN08] (8)), dropping small singular values."""
 
-    def __init__(self, c: _Table, groups, order: int, weighted: bool, rcond: float | None):
+    def __init__(self, c: _Table, groups, order: int, weighted: bool, rcond: float | None, least_delay_s: float = 0.0):
         from .rational import RationalMatrix, _basis, _scaled_lstsq, _stack, _unpack, common_poles
 
         s = c.s
@@ -1267,7 +1770,10 @@ class _Candidate:
                 x = _scaled_lstsq(_stack(phi * w[:, None]), _stack(f * w[:, None]))
                 return p, float(np.sqrt(np.mean(np.abs((phi @ x - f) * w[:, None]) ** 2)))
 
-            grid = [0.0] + list(np.logspace(-5, math.log10(0.05), 14))
+            grid = [0.0] + list(np.logspace(-5, math.log10(_GROUP_DELAY_SEARCH), 14))
+            widest = max(1.0 - least_delay_s / tau_top, 0.0)
+            if widest < _GROUP_DELAY_SEARCH:
+                grid = [x for x in grid if x < widest] + [widest]
             x = _golden(lambda q: solve(tau_top * (1.0 - q), 5)[1], grid, 10)
             taus.append(tau_top * (1.0 - x))
             poles.append(solve(taus[-1], 15)[0])
@@ -1279,7 +1785,7 @@ class _Candidate:
             m = int(sum(2 if q.imag > 0 else 1 for q in p))
             self.parts.append(RationalMatrix(np.zeros((n, n)), p, _unpack(x[k : k + m].reshape(m, n, n), p)))
             k += m
-        self.error = float(np.abs(self.h(s) - c.h).max())
+        self.error = max(float(np.abs(self.h(s) - c.h).max()), c.h_error(self.h, np.concatenate(poles)))
         self.ratio = max(float(np.max(np.abs(g.residues) / np.abs(g.poles)[:, None, None])) for g in self.parts)
 
     def h(self, s) -> np.ndarray:
@@ -1428,17 +1934,25 @@ def fit_phase_domain_line(
     linearly from the two lowest points. The modes whose delays at the
     highest frequency are close are grouped [Morched, Gustavsen and Tartibi
     1999]; the poles of a group come from its modes and its delay is the one
-    of the least error; the residues of all groups are fitted together in
-    the phase domain. Candidates (two groupings, `grouping_us`, x 8 to
+    of the least error, not below length/c (up to 1 % less only when no fit
+    with length/c or more meets the rule); the residues of all groups are
+    fitted together in the phase domain. Candidates (two groupings, `grouping_us`, x 8 to
     `max_poles` poles per group x two weights) are tried in the order of
     the number of poles, and the first that meets the rule is taken: H
-    within 1e-3, |R/p| <= 10, the open and shorted halves at dc and the
-    fundamental within 3e-3, the passivity correction (a shunt conductance
-    at each end [Gustavsen 2008; Deschrijver, Gustavsen and Dhaene 2009])
-    at most 1e-5 of Yc, and the trapped charge within 1 % of what the
-    leakage alone takes between 0.1 s and 1 s. When none does, the closest
-    is returned with a warning that gives these numbers. The keywords
-    `grouping_us`, `singular_value_cutoff` (None: none dropped) and
+    within 1e-3 at the points of the table and between them, where the table
+    is interpolated (as in :func:`fit_line`; so is Yc), |R/p| <= 10, the open
+    and shorted halves at dc and the fundamental within 3e-3, the passivity
+    correction (a shunt conductance at each end [Gustavsen 2008;
+    Deschrijver, Gustavsen and Dhaene 2009]) at most 1e-5 of Yc, and the trapped charge within 1 % of what the
+    leakage alone takes between 0.1 s and 1 s. A candidate that meets it with
+    a charging current over 1 % off (`charging_error`) is passed over for the
+    next within 1 %, if there is one. When none meets the rule, the closest
+    whose correction is at most 1e-3 of Yc is returned with a warning that
+    gives these numbers (one with a shorter delay only where no other is
+    left). A table too coarse
+    to be interpolated within 1e-3 and one whose fastest wave is over 1 %
+    faster than light give a warning too and do not meet the rule. The
+    keywords `grouping_us`, `singular_value_cutoff` (None: none dropped) and
     `enforce_passivity` are there to show what each part of the rule does;
     the defaults are the rule. See docs/python.md."""
     import warnings
@@ -1446,12 +1960,35 @@ def fit_phase_domain_line(
     if max_poles < 8:
         raise ValueError("max_poles must be at least 8")
     c = _Table(table, length_km, fundamental_frequency_hz, leakage_time_constant_s)
+    # A table of few points does not determine the higher numbers of poles:
+    # their least squares can have no solution in finite numbers. Such a fit
+    # is no candidate; the ones before it stay.
+    stopped = None
+    unsolved = (
+        f"no number of poles (8 or more per group) can be fitted to this table of {len(c.f)} points: they are too few, or "
+        "their values are far from those of a line; give more points per decade (fit_frequencies(per_decade=20, dc=True))"
+    )
     for order in range(8, 25, 2):
-        yc_fit, yc_error = _fit_characteristic_admittance(c, order)
+        try:
+            yc_fit, yc_error = _fit_characteristic_admittance(c, order)
+        except np.linalg.LinAlgError as e:
+            if order == 8:
+                raise np.linalg.LinAlgError(unsolved) from e
+            break
         if yc_error <= PHASE_DOMAIN_TOLERANCE / 2:
             break
     sel = [0] + ([c.k_fund] if c.k_fund is not None else [])
     exact = c.halves(c.yc[sel], c.h[sel])
+    low = np.flatnonzero((c.f >= 5.0) & (c.f <= 1e3))
+    exact_open = _opened(c.halves(c.yc[low], c.h[low]))
+
+    def charging_error(cand) -> float:
+        if not len(low):
+            return math.nan
+        corr = 0.0 if cand.corr is None else cand.corr(c.s[low])
+        off = _opened(c.halves(yc_fit(c.s[low]), cand.h(c.s[low])), corr) - exact_open
+        return float(np.max(np.linalg.norm(off, 2, axis=(1, 2)) / np.linalg.norm(exact_open, 2, axis=(1, 2))))
+
     candidates, seen = [], set()
     for limit in grouping_us:
         groups = c.groups(limit)
@@ -1462,61 +1999,134 @@ def fit_phase_domain_line(
                     seen.add(key)
                     candidates.append((len(groups) * order, limit, order, weighted, groups))
     candidates.sort(key=lambda q: q[:4])
-    pass_grid = None
-    best, best_score, closest, closest_score = None, math.inf, None, math.inf
+    # A table faster than light is fitted as it is (and does not meet the rule).
+    fastest = min(length_km * 1e3 / _SPEED_OF_LIGHT, c.least_delay)
     tried = 0
-    for _, limit, order, weighted, groups in candidates:
-        cand = _Candidate(c, groups, order, weighted, singular_value_cutoff)
-        cand.limit = limit
-        tried += 1
-        fitted = c.halves(yc_fit(c.s[sel]), cand.h(c.s[sel]))
-        cand.two_port = max(
-            float(np.linalg.norm(p - q, 2) / np.linalg.norm(q, 2)) for x, y in zip(fitted, exact) for p, q in zip(x, y)
-        )
-        first = max(cand.error / PHASE_DOMAIN_TOLERANCE, cand.ratio / _RESIDUE_OVER_POLE, cand.two_port / _TWO_PORT)
-        if first > 1.0:
-            if best is None and first < closest_score:
-                closest, closest_score = cand, first
-            continue
-        pass_grid = _passivity_grid(max(cand.taus), min(1e6, 400.0 / max(cand.taus)), 1e-5, 24)
-        cand.grid = pass_grid
+
+    def correct(cand) -> float:
+        """Makes the passivity correction on the grid of the rule; returns the
+        worst ratio to its limit of what depends on it."""
+        cand.grid = _passivity_grid(max(cand.taus), min(1e6, 400.0 / max(cand.taus)), 1e-5, 24)
         if enforce_passivity:
-            cand.corr, cand.before, cand.added = _enforce(c, yc_fit, cand.h, pass_grid)
+            cand.corr, cand.before, cand.added = _enforce(c, yc_fit, cand.h, cand.grid)
         else:
             cand.corr, cand.added = None, 0.0
-            cand.before = _least_eigenvalue(c, yc_fit, cand.h, None, pass_grid)[0]
+            cand.before = _least_eigenvalue(c, yc_fit, cand.h, None, cand.grid)[0]
         cand.trapped = _trapped_charge(c, yc_fit, cand.h, cand.corr, leakage_time_constant_s)
-        score = max(cand.added / _CORRECTION, cand.trapped.departure / _TRAPPED_CHARGE)
-        if score <= 1.0:
-            best, best_score = cand, score
+        return max(cand.added / _CORRECTION, cand.trapped.departure / _TRAPPED_CHARGE)
+
+    def finish(cand) -> None:
+        """A finer grid (60 points per resonance, up to 10 MHz): where it
+        finds what the grid of the rule missed, the correction is made again
+        with those points too."""
+        fine = _passivity_grid(max(cand.taus), 1e7, 1e-5, 60, 200)
+        cand.after, bad = _least_eigenvalue(c, yc_fit, cand.h, cand.corr, fine)
+        for _ in range(3):
+            if not (enforce_passivity and len(bad)):
+                break
+            cand.grid = np.unique(np.concatenate([cand.grid, bad]))
+            cand.corr, before, cand.added = _enforce(c, yc_fit, cand.h, cand.grid)
+            cand.before = min(cand.before, before)
+            cand.after, bad = _least_eigenvalue(c, yc_fit, cand.h, cand.corr, fine)
+            cand.trapped = _trapped_charge(c, yc_fit, cand.h, cand.corr, leakage_time_constant_s)
+
+    def search(least: float):
+        """Tries the candidates with delays of `least` times length/c or more:
+        the one within the rule (or None), and those outside it with how far
+        they are, (0, worst ratio), or (1, worst ratio) where already the fit
+        without the correction misses it."""
+        nonlocal tried, stopped
+        best, within, outside = None, [], []
+        for _, limit, order, weighted, groups in candidates:
+            try:
+                cand = _Candidate(c, groups, order, weighted, singular_value_cutoff, least * fastest)
+            except np.linalg.LinAlgError as e:
+                stopped = e
+                continue
+            cand.limit, cand.after = limit, None
+            tried += 1
+            fitted = c.halves(yc_fit(c.s[sel]), cand.h(c.s[sel]))
+            cand.two_port = max(
+                float(np.linalg.norm(p - q, 2) / np.linalg.norm(q, 2)) for x, y in zip(fitted, exact) for p, q in zip(x, y)
+            )
+            first = max(cand.error / PHASE_DOMAIN_TOLERANCE, cand.ratio / _RESIDUE_OVER_POLE, cand.two_port / _TWO_PORT)
+            if not first <= 1.0:
+                if first < math.inf:
+                    outside.append((1, first, cand))
+                continue
+            score = correct(cand)
+            cand.grid = None  # large, and made again where it is needed
+            if score > 1.0:
+                outside.append((0, score, cand))
+                continue
+            # The rule is met. Of such fits with this limit of the delay
+            # the first whose charging current is close is taken, or the
+            # closest: the correction can put a short line far off.
+            cand.charging = charging_error(cand)
+            within.append((0, score, cand))
+            if best is None or cand.charging < best.charging:
+                best = cand
+            if not cand.charging > _CHARGING:
+                break
+        if best is not None:
+            correct(best)
+            finish(best)
+            if best.added > _USABLE_CORRECTION:
+                outside += within
+                best = None
+        return best, outside
+
+    def closest(outside):
+        """The closest to the rule whose correction leaves the line usable, or
+        None. The finer grid can find violations above the band that ask for
+        a correction many times Yc: the line is then all but shorted."""
+        for _, _, cand in sorted(outside, key=lambda q: q[:2]):
+            correct(cand)
+            if cand.added <= _USABLE_CORRECTION:
+                finish(cand)
+            if cand.added <= _USABLE_CORRECTION:
+                return cand
+            cand.grid = None
+        return None
+
+    best, outside = None, []
+    for least in _LEAST_DELAYS:
+        # A limit below the whole search (a cable) changes nothing when lowered.
+        if least < _LEAST_DELAYS[0] and fastest <= c.least_delay * (1.0 - _GROUP_DELAY_SEARCH):
+            continue
+        best, missed = search(least)
+        outside += missed
+        if best is not None:
             break
-        if score < best_score:
-            best, best_score = cand, score
     if best is None:
-        best = closest
-        best.grid = _passivity_grid(max(best.taus), min(1e6, 400.0 / max(best.taus)), 1e-5, 24)
-        if enforce_passivity:
-            best.corr, best.before, best.added = _enforce(c, yc_fit, best.h, best.grid)
-        else:
-            best.corr, best.added = None, 0.0
-            best.before = _least_eigenvalue(c, yc_fit, best.h, None, best.grid)[0]
-        best.trapped = _trapped_charge(c, yc_fit, best.h, best.corr, leakage_time_constant_s)
-    # A finer grid (60 points per resonance, up to 10 MHz): where it finds
-    # what the grid of the rule missed, the correction is made again with
-    # those points too.
-    fine = _passivity_grid(max(best.taus), 1e7, 1e-5, 60, 200)
-    after, bad = _least_eigenvalue(c, yc_fit, best.h, best.corr, fine)
-    grid = best.grid
-    for _ in range(3):
-        if not (enforce_passivity and len(bad)):
-            break
-        grid = np.unique(np.concatenate([grid, bad]))
-        best.corr, before, best.added = _enforce(c, yc_fit, best.h, grid)
-        best.before = min(best.before, before)
-        after, bad = _least_eigenvalue(c, yc_fit, best.h, best.corr, fine)
-        best.trapped = _trapped_charge(c, yc_fit, best.h, best.corr, leakage_time_constant_s)
-    within = (
-        yc_error <= PHASE_DOMAIN_TOLERANCE
+        best = closest(outside)
+    if best is None:
+        # Then also shorter delays, only for something to return: such a line
+        # does not meet the rule, whatever its numbers.
+        best, missed = search(0.0)
+        outside += missed
+        if best is None:
+            best = closest(missed)
+    if best is None:
+        if not outside:
+            raise np.linalg.LinAlgError(unsolved) from stopped
+        # The correction of every one is large: the least of all, with a
+        # warning. (The finer grid only adds to a correction, so the search
+        # ends at the first that starts above the least.)
+        for cand in sorted((q[2] for q in outside), key=lambda q: q.added):
+            if best is not None and cand.added >= best.added:
+                break
+            if cand.after is None:
+                correct(cand)
+                finish(cand)
+                cand.grid = None
+            if best is None or cand.added < best.added:
+                best = cand
+    after = best.after
+    delay = min(best.taus) / (length_km * 1e3 / _SPEED_OF_LIGHT)
+    met = (
+        min(best.taus) >= _LEAST_DELAYS[-1] * fastest * (1.0 - 1e-9)
+        and yc_error <= PHASE_DOMAIN_TOLERANCE
         and best.error <= PHASE_DOMAIN_TOLERANCE
         and best.ratio <= _RESIDUE_OVER_POLE
         and best.two_port <= _TWO_PORT
@@ -1544,19 +2154,39 @@ def fit_phase_domain_line(
         least_eigenvalue_after_s=float(after),
         correction_over_characteristic_admittance=float(best.added),
         trapped_charge=best.trapped,
-        within_rule=bool(within),
+        # Of the table and not of the delays chosen: those are searched below
+        # length/c on correct lines too.
+        within_rule=bool(met and c.doubt <= PHASE_DOMAIN_TOLERANCE and not _too_fast(c.least_delay, length_km)),
         dc_extrapolated=c.dc_extrapolated,
+        interpolation_doubt=c.doubt,
+        charging_error=charging_error(best),
     )
-    if not within:
+    too_fast = _faster_than_light(c.least_delay, length_km, c.f[-1])
+    if too_fast:
+        warnings.warn(too_fast, stacklevel=2)
+    if not met:
         q = best.trapped
         warnings.warn(
             f"no fit of the line meets the rule with {max_poles} poles per group; the closest is returned "
-            f"(Yc {yc_error:.2e}, H {best.error:.2e}, |R/p| {best.ratio:.3g}, two-port {best.two_port:.2e}, "
+            f"(Yc {yc_error:.2e} and H {best.error:.2e} at the points of the table and between them, "
+            f"|R/p| {best.ratio:.3g}, two-port {best.two_port:.2e}, "
             f"correction {best.added:.2e} of Yc, trapped charge {100 * q.departure:.2f} % off the leakage; "
             f"lost from 0.1 s to 1 s: {q.three_phase_percent:.2f} % three-phase, {q.all_equal_percent:.2f} % "
-            f"all equal, up to {q.most_percent:.2f} %, the leakage alone {q.leakage_percent:.2f} %)",
+            f"all equal, up to {q.most_percent:.2f} %, the leakage alone {q.leakage_percent:.2f} %; "
+            f"charging current up to {100 * line.charging_error:.2g} % off; shortest delay {delay:.4g} times length/c, "
+            "at least 0.99 in the rule)",
             stacklevel=2,
         )
+        if best.added > _USABLE_CORRECTION:
+            warnings.warn(
+                f"the passivity correction of the fitted line is {best.added:.2e} of Yc and loads the line; no fit asks for "
+                "less than 1e-3, and from about 1e-2 on the line is not usable. Compare admittance(s) with the line constants, "
+                "try another table (more points per decade) or, for a short line, a pi_line",
+                stacklevel=2,
+            )
+    too_open = _open_between(c.doubt, PHASE_DOMAIN_TOLERANCE)
+    if too_open:
+        warnings.warn(too_open, stacklevel=2)
     if after < 0.0:
         warnings.warn(f"the fitted line is not passive on the fine grid (least eigenvalue {after:.2e} S)", stacklevel=2)
     return line

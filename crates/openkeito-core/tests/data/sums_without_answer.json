@@ -1,0 +1,926 @@
+{
+ "format": "openkeito-model",
+ "version": "0.24",
+ "name": "A set solved by sums beside a machine and kinks that go around",
+ "description": "The islands of examples/load_step.json without their transformers, with the three coupled kinks of tests/segments_together.rs and 1.21 nohm between two inductances at a terminal of G1. In this order of the components the second solution at t = 0+ gives no answer after the common search.",
+ "simulation": {
+  "time_step_s": 0.0001,
+  "end_time_s": 0.002,
+  "initialization": "steady_state",
+  "output_interval_steps": 1,
+  "method": "2s-dirk",
+  "linear_solver": "dense"
+ },
+ "components": [
+  {
+   "type": "vcvs",
+   "name": "T00",
+   "control": [
+    "n0",
+    "gnd"
+   ],
+   "output": [
+    "t00",
+    "gnd"
+   ],
+   "gain_v_per_v": 3.978
+  },
+  {
+   "type": "cccs",
+   "name": "F12",
+   "sense": [
+    "x11",
+    "x12"
+   ],
+   "output": [
+    "n2",
+    "gnd"
+   ],
+   "gain_a_per_a": -4.953
+  },
+  {
+   "type": "vcvs",
+   "name": "T10",
+   "control": [
+    "n0",
+    "gnd"
+   ],
+   "output": [
+    "t10",
+    "gnd"
+   ],
+   "gain_v_per_v": -10.03
+  },
+  {
+   "type": "cccs",
+   "name": "F02",
+   "sense": [
+    "x01",
+    "x02"
+   ],
+   "output": [
+    "n2",
+    "gnd"
+   ],
+   "gain_a_per_a": 0.2014
+  },
+  {
+   "type": "vcvs",
+   "name": "T01",
+   "control": [
+    "n1",
+    "gnd"
+   ],
+   "output": [
+    "t01",
+    "t00"
+   ],
+   "gain_v_per_v": -1.993
+  },
+  {
+   "type": "voltage_dependent_load",
+   "name": "LD1",
+   "bus": "b1",
+   "rated_voltage_kv": 24.0,
+   "rated_frequency_hz": 60.0,
+   "active_power_mw": "p_load",
+   "reactive_power_mvar": "q_load",
+   "voltage_dependence": {
+    "type": "exponential",
+    "active_exponent": 0.0,
+    "reactive_exponent": 0.0
+   },
+   "operating_point": {
+    "active_power_mw": 300.0,
+    "reactive_power_mvar": 50.0
+   }
+  },
+  {
+   "type": "vcvs",
+   "name": "T02",
+   "control": [
+    "n2",
+    "gnd"
+   ],
+   "output": [
+    "t02",
+    "t01"
+   ],
+   "gain_v_per_v": 0.2014
+  },
+  {
+   "type": "resistor",
+   "name": "Rm9",
+   "nodes": [
+    "x9",
+    "y9"
+   ],
+   "resistance_ohm": 1.21e-09
+  },
+  {
+   "type": "resistor",
+   "name": "Rg1",
+   "nodes": [
+    "s1",
+    "n1"
+   ],
+   "resistance_ohm": 10.0
+  },
+  {
+   "type": "synchronous_machine",
+   "name": "G1",
+   "bus": "g1",
+   "rated_power_mva": 555.0,
+   "rated_voltage_kv": 24.0,
+   "frequency_hz": 60.0,
+   "xd_pu": 1.81,
+   "xq_pu": 1.76,
+   "xd_transient_pu": 0.3,
+   "xq_transient_pu": 0.65,
+   "xd_subtransient_pu": 0.23,
+   "xq_subtransient_pu": 0.25,
+   "xl_pu": 0.15,
+   "ra_pu": 0.003,
+   "td0_transient_s": 8.0,
+   "td0_subtransient_s": 0.03,
+   "tq0_transient_s": 1.0,
+   "tq0_subtransient_s": 0.07,
+   "inertia_h_s": 3.5,
+   "operating_point": {
+    "active_power_mw": 300.0,
+    "reactive_power_mvar": 80.0
+   },
+   "mechanical_torque_signal": "G1_tm",
+   "field_voltage_signal": "G1_efd"
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "D2",
+   "nodes": [
+    "n2",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "symmetric": false,
+    "voltage_v": [
+     -1.0,
+     0.0,
+     1.0
+    ],
+    "current_a": [
+     -1e-07,
+     0.0,
+     1000.0
+    ]
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "Rg0",
+   "nodes": [
+    "s0",
+    "n0"
+   ],
+   "resistance_ohm": 4.967
+  },
+  {
+   "type": "vcvs",
+   "name": "T12",
+   "control": [
+    "n2",
+    "gnd"
+   ],
+   "output": [
+    "t12",
+    "t11"
+   ],
+   "gain_v_per_v": -4.953
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "D1",
+   "nodes": [
+    "n1",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "symmetric": false,
+    "voltage_v": [
+     -1.0,
+     0.0,
+     1.0
+    ],
+    "current_a": [
+     -1e-07,
+     0.0,
+     1000.0
+    ]
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "E2",
+   "nodes": [
+    "s2",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "sine",
+    "amplitude": -30.05,
+    "frequency_hz": 60.0,
+    "phase_deg": 90.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "Rg2",
+   "nodes": [
+    "s2",
+    "n2"
+   ],
+   "resistance_ohm": 20.02
+  },
+  {
+   "type": "inductor",
+   "name": "La9",
+   "nodes": [
+    "g1.c",
+    "x9"
+   ],
+   "inductance_h": 0.007797
+  },
+  {
+   "type": "cccs",
+   "name": "F00",
+   "sense": [
+    "t02",
+    "x00"
+   ],
+   "output": [
+    "n0",
+    "gnd"
+   ],
+   "gain_a_per_a": 3.978
+  },
+  {
+   "type": "resistor",
+   "name": "RL1",
+   "nodes": [
+    "x12",
+    "gnd"
+   ],
+   "resistance_ohm": 1.003
+  },
+  {
+   "type": "voltage_source",
+   "name": "E0",
+   "nodes": [
+    "s0",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "sine",
+    "amplitude": -99.94,
+    "frequency_hz": 60.0,
+    "phase_deg": 90.0
+   }
+  },
+  {
+   "type": "cccs",
+   "name": "F01",
+   "sense": [
+    "x00",
+    "x01"
+   ],
+   "output": [
+    "n1",
+    "gnd"
+   ],
+   "gain_a_per_a": -1.993
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "D0",
+   "nodes": [
+    "n0",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "symmetric": false,
+    "voltage_v": [
+     -1.0,
+     0.0,
+     1.0
+    ],
+    "current_a": [
+     -1e-07,
+     0.0,
+     1000.0
+    ]
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "E1",
+   "nodes": [
+    "s1",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "sine",
+    "amplitude": 34.68,
+    "frequency_hz": 60.0,
+    "phase_deg": 90.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "RL0",
+   "nodes": [
+    "x02",
+    "gnd"
+   ],
+   "resistance_ohm": 19.87
+  },
+  {
+   "type": "cccs",
+   "name": "F10",
+   "sense": [
+    "t12",
+    "x10"
+   ],
+   "output": [
+    "n0",
+    "gnd"
+   ],
+   "gain_a_per_a": -10.03
+  },
+  {
+   "type": "inductor",
+   "name": "Lb9",
+   "nodes": [
+    "y9",
+    "z9"
+   ],
+   "inductance_h": 0.2062
+  },
+  {
+   "type": "resistor",
+   "name": "Rl9",
+   "nodes": [
+    "z9",
+    "gnd"
+   ],
+   "resistance_ohm": 69.25
+  },
+  {
+   "type": "cccs",
+   "name": "F11",
+   "sense": [
+    "x10",
+    "x11"
+   ],
+   "output": [
+    "n1",
+    "gnd"
+   ],
+   "gain_a_per_a": 1.003
+  },
+  {
+   "type": "vcvs",
+   "name": "T11",
+   "control": [
+    "n1",
+    "gnd"
+   ],
+   "output": [
+    "t11",
+    "t10"
+   ],
+   "gain_v_per_v": 1.003
+  },
+  {
+   "type": "resistor",
+   "name": "Rj",
+   "nodes": [
+    "g1.c",
+    "n2"
+   ],
+   "resistance_ohm": 4788000.0
+  },
+  {
+   "type": "voltage_dependent_load",
+   "name": "LD2",
+   "bus": "b2",
+   "rated_voltage_kv": 24.0,
+   "rated_frequency_hz": 60.0,
+   "active_power_mw": "p_load",
+   "reactive_power_mvar": "q_load",
+   "voltage_dependence": {
+    "type": "exponential",
+    "active_exponent": 2.0,
+    "reactive_exponent": 2.0
+   },
+   "operating_point": {
+    "active_power_mw": 300.0,
+    "reactive_power_mvar": 50.0
+   }
+  },
+  {
+   "type": "synchronous_machine",
+   "name": "G2",
+   "bus": "g2",
+   "rated_power_mva": 555.0,
+   "rated_voltage_kv": 24.0,
+   "frequency_hz": 60.0,
+   "xd_pu": 1.81,
+   "xq_pu": 1.76,
+   "xd_transient_pu": 0.3,
+   "xq_transient_pu": 0.65,
+   "xd_subtransient_pu": 0.23,
+   "xq_subtransient_pu": 0.25,
+   "xl_pu": 0.15,
+   "ra_pu": 0.003,
+   "td0_transient_s": 8.0,
+   "td0_subtransient_s": 0.03,
+   "tq0_transient_s": 1.0,
+   "tq0_subtransient_s": 0.07,
+   "inertia_h_s": 3.5,
+   "operating_point": {
+    "active_power_mw": 300.0,
+    "reactive_power_mvar": 80.0
+   },
+   "mechanical_torque_signal": "G2_tm",
+   "field_voltage_signal": "G2_efd"
+  }
+ ],
+ "controls": [
+  {
+   "type": "step",
+   "name": "p_load",
+   "time_s": 1.0,
+   "before": 300.0,
+   "after": 355.5
+  },
+  {
+   "type": "step",
+   "name": "q_load",
+   "time_s": 1.0,
+   "before": 50.0,
+   "after": 90.0
+  },
+  {
+   "type": "measurement",
+   "name": "G1_speed",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G1",
+    "signal": "speed_pu"
+   }
+  },
+  {
+   "type": "constant",
+   "name": "G1_one",
+   "value": 1.0
+  },
+  {
+   "type": "sum",
+   "name": "G1_dw",
+   "inputs": [
+    "G1_speed",
+    "G1_one"
+   ],
+   "signs": [
+    1.0,
+    -1.0
+   ]
+  },
+  {
+   "type": "measurement",
+   "name": "G1_tm0",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G1",
+    "signal": "initial_mechanical_torque_pu"
+   }
+  },
+  {
+   "type": "expression",
+   "name": "G1_pref_now",
+   "inputs": [
+    "G1_tm0"
+   ],
+   "expression": "(1.0)*u0 + (0.0)"
+  },
+  {
+   "type": "initial_value",
+   "name": "G1_pref0",
+   "input": "G1_pref_now"
+  },
+  {
+   "type": "constant",
+   "name": "G1_pref_change",
+   "value": 0.0
+  },
+  {
+   "type": "sum",
+   "name": "G1_pref",
+   "inputs": [
+    "G1_pref0",
+    "G1_pref_change"
+   ],
+   "signs": [
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "type": "expression",
+   "name": "G1_valve_command",
+   "inputs": [
+    "G1_pref",
+    "G1_dw"
+   ],
+   "expression": "(1.0)*u0 + (-20.0)*u1"
+  },
+  {
+   "type": "lag",
+   "name": "G1_valve",
+   "input": "G1_valve_command",
+   "time_constant_s": 0.3,
+   "minimum": 0.0,
+   "maximum": 1.1
+  },
+  {
+   "type": "lead_lag",
+   "name": "G1_steam",
+   "input": "G1_valve",
+   "lead_time_constant_s": 2.1,
+   "lag_time_constant_s": 7.0
+  },
+  {
+   "type": "sum",
+   "name": "G1_pm",
+   "inputs": [
+    "G1_steam"
+   ],
+   "signs": [
+    1.0
+   ]
+  },
+  {
+   "type": "quotient",
+   "name": "G1_tm",
+   "inputs": [
+    "G1_pm",
+    "G1_speed"
+   ],
+   "minimum_denominator": 0.1
+  },
+  {
+   "type": "measurement",
+   "name": "G1_vt",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G1",
+    "signal": "terminal_voltage_pu"
+   }
+  },
+  {
+   "type": "measurement",
+   "name": "G1_efd0",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G1",
+    "signal": "initial_field_voltage_pu"
+   }
+  },
+  {
+   "type": "gain",
+   "name": "G1_error0",
+   "input": "G1_efd0",
+   "gain": 0.01
+  },
+  {
+   "type": "sum",
+   "name": "G1_vref_now",
+   "inputs": [
+    "G1_vt",
+    "G1_error0"
+   ],
+   "signs": [
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "type": "initial_value",
+   "name": "G1_vref0",
+   "input": "G1_vref_now"
+  },
+  {
+   "type": "constant",
+   "name": "G1_vref_change",
+   "value": 0.0
+  },
+  {
+   "type": "sum",
+   "name": "G1_vref",
+   "inputs": [
+    "G1_vref0",
+    "G1_vref_change"
+   ],
+   "signs": [
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "type": "sum",
+   "name": "G1_vi",
+   "inputs": [
+    "G1_vref",
+    "G1_vt"
+   ],
+   "signs": [
+    1.0,
+    -1.0
+   ]
+  },
+  {
+   "type": "lead_lag",
+   "name": "G1_compensated",
+   "input": "G1_vi",
+   "lead_time_constant_s": 1.0,
+   "lag_time_constant_s": 10.0
+  },
+  {
+   "type": "lag",
+   "name": "G1_efd",
+   "input": "G1_compensated",
+   "gain": 100.0,
+   "time_constant_s": 0.05,
+   "minimum": -4.0,
+   "maximum": 5.0
+  },
+  {
+   "type": "measurement",
+   "name": "LD1_v",
+   "quantity": {
+    "type": "component_signal",
+    "component": "LD1",
+    "signal": "voltage_pu"
+   }
+  },
+  {
+   "type": "measurement",
+   "name": "LD1_p",
+   "quantity": {
+    "type": "component_signal",
+    "component": "LD1",
+    "signal": "active_power_mw"
+   }
+  },
+  {
+   "type": "measurement",
+   "name": "G2_speed",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G2",
+    "signal": "speed_pu"
+   }
+  },
+  {
+   "type": "constant",
+   "name": "G2_one",
+   "value": 1.0
+  },
+  {
+   "type": "sum",
+   "name": "G2_dw",
+   "inputs": [
+    "G2_speed",
+    "G2_one"
+   ],
+   "signs": [
+    1.0,
+    -1.0
+   ]
+  },
+  {
+   "type": "measurement",
+   "name": "G2_tm0",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G2",
+    "signal": "initial_mechanical_torque_pu"
+   }
+  },
+  {
+   "type": "expression",
+   "name": "G2_pref_now",
+   "inputs": [
+    "G2_tm0"
+   ],
+   "expression": "(1.0)*u0 + (0.0)"
+  },
+  {
+   "type": "initial_value",
+   "name": "G2_pref0",
+   "input": "G2_pref_now"
+  },
+  {
+   "type": "constant",
+   "name": "G2_pref_change",
+   "value": 0.0
+  },
+  {
+   "type": "sum",
+   "name": "G2_pref",
+   "inputs": [
+    "G2_pref0",
+    "G2_pref_change"
+   ],
+   "signs": [
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "type": "expression",
+   "name": "G2_valve_command",
+   "inputs": [
+    "G2_pref",
+    "G2_dw"
+   ],
+   "expression": "(1.0)*u0 + (-20.0)*u1"
+  },
+  {
+   "type": "lag",
+   "name": "G2_valve",
+   "input": "G2_valve_command",
+   "time_constant_s": 0.3,
+   "minimum": 0.0,
+   "maximum": 1.1
+  },
+  {
+   "type": "lead_lag",
+   "name": "G2_steam",
+   "input": "G2_valve",
+   "lead_time_constant_s": 2.1,
+   "lag_time_constant_s": 7.0
+  },
+  {
+   "type": "sum",
+   "name": "G2_pm",
+   "inputs": [
+    "G2_steam"
+   ],
+   "signs": [
+    1.0
+   ]
+  },
+  {
+   "type": "quotient",
+   "name": "G2_tm",
+   "inputs": [
+    "G2_pm",
+    "G2_speed"
+   ],
+   "minimum_denominator": 0.1
+  },
+  {
+   "type": "measurement",
+   "name": "G2_vt",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G2",
+    "signal": "terminal_voltage_pu"
+   }
+  },
+  {
+   "type": "measurement",
+   "name": "G2_efd0",
+   "quantity": {
+    "type": "component_signal",
+    "component": "G2",
+    "signal": "initial_field_voltage_pu"
+   }
+  },
+  {
+   "type": "gain",
+   "name": "G2_error0",
+   "input": "G2_efd0",
+   "gain": 0.01
+  },
+  {
+   "type": "sum",
+   "name": "G2_vref_now",
+   "inputs": [
+    "G2_vt",
+    "G2_error0"
+   ],
+   "signs": [
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "type": "initial_value",
+   "name": "G2_vref0",
+   "input": "G2_vref_now"
+  },
+  {
+   "type": "constant",
+   "name": "G2_vref_change",
+   "value": 0.0
+  },
+  {
+   "type": "sum",
+   "name": "G2_vref",
+   "inputs": [
+    "G2_vref0",
+    "G2_vref_change"
+   ],
+   "signs": [
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "type": "sum",
+   "name": "G2_vi",
+   "inputs": [
+    "G2_vref",
+    "G2_vt"
+   ],
+   "signs": [
+    1.0,
+    -1.0
+   ]
+  },
+  {
+   "type": "lead_lag",
+   "name": "G2_compensated",
+   "input": "G2_vi",
+   "lead_time_constant_s": 1.0,
+   "lag_time_constant_s": 10.0
+  },
+  {
+   "type": "lag",
+   "name": "G2_efd",
+   "input": "G2_compensated",
+   "gain": 100.0,
+   "time_constant_s": 0.05,
+   "minimum": -4.0,
+   "maximum": 5.0
+  },
+  {
+   "type": "measurement",
+   "name": "LD2_v",
+   "quantity": {
+    "type": "component_signal",
+    "component": "LD2",
+    "signal": "voltage_pu"
+   }
+  },
+  {
+   "type": "measurement",
+   "name": "LD2_p",
+   "quantity": {
+    "type": "component_signal",
+    "component": "LD2",
+    "signal": "active_power_mw"
+   }
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "g1.c"
+  },
+  {
+   "type": "node_voltage",
+   "node": "x9"
+  },
+  {
+   "type": "node_voltage",
+   "node": "z9"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n0"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n1"
+  },
+  {
+   "type": "node_voltage",
+   "node": "n2"
+  }
+ ]
+}

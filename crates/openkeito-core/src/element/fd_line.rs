@@ -27,7 +27,9 @@
 use openkeito_model as model;
 
 use super::lines::{in_phases, Waves};
-use super::{add, inject, phasor, stamp_conductance_matrix, volt, Element, Mat, Node, Stage};
+use super::{
+    add, both_rhs, inject, phasor, stamp_conductance_matrix, volt, Element, Mat, Node, Stage,
+};
 use crate::element::BergeronLine;
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
@@ -171,6 +173,15 @@ impl AdmittanceStates {
         self.saved = (self.start.clone(), self.slope.clone());
     }
 
+    /// `Element::keep_share` for the states.
+    fn keep_share(&mut self, share: f64) {
+        for (start, saved) in self.start.iter_mut().zip(&self.saved.0) {
+            for (x, &x0) in start.iter_mut().zip(saved) {
+                *x = x0 + (*x - x0) * share;
+            }
+        }
+    }
+
     fn restore(&mut self) {
         self.start.clone_from(&self.saved.0);
         self.slope.clone_from(&self.saved.1);
@@ -273,10 +284,12 @@ impl<const M: usize> Element for FdEnd<M> {
         let g = in_phases(&self.w, [1.0; M], self.n);
         stamp_conductance_matrix(m, &self.nodes, &[None; M], &g, self.n);
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        let j = self.known(stage);
-        for (node, j) in self.nodes.iter().zip(&j).take(self.n) {
-            inject(b, *node, None, *j);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            let j = self.known(stage);
+            for (node, j) in self.nodes.iter().zip(&j).take(self.n) {
+                inject(b, *node, None, *j);
+            }
         }
     }
     /// Current p: from node p into the end.
@@ -293,6 +306,9 @@ impl<const M: usize> Element for FdEnd<M> {
     }
     fn save(&mut self) {
         self.states.save();
+    }
+    fn keep_share(&mut self, share: f64) {
+        self.states.keep_share(share);
     }
     fn restore(&mut self) {
         self.states.restore();
@@ -614,11 +630,13 @@ impl<const M: usize> Element for FdLink<M> {
         Ok(())
     }
     fn stamp(&self, _alpha: f64, _m: &mut dyn Stamp) {}
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        let j = self.injected(stage);
-        for (nodes, j) in self.ends.iter().zip(&j) {
-            for (node, j) in nodes.iter().zip(j).take(self.n) {
-                inject(b, *node, None, *j);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            let j = self.injected(stage);
+            for (nodes, j) in self.ends.iter().zip(&j) {
+                for (node, j) in nodes.iter().zip(j).take(self.n) {
+                    inject(b, *node, None, *j);
+                }
             }
         }
     }
@@ -699,11 +717,12 @@ impl<const M: usize> Element for FdLink<M> {
         // instead of taking g back along a straight line, which the fast
         // poles of P bend. All this for the ends that got a mark only: at
         // the other ends f is taken as it comes.
-        if let (Some((at, first)), Some(after)) = (self.delays.action_sampled(), self.after.take())
+        if let (Some((at, first, solved_for)), Some(after)) =
+            (self.delays.action_sampled(), self.after.take())
         {
             let marks = after.2;
-            if position > first && first > at {
-                let back = (first - at) / (position - first);
+            if position > solved_for && first > at {
+                let back = (solved_for - at) / (position - solved_for);
                 let mut start = [[0.0; M]; 2];
                 for end in 0..2 {
                     for k in 0..n {
@@ -801,6 +820,11 @@ impl<const M: usize> Element for FdLink<M> {
         self.saved.3.clone_from(&self.after);
         self.saved_stages.0.clone_from(&self.stages);
         self.saved_stages.1 = self.last_action;
+    }
+    fn keep_share(&mut self, share: f64) {
+        for a in &mut self.admittances {
+            a.keep_share(share);
+        }
     }
     fn restore(&mut self) {
         self.delays.restore();
@@ -1009,6 +1033,65 @@ mod tests {
                 let p = discrete(*d, terms, h, theta).norm();
                 assert!(p <= 1.0 + 1e-9, "{d} {terms:?} at {theta}: {p}");
             }
+        }
+    }
+
+    #[test]
+    fn a_share_of_a_part_is_kept_of_the_states_of_both_ends() {
+        // Yc = d + r/(s - q), held at v for one stage of backward Euler of the
+        // length w: x' = q x + v from x0 gives x1 = (x0/w + v)/(1/w - q). A part
+        // of the length l keeps x0 + l/w (x1 - x0).
+        let (q, x0, v) = (-3e4, [2e-3, -5e-3], [40.0, -70.0]);
+        let (w, l) = (5e-6, 1.5e-6);
+        let yc = Rational::new(
+            0.01,
+            &[model::PoleValue::Real(q)],
+            &[model::PoleValue::Real(1e2)],
+        );
+        let mut link = FdLink::<1>::new(
+            "L".into(),
+            [Some(0)],
+            [Some(1)],
+            [[1.0]],
+            vec![yc.clone()],
+            vec![Rational::new(1.0, &[], &[])],
+            vec![1e-4],
+        );
+        let ends =
+            [0, 1].map(|node| FdEnd::<1>::new("E".into(), [Some(node)], [[1.0]], vec![yc.clone()]));
+        let stages = Stages::new(model::Method::TwoStageDirk, 1e-4);
+        link.prepare(&stages).unwrap();
+        for (a, x0) in link.admittances.iter_mut().zip(x0) {
+            a.start[0][0] = Complex64::new(x0, 0.0);
+        }
+        let wide = Stage {
+            alpha: 1.0 / w,
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: true,
+        };
+        let part = |e: &mut dyn Element| {
+            e.begin_part(0.0, l, false);
+            e.save();
+            e.advance(&wide, &v);
+            e.keep_share(l / w);
+        };
+        let right = |states: &AdmittanceStates, end: usize| {
+            let x1 = (x0[end] / w + v[end]) / (1.0 / w - q);
+            let expected = x0[end] + l / w * (x1 - x0[end]);
+            let x = states.start[0][0];
+            assert!(
+                (x - expected).norm() < 1e-12 * expected.abs(),
+                "end {end}: {x} {expected}"
+            );
+        };
+        part(&mut link);
+        for (end, mut e) in ends.into_iter().enumerate() {
+            right(&link.admittances[end], end);
+            e.prepare(&stages).unwrap();
+            e.states.start[0][0] = Complex64::new(x0[end], 0.0);
+            part(&mut e);
+            right(&e.states, end);
         }
     }
 }

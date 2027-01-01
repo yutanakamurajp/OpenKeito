@@ -12,7 +12,7 @@ use openkeito_model::{self as model, Component, Model};
 
 /// A model of single components that is no valid circuit, with what the
 /// validation would find of its components.
-struct Unchecked {
+pub(super) struct Unchecked {
     model: Model,
     line_modes: Vec<Option<model::LineModes>>,
     vector_groups: Vec<Option<(model::VectorGroup, model::VectorGroupKind)>>,
@@ -20,7 +20,7 @@ struct Unchecked {
 }
 
 impl Unchecked {
-    fn of(m: &Model) -> Unchecked {
+    pub(super) fn of(m: &Model) -> Unchecked {
         let h = m.simulation.time_step_s;
         Unchecked {
             line_modes: m

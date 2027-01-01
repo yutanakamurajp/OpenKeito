@@ -1,0 +1,1674 @@
+{
+ "contradicted_in_a_set": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {
+   "time_step_s": 5e-05,
+   "end_time_s": 0.0002,
+   "method": "trapezoidal",
+   "initialization": "none",
+   "linear_solver": "dense"
+  },
+  "components": [
+   {
+    "type": "voltage_source",
+    "name": "EX0",
+    "nodes": [
+     "sx0",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 20.1161,
+     "frequency_hz": 50.0,
+     "phase_deg": 90.0
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "La0",
+    "nodes": [
+     "sx0",
+     "x0_0"
+    ],
+    "inductance_h": 0.00616845
+   },
+   {
+    "type": "inductor",
+    "name": "Lb0",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "inductance_h": 0.000945247
+   },
+   {
+    "type": "resistor",
+    "name": "Rm0_0",
+    "nodes": [
+     "x0_0",
+     "x0_1"
+    ],
+    "resistance_ohm": 6.96062e-09
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_0",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -8.01888,
+      -2.67296,
+      0.0,
+      2.67296,
+      8.01888
+     ],
+     "current_a": [
+      -1.1834819192342758,
+      -7.96550418194631e-13,
+      0.0,
+      7.96550418194631e-13,
+      1.1834819192342758
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_1",
+    "nodes": [
+     "x0_0",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -8.01888,
+      -2.67296,
+      0.0,
+      2.67296,
+      8.01888
+     ],
+     "current_a": [
+      -0.031824150522234876,
+      -3.087567087666923e-12,
+      0.0,
+      3.087567087666923e-12,
+      0.031824150522234876
+     ]
+    }
+   }
+  ],
+  "outputs": [
+   {
+    "type": "branch_current",
+    "component": "DX0_0"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_1"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_0"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_1"
+   }
+  ]
+ },
+ "on_breakpoints_beside_a_set": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {
+   "time_step_s": 2.5e-05,
+   "end_time_s": 0.0001,
+   "method": "2s-dirk",
+   "initialization": "none",
+   "linear_solver": "dense",
+   "partitioning": "every_line"
+  },
+  "components": [
+   {
+    "type": "voltage_source",
+    "name": "E0",
+    "nodes": [
+     "s0",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 54.2584,
+     "frequency_hz": 1000.0,
+     "phase_deg": 94.4259,
+     "offset": 10000.0
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rg0",
+    "nodes": [
+     "s0",
+     "n0"
+    ],
+    "resistance_ohm": 3540750000.0
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "D0",
+    "nodes": [
+     "n0",
+     "n1"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -23.15179584378207,
+      -9.316807479229741,
+      -6.2734827242146,
+      0.0,
+      7.037293701348416,
+      7.658706391593388,
+      10.961431850501466,
+      11.377756724646504
+     ],
+     "current_a": [
+      -1.1100472566217696,
+      -0.007611998730595494,
+      -0.006142516783043967,
+      0.0,
+      1.1750950334058579,
+      1.3008680327393387,
+      1.3008854584525056,
+      36.77081623757797
+     ]
+    }
+   },
+   {
+    "type": "voltage_source",
+    "name": "E1",
+    "nodes": [
+     "s1",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 29.6259,
+     "frequency_hz": 1000.0,
+     "phase_deg": 15.9885,
+     "offset": 10000.0
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rg1",
+    "nodes": [
+     "s1",
+     "n1"
+    ],
+    "resistance_ohm": 7056220.0
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "D1",
+    "nodes": [
+     "n1",
+     "n2"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -3.0573025598391372,
+      0.0,
+      0.7100682395633992,
+      5.426156108422231
+     ],
+     "current_a": [
+      -0.4998865152982205,
+      0.0,
+      0.0033552160120096674,
+      0.004403315843185033
+     ]
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rm1",
+    "nodes": [
+     "n1",
+     "n0"
+    ],
+    "resistance_ohm": 642774.0
+   },
+   {
+    "type": "voltage_source",
+    "name": "E2",
+    "nodes": [
+     "s2",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 40247.9,
+     "frequency_hz": 1000.0,
+     "phase_deg": 68.4382,
+     "offset": 10000.0
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rg2",
+    "nodes": [
+     "s2",
+     "n2"
+    ],
+    "resistance_ohm": 3470520.0
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "D2",
+    "nodes": [
+     "n2",
+     "n3"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -7750.06,
+      -7045.51,
+      -6340.96,
+      -5636.41,
+      -4227.3,
+      -2113.65,
+      0.0,
+      2113.65,
+      4227.3,
+      5636.41,
+      6340.96,
+      7045.51,
+      7750.06
+     ],
+     "current_a": [
+      -30.4057,
+      -14.1451,
+      -6.07029,
+      -2.35774,
+      -0.234062,
+      -0.000895979,
+      0.0,
+      0.000895979,
+      0.234062,
+      2.35774,
+      6.07029,
+      14.1451,
+      30.4057
+     ]
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rm2",
+    "nodes": [
+     "n2",
+     "n1"
+    ],
+    "resistance_ohm": 212934.0
+   },
+   {
+    "type": "voltage_source",
+    "name": "E3",
+    "nodes": [
+     "s3",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 59.6514,
+     "frequency_hz": 1000.0,
+     "phase_deg": 104.782,
+     "offset": 10000.0
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rg3",
+    "nodes": [
+     "s3",
+     "n3"
+    ],
+    "resistance_ohm": 44790900.0
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "D3",
+    "nodes": [
+     "n3",
+     "n4"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -34.22097617581656,
+      -11.406992058605521,
+      0.0,
+      11.406992058605521,
+      34.22097617581656
+     ],
+     "current_a": [
+      -2385.6244952872125,
+      -2.210714704119152e-08,
+      0.0,
+      2.210714704119152e-08,
+      2385.6244952872125
+     ]
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rm3",
+    "nodes": [
+     "n3",
+     "n2"
+    ],
+    "resistance_ohm": 0.278176
+   },
+   {
+    "type": "voltage_source",
+    "name": "E4",
+    "nodes": [
+     "s4",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 559.302,
+     "frequency_hz": 1000.0,
+     "phase_deg": 269.463,
+     "offset": 10000.0
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rg4",
+    "nodes": [
+     "s4",
+     "n4"
+    ],
+    "resistance_ohm": 9075670000.0
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "D4",
+    "nodes": [
+     "n4",
+     "n0"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -15.252927253361005,
+      -13.701326989578018,
+      -1.0256472961441332,
+      -0.20935690673509508,
+      0.0,
+      99.93291132343958,
+      102.76872303796219,
+      102.93236251606159,
+      126.69957277701506,
+      153.34581012332575
+     ],
+     "current_a": [
+      -46.97778827439726,
+      -46.97742556932647,
+      -46.974997494193566,
+      -0.0006738307682086477,
+      0.0,
+      0.0005248187175019813,
+      0.0005262929311533149,
+      9.152672789870127,
+      589.327917159612,
+      589.3795488258503
+     ]
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rm4",
+    "nodes": [
+     "n4",
+     "n3"
+    ],
+    "resistance_ohm": 21741.7
+   },
+   {
+    "type": "voltage_source",
+    "name": "EX0",
+    "nodes": [
+     "sx0",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 355.586,
+     "frequency_hz": 1000.0,
+     "phase_deg": 26.1306
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "La0",
+    "nodes": [
+     "sx0",
+     "x0_0"
+    ],
+    "inductance_h": 0.00352115
+   },
+   {
+    "type": "inductor",
+    "name": "Lb0",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "inductance_h": 0.00356336
+   },
+   {
+    "type": "resistor",
+    "name": "Rm0_0",
+    "nodes": [
+     "x0_0",
+     "x0_1"
+    ],
+    "resistance_ohm": 4.63319e-09
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_0",
+    "nodes": [
+     "x0_0",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -236.30970000000002,
+      -78.7699,
+      0.0,
+      78.7699,
+      236.30970000000002
+     ],
+     "current_a": [
+      -381.2813371653854,
+      -1.1311976226808785e-10,
+      0.0,
+      1.1311976226808785e-10,
+      381.2813371653854
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_1",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -78769.90000000001,
+      -78.7699,
+      0.0,
+      78.7699,
+      78769.90000000001
+     ],
+     "current_a": [
+      -6231.636898420445,
+      -1.8641130253457966e-08,
+      0.0,
+      1.8641130253457966e-08,
+      6231.636898420445
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_2",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -78769.90000000001,
+      -78.7699,
+      0.0,
+      78.7699,
+      78769.90000000001
+     ],
+     "current_a": [
+      -706.4954874727672,
+      -1.8852225033749978e-10,
+      0.0,
+      1.8852225033749978e-10,
+      706.4954874727672
+     ]
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "Lc0",
+    "nodes": [
+     "x0_1",
+     "n0"
+    ],
+    "inductance_h": 0.0672098
+   }
+  ],
+  "outputs": [
+   {
+    "type": "branch_current",
+    "component": "D0"
+   },
+   {
+    "type": "branch_current",
+    "component": "D1"
+   },
+   {
+    "type": "branch_current",
+    "component": "D2"
+   },
+   {
+    "type": "branch_current",
+    "component": "D3"
+   },
+   {
+    "type": "branch_current",
+    "component": "D4"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_0"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_1"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_2"
+   },
+   {
+    "type": "node_voltage",
+    "node": "n0"
+   },
+   {
+    "type": "node_voltage",
+    "node": "n1"
+   },
+   {
+    "type": "node_voltage",
+    "node": "n2"
+   },
+   {
+    "type": "node_voltage",
+    "node": "n3"
+   },
+   {
+    "type": "node_voltage",
+    "node": "n4"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_0"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_1"
+   }
+  ]
+ },
+ "estimate_star_1481": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {
+   "time_step_s": 2e-05,
+   "end_time_s": 8e-05,
+   "method": "2s-dirk",
+   "initialization": "none",
+   "linear_solver": "sparse"
+  },
+  "components": [
+   {
+    "type": "voltage_source",
+    "name": "E0",
+    "nodes": [
+     "s0",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 368.23,
+     "frequency_hz": 50.0,
+     "phase_deg": -15.2404
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rs0",
+    "nodes": [
+     "s0",
+     "t0"
+    ],
+    "resistance_ohm": 0.558394
+   },
+   {
+    "type": "inductor",
+    "name": "Ls0",
+    "nodes": [
+     "t0",
+     "b0"
+    ],
+    "inductance_h": 0.0511485
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "A0",
+    "nodes": [
+     "b0",
+     "n"
+    ],
+    "characteristic": {
+     "type": "table",
+     "symmetric": true,
+     "voltage_v": [
+      131.796,
+      219.661,
+      285.559,
+      329.491,
+      360.244,
+      386.603,
+      408.569,
+      426.142,
+      439.321,
+      452.501,
+      470.074,
+      492.04,
+      527.186,
+      571.118
+     ],
+     "current_a": [
+      3.54939e-15,
+      1.60574e-08,
+      4.2069e-05,
+      0.00307889,
+      0.0447703,
+      0.372429,
+      1.95456,
+      6.91381,
+      17.2403,
+      41.8479,
+      131.242,
+      516.535,
+      4092.64,
+      45171.3
+     ]
+    }
+   },
+   {
+    "type": "diode",
+    "name": "Q0",
+    "nodes": [
+     "b0",
+     "dc"
+    ],
+    "on_resistance_ohm": 0.0027761,
+    "off_resistance_ohm": 1649470.0
+   },
+   {
+    "type": "voltage_source",
+    "name": "E1",
+    "nodes": [
+     "s1",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 376.439,
+     "frequency_hz": 50.0,
+     "phase_deg": -161.414
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rs1",
+    "nodes": [
+     "s1",
+     "t1"
+    ],
+    "resistance_ohm": 1.89372
+   },
+   {
+    "type": "inductor",
+    "name": "Ls1",
+    "nodes": [
+     "t1",
+     "b1"
+    ],
+    "inductance_h": 0.00324591
+   },
+   {
+    "type": "nonlinear_inductor",
+    "name": "M1",
+    "nodes": [
+     "b1",
+     "n"
+    ],
+    "current_a": [
+     0.0421791,
+     1.06675
+    ],
+    "flux_linkage_wb": [
+     0.685882,
+     0.75447
+    ]
+   },
+   {
+    "type": "resistor",
+    "name": "Rp1",
+    "nodes": [
+     "b1",
+     "n"
+    ],
+    "resistance_ohm": 1049.04
+   },
+   {
+    "type": "resistor",
+    "name": "Rn",
+    "nodes": [
+     "n",
+     "gnd"
+    ],
+    "resistance_ohm": 551510000.0
+   },
+   {
+    "type": "resistor",
+    "name": "Rdc",
+    "nodes": [
+     "dc",
+     "gnd"
+    ],
+    "resistance_ohm": 771.145
+   },
+   {
+    "type": "capacitor",
+    "name": "Cdc",
+    "nodes": [
+     "dc",
+     "gnd"
+    ],
+    "capacitance_f": 3.66069e-05
+   },
+   {
+    "type": "voltage_source",
+    "name": "EX0",
+    "nodes": [
+     "sx0",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 15763.1,
+     "frequency_hz": 50.0,
+     "phase_deg": 90.0
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "La0",
+    "nodes": [
+     "sx0",
+     "x0_0"
+    ],
+    "inductance_h": 0.0117869
+   },
+   {
+    "type": "inductor",
+    "name": "Lb0",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "inductance_h": 0.0294297
+   },
+   {
+    "type": "resistor",
+    "name": "Rm0_0",
+    "nodes": [
+     "x0_0",
+     "x0_1"
+    ],
+    "resistance_ohm": 2.1795e-08
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_0",
+    "nodes": [
+     "x0_0",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -11255300.0,
+      -11255.3,
+      0.0,
+      11255.3,
+      11255300.0
+     ],
+     "current_a": [
+      -2498795.6333884387,
+      -2.468391330426005e-09,
+      0.0,
+      2.468391330426005e-09,
+      2498795.6333884387
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_1",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -11255300.0,
+      -11255.3,
+      0.0,
+      11255.3,
+      11255300.0
+     ],
+     "current_a": [
+      -41615004.145040445,
+      -4.442567430954061e-06,
+      0.0,
+      4.442567430954061e-06,
+      41615004.145040445
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_2",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -33765.899999999994,
+      -11255.3,
+      0.0,
+      11255.3,
+      33765.899999999994
+     ],
+     "current_a": [
+      -15990.297376775523,
+      -8.522751363260725e-07,
+      0.0,
+      8.522751363260725e-07,
+      15990.297376775523
+     ]
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "Lc0",
+    "nodes": [
+     "x0_0",
+     "n"
+    ],
+    "inductance_h": 0.00482881
+   }
+  ],
+  "outputs": [
+   {
+    "type": "branch_current",
+    "component": "A0"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_0"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_1"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_2"
+   },
+   {
+    "type": "node_voltage",
+    "node": "b0"
+   },
+   {
+    "type": "node_voltage",
+    "node": "n"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_0"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_1"
+   }
+  ],
+  "controls": [
+   {
+    "type": "measurement",
+    "name": "M1_flux",
+    "quantity": {
+     "type": "component_signal",
+     "component": "M1",
+     "signal": "flux_wb"
+    }
+   }
+  ]
+ },
+ "estimate_star_1045": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {
+   "time_step_s": 4.16667e-05,
+   "end_time_s": 0.0001666668,
+   "method": "2s-dirk",
+   "initialization": "none",
+   "linear_solver": "sparse"
+  },
+  "components": [
+   {
+    "type": "voltage_source",
+    "name": "E0",
+    "nodes": [
+     "s0",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 19464.7,
+     "frequency_hz": 60.0,
+     "phase_deg": 10.4235
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rs0",
+    "nodes": [
+     "s0",
+     "t0"
+    ],
+    "resistance_ohm": 0.198012
+   },
+   {
+    "type": "inductor",
+    "name": "Ls0",
+    "nodes": [
+     "t0",
+     "b0"
+    ],
+    "inductance_h": 0.010224
+   },
+   {
+    "type": "nonlinear_inductor",
+    "name": "M0",
+    "nodes": [
+     "b0",
+     "n"
+    ],
+    "current_a": [
+     2.9165,
+     12.7953
+    ],
+    "flux_linkage_wb": [
+     19.0987,
+     21.0086
+    ]
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "A0",
+    "nodes": [
+     "b0",
+     "b1"
+    ],
+    "characteristic": {
+     "type": "table",
+     "symmetric": true,
+     "voltage_v": [
+      4153.15,
+      6921.91,
+      8998.48,
+      10382.9,
+      11351.9,
+      12182.6,
+      12874.8,
+      13428.5,
+      13843.8,
+      14259.1,
+      14812.9,
+      15505.1,
+      16612.6,
+      17997.0
+     ],
+     "current_a": [
+      0.00719953,
+      0.428638,
+      3.49653,
+      10.9858,
+      22.4301,
+      39.4642,
+      61.4055,
+      86.001,
+      109.73,
+      139.002,
+      188.54,
+      271.694,
+      471.829,
+      895.126
+     ]
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rp0",
+    "nodes": [
+     "b0",
+     "n"
+    ],
+    "resistance_ohm": 989148.0
+   },
+   {
+    "type": "resistor",
+    "name": "Rg0",
+    "nodes": [
+     "b0",
+     "gnd"
+    ],
+    "resistance_ohm": 72553.5
+   },
+   {
+    "type": "voltage_source",
+    "name": "E1",
+    "nodes": [
+     "s1",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 17336.7,
+     "frequency_hz": 60.0,
+     "phase_deg": -100.544
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rs1",
+    "nodes": [
+     "s1",
+     "t1"
+    ],
+    "resistance_ohm": 0.227144
+   },
+   {
+    "type": "inductor",
+    "name": "Ls1",
+    "nodes": [
+     "t1",
+     "b1"
+    ],
+    "inductance_h": 0.0529836
+   },
+   {
+    "type": "nonlinear_inductor",
+    "name": "M1",
+    "nodes": [
+     "b1",
+     "n"
+    ],
+    "current_a": [
+     0.0192406,
+     12.7486
+    ],
+    "flux_linkage_wb": [
+     28.4849,
+     31.3334
+    ]
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "A1",
+    "nodes": [
+     "b1",
+     "b2"
+    ],
+    "characteristic": {
+     "type": "table",
+     "symmetric": true,
+     "voltage_v": [
+      4304.66,
+      7174.43,
+      9326.76,
+      10761.6,
+      11766.1,
+      12627.0,
+      13344.4,
+      13918.4,
+      14348.9,
+      14779.3,
+      15353.3,
+      16070.7,
+      17218.6,
+      18653.5
+     ],
+     "current_a": [
+      3.82615e-09,
+      0.000104649,
+      0.0198885,
+      0.347954,
+      2.07318,
+      8.51116,
+      25.702,
+      59.6721,
+      109.738,
+      198.181,
+      424.639,
+      1058.48,
+      4206.71,
+      20854.1
+     ]
+    },
+    "sparkover_voltage_v": 18372.3
+   },
+   {
+    "type": "resistor",
+    "name": "Rp1",
+    "nodes": [
+     "b1",
+     "n"
+    ],
+    "resistance_ohm": 663132.0
+   },
+   {
+    "type": "resistor",
+    "name": "Rg1",
+    "nodes": [
+     "b1",
+     "gnd"
+    ],
+    "resistance_ohm": 81098.6
+   },
+   {
+    "type": "voltage_source",
+    "name": "E2",
+    "nodes": [
+     "s2",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 15827.9,
+     "frequency_hz": 60.0,
+     "phase_deg": -253.003
+    }
+   },
+   {
+    "type": "resistor",
+    "name": "Rs2",
+    "nodes": [
+     "s2",
+     "t2"
+    ],
+    "resistance_ohm": 0.269228
+   },
+   {
+    "type": "inductor",
+    "name": "Ls2",
+    "nodes": [
+     "t2",
+     "b2"
+    ],
+    "inductance_h": 0.296954
+   },
+   {
+    "type": "nonlinear_inductor",
+    "name": "M2",
+    "nodes": [
+     "b2",
+     "n"
+    ],
+    "current_a": [
+     0.883472,
+     10.0831
+    ],
+    "flux_linkage_wb": [
+     30.3078,
+     33.3386
+    ]
+   },
+   {
+    "type": "resistor",
+    "name": "Rp2",
+    "nodes": [
+     "b2",
+     "n"
+    ],
+    "resistance_ohm": 74049.0
+   },
+   {
+    "type": "resistor",
+    "name": "Rg2",
+    "nodes": [
+     "b2",
+     "gnd"
+    ],
+    "resistance_ohm": 3201700.0
+   },
+   {
+    "type": "resistor",
+    "name": "Rn",
+    "nodes": [
+     "n",
+     "gnd"
+    ],
+    "resistance_ohm": 764380.0
+   },
+   {
+    "type": "resistor",
+    "name": "Rdc",
+    "nodes": [
+     "dc",
+     "gnd"
+    ],
+    "resistance_ohm": 1013.29
+   },
+   {
+    "type": "capacitor",
+    "name": "Cdc",
+    "nodes": [
+     "dc",
+     "gnd"
+    ],
+    "capacitance_f": 3.54108e-07
+   },
+   {
+    "type": "voltage_source",
+    "name": "EX0",
+    "nodes": [
+     "sx0",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 10.9079,
+     "frequency_hz": 60.0,
+     "phase_deg": 90.0
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "La0",
+    "nodes": [
+     "sx0",
+     "x0_0"
+    ],
+    "inductance_h": 0.00438719
+   },
+   {
+    "type": "inductor",
+    "name": "Lb0",
+    "nodes": [
+     "x0_2",
+     "gnd"
+    ],
+    "inductance_h": 0.000310032
+   },
+   {
+    "type": "resistor",
+    "name": "Rm0_0",
+    "nodes": [
+     "x0_0",
+     "x0_1"
+    ],
+    "resistance_ohm": 9.53758e-08
+   },
+   {
+    "type": "resistor",
+    "name": "Rm0_1",
+    "nodes": [
+     "x0_1",
+     "x0_2"
+    ],
+    "resistance_ohm": 4.16035e-07
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_0",
+    "nodes": [
+     "x0_1",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -774.714,
+      -0.774714,
+      0.0,
+      0.774714,
+      774.714
+     ],
+     "current_a": [
+      -107.15617152869723,
+      -1.4780588470436864e-12,
+      0.0,
+      1.4780588470436864e-12,
+      107.15617152869723
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_1",
+    "nodes": [
+     "x0_0",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -1.536807,
+      -0.512269,
+      0.0,
+      0.512269,
+      1.536807
+     ],
+     "current_a": [
+      -0.18149542420823608,
+      -1.9615712427784916e-10,
+      0.0,
+      1.9615712427784916e-10,
+      0.18149542420823608
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX0_2",
+    "nodes": [
+     "x0_2",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -719.957,
+      -0.719957,
+      0.0,
+      0.719957,
+      719.957
+     ],
+     "current_a": [
+      -12.398001883364747,
+      -1.549577855881029e-10,
+      0.0,
+      1.549577855881029e-10,
+      12.398001883364747
+     ]
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "Lc0",
+    "nodes": [
+     "x0_1",
+     "b2"
+    ],
+    "inductance_h": 0.0845443
+   },
+   {
+    "type": "voltage_source",
+    "name": "EX1",
+    "nodes": [
+     "sx1",
+     "gnd"
+    ],
+    "waveform": {
+     "type": "sine",
+     "amplitude": 3019.39,
+     "frequency_hz": 60.0,
+     "phase_deg": 90.0
+    }
+   },
+   {
+    "type": "inductor",
+    "name": "La1",
+    "nodes": [
+     "sx1",
+     "x1_0"
+    ],
+    "inductance_h": 0.0299073
+   },
+   {
+    "type": "inductor",
+    "name": "Lb1",
+    "nodes": [
+     "x1_2",
+     "gnd"
+    ],
+    "inductance_h": 0.00273101
+   },
+   {
+    "type": "resistor",
+    "name": "Rm1_0",
+    "nodes": [
+     "x1_0",
+     "x1_1"
+    ],
+    "resistance_ohm": 2.14747e-09
+   },
+   {
+    "type": "resistor",
+    "name": "Rm1_1",
+    "nodes": [
+     "x1_1",
+     "x1_2"
+    ],
+    "resistance_ohm": 1.05343e-09
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX1_0",
+    "nodes": [
+     "x1_1",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -757.944,
+      -252.648,
+      0.0,
+      252.648,
+      757.944
+     ],
+     "current_a": [
+      -12210.379491323081,
+      -2.6173832953717306e-08,
+      0.0,
+      2.6173832953717306e-08,
+      12210.379491323081
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DX1_1",
+    "nodes": [
+     "x1_2",
+     "gnd"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -757.944,
+      -252.648,
+      0.0,
+      252.648,
+      757.944
+     ],
+     "current_a": [
+      -150.4241196201908,
+      -2.5783872919388276e-10,
+      0.0,
+      2.5783872919388276e-10,
+      150.4241196201908
+     ]
+    }
+   },
+   {
+    "type": "nonlinear_resistor",
+    "name": "DC1",
+    "nodes": [
+     "x1_1",
+     "n"
+    ],
+    "characteristic": {
+     "type": "table",
+     "voltage_v": [
+      -1445.625,
+      -481.875,
+      0.0,
+      481.875,
+      1445.625
+     ],
+     "current_a": [
+      -24205.172003614913,
+      -1.3449119449890074e-07,
+      0.0,
+      1.3449119449890074e-07,
+      24205.172003614913
+     ]
+    }
+   }
+  ],
+  "outputs": [
+   {
+    "type": "branch_current",
+    "component": "A0"
+   },
+   {
+    "type": "branch_current",
+    "component": "A1"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_0"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_1"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX0_2"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX1_0"
+   },
+   {
+    "type": "branch_current",
+    "component": "DX1_1"
+   },
+   {
+    "type": "branch_current",
+    "component": "DC1"
+   },
+   {
+    "type": "node_voltage",
+    "node": "b0"
+   },
+   {
+    "type": "node_voltage",
+    "node": "b1"
+   },
+   {
+    "type": "node_voltage",
+    "node": "b2"
+   },
+   {
+    "type": "node_voltage",
+    "node": "n"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_0"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_1"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x0_2"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x1_1"
+   },
+   {
+    "type": "node_voltage",
+    "node": "x1_2"
+   }
+  ],
+  "controls": [
+   {
+    "type": "measurement",
+    "name": "M0_flux",
+    "quantity": {
+     "type": "component_signal",
+     "component": "M0",
+     "signal": "flux_wb"
+    }
+   },
+   {
+    "type": "measurement",
+    "name": "M1_flux",
+    "quantity": {
+     "type": "component_signal",
+     "component": "M1",
+     "signal": "flux_wb"
+    }
+   },
+   {
+    "type": "measurement",
+    "name": "M2_flux",
+    "quantity": {
+     "type": "component_signal",
+     "component": "M2",
+     "signal": "flux_wb"
+    }
+   }
+  ]
+ }
+}

@@ -1,6 +1,6 @@
 # 0007. After many actions, a line reads its delayed waves by a remap of the solved cells
 
-Status: Accepted
+Status: Accepted (amended by [ADR 0044](0044-a-short-cell-reads-its-share-of-the-change-over-a-long-one.md) for a cell shorter than the one it reads)
 
 ## Context
 
@@ -57,7 +57,8 @@ the lock read as before, to the bit.
 - Bad: a `bergeron_line` that switches often loses accuracy: the remap is the straight line of
   the same place on regular steps and of first order across unequal cells. The root mean square
   error of a PWM load on a three-conductor line, against a twentieth of the step, rises from 5.2
-  to 6.9 % at an action every 100 steps and from 9.0 to 17.4 % at every 5 (+33 to +93 %).
+  to 6.9 % at an action every 100 steps and from 9.0 to 17.1 % at every 5 (+32 to +89 %; 17.4 %
+  and +33 to +93 % before ADR 0044).
   `pwm_inverters_8_divided` changes.
 - Bad: divided runs follow how each run splits its steps. In the test circuit with a diode
   bridge, the parts taking their own actions depart from the undivided run by 7.1 % (grid,

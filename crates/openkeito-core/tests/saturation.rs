@@ -703,12 +703,14 @@ fn a_machine_with_saturation_offers_the_same_signals() {
 
 #[test]
 fn w282_does_not_count_a_discarded_part() {
-    // The generator with a diode from a fast source (58.8 kV, 1618 Hz) on
-    // phase a. S1 closes at 0.557 ms and S2 at 0.678 ms; the part between them
-    // commits its first half under the trapezoidal rule and is discarded for
-    // the diode (#316). The reference has a switch in place of the diode,
+    // The generator with a diode from a fast source (150 kV, 970 Hz) on
+    // phase a. S2 closes at 0.28 ms and S1 at 0.30 ms, where the diode opens. Under
+    // the trapezoidal rule the first half of a part is committed before the
+    // part is discarded for the diode (#316): counted, it gave 1.0792 per unit in
+    // place of 1.0764. The reference has a switch in place of the diode,
     // closed and opened at the instants of the diode: nothing is discarded
-    // there, and the largest air-gap flux is that of the same solution.
+    // there, and the largest air-gap flux is that of the same solution. (No step
+    // of this circuit overshoots, so that the diode does not ask for short parts.)
     let components = |diode: Vec<Value>| {
         let rl = |l: f64| json!({"type": "sequence", "r1_ohm": 0.010378, "l1_h": l, "r0_ohm": 0.010378, "l0_h": l});
         let mut all = vec![
@@ -719,13 +721,13 @@ fn w282_does_not_count_a_discarded_part() {
                 "operating_point": {"voltage_pu": 1.0, "active_power_mw": 300.0, "reactive_power_mvar": 50.0},
                 "saturation": {"open_circuit_curve": [[0.5, 0.5], [0.62, 0.6]], "q_axis": "same"},
             })),
-            json!({"type": "switch", "name": "S1", "nodes": ["b1.a", "s1"], "close_time_s": 5.5718e-4}),
-            json!({"type": "resistor", "name": "R1", "nodes": ["s1", "gnd"], "resistance_ohm": 0.31135}),
-            json!({"type": "switch", "name": "S2", "nodes": ["b1.a", "s2"], "close_time_s": 6.7827e-4}),
-            json!({"type": "resistor", "name": "R2", "nodes": ["s2", "gnd"], "resistance_ohm": 103.78}),
+            json!({"type": "switch", "name": "S1", "nodes": ["b1.a", "s1"], "close_time_s": 3.0e-4}),
+            json!({"type": "resistor", "name": "R1", "nodes": ["s1", "gnd"], "resistance_ohm": 2.0}),
+            json!({"type": "switch", "name": "S2", "nodes": ["b1.a", "s2"], "close_time_s": 2.8e-4}),
+            json!({"type": "resistor", "name": "R2", "nodes": ["s2", "gnd"], "resistance_ohm": 15.0}),
             json!({"type": "voltage_source", "name": "EF", "nodes": ["f1", "gnd"],
-                   "waveform": {"type": "sine", "amplitude": 58.8e3, "frequency_hz": 1618.0, "phase_deg": 340.0}}),
-            json!({"type": "resistor", "name": "RF", "nodes": ["f1", "f2"], "resistance_ohm": 0.01038}),
+                   "waveform": {"type": "sine", "amplitude": 150e3, "frequency_hz": 970.0, "phase_deg": 69.0}}),
+            json!({"type": "resistor", "name": "RF", "nodes": ["f1", "f2"], "resistance_ohm": 0.66}),
         ];
         all.extend(diode);
         all
@@ -733,7 +735,7 @@ fn w282_does_not_count_a_discarded_part() {
     let run = |diode: Vec<Value>| {
         let out = run_model(&json!({
             "format": "openkeito-model", "version": "0.24",
-            "simulation": {"time_step_s": 5e-4, "end_time_s": 1e-3, "method": "trapezoidal",
+            "simulation": {"time_step_s": 5e-4, "end_time_s": 1.5e-3, "method": "trapezoidal",
                            "switching": "interpolated", "initialization": "none"},
             "components": components(diode),
             "outputs": [{"type": "branch_current", "component": "G1"}],
@@ -760,7 +762,7 @@ fn w282_does_not_count_a_discarded_part() {
             .map(|e| e.time_s)
             .collect()
     };
-    // It conducts from t = 0 on and again from the instant of S1 on.
+    // It conducts from t = 0 to the instant of S1, and once more.
     let (close, open) = (times("close"), times("open"));
     assert_eq!((close.len(), open.len()), (2, 2), "{:?}", out.stats.events);
     assert_eq!(close[0], 0.0);

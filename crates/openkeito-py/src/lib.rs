@@ -15,6 +15,7 @@ use openkeito_cli::output::{RUN_SUMMARY, SCAN_SUMMARY};
 use openkeito_cli::{
     batch, clear_stale_results, load_text, request_error, run_loaded, run_loaded_with_controller,
     scan_loaded, validate_report, validate_report_in, ResultFormat, RunOptions, RunOutput,
+    ThreadSearch,
 };
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
@@ -121,6 +122,12 @@ fn parse_result_format(text: &str) -> PyResult<ResultFormat> {
     })
 }
 
+/// `thread_search` of the functions below: "repeat", "once" or "off".
+fn parse_thread_search(text: &str) -> PyResult<ThreadSearch> {
+    text.parse::<ThreadSearch>()
+        .map_err(|e| PyValueError::new_err(format!("thread_search: {e}")))
+}
+
 /// A run's output as a dict: "summary" (JSON text), "code", and with rows
 /// "axis" (1-D array), "names" (list) and "values" (2-D array, one row per
 /// column).
@@ -153,8 +160,11 @@ fn run_or_scan<'py>(
     model_dir: Option<PathBuf>,
     keep_rows: bool,
     result_format: &str,
+    thread_search: &str,
+    output_thread: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let result_format = parse_result_format(result_format)?;
+    let thread_search = parse_thread_search(thread_search)?;
     let model = model.to_string();
     // The run does not touch Python objects: let other Python threads run.
     let output = py.detach(move || match load_text(&model) {
@@ -165,6 +175,8 @@ fn run_or_scan<'py>(
                 keep_rows,
                 result_format,
                 threads,
+                thread_search,
+                output_thread,
                 model_dir,
             };
             if scan {
@@ -192,7 +204,7 @@ fn run_or_scan<'py>(
 /// `openkeito run` there. The paths of dll blocks are relative to
 /// `model_dir`, or to the current directory.
 #[pyfunction]
-#[pyo3(signature = (model, out=None, force=false, threads=None, model_dir=None, keep_rows=true, result_format="csv"))]
+#[pyo3(signature = (model, out=None, force=false, threads=None, model_dir=None, keep_rows=true, result_format="csv", thread_search="repeat", output_thread=false))]
 #[allow(clippy::too_many_arguments)]
 fn run<'py>(
     py: Python<'py>,
@@ -203,6 +215,8 @@ fn run<'py>(
     model_dir: Option<PathBuf>,
     keep_rows: bool,
     result_format: &str,
+    thread_search: &str,
+    output_thread: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     run_or_scan(
         py,
@@ -214,6 +228,8 @@ fn run<'py>(
         model_dir,
         keep_rows,
         result_format,
+        thread_search,
+        output_thread,
     )
 }
 
@@ -340,7 +356,7 @@ impl PyControllerRunner {
 
 /// Runs a model (JSON text) with a Python controller callback.
 #[pyfunction]
-#[pyo3(signature = (model, controller, out=None, force=false, threads=None, control_period_s=None, control_interval_steps=None, model_dir=None, keep_rows=true, result_format="csv"))]
+#[pyo3(signature = (model, controller, out=None, force=false, threads=None, control_period_s=None, control_interval_steps=None, model_dir=None, keep_rows=true, result_format="csv", thread_search="repeat", output_thread=false))]
 #[allow(clippy::too_many_arguments)]
 fn run_with_controller<'py>(
     py: Python<'py>,
@@ -354,8 +370,11 @@ fn run_with_controller<'py>(
     model_dir: Option<PathBuf>,
     keep_rows: bool,
     result_format: &str,
+    thread_search: &str,
+    output_thread: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let result_format = parse_result_format(result_format)?;
+    let thread_search = parse_thread_search(thread_search)?;
     if !controller.bind(py).is_callable() {
         return Err(PyValueError::new_err("controller must be callable"));
     }
@@ -404,6 +423,8 @@ fn run_with_controller<'py>(
                     keep_rows,
                     result_format,
                     threads,
+                    thread_search,
+                    output_thread,
                     model_dir,
                 };
                 let mut runner = PyControllerRunner {
@@ -466,6 +487,8 @@ fn scan<'py>(
         None,
         keep_rows,
         result_format,
+        ThreadSearch::Repeat.as_str(),
+        false,
     )
 }
 

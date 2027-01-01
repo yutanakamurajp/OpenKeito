@@ -7,6 +7,7 @@
 //! the same carrier and reference, to 1e-12 s at a step of 5 us and a delay
 //! of 2 us. A part of a step that a zero crossing of a diode cuts short does
 //! not keep a change of the input that the timer took in after the crossing,
+//! a pulse of the input within one step is found at the vertex of its carrier,
 //! and a two-level bridge with pulses shorter than its dead time still gives
 //! the files of the same bridge written by hand.
 
@@ -381,6 +382,196 @@ fn a_part_cut_short_by_a_diode_restores_the_running_delay_start_of_a_timer() {
     );
     assert!(actions(&events, "S", "close").is_empty(), "{events}");
     assert!(actions(&events, "S", "open").is_empty(), "{events}");
+}
+
+/// A carrier of 170 us with a maximum in the middle of the step 80..90 us, and
+/// `pulse`, true from 82 to 88 us; `gap` is its complement. The switch `S`
+/// is driven by the signal `gate` of `blocks` alone, so that nothing else
+/// switches when the input of its timer changes.
+fn lone_switch(blocks: Vec<Value>, method: &str) -> Value {
+    let mut controls = vec![
+        json!({"type": "triangle_wave", "name": "carrier", "frequency_hz": 1.0 / 170e-6, "minimum": -1.0, "maximum": 1.0}),
+        json!({"type": "constant", "name": "level", "value": 1.0 - 4.0 * 3.0 / 170.0}),
+        json!({"type": "comparator", "name": "pulse", "inputs": ["carrier", "level"]}),
+        json!({"type": "comparator", "name": "gap", "inputs": ["level", "carrier"]}),
+        json!({"type": "step", "name": "late", "time_s": 89e-6, "before": 0.0, "after": 1.0}),
+    ];
+    controls.extend(blocks);
+    json!({
+        "format": "openkeito-model",
+        "version": "0.23",
+        "simulation": {"time_step_s": 10e-6, "end_time_s": 160e-6, "switching": "interpolated", "method": method},
+        "components": [
+            {"type": "voltage_source", "name": "E", "nodes": ["p", "gnd"], "waveform": {"type": "dc", "value": 100.0}},
+            {"type": "controlled_switch", "name": "S", "nodes": ["p", "o"], "gate": "gate"},
+            {"type": "resistor", "name": "R", "nodes": ["o", "gnd"], "resistance_ohm": 10.0},
+            {"type": "controlled_switch", "name": "T", "nodes": ["p", "q"], "gate": "late"},
+            {"type": "resistor", "name": "RT", "nodes": ["q", "gnd"], "resistance_ohm": 10.0}
+        ],
+        "controls": controls,
+        "outputs": [{"type": "branch_current", "component": "R"}]
+    })
+}
+
+/// The input of a timer that is true, or false, only within one step, while no
+/// element switches with it, still starts, ends or restarts the delay at its
+/// instants, also when another switch closes later in the step (#404).
+#[test]
+fn a_pulse_of_the_input_within_one_step_counts_for_the_delay() {
+    let restarted = vec![
+        json!({"type": "step", "name": "start", "time_s": 70e-6, "before": 0.0, "after": 1.0}),
+        json!({"type": "product", "name": "g", "inputs": ["start", "gap"]}),
+        timer("gate", "g", 20e-6, "on_delay"),
+    ];
+    let cases = [
+        (
+            "on-delay",
+            vec![timer("gate", "pulse", 2e-6, "on_delay")],
+            vec![84e-6],
+            vec![88e-6],
+        ),
+        (
+            "off-delay",
+            vec![timer("gate", "gap", 2e-6, "off_delay")],
+            vec![88e-6],
+            vec![84e-6],
+        ),
+        (
+            "chain",
+            vec![
+                timer("first", "pulse", 1e-6, "on_delay"),
+                timer("gate", "first", 1e-6, "on_delay"),
+            ],
+            vec![84e-6],
+            vec![88e-6],
+        ),
+        ("restarted", restarted, vec![108e-6], vec![]),
+    ];
+    for method in ["2s-dirk", "trapezoidal"] {
+        for (name, blocks, close, open) in &cases {
+            let (_, events, _) = files(&lone_switch(blocks.clone(), method));
+            for (action, expected) in [("close", close), ("open", open)] {
+                let got: Vec<f64> = actions(&events, "S", action)
+                    .into_iter()
+                    .filter(|&t| t > 1e-6)
+                    .collect();
+                assert_eq!(got.len(), expected.len(), "{name} {method}: {events}");
+                for (a, b) in got.iter().zip(expected) {
+                    assert!((a - b).abs() < TOL, "{name} {method}: {events}");
+                }
+            }
+        }
+    }
+}
+
+/// A pulse of the input of one timer is seen as well when the input of another
+/// one has changed at the end of the step, where no element switches either.
+#[test]
+fn a_pulse_of_the_input_counts_also_before_a_change_of_another() {
+    // The carrier has its maximum at 86.25 us, and the pulse lasts 0.7 us to
+    // each side of it: between 85 and 87.5 us, where a bisection of the step from
+    // its end looks. The other input is true from 89 us on.
+    let period = 172.5e-6;
+    let blocks = vec![
+        timer("gate", "pulse", 0.5e-6, "on_delay"),
+        timer("held", "late", 20e-6, "on_delay"),
+    ];
+    for method in ["2s-dirk", "trapezoidal"] {
+        let mut model = lone_switch(blocks.clone(), method);
+        model["components"][3]["gate"] = json!("held");
+        model["controls"][0]["frequency_hz"] = json!(1.0 / period);
+        model["controls"][1]["value"] = json!(1.0 - 4.0 * 0.7e-6 / period);
+        let (_, events, _) = files(&model);
+        for (name, action, expected) in [
+            ("S", "close", 86.05e-6),
+            ("S", "open", 86.95e-6),
+            ("T", "close", 109e-6),
+        ] {
+            let got = actions(&events, name, action);
+            assert_eq!(got.len(), 1, "{name} {action} {method}: {events}");
+            assert!((got[0] - expected).abs() < TOL, "{name} {method}: {events}");
+        }
+    }
+}
+
+/// A reference at the very end of its carrier is above it but for one instant in
+/// every period: that is no gap in the input of a timer.
+#[test]
+fn a_reference_that_touches_the_end_of_its_carrier_leaves_no_gap() {
+    let blocks = vec![
+        json!({"type": "constant", "name": "top", "value": 1.0}),
+        json!({"type": "comparator", "name": "always", "inputs": ["top", "carrier"]}),
+        timer("first", "always", 5e-6, "on_delay"),
+        timer("gate", "first", 2e-6, "off_delay"),
+    ];
+    for method in ["2s-dirk", "trapezoidal"] {
+        let (_, events, _) = files(&lone_switch(blocks.clone(), method));
+        assert_eq!(actions(&events, "S", "close").len(), 1, "{events}");
+        assert!(actions(&events, "S", "open").is_empty(), "{events}");
+    }
+}
+
+/// The pulse of the input ends 5e-12 s (5e-7 of a step) after the vertex at
+/// which it is seen, so only what comes before the vertex tells it from a
+/// reference that touches its carrier there.
+#[test]
+fn a_pulse_of_the_input_that_ends_right_after_the_vertex_is_seen() {
+    let (vertex, after) = (85e-6, 5e-12);
+    let blocks = vec![
+        json!({"type": "step", "name": "cut", "time_s": vertex + after, "before": 1.0, "after": 0.0}),
+        json!({"type": "product", "name": "g", "inputs": ["pulse", "cut"]}),
+        timer("gate", "g", 2e-6, "on_delay"),
+    ];
+    for method in ["2s-dirk", "trapezoidal"] {
+        let (_, events, _) = files(&lone_switch(blocks.clone(), method));
+        // `pulse` rises at 82 us.
+        for (action, expected) in [("close", 84e-6), ("open", vertex + after)] {
+            let got = actions(&events, "S", action);
+            assert_eq!(got.len(), 1, "{action} {method}: {events}");
+            assert!((got[0] - expected).abs() < TOL, "{method}: {events}");
+        }
+    }
+}
+
+/// The input of another timer changes 3e-12 s (3e-7 of a step) before the
+/// vertex at which a reference touches the end of its carrier. The search goes
+/// on from that change and does not look before it, where the other input still
+/// had its old value: that would make a gap of the touch.
+#[test]
+fn a_change_of_another_input_right_before_a_touch_leaves_no_gap() {
+    let change = 85e-6 - 3e-12;
+    let blocks = vec![
+        json!({"type": "constant", "name": "top", "value": 1.0}),
+        json!({"type": "comparator", "name": "always", "inputs": ["top", "carrier"]}),
+        timer("first", "always", 5e-6, "on_delay"),
+        timer("gate", "first", 2e-6, "off_delay"),
+        json!({"type": "step", "name": "other", "time_s": change, "before": 0.0, "after": 1.0}),
+        timer("held", "other", 20e-6, "on_delay"),
+    ];
+    for method in ["2s-dirk", "trapezoidal"] {
+        let mut model = lone_switch(blocks.clone(), method);
+        model["components"][3]["gate"] = json!("held");
+        let (_, events, _) = files(&model);
+        for (name, expected) in [("S", 5e-6), ("T", change + 20e-6)] {
+            let got = actions(&events, name, "close");
+            assert_eq!(got.len(), 1, "{name} {method}: {events}");
+            assert!((got[0] - expected).abs() < TOL, "{method}: {events}");
+            assert!(
+                actions(&events, name, "open").is_empty(),
+                "{method}: {events}"
+            );
+        }
+    }
+}
+
+/// A timer that counts from grid points sees its input only there: the same
+/// pulse between two of them does not start its delay (docs/model.md).
+#[test]
+fn a_pulse_between_grid_points_does_not_start_a_timer_that_counts_from_them() {
+    let mut gate = timer("gate", "pulse", 2e-6, "on_delay");
+    gate["count_from"] = json!("grid");
+    let (_, events, _) = files(&lone_switch(vec![gate], "2s-dirk"));
+    assert!(actions(&events, "S", "close").is_empty(), "{events}");
 }
 
 /// The three-phase inverter of `bridge.rs` at a modulation index of 0.995

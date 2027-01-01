@@ -19,6 +19,8 @@
 //!   chain whose vcvs reads an ideal voltage (its alternation is constant).
 //! - The examples and benchmark models, with the trapezoidal rule forced and at
 //!   200, 2 000 and 20 000 steps, and as written, give none.
+//! - A step from 0 late in the run, in a circuit of its own, does not hide it
+//!   behind W223.
 //! - A divided circuit gives the same warning with one thread and with several.
 
 mod common;
@@ -350,6 +352,30 @@ fn an_unstable_circuit_has_w223_and_not_w225() {
     let codes: Vec<&str> = run.stats.warnings.iter().map(|d| d.code).collect();
     assert!(codes.contains(&"W223"), "{codes:?}");
     assert!(!codes.contains(&"W225"), "{codes:?}");
+}
+
+#[test]
+fn a_late_step_in_a_circuit_of_its_own_does_not_hide_w225() {
+    // A source and a resistor that share only gnd with the circuit that
+    // grows, 0 V until 96 % of the run and 100 V from there on: a constant is
+    // no growth (W223), and the alternation is there as without them (#341).
+    for (name, mut comps, init, h, steps, capacitor) in growing() {
+        comps.push(v(
+            "VLATE",
+            "late",
+            "gnd",
+            json!({"type": "step", "before": 0.0, "after": 100.0,
+                "time_s": 0.96 * steps as f64 * h}),
+        ));
+        comps.push(r("RLATE", "late", "gnd", 10.0));
+        let run = go(&model(&comps, init, "trapezoidal", h, steps));
+        assert_eq!(run.rows.last().unwrap()[run.col("V(late)")], 100.0);
+        let codes: Vec<&str> = run.stats.warnings.iter().map(|d| d.code).collect();
+        assert!(!codes.contains(&"W223"), "{name}: {codes:?}");
+        let found = w225(&run);
+        assert_eq!(found.len(), 1, "{name}: {codes:?}");
+        assert_eq!(found[0].path, capacitor, "{name}");
+    }
 }
 
 /// The examples and the benchmark models.

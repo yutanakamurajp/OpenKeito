@@ -284,6 +284,8 @@ Before step 1, prepare the release commit:
   `fuzz/Cargo.lock` with `cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1`.
 - Add a section at the top of `CHANGELOG.md`, and set `version` and `date-released` in
   `CITATION.cff`.
+- Build the browser page (`node web/build.mjs`) and write its number of files and its size into
+  `web/README.md` ("Cloudflare Pages"), when they have changed.
 - Commit it as `chore(release): X.Y.Z`. The annotated tag `vX.Y.Z` is made in step 2, on
   this commit once it is the head of `main`.
 
@@ -309,8 +311,8 @@ Before step 1, prepare the release commit:
 2. Tag the release commit (`vX.Y.Z`, annotated or signed), now the head of `main`, and
    push the tag. The workflow `Release` starts on it. Do not create the release with
    `gh release create`: the workflow makes it. Before pushing, the same check that the
-   workflow makes can be run on a computer of one's own (it needs the full history and
-   `origin/main` up to date):
+   workflow makes can be run on a computer of one's own (it needs Python 3.11 or later, the
+   full history and `origin/main` up to date):
 
    ```sh
    git fetch origin main

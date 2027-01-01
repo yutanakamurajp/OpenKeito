@@ -1833,6 +1833,59 @@ with the build before the watch) the run takes 1.034 to 1.037 times as long (0.6
 same model; the remaining overhead is the burst steps
 and the scan of the unknowns at the start of each burst.
 
+These times are from before the watch for an alternation that lasts (W277, #385), which takes more
+steps: every step in runs of up to 1279 steps, and in longer ones up to 10 more of 48 where a burst
+goes on (15.0 % of the steps on average, 33.4 % at most, in 503 random runs of 4500 steps, against
+12.5 %). It adds no solve and no factorization, and 96 bytes for every watched value to the 360 of
+W225.
+
+The first form of the watch looked at every value after every step it took, for W225 and for W277
+apart. Against the build before W277 it cost 5.4 % on a ladder of 1000 inductances and 1000
+capacitances whose alternation lasts, 12.2 % on such a ladder of 1000 steps and 2.6 % on one of 3
+sections (means over 12 layouts of the functions). It now looks at a burst, or at six steps, at a
+time, four values together, and leaves a value that does not alternate after two differences; what
+it finds is the same, bit for bit. Instructions per step of the whole run, counted with callgrind
+(Linux x64, one thread, models of the same kind as those of the times; "W225 alone" is the first
+form with the part of W277 taken out):
+
+| Run (trapezoidal) | W225 alone | first form | now |
+|---|---:|---:|---:|
+| ladder of 3, 200,000 steps | 3,237 | 3,277 | 3,219 |
+| ladder of 1000, 20,000 steps, no alternation | 493,376 | 498,952 | 491,080 |
+| the same, with one that lasts | 497,172 | 523,093 | 507,189 |
+| ladder of 1000, 1,000 steps | 1,105,754 | 1,190,011 | 1,125,356 |
+| `ring_100_pi.json` | 281,484 | 285,126 | 281,543 |
+| `pwm_inverters_8_divided.json`, one thread | 438,884 | 440,689 | 439,488 |
+
+The run times of both forms against the build before W277, on 2026-12-26 for the present one (an
+Intel Core i9-12900K, WSL2 with Ubuntu, one thread; means over 12 layouts of the functions of each
+build; each form was compared with the main branch it was built on):
+
+| Run (trapezoidal) | first form | now |
+|---|---:|---:|
+| ladder of 1000, 20,000 steps, no alternation | +1.4 % | +0.2 % |
+| the same, with one that lasts | +5.4 % | +4.0 % |
+| ladder of 1000, 1,000 steps | +12.2 % | +4.3 % |
+| ladder of 3 | +2.6 % | −0.9 % |
+
+In the present form `ring_100_pi.json` with the trapezoidal rule takes 1.4 to 1.8 % less,
+`pwm_inverters_8_divided.json` 0.2 % more with one thread and 1.4 % more with 8 (where the times
+scatter widely), and `three_phase_fault` the same (0.0 %). Runs with 2S-DIRK, which are not
+watched, are within −0.5 and +0.3 %, and the 54 examples and benchmark models as written within
+−2.5 and +2.3 %.
+
+**Single steps are later than the means say.** The values of several steps are looked at together,
+in the last of them, and that step takes longer. On the ladder of 1000, with the scatter of the
+measurement taken out, the times of a step went from the build before W277 to the present form as
+follows:
+
+| Ladder of 1000 (trapezoidal) | slowest step | 99.9th percentile |
+|---|---:|---:|
+| with an alternation that lasts | 47.2 → 61.9 µs | 44.4 → 60.5 µs |
+| no alternation | 46.2 → 46.7 µs | 42.7 → 45.9 µs |
+
+A run that has to keep up with real time should count on the slowest step, or use 2S-DIRK.
+
 ## Windowed multi-step parallel execution of divided circuits
 
 When every travelling-wave link between parts of a divided circuit has a minimum travel time of
@@ -2240,7 +2293,12 @@ Two solver-internal mechanisms dominate the observed tail spikes on Windows 11:
     **`18 649.9 µs`** (`18.65 ms`; `50 µs` `grid`: `18.42 ms`; `50 µs` `interpolated`:
     `18.58 ms`; `8T L=1` `10 µs`: `19.45 ms`; `8T L=15` `10 µs` `chunk_max`: `19.92 ms`).
   This reallocation spike is the primary reason `steady max <= h` is `not met` for every
-  switching-converter configuration.
+  switching-converter configuration. These are times of 0.39.0. A run into a directory has since
+  come to write its events to `events.csv` whenever 4,096 of them wait and no longer keeps them
+  (#320, #332): its longest pause is shorter, but the steps that write the events are slow
+  instead ([below](#the-output-thread-the-search-for-threads-and-lighter-csv-text)).
+  `realtime_bench` still keeps every event in memory, so it still shows the reallocation and not
+  those steps.
 - **Runtime `threads: "auto"` re-probing (`ThreadChoice`, up to `+62.7 %` `p99.9`).** Because
   `ThreadChoice` re-runs its multi-candidate search every `16 384` steps (6 times in a `100 000`-step
   run at `10 µs`), intentionally probing slower thread counts including `1T`, `threads: "auto"`
@@ -2257,7 +2315,15 @@ Two solver-internal mechanisms dominate the observed tail spikes on Windows 11:
 | `gfl_16_div` (`10 µs`, `L=1`) | — | — | — | **10.45** / 32.20 | 10.67 / **38.20** | `p99.9` **+18.6 %** (`6` searches) |
 | `gfm_lc_8_div` (`10 µs`, `L=1`) | — | — | — | **9.04** / 30.30 | 9.23 / 31.90 | `p99.9` +5.3 % (`6` searches) |
 
-  Latency-sensitive runs should therefore specify a fixed thread count rather than `"auto"`.
+  On another computer the difference between `"auto"` and 8 fixed threads could not be measured
+  ([below](#the-output-thread-the-search-for-threads-and-lighter-csv-text)). A run whose steps must
+  all be short can use a fixed thread count when the fast number is known. The
+  fixed counts of this table were set with `Simulator::use_threads` (`realtime_bench --threads N`).
+  In `openkeito run` a number, `--threads N` or `"threads": N`, is only the largest count that the
+  search may choose, and the search goes on every `16 384` steps.
+  `--thread-search off` runs with `N` threads (at most one per logical processor and one per
+  part) and no search. `--thread-search once` searches near the start only and is not
+  recommended: it can keep a slow number to the end (same section).
 
 ### Effect of result output (compute-only vs binary OKBIN vs CSV)
 
@@ -2284,6 +2350,188 @@ Comparison across five output conditions—`O0` (`none`, compute-only), `O1` (`b
   `205.2 µs` (5 columns) through `3 976.1 µs` (97 columns)** under `O3`. Decimating CSV to
   `interval = 10` (`O4`) restores average RTF and `p99.9`, but a synchronous 256-row flush still
   fires every 2 560 steps (`steady max = 4 132.0 µs` at 97 columns).
+- **`--output-thread`.** `openkeito run --output-thread` (`realtime_bench --output-thread`) takes
+  the text and the writing out of the steps
+  ([model.md](model.md#writing-the-rows-on-a-thread-of-their-own)). It is off by default and is
+  not in this table; the next section measures it.
+- **What has changed since.** The table is of 0.39.0. The text of the CSV files has since become
+  lighter (#330), which shortens the steps that write CSV; the next section has the new times.
+
+### The output thread, the search for threads and lighter CSV text
+
+What the changes of 0.40.0 do to the steps and to the time of a run: lighter CSV text and
+`--output-thread` (#330), `--thread-search` (#331) and switching events written during the run
+(#332). Measured on 2026-12-24.
+
+**What to use.**
+
+- Usually no option. Where writing CSV takes much of the time, a run takes 23 to 41 % less time
+  than with 0.39.2; for the other runs no difference could be measured.
+- For short steps, first `--result-format binary`. When the rows must be CSV, add
+  `--output-thread`, and use one solver thread fewer than the process may use P cores. With binary
+  rows it helps only where a circuit switches often ([below](#the-switching-events-on-the-output-thread)).
+- `--thread-search once` is not recommended. When the fast number of threads is known, use
+  `--threads N --thread-search off`; otherwise keep the default, `repeat`.
+
+**Conditions.** Windows 11, Intel Core i9-12900K, power plan High performance, files on the
+internal NVMe drive. The programs are not the released ones, which are built with MSVC: they
+were built for `x86_64-pc-windows-gnu` (Rust 1.100.1, `--release --locked`), all in the same way,
+and the absolute times of the released program can differ. "0.39.2" is that version, and "new" is
+a development version of 0.40.0 with the changes named above; both have the same small addition for
+measuring. The models are those of `scripts/realtime_eval.py` for 1.0 s of simulated time with
+every step recorded: `buck` at 1 µs, the others at 10 µs; `pi_100` has 7 columns and
+`pi_100_wide` 97. One solver thread was pinned to one P core (mask `0x400`), one solver thread
+with the output thread to two (`0x1400`), and 8 threads to the 8 P cores, one each (`0x5555`).
+Versions and options were run in turn, 7 times each unless a table says otherwise. Values are the
+median of the runs, with the smallest and the largest in brackets. The first 1,000 steps are left
+out, except for the pauses of the reallocation. At the start and end of the runs Windows was
+1.7 to 8.9 % busy; the virus scanner was on and took about 30 % of one core. No run failed, and the
+result files of the runs compared were the same (for runs without output only the numbers of
+steps and events were compared). The 99.9th percentile of 8 threads without output moved by 0 to
+28 % between runs of the same program, so small differences of it say nothing.
+
+**Steps that write 256 rows** (µs):
+
+| Change | Model and threads | Before | After |
+|---|---|---:|---:|
+| Lighter CSV text | `buck`, 1 thread | 237.9 [236.4, 243.6] | 103.6 [102.1, 104.2] |
+| Lighter CSV text | `pi_100_wide`, 1 thread | 4,643 [4,622, 4,753] | 2,092 [2,077, 2,158] |
+| `--output-thread`, CSV | `pwm_8`, 7 threads | 184.5 [182.6, 185.7] | 23.9 [23.6, 24.5] |
+| `--output-thread`, CSV | `pi_100_wide`, 1 thread on 2 P cores | 2,120 | 1,209 [39, 2,073]: not decided |
+| `--output-thread`, CSV | `pi_100`, 1 thread on 2 P cores | 126 | 142: no gain |
+| `--output-thread`, binary | `pi_100_wide`, 1 thread on 2 P cores | 89.1 [87.2, 93.7] | 104.9 [38.5, 113.4]: no gain measured |
+
+For `pwm_8` on 7 threads the 99.9th percentile of all steps went from 210.2 [204.4, 220.1] to
+76.9 [70.8, 86.2] µs with `--output-thread`. With 8 solver threads, which leave the output thread
+no P core of its own, it changed by −7.5 %, but the runs lie between 188 and 424 µs.
+
+**How many processors `--output-thread` needs on Windows.** `pi_100_wide`, CSV, one solver thread;
+only the processors that the process may use differ (7 runs each, µs):
+
+| Processors | Steps that write 256 rows, smallest to largest of the runs | 99.9th percentile of the steps, median |
+|---|---:|---:|
+| 2 P cores | 39 to 2,143 | 2,196 |
+| 3 P cores | 40 to 2,115 | 2,100 |
+| 8 P cores | 35 to 39 | 100 |
+| not restricted | 35 to 38 | 94 |
+
+In the runs in which it does not help, the step takes about 2,100 µs, as long as when the solver
+writes the rows itself, and the solver waited for a free block at most 5 times, so waiting does not
+explain it. Windows wakes the output thread on the processor of the solver, which then stands
+still until the rows are written; since #366 the thread keeps off that processor, and these times
+are those before it ([below](#the-switching-events-on-the-output-thread)). 8 P cores are no guarantee: in another
+7 runs each, it did not help once for `pi_100_wide` (777 µs) and twice for `pi_100` (about
+140 µs), both with CSV.
+
+**Time of a run**, `openkeito run` from its start to its end (s):
+
+| Model, rows, threads | 0.39.2 | New | New, `--output-thread` |
+|---|---:|---:|---:|
+| `pi_100_wide`, CSV, 1 | 4.284 [4.244, 4.313] | 3.293 [3.274, 3.319] (−23 %) | 2.952 [2.625, 3.081] |
+| `buck`, CSV, 1 | 1.316 [1.297, 1.334] | 0.782 [0.772, 0.869] (−41 %) | 0.499 [0.472, 0.644] |
+| `pwm_8`, binary, 8 | 0.962 [0.946, 1.043] | 0.995 [0.986, 1.051]: no difference measured | — |
+| `bergeron_100`, CSV, 8 | 1.237 [1.203, 2.337] | 1.186 [1.138, 1.956]: no difference measured | — |
+| `pwm_32`, binary, 8 | 3.139 [3.008, 4.328] | 3.253 [3.178, 4.517]: no difference measured | — |
+
+"No difference measured" means that the ranges overlap. The first run of `bergeron_100` and of
+`pwm_32` took 1.4 to 1.9 times as long as the others with both versions, for a reason not
+looked for; it is in the ranges. Writing took 43 % of the time of `pi_100_wide` before and 25 %
+now, and 73 % and 57 % of that of `buck`. The median step without output differs by −0.6 to
++1.7 % between the versions (6 cases).
+
+**Switching events written during the run (#332)**, binary rows:
+
+| `pwm_32` | Before | After |
+|---|---:|---:|
+| Longest pause of a reallocation (ms) | 10.40 [10.33, 10.90] | 1.77 [1.73, 1.79] |
+| 99.9th percentile of the steps (ms) | 0.44 [0.42, 0.55] | 1.66 [1.64, 1.68] |
+
+The pause is that of one solver thread; with 8 it went from 10.68 to 1.90 ms. The largest memory of
+the run went from 160 to 25 MiB from 0.39.2 to the new version (`pwm_8`: 47 to 12 MiB).
+
+The longest pause is shorter, but the 99.9th percentile is longer: writing 4,096 events takes one
+step about 1.6 ms, and 353 of the 100,000 steps of `pwm_32` do so (1.61 ms; `pwm_8` 1.49 ms,
+`buck` 1.27 ms). In that version these steps stayed with `--output-thread`, because the solver
+thread wrote `events.csv`; since #366 the output thread writes it. The times of the pauses and
+steps are those of the version of #332; in the version with all the changes only the code was looked
+at, and it is the same there. Making room for
+the next events at once after each write (#333) made no difference that could be measured, and was
+not taken.
+
+**The search for threads.** 20 runs with `--thread-search once`, sorted by the number of
+threads chosen, beside 5 runs held on that number:
+
+| Model | Threads chosen (runs) | Median step (µs) | Median step held on that number (µs) | Time of the solution (s) |
+|---|---|---:|---:|---:|
+| `bergeron_100` | 7 (15) | 10.9 | 10.5 | 1.14 |
+| `bergeron_100` | 6 (2) | 14.7 | 14.7 | 1.51 |
+| `bergeron_100` | 4 (3) | 16.0 | 15.5 | 1.64 |
+| `pwm_8` | 8 (11) | 17.0 | 17.0 | 1.79 |
+| `pwm_8` | 6 (3) | 19.3 | 19.4 | 2.02 |
+| `pwm_8` | 4 (6) | 20.2 | 19.9 | 2.18 |
+
+- `once` kept a slow number in 5 of 20 runs of `bergeron_100` and 9 of 20 of `pwm_8`, and those
+  runs took 12 to 45 % longer. With `repeat` the first search missed as well, in 8 of 10 runs, but
+  the second or third one came back to 7 and 8 threads. A guess: the first search
+  ends after 220 to 770 steps, when the run has not settled yet and the segments are short.
+- That `once` makes the slowest steps shorter than `repeat` could not be shown: the 99.9th
+  percentile differs by +0.7 % (`bergeron_100`) and −13 % (`pwm_8`), with ranges that overlap.
+- `off` cannot be told from 8 fixed threads: the median step is within 1 %, and the ranges of the
+  99.9th percentile overlap. Nor can `"auto"`: +7 % (`bergeron_100`) and −1 % (`pwm_8`)
+  in the 99.9th percentile, with ranges that overlap. The table of the
+  [section above](#per-step-latency-distribution-at-representative-scales), from another computer,
+  shows larger differences.
+
+Not measured: the released MSVC build, E cores and laptops, and `once` in a run whose load changes
+on the way.
+
+### The switching events on the output thread
+
+What `--output-thread` does since it writes the switching events too and, on Windows, keeps off the
+processor of the solver (#366). Measured on 2026-12-30 beside the version before it; the result files
+were the same in all runs.
+
+**Conditions.** The computer, the compiler and the options of the section above. The model is
+`pwm_32` (32 inverters, 10 µs, 1.0 s, 1,450,233 switching events) with binary rows of every step and
+`--output-thread`; 9 runs each, in turn. "Hand-over" is the median time of the steps that hand
+4,096 events over. Values are the median of the runs, with the smallest and the largest in brackets;
+the whole run is the median of its ratios to the run of the version before in the same round.
+
+| Solver threads on | Version | 99.9th percentile (ms) | Hand-over (ms) | Longest step (ms) | Whole run |
+|---|---|---:|---:|---:|---:|
+| 1 on 2 P cores | before | 2.260 [2.244, 2.276] | 2.203 [2.187, 2.217] | 8.37 [3.46, 21.0] | 1 |
+| 1 on 2 P cores | after | 0.429 [0.371, 0.494] | 0.144 [0.141, 0.147] | 7.95 [4.72, 19.1] | 0.947 |
+| 1 on 8 P cores | before | 2.265 [2.247, 2.309] | 2.215 [2.205, 2.233] | 4.91 [2.81, 16.2] | 1 |
+| 1 on 8 P cores | after | 0.431 [0.366, 0.553] | 0.149 [0.146, 0.152] | 2.98 [2.16, 18.9] | 0.945 |
+| 1, not restricted | before | 3.885 [3.861, 7.731] | 3.776 [3.752, 3.814] | 8.04 [5.74, 18.8] | 1 |
+| 1, not restricted | after | 0.731 [0.699, 7.529] | 0.265 [0.259, 0.274] | 4.43 [2.40, 15.7] | 0.948 |
+| 4 on 8 P cores | before | 2.212 [2.192, 2.224] | 2.164 [2.151, 2.176] | 2.67 [2.45, 8.72] | 1 |
+| 4 on 8 P cores | after | 0.171 [0.162, 0.191] | 0.070 [0.069, 0.073] | 2.06 [0.63, 2.27] | 0.901 |
+| 2 on 2 P cores | before | 2.234 [2.210, 2.322] | 2.174 [2.161, 2.258] | 7.37 [5.08, 9.72] | 1 |
+| 2 on 2 P cores | after | 2.158 [2.139, 2.189] | 2.099 [2.089, 2.121] | 8.47 [7.09, 11.4] | 0.998 |
+
+Without the option the whole run takes as long as before (0.994 on 2 P cores, 1.000 on 8).
+
+What each part does was measured only with a prototype of the change, against an earlier version
+(9 runs each, one solver thread). With the events on the thread but nothing done about the
+processor, the 99.9th percentile stayed at 2.236 [2.153, 2.269] ms on 2 P cores, where the thread
+ended 5,683 of 6,696 writes on the processor of the solver; once it kept off, none. On 8 P cores
+it was 0.444 [0.339, 2.197] ms, so it helped in most runs but not in all. The solver never waited for
+room. CSV gains too: for `pi_100_wide` on 2 P cores keeping off took the 99.9th percentile from 2.239
+[2.195, 2.320] to 0.085 [0.077, 0.100] ms and the run from 2.90 to 2.37 s.
+
+What it does not do:
+
+- The longest single step cannot be said to get shorter: it differs much from run to run, and some
+  runs still have one of about 20 ms.
+- With as many solver threads as processors it hardly helps (2 on 2 P cores above). 8 on 8 P cores
+  were measured with the prototype only: about 2.2 ms with and without keeping off. The likely
+  reason is that no processor is free for the thread.
+- Without a restriction to P cores the gain is smaller, and in some runs the 99.9th percentile is
+  about 7.5 ms: in 5 of 18 runs after the change (9 of them of a copy of the same program) and in 2
+  of 9 before it. The reason was not looked for.
+- On Linux, macOS and in WebAssembly nothing is done about the processor, and only this computer
+  was measured.
 
 ### Secondary environment comparison (Linux WSL2, 10 and 50 µs)
 
@@ -2335,7 +2583,7 @@ buses, confirmed `steady max = 50.69 µs > 50 µs`) and `gfm lc_divided 8T L=1` 
   single-step hypervisor stalls (`3 126.71 µs` on `pwm_32_interp` `50 µs` 1T, `2 834.78 µs` on
   `pi_ring_100` `10 µs` `O3`, `2 640.70 µs` on 28-line `fd_line` `50 µs` 1T, `2 565.85 µs` on
   560-bus `bergeron_auto` `50 µs` 8T).
-- **Allocator contrast on `stats.events`.** Unlike Windows heap reallocation (which copies the
+- **Allocator contrast on `stats.events` (0.39.0).** Unlike Windows heap reallocation (which copies the
   full `Vec<SwitchEvent>` buffer on capacity doubling, producing `4.7–19.9 ms` spikes on 8–32 PWM
   inverters), glibc on Linux can grow large buffers via `mremap` without physical copying, so
   `pwm_8_interp` `8T L=15` `chunk_max` is `242.91 µs` (`1.619 · Lh`) on Linux vs `4 882.50 µs`
@@ -2351,11 +2599,11 @@ requires addressing seven architectural gaps identified in the current solver:
 
 | # | Area | Current implementation | Required for hard real-time (HIL) |
 |---|---|---|---|
-| **1** | **Heap allocations in the time loop** | `plain_step` allocates `Vec<Mutex<...>>` per step; `for_each_part` allocates `views`, `g_units`, and group `Vec`s per hand-over; `step_non_quiet` allocates `quiet: Vec<bool>`; `stats.events: Vec<SwitchEvent>` grows unbounded with per-event `String`s (observed `0.58–19.9 ms` doubling spikes on Windows); non-divided `settle`/`act` allocate `Vec`s; sparse LU refactorizations allocate fresh `SparseColMat`/`SimplicialLu`/`MemBuffer`; CSV output allocates a `String` per cell via `format!("{v:e}")`. | Strict zero-allocation time loop after initialization: pre-allocated arenas, fixed-capacity ring buffers with integer event IDs, reusable sparse LU numeric workspaces, and zero-allocation binary telemetry. |
-| **2** | **Thread synchronization and dynamic selection** | `Pool` spins for `SPIN_ROUNDS = 200 000` then sleeps via `park_timeout(50 ms)` and degrades to `yield_now()` after `CROWDED_ROUNDS = 32 768`; workers have no per-thread isolated-core pinning or RT priority; `std::sync::Mutex` is created/locked per step; `ThreadChoice` re-probes every `16 384` steps (observed up to `+62.7 %` `p99.9` inflation) and `PartBalance` regroups every `512` steps. | One worker pinned per isolated physical core, lock-free/wait-free spin barriers, and static offline partition and thread-count assignment with all runtime probing disabled. |
+| **1** | **Heap allocations in the time loop** | `plain_step` allocates `Vec<Mutex<...>>` per step; `for_each_part` allocates `views`, `g_units`, and group `Vec`s per hand-over; `step_non_quiet` allocates `quiet: Vec<bool>`; `stats.events: Vec<SwitchEvent>` holds a `String` per event and grows unbounded in a run without an output directory (observed `0.58–19.9 ms` doubling spikes on Windows in 0.39.0; with a directory 4,096 events at a time are written and dropped since #332); non-divided `settle`/`act` allocate `Vec`s; sparse LU refactorizations allocate fresh `SparseColMat`/`SimplicialLu`/`MemBuffer`. | Strict zero-allocation time loop after initialization: pre-allocated arenas, fixed-capacity ring buffers with integer event IDs, reusable sparse LU numeric workspaces, and zero-allocation binary telemetry. |
+| **2** | **Thread synchronization and dynamic selection** | `Pool` spins for `SPIN_ROUNDS = 200 000` then sleeps via `park_timeout(50 ms)` and degrades to `yield_now()` after `CROWDED_ROUNDS = 32 768`; workers have no per-thread isolated-core pinning or RT priority; `std::sync::Mutex` is created/locked per step; `ThreadChoice` re-probes every `16 384` steps (observed up to `+62.7 %` `p99.9` inflation) unless `--thread-search off` and `PartBalance` regroups every `512` steps. | One worker pinned per isolated physical core, lock-free/wait-free spin barriers, and static offline partition and thread-count assignment with all runtime probing disabled. |
 | **3** | **Data-dependent iteration counts (unbounded WCET)** | Operating-point iterations up to `50` with refactorizations; diode `settle` up to `20 + 2 · diodes`; `interpolated` splitting up to `20 + 2 · (two_state + crossings)` with 40-step bisection and substep LU refactorizations; control-loop iterations up to `100`; on-the-fly E208 uniqueness checks (up to 32–100 power iterations on low pivots); gap damping up to `8` extensions. | Strict upper bound on work per step: fixed-admittance / associated discrete circuit switching or pre-factorized switch-state tables, bounded iteration counts, `switching: "grid"` or fixed substeps, and offline uniqueness verification. |
 | **4** | **Windowed chunking (`L >= 2`) I/O latency** | `step_chunk` executes `L` steps before publishing link ends, outputs, and control states (minimum I/O latency `L · h`, automatically disabled when an external controller hook is present). | Closed-loop step-by-step HIL must meet the deadline at `L = 1` (1T or `L = 1` parallel); `L >= 2` applies only to offline acceleration or batch I/O that tolerates `L · h` delay. |
-| **5** | **Synchronous output flushing and blocking file I/O** | `OUTPUT_BATCH = 256` flushes synchronously on the solver thread (`write_all`), causing `205–3 976 µs` CSV `p99.9` spikes and up to `6.36 ms` `steady max`. | Decouple compute and logging threads via a lock-free SPSC ring buffer that never blocks the solver (counting drops if full). |
+| **5** | **Synchronous output flushing and blocking file I/O** | `OUTPUT_BATCH = 256` flushes synchronously on the solver thread (`write_all`), causing `205–3 976 µs` CSV `p99.9` spikes and up to `6.36 ms` `steady max` in 0.39.0 (since #330 the steps that write CSV take less than half as long). `--output-thread` moves the rows and the switching events (#366) to a thread of their own, but the solver waits when that thread falls behind. | Decouple compute and logging threads via a lock-free SPSC ring buffer that never blocks the solver (counting drops if full). |
 | **6** | **General-purpose OS jitter** | Preemption, timer ticks, C-states and frequency scaling (including Balanced power plans), page faults, SMM interrupts, shared LLC/memory bandwidth contention, and (under WSL2) hypervisor scheduling produce `20 µs` to several-millisecond stalls. | RTOS or Linux `PREEMPT_RT` with `isolcpus`, `nohz_full`, `rcu_nocbs`, IRQ isolation, `mlockall`, disabled C-states / locked clock frequencies, or dedicated FPGA/DSP hardware. |
 | **7** | **Wall-clock pacing, overrun handling, and deterministic I/O** | The simulation loop is free-running with no period pacing to `k · h`, no deadline-overrun detection/counting or safe fallback contract, and no deterministic external I/O layer. | Hardware-timer / TSC period pacing, overrun monitoring with defined fault handling, and deterministic low-latency external I/O (PCIe DAQ, FPGA, EtherCAT, IEC 61850 SV/GOOSE, PTP). |
 

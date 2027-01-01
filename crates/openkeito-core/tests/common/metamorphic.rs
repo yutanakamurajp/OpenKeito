@@ -540,6 +540,7 @@ fn compare(reference: &Run, found: &Run, names: &Names, contract: Contract) -> O
             let (a, b) = (counts(reference, names), counts(found, &Names::default()));
             if a != b {
                 return Some(format!(
+                    // spaced on purpose: the two counts are in a column.
                     "the events or counts differ:\n  reference   {a}\n  transformed {b}"
                 ));
             }

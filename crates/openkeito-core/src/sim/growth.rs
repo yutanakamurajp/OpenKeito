@@ -16,11 +16,19 @@
 //! an action late in the run (its window may be far above the ones before,
 //! but the next windows do not keep doubling) are not reported. The status
 //! of the run does not change.
+//!
+//! 0 is twice 0, so a column that is 0 until the last windows passes the
+//! doubling without having grown (#341): at least `NONZERO` of the windows
+//! compared must not be 0, which leaves two doublings of a value. The price:
+//! a divergence of a column that is exactly 0 until the last tenth of the
+//! run is not reported, however fast; one that starts from 0 before that is.
 
 /// The windows the rows are split into.
 const WINDOWS: usize = 20;
 /// The last windows over which the largest value must keep doubling.
 const RISING: usize = 4;
+/// How many of these `RISING` + 1 windows must not be 0.
+const NONZERO: usize = 3;
 /// How far the last window must be above the first window that is not 0.
 const RATIO: f64 = 1e3;
 /// The factor by which the largest value must grow from window to window.
@@ -81,7 +89,10 @@ impl Growth {
                 let last = at(WINDOWS - 1, c);
                 let rising =
                     (first_rising - 1..WINDOWS - 1).all(|k| at(k + 1, c) >= STEP * at(k, c));
-                (rising && last > 0.0 && last > RATIO * before).then(|| {
+                let nonzero = (first_rising - 1..WINDOWS)
+                    .filter(|&k| at(k, c) > 0.0)
+                    .count();
+                (rising && nonzero >= NONZERO && last > RATIO * before).then(|| {
                     let ratio = if before > 0.0 {
                         last / before
                     } else {
@@ -164,5 +175,40 @@ mod tests {
         assert!(watch(10_001, |k| 10f64.powf(k as f64 / 10_000.0)).is_empty());
         // Too few rows.
         assert!(watch(30, |k| 10f64.powi(k as i32)).is_empty());
+    }
+
+    #[test]
+    fn a_step_or_a_straight_line_from_0_in_the_last_windows_is_not() {
+        // A step is constant from its first row and a straight line grows
+        // evenly: neither doubles again and again, wherever it starts (#341).
+        for percent in 75..100 {
+            let start = percent * 100;
+            let step = watch(10_001, |k| if k < start { 0.0 } else { 100.0 });
+            assert!(step.is_empty(), "step at {percent} %: {step:?}");
+            let line = watch(10_001, |k| k.saturating_sub(start) as f64);
+            assert!(line.is_empty(), "line from {percent} %: {line:?}");
+        }
+    }
+
+    #[test]
+    fn a_divergence_from_0_is_reported_up_to_the_last_tenth() {
+        // 10 times per window of 500 rows. From 86 or 89 % it is in three
+        // windows, two doublings; from 91 % on it is in two or one, too few
+        // to tell it from an action (the limit that `NONZERO` accepts).
+        let from = |start: u64| {
+            watch(10_001, |k| {
+                if k < start {
+                    0.0
+                } else {
+                    10f64.powf((k - start) as f64 / 500.0)
+                }
+            })
+        };
+        for start in [7600, 8100, 8600, 8900] {
+            assert_eq!(from(start).len(), 1, "from row {start}");
+        }
+        for start in [9100, 9600] {
+            assert!(from(start).is_empty(), "from row {start}");
+        }
     }
 }

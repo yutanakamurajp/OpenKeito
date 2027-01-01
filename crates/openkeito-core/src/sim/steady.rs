@@ -19,8 +19,9 @@ use openkeito_model::Diagnostic;
 use super::dc::{DcSet, LEAST_BESIDE_CAPACITORS};
 use super::{Equations, PhasorValue, Probe, RunStats, SimError, Simulator, SteadyStateReport};
 use crate::element::{Drive, Node};
-use crate::linalg::{Complex64, FactorError, Solver, Stamp};
+use crate::linalg::{refine_phasor, Complex64, FactorError, Solver, Stamp};
 use crate::netlist::Term;
+use crate::sparse::Triplets;
 
 /// Records which rows and columns a stamp touches, and passes it on.
 struct TrackStamp<'a> {
@@ -41,6 +42,14 @@ impl Stamp<f64> for TrackStamp<'_> {
 /// A relative departure from the steady state above this means the time
 /// step is too large for the frequency (or the steady state is wrong).
 const DEVIATION_WARNING: f64 = 1e-3;
+
+/// A row of t = 0 whose voltages depart from the steady state by more than
+/// this, relative to their amplitudes, is that of currents of inductances that
+/// miss each other by the rounding of the phasors (#515): the run starts again
+/// with refined phasors (`Simulator::departs`). A hundredth of what W220
+/// reports, and a hundred times the largest departure of the example and
+/// benchmark models.
+const DEPARTED_AT_START: f64 = 1e-5;
 
 /// A connected set of the dc part whose own voltage is above this fraction
 /// of the largest one of the sets that capacitors join to it (and above the
@@ -138,12 +147,36 @@ impl Steady {
         }
         self.checked_until = t;
     }
+
+    /// The largest departure of a voltage so far, relative to its amplitude.
+    fn voltage_departure(&self) -> f64 {
+        let relative = |d: f64, amplitude: f64| if amplitude > 0.0 { d / amplitude } else { 0.0 };
+        (self.dc_sets.iter().map(|s| relative(s.max_dv, s.amplitude)))
+            .fold(relative(self.max_dv, self.voltage_amplitude), f64::max)
+    }
 }
 
 impl Simulator {
+    /// After the row of t = 0: whether the rounding of the phasors moved it off
+    /// the steady state `s`, so that the run starts again with refined ones.
+    /// Not where a component leaves the steady state on purpose, not a second
+    /// time, and not where an external controller would be called again.
+    pub(super) fn departs(&self, s: &Steady) -> bool {
+        let refined = self.refined || self.refused_before.is_some();
+        let on_purpose =
+            !self.zero_state_components.is_empty() || !self.operating_point_machines.is_empty();
+        self.init_frequency.is_some()
+            && !(refined || on_purpose || self.controller_called)
+            && s.voltage_departure() > DEPARTED_AT_START
+    }
+
     /// Solves the phasor equations at `frequency_hz` (none without sine
     /// sources) and the dc part, sets every state to its value at t = 0 and
-    /// returns the steady state to compare with.
+    /// returns the steady state to compare with. In a second start
+    /// (`refined`, `refused_before`) the phasors are refined to their rounding
+    /// (`linalg::refine_phasor`): the currents of the inductances around a
+    /// small resistance otherwise miss each other by the rounding of its
+    /// current, G u V, and t = 0+ makes L di / eps of that.
     pub(super) fn steady_state(
         &mut self,
         frequency: Option<f64>,
@@ -299,6 +332,19 @@ impl Simulator {
                 }
             }
             factors.solve(&b, &mut x);
+            if self.refined || self.refused_before.is_some() {
+                let mut m = Triplets {
+                    entries: Vec::new(),
+                };
+                layout.assemble_indexed(elements, &mut m, |idx, e, m| {
+                    if !excluded[idx] {
+                        e.stamp_phasor(omega, m);
+                    }
+                });
+                let untouched = (touched.iter().enumerate()).filter(|(_, &seen)| !seen);
+                (m.entries).extend(untouched.map(|(u, _)| (u, u, Complex64::new(1.0, 0.0))));
+                refine_phasor(&factors, &m.entries, &b, &mut x);
+            }
             stats.solves += 1;
             solutions += 1;
             if let Some(k) = x.iter().position(|v| !v.is_finite()) {
@@ -310,7 +356,8 @@ impl Simulator {
                 let e = &mut self.elements[i];
                 match layout.with(i, &x, |x| e.update_phasor(omega, x)) {
                     crate::element::OperatingPoint::Consistent => {}
-                    crate::element::OperatingPoint::RhsChanged => moved.push(i),
+                    crate::element::OperatingPoint::RhsChanged
+                    | crate::element::OperatingPoint::Doubtful => moved.push(i),
                     crate::element::OperatingPoint::MatrixChanged => {
                         matrix_changed = true;
                         moved.push(i);
@@ -351,6 +398,13 @@ impl Simulator {
                 .filter_map(|(_, e)| e.steady_state_warning()),
         );
         let (dc, dc_touched, dc_sets) = if self.dc_part.iter().any(|&d| d) {
+            // The dc solution is added to the phasor solution. Without one the
+            // states still hold the initial values of the model (#512).
+            if frequency.is_none() {
+                for (e, _) in (self.elements.iter_mut().zip(&self.dc_part)).filter(|e| *e.1) {
+                    e.zero_state();
+                }
+            }
             let dc = self.dc_solution(&x, stats)?;
             (Some(dc.x), dc.touched, dc.sets)
         } else {

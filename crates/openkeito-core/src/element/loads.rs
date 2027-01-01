@@ -40,8 +40,8 @@ use std::f64::consts::{PI, SQRT_2};
 use openkeito_model::{self as model, Diagnostic, VoltageDependence};
 
 use super::{
-    inject, instant, phasor, stamp_branch_current, stamp_conductance, volt, Element, Followed,
-    Node, OperatingPoint, SignalResponse, Stage,
+    all_part_way, both_rhs, inject, instant, phasor, stamp_branch_current, stamp_conductance, volt,
+    Element, Followed, Node, OperatingPoint, SignalResponse, Stage,
 };
 use crate::frequency::{held, Lag, PositiveSequenceFrequency, Window};
 use crate::linalg::{Complex64, Stamp};
@@ -410,15 +410,17 @@ impl Element for VoltageDependentLoad {
             stamp_conductance(m, p, self.neutral, y);
         }
     }
-    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
-        let now = self.branches_at(t);
-        for k in 0..3 {
-            inject(
-                b,
-                self.bus[k],
-                self.neutral,
-                self.known_current(k, &now, &self.stamped, stage),
-            );
+    both_rhs! {
+        fn rhs(&self, t, stage, b) {
+            let now = self.branches_at(t);
+            for k in 0..3 {
+                inject(
+                    b,
+                    self.bus[k],
+                    self.neutral,
+                    self.known_current(k, &now, &self.stamped, stage),
+                );
+            }
         }
     }
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
@@ -525,6 +527,10 @@ impl Element for VoltageDependentLoad {
     }
     fn restore(&mut self) {
         self.y = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        all_part_way(&self.saved.flux, &mut self.y.flux, share);
+        all_part_way(&self.saved.v, &mut self.y.v, share);
     }
     fn reads_signals(&self) -> bool {
         true

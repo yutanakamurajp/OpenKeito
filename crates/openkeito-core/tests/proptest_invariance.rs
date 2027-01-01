@@ -1049,6 +1049,7 @@ proptest! {
         );
         assert_eq!(
             fp_single.1, fp_parallel.1,
+            // spaced on purpose: the two counts are in a column.
             "divided Bergeron events/counts differ:\n  single:   {}\n  parallel: {}",
             fp_single.1, fp_parallel.1
         );

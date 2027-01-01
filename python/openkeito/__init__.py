@@ -121,6 +121,19 @@ def _result_format(value: Any) -> str:
     return value
 
 
+def _thread_search(value: Any) -> str:
+    """`value` if it is "repeat", "once" or "off"; ValueError before anything runs."""
+    if not isinstance(value, str) or value not in ("repeat", "once", "off"):
+        raise ValueError(f"thread_search is \"repeat\", \"once\" or \"off\", not {value!r}")
+    return value
+
+
+def _output_thread(value: Any) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"output_thread is True or False, not {value!r}")
+    return bool(value)
+
+
 def _keep_rows(value: Any) -> bool:
     if not isinstance(value, (bool, np.bool_)):
         raise ValueError(f"keep_rows is True or False, not {value!r}")
@@ -319,6 +332,8 @@ def run(
     controller: Callable[[float, Mapping[str, float]], Mapping[str, float] | None] | None = None,
     control_period_s: float | None = None,
     control_interval_steps: int | None = None,
+    thread_search: str = "repeat",
+    output_thread: bool = False,
 ) -> Result:
     """Runs a model. With `out`, also writes result.csv, events.csv and
     summary.json there, as `openkeito run`. `threads` overrides
@@ -331,6 +346,18 @@ def run(
     run of millions of rows into `out` is then read back with `load_result`).
     Both are checked before anything runs (ValueError).
 
+    `thread_search` is how often a run on several threads measures how many
+    of them pay off: "repeat" (near the start and after every 16,384 steps),
+    "once" (near the start only) or "off" (every step on `threads` threads,
+    at most the processors and the parts). The results are the same.
+    "once" can keep a slow number to the end of the run: use "off" when the
+    fast number is known, otherwise "repeat".
+
+    `output_thread=True` lets a thread of its own write the rows and
+    events.csv, and keep the rows, so that the solver does not do it itself;
+    it needs a free processor beside those of the solver. The results are the
+    same. A controller is still called on the thread that called `run`.
+
     When `controller` is given, it is called as `controller(t, state)` at
     t = 0 and every `control_interval_steps` steps (or `control_period_s`,
     defaulting to 1 step), receiving a mapping of control signal names and
@@ -338,13 +365,15 @@ def run(
     (or None / {} to hold the current zero-order-held values)."""
     result_format = _result_format(result_format)
     keep_rows = _keep_rows(keep_rows)
+    thread_search = _thread_search(thread_search)
+    output_thread = _output_thread(output_thread)
     if controller is None:
         if control_period_s is not None or control_interval_steps is not None:
             raise ValueError("control_period_s and control_interval_steps require a controller")
         result = _unread_or(
             model, check,
             lambda text: _native.run(text, _out(out), force, threads, _model_dir(model), keep_rows,
-                                     result_format),
+                                     result_format, thread_search, output_thread),
         )
         return result.raise_for_status() if check else result
 
@@ -386,6 +415,8 @@ def run(
             _model_dir(model),
             keep_rows,
             result_format,
+            thread_search,
+            output_thread,
         ),
     )
     return result.raise_for_status() if check else result

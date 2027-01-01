@@ -81,6 +81,8 @@ pub(super) fn two_state(
         stress: element::DefaultStress::of(on, off),
         recovery: None,
         hold: Default::default(),
+        short_reversals: Default::default(),
+        reversal: Default::default(),
     })
 }
 
@@ -168,6 +170,8 @@ pub(super) fn thyristor(b: &mut Builder, s: &model::Thyristor) -> Expansion {
         stress: element::DefaultStress::of(s.on_resistance_ohm, s.off_resistance_ohm),
         recovery: (s.turn_off_time() > 0.0).then(|| element::Recovery::new(s.turn_off_time())),
         hold: Default::default(),
+        short_reversals: Default::default(),
+        reversal: Default::default(),
     }));
     Expansion::two_terminal(e, a, bb)
 }
@@ -196,7 +200,7 @@ pub(super) fn fault(b: &mut Builder, f: &model::Fault) -> Expansion {
         point,
         r_f: f.fault_resistance_ohm,
         g_ground: (f.ground && f.ground_resistance_ohm > 0.0)
-            .then(|| 1.0 / f.ground_resistance_ohm),
+            .then_some(1.0 / f.ground_resistance_ohm),
         grounded: f.ground,
         k: 0,
         start: f.start_time_s,

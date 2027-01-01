@@ -483,3 +483,159 @@ fn only_the_factorizations_of_the_taken_interval_at_t_0_plus_are_counted() {
         );
     }
 }
+
+/// Cells that are undecided only while the diodes across them block, as the
+/// first attempt at the dc solution begins; 1 A turns each of them on.
+fn cells_with_diodes() -> Vec<Value> {
+    let mut c = defective("a", "b");
+    for n in ["a", "b"] {
+        c.push(source(&format!("J{n}"), "gnd", n, 1.0, false));
+        c.push(diode(&format!("D1{n}"), n, "gnd", 1e-3, 1e20));
+    }
+    c
+}
+
+/// `others` and a converter of `mva` and `kv` that takes `watts` at the node
+/// dc, beside a dc source of `volts` at s.
+fn with_a_converter(mva: f64, kv: f64, volts: f64, watts: f64, others: Vec<Value>) -> Value {
+    let mut c = others;
+    c.extend([
+        json!({"type": "three_phase_source", "name": "G1", "bus": "b1",
+            "line_voltage_rms_v": kv * 1e3, "frequency_hz": 50.0}),
+        json!({"type": "grid_following_converter", "name": "PV1", "bus": "b1",
+            "rated_power_mva": mva, "rated_voltage_kv": kv, "rated_frequency_hz": 50.0,
+            "dc_voltage_kv": volts / 1e3, "modulation_limit": 1.155, "dc_nodes": ["dc", "gnd"],
+            "reference": {"type": "power", "active_power_mw": watts / 1e6}}),
+        json!({"type": "voltage_source", "name": "E", "nodes": ["s", "gnd"],
+            "waveform": {"type": "dc", "value": volts}}),
+        capacitor("C", "dc", "gnd", 1e-3),
+    ]);
+    let mut m = model(
+        c,
+        &["dc"],
+        json!({"time_step_s": 1e-5, "end_time_s": 1e-4, "initialization": "steady_state"}),
+    );
+    m["version"] = json!("0.24");
+    m
+}
+
+/// The higher voltage at which the conductance `g` and the current `j` give a
+/// converter of `mva` its power `watts` and the losses of its reactor (0.005
+/// pu): j - g v = p / v.
+fn higher_voltage(g: f64, j: f64, watts: f64, mva: f64) -> f64 {
+    let p = watts + 0.005 * watts * watts / (mva * 1e6);
+    (j + (j * j - 4.0 * g * p).sqrt()) / (2.0 * g)
+}
+
+fn diode(name: &str, a: &str, b: &str, on: f64, off: f64) -> Value {
+    json!({"type": "diode", "name": name, "nodes": [a, b],
+        "on_resistance_ohm": on, "off_resistance_ohm": off})
+}
+
+fn table(name: &str, a: &str, b: &str, points: &[[f64; 2]]) -> Value {
+    json!({"type": "nonlinear_resistor", "name": name, "nodes": [a, b], "characteristic": {
+        "type": "table", "symmetric": true,
+        "voltage_v": points.iter().map(|p| p[0]).collect::<Vec<f64>>(),
+        "current_a": points.iter().map(|p| p[1]).collect::<Vec<f64>>()}})
+}
+
+/// V(dc) of the first row, the code of the error and the W224 of a run with one
+/// iteration of step 3, by the solution that each names.
+fn first_row(model: &Value) -> (Option<f64>, Option<&'static str>, Vec<String>) {
+    let loaded = openkeito_model::load_str(&model.to_string()).unwrap_or_else(|d| panic!("{d:?}"));
+    let sim = Simulator::from_model(&loaded.model).unwrap();
+    let mut first = None;
+    let (stats, result) = unique::with_budget(1, || {
+        sim.run_with_stats(|_, row| {
+            first.get_or_insert(row[0]);
+            Ok(())
+        })
+    });
+    let named = (w224(&stats).into_iter())
+        .map(|w| w.message.split(" could not").next().unwrap().to_string())
+        .collect();
+    (first, result.err().map(|e| e.to_diagnostic().code), named)
+}
+
+const PHASOR: &str = "the steady-state (phasor) solution at 50 Hz";
+const DC: &str = "the dc solution of the steady state";
+
+#[test]
+fn a_dc_solution_has_no_w224_of_the_attempts_that_failed() {
+    // 221 kW from 796 V through a diode and, 200 A of them, from 841 V through a
+    // limiter. The first two attempts begin with blocking diodes, where the
+    // cells are undecided, and do not settle. The third begins with conducting
+    // ones: its matrices are all decided.
+    let mut c = cells_with_diodes();
+    c.extend([
+        table("A", "dc", "gnd", &[[950.0, 0.0], [1000.0, 100.0]]),
+        resistor("R1", "s", "f", 2.89e-3),
+        diode("D", "f", "dc", 1.32e-4, 1.46e5),
+        table(
+            "N",
+            "g",
+            "dc",
+            &[[2.46, 200.0], [84.4, 200.0], [107.0, 1100.0]],
+        ),
+        resistor("R2", "g", "h", 8.68e-4),
+        json!({"type": "voltage_source", "name": "E2", "nodes": ["h", "gnd"],
+            "waveform": {"type": "dc", "value": 841.0}}),
+    ]);
+    let m = with_a_converter(0.25, 0.4, 796.0, 221e3, c);
+    let g = 1.0 / (2.89e-3 + 1.32e-4);
+    let volts = higher_voltage(g, 796.0 * g + 200.0, 221e3, 0.25);
+    // The diodes block in the phasor solution, which comes before.
+    starts_at(m, volts, &[PHASOR]);
+}
+
+#[test]
+fn a_dc_solution_has_no_w224_of_the_first_attempt_where_the_second_settles() {
+    // 6.81 kW and a limiter of 24.2 A at 400 V behind 1.76 ohm and, beside it, a
+    // second limiter, below its 29 A there. The voltage of dc drives 1 A per V
+    // into the cell a, which a resistor of 1 ohm holds up to 1 kV. The first
+    // attempt goes beyond that, into the segment of constant current of that
+    // resistor, and does not settle; the second, without a diode the path,
+    // stays below.
+    let mut c = defective("a", "b");
+    c.extend([
+        vccs("T", "dc", "a", 1.0),
+        table("Na", "a", "gnd", &[[1e3, 1e3], [2e3, 1e3], [3e3, 1e5]]),
+        resistor("R1", "s", "f", 0.064),
+        table("N1", "f", "dc", &[[36.9, 29.0], [522.0, 29.0]]),
+        resistor("R2", "s", "dc", 1.76),
+        table("N2", "dc", "gnd", &[[1.46, 24.2], [279.0, 24.2]]),
+    ]);
+    let m = with_a_converter(0.03, 0.2, 400.0, 6.81e3, c);
+    let g = 1.0 / (0.064 + 36.9 / 29.0) + 1.0 / 1.76;
+    let volts = higher_voltage(g, 400.0 * g - 24.2, 6.81e3, 0.03);
+    assert!((volts - 367.526).abs() < 1e-3, "{volts}");
+    starts_at(m, volts, &[]);
+}
+
+/// V(dc) of the first row is `volts`, and the W224 name `solutions`.
+fn starts_at(mut m: Value, volts: f64, solutions: &[&str]) {
+    for solver in ["dense", "sparse"] {
+        m["simulation"]["linear_solver"] = json!(solver);
+        let (v, error, named) = first_row(&m);
+        assert_eq!(error, None, "{solver}");
+        let v = v.expect("a row");
+        assert!((v - volts).abs() <= 1e-9 * volts, "{solver}: {v} {volts}");
+        assert_eq!(named, solutions, "{solver}");
+    }
+}
+
+#[test]
+fn a_dc_solution_that_fails_has_the_w224_of_the_first_attempt() {
+    // Through 10 ohm 800 V gives 16 kW at most, and the converter takes 20 kW.
+    // The last attempt begins with conducting diodes.
+    let mut c = cells_with_diodes();
+    c.push(table("A", "dc", "gnd", &[[950.0, 0.0], [1000.0, 100.0]]));
+    c.push(resistor("R1", "s", "dc", 10.0));
+    let mut m = with_a_converter(0.25, 0.4, 800.0, 20e3, c);
+    for solver in ["dense", "sparse"] {
+        m["simulation"]["linear_solver"] = json!(solver);
+        let (v, error, named) = first_row(&m);
+        assert_eq!((v, error), (None, Some("E206")), "{solver}");
+        assert_eq!(named, [PHASOR, DC], "{solver}");
+    }
+}

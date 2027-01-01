@@ -126,8 +126,12 @@ pub(crate) struct Netlist {
     /// and tell a line which of its ends a switching action is behind
     /// (`Element::after_action_at_ends`).
     pub zones: Vec<[u32; 2]>,
+    /// The component of the model that made every element.
+    pub component: Vec<usize>,
     /// The number of zones.
     pub zone_count: usize,
+    /// The zone of every unknown.
+    pub unknown_zones: Vec<u32>,
     pub links: Vec<LinkOf>,
     /// The elements in the order in which the components of the model made
     /// them (the order of `elements` when the circuit is one part).
@@ -237,6 +241,8 @@ impl Netlist {
 struct PartUnknowns {
     labels: Vec<String>,
     is_voltage: Vec<bool>,
+    /// The zone of every unknown (`Netlist::zones`).
+    zones: Vec<u32>,
 }
 
 /// What the expansions of the components build on.
@@ -353,6 +359,7 @@ impl Builder<'_> {
         let part = &mut self.parts[self.current];
         part.labels.push(label);
         part.is_voltage.push(true);
+        part.zones.push(self.current_zones[0]);
         Some(part.labels.len() - 1)
     }
 
@@ -374,6 +381,7 @@ impl Builder<'_> {
                 for k in 0..n {
                     part.labels.push(e.aux_label(k));
                     part.is_voltage.push(false);
+                    part.zones.push(self.current_zones[0]);
                 }
             }
             self.element_part.push(Some(self.current));
@@ -835,19 +843,20 @@ fn build_parts(
     let dc = model::dc_part(m);
     let mut asked = Vec::new();
     let mut named_nodes = Vec::new();
+    // The zones: the parts of the circuit divided at every line.
+    let zoning = Division::of(m, true, false);
+    let zone_of: HashMap<&str, usize> =
+        zoning.nodes.iter().map(|(n, z)| (n.as_str(), *z)).collect();
     for (n, part) in &division.nodes {
         let unknowns = &mut b.parts[*part];
         b.node_index
             .insert(n.clone(), (*part, unknowns.labels.len()));
         unknowns.labels.push(format!("V({n})"));
         unknowns.is_voltage.push(true);
+        unknowns.zones.push(zone_of[n.as_str()] as u32);
         named_nodes.push(n.clone());
     }
 
-    // The zones: the parts of the circuit divided at every line.
-    let zoning = Division::of(m, true, false);
-    let zone_of: HashMap<&str, usize> =
-        zoning.nodes.iter().map(|(n, z)| (n.as_str(), *z)).collect();
     let end_zone = |end: &[String], or: usize| {
         end.iter()
             .find_map(|n| zone_of.get(n.as_str()).copied())
@@ -857,6 +866,7 @@ fn build_parts(
     let mut raw_currents: Raw = Vec::new();
     let mut raw_voltages: Raw = Vec::new();
     let mut artificial_lines = Vec::new();
+    let mut element_component = Vec::with_capacity(m.components.len());
     let h = m.simulation.time_step_s;
     for (index, c) in m.components.iter().enumerate() {
         b.current = division.component_part[index];
@@ -959,6 +969,7 @@ fn build_parts(
             Component::Cccs(c) => dependent::cccs(&mut b, c),
             Component::Ccvs(c) => dependent::ccvs(&mut b, c),
         };
+        element_component.resize(b.elements.len(), index);
         let name = c.name().to_string();
         if let Some(a) = &b.asked {
             asked.push((name.clone(), std::mem::take(&mut *a.borrow_mut())));
@@ -995,10 +1006,12 @@ fn build_parts(
     let mut first = Vec::with_capacity(b.parts.len());
     let mut labels = Vec::new();
     let mut is_voltage = Vec::new();
+    let mut unknown_zones = Vec::new();
     for part in &mut b.parts {
         first.push(labels.len());
         labels.append(&mut part.labels);
         is_voltage.append(&mut part.is_voltage);
+        unknown_zones.append(&mut part.zones);
     }
     let unknown = |(part, i): (usize, usize)| first[part] + i;
     // The elements of the parts one after the other, then the links; within
@@ -1023,6 +1036,7 @@ fn build_parts(
     let zero_state: Vec<bool> = made.iter().map(|&old| b.element_zero_state[old]).collect();
     let dc_part: Vec<bool> = made.iter().map(|&old| b.element_dc[old]).collect();
     let zones: Vec<[u32; 2]> = made.iter().map(|&old| b.element_zones[old]).collect();
+    let component = made.iter().map(|&old| element_component[old]).collect();
     let dc_at_rest = (dc.at_rest.iter())
         .map(|n| unknown(b.node_index[n]))
         .collect();
@@ -1077,7 +1091,9 @@ fn build_parts(
         dc_part,
         dc_at_rest,
         parts,
+        unknown_zones,
         zones,
+        component,
         zone_count: zoning.parts,
         links,
         labels,
@@ -1106,3 +1122,5 @@ type Raw = Vec<(String, Vec<RawQuantity>)>;
 
 #[cfg(test)]
 mod columns_tests;
+#[cfg(test)]
+mod trial_tests;

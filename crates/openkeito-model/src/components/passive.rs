@@ -274,7 +274,8 @@ pub struct Inductor {
     pub nodes: [String; 2],
     /// Inductance in henry. Must be > 0.
     pub inductance_h: f64,
-    /// Current at t = 0 from nodes[0] to nodes[1], in ampere. Default 0.
+    /// Current at t = 0 from nodes[0] to nodes[1], in ampere. Default 0. Not
+    /// used in a start from the steady state (W242).
     #[serde(default)]
     pub initial_current_a: f64,
     /// Replace this series inductance with an artificial one-step travelling-wave
@@ -460,7 +461,8 @@ pub struct Capacitor {
     pub nodes: [String; 2],
     /// Capacitance in farad. Must be > 0.
     pub capacitance_f: f64,
-    /// Voltage V(nodes[0]) - V(nodes[1]) at t = 0, in volt. Default 0.
+    /// Voltage V(nodes[0]) - V(nodes[1]) at t = 0, in volt. Default 0. Not
+    /// used in a start from the steady state (W242).
     #[serde(default)]
     pub initial_voltage_v: f64,
     /// Whether this component participates in `simulation.initialization = "steady_state"`.

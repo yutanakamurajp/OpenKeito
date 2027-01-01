@@ -1,0 +1,105 @@
+{
+"restarted": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {"method": "trapezoidal", "switching": "interpolated", "linear_solver": "auto", "partitioning": "auto", "initialization": "steady_state", "time_step_s": 1e-06, "end_time_s": 1e-06},
+  "components": [
+    {"type": "resistor", "name": "R1", "nodes": ["n0", "gnd"], "resistance_ohm": 752.4671397},
+    {"type": "current_source", "name": "J5", "nodes": ["n2", "n1"], "waveform": {"type": "dc", "value": 6.583454311}},
+    {"type": "current_source", "name": "J6", "nodes": ["n0", "gnd"], "waveform": {"type": "dc", "value": 10.25633676}},
+    {"type": "vccs", "name": "G9", "output": ["n0", "gnd"], "control": ["n2", "n1"], "transconductance_s": 0.01599673217},
+    {"type": "diode", "name": "D10", "nodes": ["n1", "n0"], "on_resistance_ohm": 0.5216370054, "off_resistance_ohm": 1443525.824},
+    {"type": "diode", "name": "D11", "nodes": ["n2", "gnd"], "on_resistance_ohm": 0.768289695, "off_resistance_ohm": 369614.634},
+    {"type": "nonlinear_resistor", "name": "Z12", "nodes": ["n0", "n2"], "characteristic": {"type": "table", "symmetric": true, "voltage_v": [267.9021938, 753.1078145, 947.0480597, 1567.47506, 1648.125428], "current_a": [0.0, 0.0, 305.7238378, 425.3291611, 427.7236947]}}
+  ],
+  "controls": [],
+  "outputs": [{"type": "node_voltage", "node": "n0"}, {"type": "node_voltage", "node": "n1"}, {"type": "node_voltage", "node": "n2"}]
+},
+"start": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {"time_step_s": 1e-06, "end_time_s": 2e-06, "method": "trapezoidal", "initialization": "steady_state", "linear_solver": "dense"},
+  "components": [
+    {"type": "capacitor", "name": "C33", "nodes": ["a3y", "gnd"], "capacitance_f": 2.3578e-06},
+    {"type": "nonlinear_resistor", "name": "Z37", "nodes": ["gnd", "a0y"], "characteristic": {"type": "table", "voltage_v": [5355.25, 10710.5, 14994.7], "current_a": [0.0, 0.15645, 156450.0], "symmetric": true}},
+    {"type": "grid_following_converter", "name": "PVc20", "bus": "bc20", "rated_power_mva": 0.431, "rated_voltage_kv": 1.5, "rated_frequency_hz": 50.0, "dc_voltage_kv": 3.0, "modulation_limit": 1.155, "dc_nodes": ["a2y", "a1x"], "reference": {"type": "power", "active_power_mw": 0.21553}},
+    {"type": "resistor", "name": "R1", "nodes": ["a0x", "a0y"], "resistance_ohm": 0.0001314},
+    {"type": "resistor", "name": "R18", "nodes": ["s16", "a2y"], "resistance_ohm": 0.0157203},
+    {"type": "grid_following_converter", "name": "PVc12", "bus": "bc12", "rated_power_mva": 0.185, "rated_voltage_kv": 1.5, "rated_frequency_hz": 50.0, "dc_voltage_kv": 3.0, "modulation_limit": 1.155, "dc_nodes": ["a1x", "a0x"], "reference": {"type": "power", "active_power_mw": 0.092391}},
+    {"type": "voltage_source", "name": "E17", "nodes": ["s16", "a1x"], "waveform": {"type": "dc", "value": 3000.0}},
+    {"type": "resistor", "name": "R10", "nodes": ["s8", "a1x"], "resistance_ohm": 0.616288},
+    {"type": "three_phase_source", "name": "ACc12", "bus": "bc12", "line_voltage_rms_v": 1500.0, "frequency_hz": 50.0},
+    {"type": "voltage_source", "name": "E23", "nodes": ["s22", "a2y"], "waveform": {"type": "dc", "value": 3000.0}},
+    {"type": "voltage_source", "name": "E9", "nodes": ["s8", "a0y"], "waveform": {"type": "dc", "value": 3000.0}},
+    {"type": "resistor", "name": "R24", "nodes": ["s22", "a3y"], "resistance_ohm": 0.0383179},
+    {"type": "three_phase_source", "name": "ACc20", "bus": "bc20", "line_voltage_rms_v": 1500.0, "frequency_hz": 50.0}
+  ],
+  "outputs": [{"type": "node_voltage", "node": "a3y"}, {"type": "node_voltage", "node": "a0y"}, {"type": "node_voltage", "node": "a2y"}, {"type": "node_voltage", "node": "a1x"}, {"type": "node_voltage", "node": "s8"}, {"type": "node_voltage", "node": "a0x"}, {"type": "node_voltage", "node": "s16"}, {"type": "node_voltage", "node": "s22"}]
+},
+"stage": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {"time_step_s": 1e-05, "end_time_s": 5e-05, "initialization": "steady_state", "method": "2s-dirk", "linear_solver": "dense"},
+  "components": [
+    {"type": "resistor", "name": "R1_0", "nodes": ["ap0_0", "ap1_0"], "resistance_ohm": 0.01509},
+    {"type": "resistor", "name": "R3_0", "nodes": ["an0_0", "an1_0"], "resistance_ohm": 0.005254},
+    {"type": "resistor", "name": "R4_0", "nodes": ["an1_0", "an2_0"], "resistance_ohm": 1.099e-06},
+    {"type": "voltage_source", "name": "E5_0", "nodes": ["as_0", "an0_0"], "waveform": {"type": "dc", "value": 463.5}},
+    {"type": "resistor", "name": "R6_0", "nodes": ["as_0", "ap0_0"], "resistance_ohm": 0.008950271813613521},
+    {"type": "capacitor", "name": "C11_0", "nodes": ["an1_0", "gnd"], "capacitance_f": 2.101e-07},
+    {"type": "nonlinear_resistor", "name": "N18_0", "nodes": ["gnd", "an1_0"], "characteristic": {"type": "table", "symmetric": true, "voltage_v": [463.5, 605.808], "current_a": [0.0, 287400.0]}},
+    {"type": "resistor", "name": "R24_0", "nodes": ["bp0_0", "bp1_0"], "resistance_ohm": 0.003705},
+    {"type": "resistor", "name": "R25_0", "nodes": ["bp1_0", "bp2_0"], "resistance_ohm": 0.005708836276083467},
+    {"type": "resistor", "name": "R26_0", "nodes": ["bn0_0", "bn1_0"], "resistance_ohm": 0.565141011235955},
+    {"type": "resistor", "name": "R27_0", "nodes": ["bn1_0", "bn2_0"], "resistance_ohm": 0.005674},
+    {"type": "voltage_source", "name": "E28_0", "nodes": ["bs_0", "bn0_0"], "waveform": {"type": "dc", "value": 4209.0}},
+    {"type": "resistor", "name": "R29_0", "nodes": ["bs_0", "bp0_0"], "resistance_ohm": 0.09796227929373996},
+    {"type": "capacitor", "name": "C34_0", "nodes": ["bn1_0", "gnd"], "capacitance_f": 4.596e-09},
+    {"type": "resistor", "name": "R39_0", "nodes": ["bp2_0", "gnd"], "resistance_ohm": 6309000000000.0},
+    {"type": "nonlinear_resistor", "name": "N43_0", "nodes": ["ap1_0", "bn2_0"], "characteristic": {"type": "table", "symmetric": true, "voltage_v": [2521.0, 3286.07], "current_a": [0.0, 582.8]}}
+  ],
+  "outputs": [{"type": "node_voltage", "node": "ap0_0"}, {"type": "node_voltage", "node": "ap1_0"}, {"type": "node_voltage", "node": "an0_0"}, {"type": "node_voltage", "node": "an1_0"}, {"type": "node_voltage", "node": "an2_0"}, {"type": "node_voltage", "node": "as_0"}, {"type": "node_voltage", "node": "bp0_0"}, {"type": "node_voltage", "node": "bp1_0"}, {"type": "node_voltage", "node": "bp2_0"}, {"type": "node_voltage", "node": "bn0_0"}, {"type": "node_voltage", "node": "bn1_0"}, {"type": "node_voltage", "node": "bn2_0"}, {"type": "node_voltage", "node": "bs_0"}]
+},
+"path": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {"method": "2s-dirk", "switching": "interpolated", "linear_solver": "auto", "partitioning": "off", "initialization": "steady_state", "time_step_s": 1e-06, "end_time_s": 1e-06},
+  "components": [
+    {"type": "current_source", "name": "J4", "nodes": ["n1", "gnd"], "waveform": {"type": "dc", "value": 0.2909699793}},
+    {"type": "vccs", "name": "G7", "output": ["n0", "gnd"], "control": ["n0", "gnd"], "transconductance_s": -0.03617050823},
+    {"type": "diode", "name": "D9", "nodes": ["n0", "gnd"], "on_resistance_ohm": 0.00647411932, "off_resistance_ohm": 1313292.558},
+    {"type": "diode", "name": "D10", "nodes": ["n1", "n0"], "on_resistance_ohm": 0.09544713829, "off_resistance_ohm": 131501.9807},
+    {"type": "nonlinear_resistor", "name": "Z11", "nodes": ["n0", "gnd"], "characteristic": {"type": "table", "symmetric": false, "voltage_v": [-28.92111503, 0.0, 17.12854563, 22.53155823], "current_a": [-0.01501009912, 0.0, 0.0, 915.7107603]}}
+  ],
+  "controls": [],
+  "outputs": [{"type": "node_voltage", "node": "n0"}, {"type": "node_voltage", "node": "n1"}]
+},
+"released": {
+  "format": "openkeito-model",
+  "version": "0.24",
+  "simulation": {"method": "2s-dirk", "switching": "interpolated", "linear_solver": "dense", "partitioning": "auto", "initialization": "steady_state", "time_step_s": 1e-06, "end_time_s": 1e-06},
+  "components": [
+    {"type": "resistor", "name": "R1", "nodes": ["a", "gnd"], "resistance_ohm": 64.0},
+    {"type": "current_source", "name": "J2", "nodes": ["gnd", "a"], "waveform": {"type": "dc", "value": 8.0}},
+    {"type": "current_source", "name": "J4", "nodes": ["gnd", "b"], "waveform": {"type": "dc", "value": -1.0}},
+    {"type": "resistor", "name": "R5", "nodes": ["b", "a"], "resistance_ohm": 1024.0},
+    {"type": "resistor", "name": "R6", "nodes": ["gnd", "c"], "resistance_ohm": 1.0},
+    {"type": "current_source", "name": "J7", "nodes": ["gnd", "c"], "waveform": {"type": "dc", "value": 16.0}},
+    {"type": "resistor", "name": "R8", "nodes": ["b", "c"], "resistance_ohm": 4.0},
+    {"type": "current_source", "name": "J10", "nodes": ["gnd", "d"], "waveform": {"type": "dc", "value": 2.0}},
+    {"type": "ccvs", "name": "H", "output": ["gnd", "o"], "sense": ["m", "gnd"], "transresistance_ohm": -4.0},
+    {"type": "inductor", "name": "L12", "nodes": ["m", "o"], "inductance_h": 0.001},
+    {"type": "nonlinear_resistor", "name": "Z13", "nodes": ["c", "m"], "characteristic": {"type": "table", "symmetric": true, "voltage_v": [2.0, 4.0], "current_a": [0.0, 8.0]}},
+    {"type": "vccs", "name": "G14", "output": ["b", "d"], "control": ["a", "d"], "transconductance_s": -4.0},
+    {"type": "vccs", "name": "G15", "output": ["b", "a"], "control": ["b", "d"], "transconductance_s": 4.0},
+    {"type": "vccs", "name": "G16", "output": ["c", "a"], "control": ["gnd", "c"], "transconductance_s": 4.0},
+    {"type": "diode", "name": "D17", "nodes": ["o", "d"], "on_resistance_ohm": 0.0009765625, "off_resistance_ohm": 1048576.0},
+    {"type": "diode", "name": "D18", "nodes": ["d", "b"], "on_resistance_ohm": 0.0009765625, "off_resistance_ohm": 1048576.0},
+    {"type": "diode", "name": "D19", "nodes": ["b", "o"], "on_resistance_ohm": 0.0009765625, "off_resistance_ohm": 1048576.0},
+    {"type": "diode", "name": "D20", "nodes": ["b", "c"], "on_resistance_ohm": 0.0009765625, "off_resistance_ohm": 1048576.0},
+    {"type": "diode", "name": "D21", "nodes": ["gnd", "a"], "on_resistance_ohm": 0.0009765625, "off_resistance_ohm": 1048576.0},
+    {"type": "diode", "name": "D22", "nodes": ["c", "gnd"], "on_resistance_ohm": 0.0009765625, "off_resistance_ohm": 1048576.0}
+  ],
+  "outputs": [{"type": "node_voltage", "node": "a"}, {"type": "node_voltage", "node": "b"}, {"type": "node_voltage", "node": "c"}, {"type": "node_voltage", "node": "d"}, {"type": "node_voltage", "node": "o"}, {"type": "node_voltage", "node": "m"}]
+}
+}

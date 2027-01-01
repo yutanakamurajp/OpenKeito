@@ -30,7 +30,9 @@ use openkeito_model as model;
 
 use super::fd_line::{convolution, steady_state};
 use super::lines::Waves;
-use super::{add, inject, phasor, stamp_conductance_matrix, volt, Element, Mat, Node, Stage};
+use super::{
+    add, both_rhs, inject, phasor, stamp_conductance_matrix, volt, Element, Mat, Node, Stage,
+};
 use crate::element::BergeronLine;
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
@@ -297,6 +299,13 @@ impl VectorStates {
         self.saved.1.clone_from(&self.slope);
     }
 
+    /// `Element::keep_share` for the states.
+    fn keep_share(&mut self, share: f64) {
+        for (x, &x0) in self.start.iter_mut().zip(&self.saved.0) {
+            *x = x0 + (*x - x0) * share;
+        }
+    }
+
     fn restore(&mut self) {
         self.start.clone_from(&self.saved.0);
         self.slope.clone_from(&self.saved.1);
@@ -409,10 +418,12 @@ impl<const M: usize> Element for PdEnd<M> {
         let g = [[1.0; M]; M];
         stamp_conductance_matrix(m, &self.nodes, &[None; M], &g, self.n);
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        let j = self.known(stage);
-        for (node, j) in self.nodes.iter().zip(&j).take(self.n) {
-            inject(b, *node, None, *j);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            let j = self.known(stage);
+            for (node, j) in self.nodes.iter().zip(&j).take(self.n) {
+                inject(b, *node, None, *j);
+            }
         }
     }
     /// Current p: from node p into the end.
@@ -432,6 +443,12 @@ impl<const M: usize> Element for PdEnd<M> {
         self.states.save();
         if let Some(c) = &mut self.correction {
             c.save();
+        }
+    }
+    fn keep_share(&mut self, share: f64) {
+        self.states.keep_share(share);
+        if let Some(c) = &mut self.correction {
+            c.keep_share(share);
         }
     }
     fn restore(&mut self) {
@@ -924,13 +941,15 @@ impl<const M: usize> Element for PdLink<M> {
         Ok(())
     }
     fn stamp(&self, _alpha: f64, _m: &mut dyn Stamp) {}
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        // -sum_g g(t - tau_g) of the other end into the line: a current
-        // out of the line, as the end of a bergeron_line.
-        let r = self.received_once(stage);
-        for (nodes, r) in self.ends.iter().zip(&r) {
-            for (node, r) in nodes.iter().zip(r).take(self.n) {
-                inject(b, *node, None, -r);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            // -sum_g g(t - tau_g) of the other end into the line: a current
+            // out of the line, as the end of a bergeron_line.
+            let r = self.received_once(stage);
+            for (nodes, r) in self.ends.iter().zip(&r) {
+                for (node, r) in nodes.iter().zip(r).take(self.n) {
+                    inject(b, *node, None, -r);
+                }
             }
         }
     }
@@ -1006,12 +1025,12 @@ impl<const M: usize> Element for PdLink<M> {
         // A switching action can make f jump: as `FdLink::advance`, the value
         // of f just after it is taken back from the two solutions after it,
         // and the interval integrated again from it, for every group.
-        if let (Some((at, first)), Some(after)) =
+        if let (Some((at, first, solved_for)), Some(after)) =
             (self.delays[0].action_sampled(), self.after.take())
         {
             let marks = after.2;
-            if position > first && first > at {
-                let back = (first - at) / (position - first);
+            if position > solved_for && first > at {
+                let back = (solved_for - at) / (position - solved_for);
                 let mut start = [[0.0; M]; 2];
                 for end in 0..2 {
                     for p in 0..n {
@@ -1123,6 +1142,12 @@ impl<const M: usize> Element for PdLink<M> {
         self.saved.3.clone_from(&self.after);
         self.saved_stages.0.clone_from(&self.stages);
         self.saved_stages.1 = self.last_action;
+    }
+    fn keep_share(&mut self, share: f64) {
+        let corrections = self.corrections.iter_mut().flatten();
+        for states in self.admittances.iter_mut().chain(corrections) {
+            states.keep_share(share);
+        }
     }
     fn restore(&mut self) {
         self.changed();
@@ -1238,5 +1263,81 @@ impl<const M: usize> Element for PdLink<M> {
             unknowns.dedup();
             unknowns
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_of_a_part_is_kept_of_the_states_of_both_ends() {
+        // Yc and the correction with one pole each, held at v for one stage of
+        // backward Euler of the length w: x' = q x + v from x0 gives
+        // x1 = (x0/w + v)/(1/w - q). A part of the length l keeps
+        // x0 + l/w (x1 - x0), in the two ends and in the link between them.
+        let (q, x0, v) = ([-3e4, -8e4], [2e-3, -5e-3], [40.0, -70.0]);
+        let (w, l) = (5e-6, 1.5e-6);
+        let one = |q: f64, r: f64| {
+            let residue: model::ResidueMatrix = vec![vec![model::PoleValue::Real(r)]];
+            MatrixRational::new(
+                1,
+                Some(&[vec![0.01]]),
+                &[model::PoleValue::Real(q)],
+                &[residue],
+            )
+        };
+        let (yc, yp) = (one(q[0], 1e2), one(q[1], 3e1));
+        let mut link = PdLink::<1>::new(
+            "L".into(),
+            [Some(0)],
+            [Some(1)],
+            yc.clone(),
+            Some(yp.clone()),
+            vec![MatrixRational::new(1, Some(&[vec![1.0]]), &[], &[])],
+            vec![1e-4],
+        );
+        let ends = [0, 1]
+            .map(|node| PdEnd::<1>::new("E".into(), [Some(node)], yc.clone(), Some(yp.clone())));
+        let stages = Stages::new(model::Method::TwoStageDirk, 1e-4);
+        let wide = Stage {
+            alpha: 1.0 / w,
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: true,
+        };
+        let part = |e: &mut dyn Element| {
+            e.begin_part(0.0, l, false);
+            e.save();
+            e.advance(&wide, &v);
+            e.keep_share(l / w);
+        };
+        let right = |states: &VectorStates, q: f64, end: usize| {
+            let x1 = (x0[end] / w + v[end]) / (1.0 / w - q);
+            let expected = x0[end] + l / w * (x1 - x0[end]);
+            let x = states.start[0];
+            assert!(
+                (x - expected).norm() < 1e-12 * expected.abs(),
+                "end {end}: {x} {expected}"
+            );
+        };
+        link.prepare(&stages).unwrap();
+        for (end, x0) in x0.into_iter().enumerate() {
+            link.admittances[end].start[0] = Complex64::new(x0, 0.0);
+            link.corrections[end].as_mut().unwrap().start[0] = Complex64::new(x0, 0.0);
+        }
+        part(&mut link);
+        for end in 0..2 {
+            right(&link.admittances[end], q[0], end);
+            right(link.corrections[end].as_ref().unwrap(), q[1], end);
+        }
+        for (end, mut e) in ends.into_iter().enumerate() {
+            e.prepare(&stages).unwrap();
+            e.states.start[0] = Complex64::new(x0[end], 0.0);
+            e.correction.as_mut().unwrap().start[0] = Complex64::new(x0[end], 0.0);
+            part(&mut e);
+            right(&e.states, q[0], end);
+            right(e.correction.as_ref().unwrap(), q[1], end);
+        }
     }
 }

@@ -15,7 +15,8 @@ mod fd_line;
 mod lines;
 mod loads;
 mod machines;
-mod nonlinear;
+pub(crate) mod nonlinear;
+pub(crate) use nonlinear::Segmented;
 mod passive;
 mod pd_line;
 mod sources;
@@ -39,11 +40,42 @@ pub(crate) use transformers::*;
 
 use openkeito_model::{Corner, Diagnostic};
 
-use crate::linalg::{Complex64, RealPart, Scalar, Stamp};
+use crate::linalg::{AddTo, Complex64, Keeping, RealPart, Scalar, Stamp};
 use crate::sim::Stages;
+
+/// `Element::rhs` and `Element::rhs_keeping` from one body, in which `b` is
+/// either a slice or a `Keeping` (`AddTo`).
+macro_rules! both_rhs {
+    (fn rhs(&$self:ident, $t:ident, $stage:ident, $b:ident) $body:block) => {
+        fn rhs(&$self, $t: f64, $stage: &Stage, $b: &mut [f64]) $body
+        fn rhs_keeping(&$self, $t: f64, $stage: &Stage, $b: &mut crate::linalg::Keeping) $body
+    };
+}
+pub(crate) use both_rhs;
 
 /// Index of a node voltage among the unknowns; `None` is the reference node.
 pub type Node = Option<usize>;
+
+/// How an element holds the voltage between its ends where a switch acts (`Element::holds`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hold {
+    /// A capacitor: its voltage does not jump.
+    Capacitor,
+    /// A voltage source: its voltage does not depend on the switch.
+    Source,
+    /// A resistor of so many siemens: by the current that flows on in it.
+    Resistor(f64),
+}
+
+/// What an element can write between two nodes (`Element::conductance_range`).
+pub struct Range {
+    pub a: Node,
+    pub b: Node,
+    /// The least that joins them; 0 where nothing does in some state.
+    pub least: f64,
+    /// The largest entry in the equation of a node.
+    pub most: f64,
+}
 
 /// A branch without resistance in the dc solution of the steady state: its
 /// voltage does not depend on its current.
@@ -93,6 +125,19 @@ pub struct Stage {
     pub commit: bool,
 }
 
+/// A state of an element over a stage (`Element::states`).
+#[derive(Debug, Clone, Copy)]
+pub struct State {
+    /// A current, otherwise a voltage.
+    pub is_current: bool,
+    /// At the start of the step and in the solution of the stage.
+    pub start: f64,
+    pub end: f64,
+    /// Its derivative in the stage before and in this one.
+    pub f_prev: f64,
+    pub f: f64,
+}
+
 impl Stage {
     /// True for the negligible step at t = 0+ (`Stages::initial`), which
     /// either starts at `time_fraction == 0.0` (first trapezoidal stage) or
@@ -122,38 +167,63 @@ pub struct Tolerance {
     /// It does not grow with the condition estimate (ADR 0013).
     pub current: f64,
     /// The rounding of an ill-conditioned matrix relative to the potentials
-    /// of the terminals of an element (1e-14 times the condition estimate
-    /// when that is above 1e-6, otherwise 0): see `voltage_between`.
+    /// of the terminals of an element: see `voltage_between`. 1e-14 times the
+    /// condition estimate when that is above 1e-6, otherwise 0; less where that
+    /// alone would keep an element in its state and the rounding of its voltage
+    /// was measured (`Simulator::tolerance`).
     pub rounding: f64,
 }
 
 /// Grid points in a row at which the rounding part of its voltage threshold
-/// must hold a diode or thyristor blocking before W274 reports it.
+/// must hold a diode or thyristor blocking, or a gap open, before W274 reports it.
 pub const HOLD_GRID_POINTS: u32 = 10;
 
-/// A diode or a fired thyristor that the rounding part of its voltage
-/// threshold held blocking (W274, #309): its forward voltage was above the
-/// threshold of every element (`Tolerance::voltage`) but not above the
-/// rounding of the potentials of its terminals
-/// (`Tolerance::voltage_between`), at `HOLD_GRID_POINTS` grid points in a row
-/// or more.
+/// How the rounding part of its voltage threshold held an element.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Held {
+    /// A diode or a fired thyristor, blocking.
+    Blocking,
+    /// A gap, open; its sparkover voltage.
+    Open(f64),
+    /// A gap that sparked over, conducting after its voltage changed its sign.
+    Conducting,
+}
+
+/// An element that the rounding part of its voltage threshold held in its state
+/// (W274, #309, #391). The voltage beyond which it changes was passed by more
+/// than the threshold of every element (`Tolerance::voltage`), but not by more
+/// than the rounding of the potentials of its terminals
+/// (`Tolerance::voltage_between`). `RoundingWatch` says how often it has to be.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoundingHold {
+    pub held: Held,
     /// The first grid point of the first such run of grid points.
     pub time_s: f64,
-    /// At the grid point where that run reached `HOLD_GRID_POINTS`: the
-    /// forward voltage, the two thresholds, the larger terminal potential
-    /// and the condition estimate.
+    /// At the grid point where that run reached `HOLD_GRID_POINTS` (of a gap,
+    /// the last solution of the run): the forward voltage (the voltage of an open
+    /// gap, the reverse voltage of a conducting one), the two thresholds and the
+    /// larger terminal potential.
     pub voltage_v: f64,
     pub base_v: f64,
     pub threshold_v: f64,
     pub potential_v: f64,
-    pub condition: f64,
     /// Every grid point at which it was held, in runs of any length.
     pub grid_points: u64,
 }
 
-/// Counts the grid points in a row at which an element was held blocking by
+/// The state of a gap in a solution, for `RoundingWatch::note_gap`.
+#[derive(Debug, Clone, Copy)]
+pub struct GapSeen {
+    /// The direction in which it conducts, +1 or -1; 0 when it is open.
+    pub direction: i8,
+    pub sparkover_v: f64,
+    /// The potentials of its terminals.
+    pub terminals: (f64, f64),
+    /// In a trial solution after an action, not at a grid point.
+    pub trial: bool,
+}
+
+/// Counts the grid points in a row at which an element was held in its state by
 /// the rounding part of its threshold (`RoundingHold`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoundingWatch {
@@ -164,6 +234,8 @@ pub struct RoundingWatch {
     last: f64,
     grid_points: u64,
     first: Option<RoundingHold>,
+    /// The last hold of an open gap (`note_gap`).
+    pending: Option<RoundingHold>,
 }
 
 impl Default for RoundingWatch {
@@ -174,6 +246,7 @@ impl Default for RoundingWatch {
             last: f64::NEG_INFINITY,
             grid_points: 0,
             first: None,
+            pending: None,
         }
     }
 }
@@ -202,15 +275,85 @@ impl RoundingWatch {
             first.grid_points = self.grid_points;
         } else if self.streak >= HOLD_GRID_POINTS {
             self.first = Some(RoundingHold {
+                held: Held::Blocking,
                 time_s: self.start,
                 voltage_v: v,
                 base_v: tol.voltage,
                 threshold_v: threshold,
                 potential_v: va.abs().max(vb.abs()),
-                condition: tol.rounding / 1e-14,
                 grid_points: self.grid_points,
             });
         }
+    }
+
+    /// `note` for a gap, at the grid point `t` or in a trial solution after an
+    /// action there.
+    ///
+    /// A gap conducts on once it sparked over, so one solution beyond its
+    /// sparkover voltage is enough to miss a sparkover: the hold is reported when
+    /// the voltage falls below again while the gap is open, and after
+    /// `HOLD_GRID_POINTS`. One that sparks over after all is late by a few steps
+    /// and not reported.
+    ///
+    /// A conducting gap that is held at a grid point clears a step late or more,
+    /// and carries a current in reverse until then: that is reported at once.
+    pub fn note_gap(&mut self, t: f64, gap: GapSeen, tol: &Tolerance) {
+        let open = gap.direction == 0;
+        if !open {
+            self.streak = 0;
+        }
+        // The trials at `t` come after the grid point. That of a conducting gap
+        // tells nothing: the grid point that follows does.
+        if t < self.last || (t == self.last && !gap.trial) || (!open && gap.trial) {
+            return;
+        }
+        let (va, vb) = gap.terminals;
+        let (voltage, held) = if open {
+            ((va - vb).abs(), Held::Open(gap.sparkover_v))
+        } else {
+            (f64::from(-gap.direction) * (va - vb), Held::Conducting)
+        };
+        let beyond = if open {
+            voltage - gap.sparkover_v
+        } else {
+            voltage
+        };
+        let threshold = tol.voltage_between(va, vb);
+        if beyond > tol.voltage && beyond <= threshold {
+            if self.streak == 0 {
+                self.start = t;
+            }
+            if self.streak == 0 || t > self.last {
+                self.streak = self.streak.saturating_add(1);
+                self.grid_points += 1;
+            }
+            let hold = RoundingHold {
+                held,
+                time_s: self.start,
+                voltage_v: voltage,
+                base_v: tol.voltage,
+                threshold_v: threshold,
+                potential_v: va.abs().max(vb.abs()),
+                grid_points: self.grid_points,
+            };
+            if let Some(first) = self.first.as_mut() {
+                first.grid_points = self.grid_points;
+            } else if !open || self.streak >= HOLD_GRID_POINTS {
+                self.first = Some(hold);
+            }
+            self.pending = Some(hold);
+        } else if !gap.trial {
+            if self.streak > 0 && self.first.is_none() {
+                self.first = self.pending;
+            }
+            self.streak = 0;
+        }
+        self.last = t;
+    }
+
+    /// `hold` of a gap at the end of the run: one that still lasts counts.
+    pub fn gap_hold(&self) -> Option<RoundingHold> {
+        self.first.or(self.pending.filter(|_| self.streak > 0))
     }
 
     /// The first run of `HOLD_GRID_POINTS` grid points or more.
@@ -249,6 +392,11 @@ pub enum OperatingPoint {
     /// The element moved its operating point and its `stamp` changed: the
     /// matrix is factorized again before the stage is solved again.
     MatrixChanged,
+    /// The element has not moved, but does not agree either: its search has
+    /// contradicted itself close to a breakpoint. The rounding of the
+    /// solution does that, and so do other elements that move at the same
+    /// time. The solver finds out which, when nothing else moves any more.
+    Doubtful,
 }
 
 /// What an element did with the control signals it read at the start of a
@@ -281,18 +429,61 @@ pub enum SignalResponse {
     Restamped,
 }
 
+impl SignalResponse {
+    /// True for a switching action, not for a value that changed.
+    pub(crate) fn switches(self) -> bool {
+        matches!(self, SignalResponse::Switched(_) | SignalResponse::Fired)
+    }
+}
+
 /// How often the signal of an element that limits it (a controlled
 /// resistor, inductor or capacitor, the temperature of an electrolyzer stack) was outside its limits, in grid points (for warning W272).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LimitedSignal {
     pub below: u64,
     pub above: u64,
+    /// Grid points at which the element answered `SignalResponse::Restamped`
+    /// (for warning W279).
+    pub restamped: u64,
+}
+
+/// What the iteration of the dc solution moves in an element
+/// (`Element::dc_state`).
+#[derive(Clone, PartialEq)]
+pub enum DcState {
+    None,
+    /// Whether a diode conducts.
+    Diode(bool),
+    /// The voltage at which a converter is linearized.
+    Converter(f64),
+    /// The segment of a nonlinear resistor, with the range of its search.
+    Search(nonlinear::Search),
+    /// The line of an electrolyzer stack: its current, its slope, and whether
+    /// the last move kept the slope.
+    Line(f64, f64, bool),
+}
+
+/// The dc side of a converter: a constant power between two nodes.
+#[derive(Clone, Copy, Debug)]
+pub struct DcSide {
+    pub a: Node,
+    pub b: Node,
+    /// The power drawn from the nodes, in watt; negative where the converter
+    /// feeds them.
+    pub power_w: f64,
+    pub rated_v: f64,
 }
 
 /// An element is `Send`: the parts of a divided circuit are solved on
 /// several threads, each element by one thread at a time.
 pub trait Element: Send {
     fn name(&self) -> &str;
+    /// The type of the element, so that a test can tell that it reached
+    /// every type (`netlist/trial_tests.rs`). Only in the tests of the crate.
+    #[cfg(test)]
+    fn type_label(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
     /// Number of extra unknowns (branch currents) the element needs.
     fn aux_count(&self) -> usize {
         0
@@ -326,7 +517,15 @@ pub trait Element: Send {
         self.stamp(1.0, m);
     }
     /// Adds the element's sources and history terms to the right-hand side.
+    /// Written with `both_rhs`, together with `rhs_keeping`.
     fn rhs(&self, _t: f64, _stage: &Stage, _b: &mut [f64]) {}
+    /// `rhs` into a sum that keeps the rounding of its additions, for the parts
+    /// that t = 0+ solved by sums and for those that float or did
+    /// (`sim/accept.rs`). What flows from one node to another is one
+    /// value, written with either sign (`inject`): the two cancel in the sum of
+    /// the equations of a set of nodes that holds both. A method of its own,
+    /// so that `rhs` of all other parts holds nothing of it.
+    fn rhs_keeping(&self, _t: f64, _stage: &Stage, _b: &mut Keeping) {}
     /// Current `k` (phase k, or winding k) for the stage solution `x`. Call
     /// before `advance`.
     fn current(&self, k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64;
@@ -355,8 +554,10 @@ pub trait Element: Send {
     /// Compares the operating point with the solution `x` of a stage at time
     /// `t`. When they disagree, the element moves its operating point and
     /// says what changed; the solver then solves the same stage again and
-    /// asks again, until every element answers `Consistent` (or stops with
-    /// E205 after `MAX_OPERATING_POINT_ITERATIONS` solutions). Called before
+    /// asks again, until every element answers `Consistent`. After
+    /// `MAX_OPERATING_POINT_ITERATIONS` solutions the piecewise-linear
+    /// branches of the part are searched together (`sim/segments.rs`), and
+    /// the run stops with E205 where that does not end either. Called before
     /// `advance`, and also on solutions that are not kept (t = 0+, the trial
     /// solution that settles the diode states): the operating point is a
     /// guess for the next solution, not a state, so `save` and `restore`
@@ -364,6 +565,32 @@ pub trait Element: Send {
     /// point.
     fn update_operating_point(&mut self, _t: f64, _stage: &Stage, _x: &[f64]) -> OperatingPoint {
         OperatingPoint::Consistent
+    }
+    /// The piecewise-linear branch of an element whose operating point is the
+    /// segment of its characteristic, as the common search over all of them
+    /// sees it (`sim/segments.rs`). `None` for every other element, and
+    /// while the characteristic is not in the circuit (an open gap).
+    fn segmented(&self) -> Option<&dyn Segmented> {
+        None
+    }
+    fn segmented_mut(&mut self) -> Option<&mut dyn Segmented> {
+        None
+    }
+    /// The ports of an element that it does not join to each other, for the
+    /// search of floating parts (`crate::charge`).
+    fn isolated_ports(&self) -> Option<Vec<Port>> {
+        self.separate_ports()
+    }
+    /// For an element that is a conductance between two nodes, or an ideal short
+    /// or nothing, whose value changes in a run: what bounds it in every state
+    /// it can have (`crate::charge`). `None` where that is not known.
+    fn conductance_range(&self) -> Option<Range> {
+        None
+    }
+    /// True for an element that is nothing but capacitances: it holds the
+    /// common potential of a floating part only by its charge (`crate::charge`).
+    fn is_capacitive(&self) -> bool {
+        false
     }
     /// Number of capacitances of the element whose currents are unknowns of
     /// their own in the solution at t = 0+ (`sim/start.rs`).
@@ -390,8 +617,30 @@ pub trait Element: Send {
     /// the node voltages). `None` when they follow from the node voltages as in
     /// any other stage.
     fn set_start_currents(&mut self, _i: Option<&[f64]>) {}
+    /// Drops what the iteration of the operating point learned from the
+    /// solutions so far, which rounding alone fixed: it starts again from the
+    /// states.
+    fn forget_operating_point(&mut self) {}
     /// Updates the element's state from the stage solution `x`.
     fn advance(&mut self, _stage: &Stage, _x: &[f64]) {}
+    /// True for an element that gives its states (`states`). The answer is
+    /// fixed for the run.
+    fn has_states(&self) -> bool {
+        false
+    }
+    /// Gives its states over `stage` with the solution `x`, currents of
+    /// inductances and voltages of capacitances (`sim/overshoot.rs`). Call
+    /// before `advance`.
+    fn states(&self, _stage: &Stage, _x: &[f64], _give: &mut dyn FnMut(State)) {}
+    /// Of the states that `states` would give, in its order, only what needs no
+    /// solution: `State::is_current`, `start` and `f_prev`, to the last bit.
+    fn starts(&self, _give: &mut dyn FnMut(bool, f64, f64)) {}
+    /// The slope and the intercept of the present segment of a resistance with
+    /// a characteristic of its own (`sim/overshoot.rs`). `None` for the other
+    /// elements; which of the two is fixed for the run.
+    fn curve(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// How many derivatives the element carries from step to step that the run
     /// watches for an alternation that grows under the trapezoidal rule (W225):
     /// one per capacitance (C dv/dt, a current) or inductance (L di/dt, a
@@ -406,6 +655,21 @@ pub trait Element: Send {
     }
     /// Writes the watched values into `out` (`derivative_count` long).
     fn derivatives(&self, _out: &mut [f64]) {}
+    /// The watched value of an element that has one: what `derivatives` writes.
+    /// (A single value is asked for in this way, which is faster.)
+    fn derivative(&self) -> f64 {
+        let mut value = [0.0];
+        self.derivatives(&mut value);
+        value[0]
+    }
+    /// Writes the capacitance (F) or inductance (H) behind each watched value
+    /// into `out` (of a matrix, the sum of the absolute values of the row),
+    /// and returns the largest |current| (A) that an inductance carries now,
+    /// 0 for a capacitance: what the rounding of the watched value is
+    /// measured with (`sim/alternation.rs`).
+    fn rounding_terms(&self, _out: &mut [f64]) -> f64 {
+        0.0
+    }
     /// Called at the start of a step at time `t`; pushes the switching
     /// actions taken now, each with the name of the switching element.
     /// `tol` absorbs rounding when comparing times.
@@ -438,11 +702,18 @@ pub trait Element: Send {
     fn waiting_to_open(&self) -> bool {
         false
     }
+    /// `waiting_to_open`, or the same for a closing at a voltage zero.
+    fn waiting_for_a_zero(&self) -> bool {
+        self.waiting_to_open()
+    }
     /// An unknown of the element when its own equations cannot be solved at
     /// angular frequency `omega` (its phasor stamp would not be finite).
     fn phasor_singular(&self, _omega: f64) -> Option<usize> {
         None
     }
+    /// Called once, when the solution at t = 0+ is complete and before the
+    /// first step.
+    fn started(&mut self) {}
     /// True for an element that reads control signals. Only these elements
     /// are given the signals by `read_signals`. The answer is fixed for the
     /// run.
@@ -486,6 +757,22 @@ pub trait Element: Send {
     fn save(&mut self) {}
     /// Returns to the state stored by `save`.
     fn restore(&mut self) {}
+    /// Keeps only `share` of the change since `save` of every state whose
+    /// derivative a stage solves for. A part that cannot be solved with its own
+    /// stage coefficient is solved with that of a longer one, and the state then
+    /// goes on by its derivative over the length of the part
+    /// (`Simulator::step_split`). What follows the time itself (the waves on a
+    /// line) or only records the solution is not changed.
+    fn keep_share(&mut self, _share: f64) {}
+    /// The current `i` that the element has in the solution of a stage
+    /// (`current`), after only `share` of the change since the start of the part,
+    /// as `keep_share` leaves the states. Only where the current is a state or
+    /// follows from one (a coil): it is known at the end of the part although the
+    /// solution lies ahead of it. What follows the voltage of the solution stays as
+    /// it is. Asked for before `advance`.
+    fn share_of_current(&self, _k: usize, i: f64, _share: f64) -> f64 {
+        i
+    }
 
     // Switching instants within a step (`simulation.switching` =
     // "interpolated"). The solver then splits a step at every switching
@@ -559,7 +846,9 @@ pub trait Element: Send {
     /// source jumps. No action, but with switching instants within steps the
     /// solver ends a part there too, so that no stage formula is laid across
     /// the corner; of too many in one step it takes the sharp ones
-    /// (`sim::split::scheduled_times`). Fixed for the run.
+    /// (`sim::split::scheduled_times`). Under the trapezoidal rule the steps
+    /// after each of them take other stages (`sim::corners`). Fixed for the
+    /// run.
     fn corners(&self) -> Vec<Corner> {
         Vec::new()
     }
@@ -661,8 +950,23 @@ pub trait Element: Send {
     /// At a grid point `t` at which the states are checked against the
     /// solution `x`, before a contradicted state changes: a diode or
     /// thyristor notes whether only the rounding part of its voltage
-    /// threshold holds it blocking (`RoundingWatch`, W274).
+    /// threshold holds it blocking, a gap whether that alone keeps it open or
+    /// conducting (`RoundingWatch`, W274).
     fn note_rounding_hold(&mut self, _t: f64, _x: &[f64], _tol: &Tolerance) {}
+    /// The terminals of an element whose state follows from the voltage between
+    /// them (`parts::measured_rounding`).
+    fn terminals(&self) -> Option<(Node, Node)> {
+        None
+    }
+    /// `note_rounding_hold` in a trial solution `x` after an action at `t`, in
+    /// which the states hold: a gap can be beyond its sparkover voltage there
+    /// alone.
+    fn note_trial_hold(&mut self, _t: f64, _x: &[f64], _tol: &Tolerance) {}
+    /// Its ends, and how it holds the voltage between them where a switch acts
+    /// (`sim::snubbers::snubbers`).
+    fn holds(&self) -> Option<(Node, Node, Hold)> {
+        None
+    }
     /// What `note_rounding_hold` found: the first run of grid points at
     /// which the element was held, if one was long enough.
     fn rounding_hold(&self) -> Option<RoundingHold> {
@@ -688,11 +992,79 @@ pub trait Element: Send {
     fn damps_after_closing(&self) -> bool {
         false
     }
-    /// The voltage across an element that `damps_after_closing`, in the
+    /// True for a blocking thyristor that a forward voltage would turn on: it
+    /// conducts on, also when that voltage is over at once.
+    fn may_fire(&self) -> bool {
+        false
+    }
+    /// True for a conducting thyristor whose gate is off: once its current has come to
+    /// zero, it stays off, unless a forward voltage returns within the turn-off time
+    /// that starts then. (A turn-off time that runs since an earlier end of its current
+    /// says nothing: a trial step can have started it.)
+    fn may_go_out(&self) -> bool {
+        false
+    }
+    /// The current of a thyristor with a turn-off time that was opened at the
+    /// present instant comes to zero only at `t`: the turn-off time counts from then.
+    fn stopped_at(&mut self, _t: f64) {}
+    /// A reversal of its current that began at `t` and lasted for less than
+    /// `sim::switching::SHORT_REVERSAL_S` put the thyristor out (W278). As the state
+    /// itself, the count is no part of what `save` stores: the states are settled
+    /// at an instant, before the part of the step that can be discarded.
+    fn note_short_reversal(&mut self, _t: f64) {}
+    /// The element conducts from the instant `t` on: where it had gone out at the same
+    /// instant (a thyristor within its turn-off time), it has not switched, and
+    /// what `note_short_reversal` counted there is taken back.
+    fn closed_again(&mut self, _t: f64) {}
+    /// True for a thyristor for which `reversal_over` can find a reversal to report
+    /// (W278): one whose turn-off time is shorter than all of them. Fixed for the run.
+    fn measures_reversals(&self) -> bool {
+        false
+    }
+    /// Told after every part of a step that is kept, from `ta` to `te` and with the
+    /// solution `x` at its end, in the order of time and only with switching instants
+    /// placed within the steps. A forward voltage above `forward_v` is one. A part at whose end
+    /// `awaits_reversal` is false may be left out.
+    ///
+    /// Once after a thyristor went out: the instant at which it did, and how long
+    /// its voltage was in reverse from the zero of its current on, when a forward
+    /// voltage is back about `sim::SHORT_REVERSAL_S` after that at the latest.
+    fn reversal_over(
+        &mut self,
+        _ta: f64,
+        _te: f64,
+        _x: &[f64],
+        _forward_v: f64,
+    ) -> Option<(f64, f64)> {
+        None
+    }
+    /// `reversal_over` has something to do when it is told of the next part: the thyristor
+    /// measures a reversal, or it went out or began to conduct since the last part.
+    fn awaits_reversal(&self) -> bool {
+        false
+    }
+    /// What `note_short_reversal` counted.
+    fn short_reversals(&self) -> ShortReversals {
+        ShortReversals::default()
+    }
+    /// The turn-off time of a thyristor; 0 without one.
+    fn turn_off_time(&self) -> f64 {
+        0.0
+    }
+    /// The voltage across a thyristor or an element that `damps_after_closing`, in the
     /// solution `x`; the solver follows its change after the closing.
     fn gap_voltage(&self, _x: &[f64]) -> f64 {
         0.0
     }
+    /// `None` but for an open gap. There when its voltage reaches the sparkover
+    /// voltage, on straight lines through the ends of the last completed step
+    /// (at -1 and 0) and the solution `x` (at 1): of two gaps beyond it, the one
+    /// with the smaller value comes first.
+    fn sparkover_instant(&self, _x: &[f64]) -> Option<f64> {
+        None
+    }
+    /// Gives a conducting gap its direction again.
+    fn turn(&mut self, _direction: i8) {}
     /// The sparkover voltage of an element that `damps_after_closing`, in
     /// volt (> 0): the voltage from which the solver follows the fall after
     /// the closing.
@@ -804,7 +1176,9 @@ pub trait Element: Send {
         self.stamp(f64::NAN, m);
     }
     /// Adds the dc sources of the element (its value at t = 0).
-    fn rhs_dc(&self, _b: &mut [f64]) {}
+    fn rhs_dc(&self, _b: &mut dyn AddTo<f64>) {}
+    /// What `rhs_dc` leaves out by rounding.
+    fn rhs_dc_rounding(&self, _b: &mut dyn AddTo<f64>) {}
     /// Compares the operating point (the segment of a characteristic, the
     /// state of a diode, the linearization of a constant power) with the dc
     /// solution `x` and moves it when they disagree, as
@@ -813,8 +1187,26 @@ pub trait Element: Send {
         OperatingPoint::Consistent
     }
     /// Starts the iteration of the operating points again, after it did not
-    /// settle: a diode conducting, a converter at its rated dc voltage.
+    /// settle: a diode conducting, a converter at its rated dc voltage, a
+    /// nonlinear resistor in the segment of the origin.
     fn restart_dc(&mut self) {}
+    /// What the iteration of the dc solution moves in the element, so that
+    /// another attempt can begin from the same place (`set_dc_state`).
+    fn dc_state(&self) -> DcState {
+        DcState::None
+    }
+    /// Returns to a state that `dc_state` gave.
+    fn set_dc_state(&mut self, _state: &DcState) {}
+    /// For the dc side of a converter: its constant power.
+    fn dc_side(&self) -> Option<DcSide> {
+        None
+    }
+    /// For the dc side of a converter and an independent source of current: the
+    /// part of its power or current that it takes in the dc solution, 1 but in
+    /// `Simulator::dc_search`.
+    fn dc_share(&mut self) -> Option<&mut f64> {
+        None
+    }
     /// For a diode: true when the sine of the phasor solution `ac`, which was
     /// solved with the diode blocking, and the dc solution `x` together do not
     /// keep it blocking through the whole period.
@@ -935,6 +1327,19 @@ pub trait LinkEnds {
     fn restore_end(&mut self, end: usize);
 }
 
+/// `share` of the change from `from` to `to`, added to `from`.
+#[inline]
+pub(crate) fn part_way(from: f64, to: f64, share: f64) -> f64 {
+    from + share * (to - from)
+}
+
+/// `part_way` for each of the states `to`.
+pub(crate) fn all_part_way(from: &[f64], to: &mut [f64], share: f64) {
+    for (y, &y0) in to.iter_mut().zip(from) {
+        *y = part_way(y0, *y, share);
+    }
+}
+
 /// Value at t = 0 of the waveform with rms phasor `x` (cosine reference).
 #[inline]
 pub(crate) fn instant(x: Complex64) -> f64 {
@@ -990,12 +1395,12 @@ pub(crate) fn stamp_conductance_matrix<T: Scalar, const M: usize>(
 
 /// A known current `i` flowing from `a` to `b` through an element.
 #[inline]
-pub(crate) fn inject<T: Scalar>(rhs: &mut [T], a: Node, b: Node, i: T) {
+pub(crate) fn inject<T: Scalar, B: AddTo<T> + ?Sized>(rhs: &mut B, a: Node, b: Node, i: T) {
     if let Some(k) = a {
-        rhs[k] = rhs[k] - i;
+        rhs.take_from(k, i);
     }
     if let Some(k) = b {
-        rhs[k] = rhs[k] + i;
+        rhs.add_to(k, i);
     }
 }
 
@@ -1117,5 +1522,109 @@ mod tests {
         let later = w.hold().unwrap();
         assert_eq!(later.time_s, h.time_s);
         assert_eq!(later.grid_points, h.grid_points + 1);
+    }
+
+    /// 1000 V at the terminals, 1 V of it rounding, a sparkover voltage of 100 V.
+    fn seen(w: &mut RoundingWatch, k: u32, direction: i8, trial: bool, volts: f64) {
+        let gap = GapSeen {
+            direction,
+            sparkover_v: 100.0,
+            terminals: (1000.0, 1000.0 - volts),
+            trial,
+        };
+        w.note_gap(k as f64 * 1e-5, gap, &tol(1e-3));
+    }
+
+    #[test]
+    fn a_gap_that_rounding_holds_open_is_reported_when_its_voltage_falls() {
+        let mut w = RoundingWatch::default();
+        // At the slope of a wave the gap sparks over a step late: no report.
+        seen(&mut w, 1, 0, false, 100.5);
+        seen(&mut w, 2, 1, false, 5.0);
+        assert_eq!(w.gap_hold(), None);
+        // Within the threshold of the run nothing hides a sparkover.
+        seen(&mut w, 3, 0, false, 100.05);
+        assert_eq!(w.gap_hold(), None);
+        // Beyond it for one grid point, then below again: missed.
+        seen(&mut w, 4, 0, false, -100.5);
+        assert!(w.gap_hold().is_some(), "also at the end of the run");
+        // The grid point solved again counts once.
+        seen(&mut w, 4, 0, false, -100.5);
+        seen(&mut w, 5, 0, false, 90.0);
+        let h = w.gap_hold().expect("held");
+        assert_eq!((h.time_s, h.voltage_v), (4.0 * 1e-5, 100.5));
+        assert_eq!(
+            (h.base_v, h.threshold_v, h.potential_v),
+            (0.1, 1.1005, 1100.5)
+        );
+        assert_eq!((h.held, h.grid_points), (Held::Open(100.0), 2));
+    }
+
+    #[test]
+    fn a_gap_that_rounding_holds_open_in_a_trial_alone_is_reported() {
+        let mut w = RoundingWatch::default();
+        // The trials at an action come after its grid point; the last one, in
+        // which the gap sparks over, takes the hold back.
+        seen(&mut w, 1, 0, false, 50.0);
+        seen(&mut w, 1, 0, true, 100.5);
+        seen(&mut w, 1, 1, true, 5.0);
+        seen(&mut w, 2, 1, false, 5.0);
+        assert_eq!(w.gap_hold(), None);
+        // A trial below the sparkover voltage does not take back one above it.
+        seen(&mut w, 3, 0, true, 100.5);
+        seen(&mut w, 3, 0, true, 50.0);
+        seen(&mut w, 4, 0, false, 50.0);
+        assert_eq!(w.gap_hold().expect("held").time_s, 3.0 * 1e-5);
+        // The trials of an instant count once.
+        let mut w = RoundingWatch::default();
+        seen(&mut w, 3, 0, true, 100.5);
+        seen(&mut w, 3, 0, true, 100.6);
+        assert_eq!(w.gap_hold().expect("held").grid_points, 1);
+        // One below does not say that the sparkover was missed: a later one can find it.
+        let mut w = RoundingWatch::default();
+        seen(&mut w, 3, 0, true, 100.5);
+        seen(&mut w, 3, 0, true, 50.0);
+        seen(&mut w, 3, 1, true, 5.0);
+        seen(&mut w, 4, 1, false, 5.0);
+        assert_eq!(w.gap_hold(), None);
+    }
+
+    #[test]
+    fn a_gap_that_rounding_holds_open_for_long_is_reported() {
+        let mut w = RoundingWatch::default();
+        for k in 1..=HOLD_GRID_POINTS {
+            seen(&mut w, k, 0, false, 100.5);
+        }
+        // It is reported although it sparks over in the end.
+        seen(&mut w, 100, 1, false, 5.0);
+        assert!(w.gap_hold().is_some());
+    }
+
+    #[test]
+    fn a_gap_that_rounding_keeps_conducting_at_a_grid_point_is_reported() {
+        for direction in [1, -1] {
+            let volts = |forward: f64| f64::from(direction) * forward;
+            let mut w = RoundingWatch::default();
+            // Forward, within the threshold of the run, and in a trial.
+            seen(&mut w, 1, direction, false, volts(0.5));
+            seen(&mut w, 2, direction, false, volts(-0.05));
+            seen(&mut w, 2, direction, true, volts(-0.5));
+            // Beyond the rounding it clears at this very grid point.
+            seen(&mut w, 3, direction, false, volts(-1.5));
+            assert_eq!(w.gap_hold(), None);
+            seen(&mut w, 4, direction, false, volts(-0.5));
+            seen(&mut w, 5, 0, false, volts(-1.5));
+            let h = w.gap_hold().expect("held");
+            assert_eq!(
+                (h.held, h.time_s, h.voltage_v),
+                (Held::Conducting, 4.0 * 1e-5, 0.5)
+            );
+            assert_eq!(h.grid_points, 1);
+            // Also where the voltage turns forward again before it clears.
+            let mut w = RoundingWatch::default();
+            seen(&mut w, 1, direction, false, volts(-0.5));
+            seen(&mut w, 2, direction, false, volts(0.5));
+            assert_eq!(w.gap_hold().expect("held").time_s, 1e-5);
+        }
     }
 }

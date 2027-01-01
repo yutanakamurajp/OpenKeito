@@ -120,7 +120,7 @@ complete list (42 components and 42 control blocks in format version `"0.24"`).
 | File | Content |
 |---|---|
 | `result.csv` | `time_s` and one column per output (with `--result-format binary`, `result.okbin` instead: [binary result files](#binary-result-files)) |
-| `events.csv` | every switching action: time, component, `close`/`open`/`step`, interrupted current (of an `open`: the current of the element just before the instant, also when several elements switch at it; about 0 where a diode or thyristor turns off at its current zero within the step, and with `"switching": "grid"` the current at the grid point where it turns off) |
+| `events.csv` | every switching action: time, component, `close`/`open`/`step`, interrupted current (of an `open`: the current of the element just before the instant, also when several elements switch at it; about 0 where a diode or thyristor turns off at its current zero within the step, and with `"switching": "grid"` the current at the grid point where it turns off, except in a step that is solved again in [short parts](#conventions): its current zeros are placed within the step) |
 | `phasors.csv` | with steady-state initialization: the phasors of every node voltage and recorded quantity |
 | `summary.json` | the document that the command also prints |
 
@@ -147,13 +147,19 @@ complete list (42 components and 42 control blocks in format version `"0.24"`).
 - A run that fails keeps its summary: `status` is `failed`, `errors` says why, and the
   events and solver counts up to the failure are there (a switch that opened just before a
   singular matrix is usually its cause). The rows computed before the failure stay in
-  `result.csv`.
+  `result.csv`. All of it is the same on any number of threads, with
+  [four exceptions](#what-a-failed-run-leaves).
 - A model or a request that is invalid (exit code 2) writes nothing into `--out`: the
   document on standard output carries the errors and, under `warnings`, the warnings found
   beside them. `errors` holds errors only, and `warnings` is always there, for
   `validate`, `run`, `scan` and `batch` alike.
 - A run directory is not overwritten unless `--force` is given; with it, the files of the
   old result are removed before the run starts (other files in the directory stay).
+- The memory of a run into a directory does not grow with its number of switching events: they
+  go to `events.csv` during the run. A run without a directory (`run(model)` of the Python
+  package, the browser module) returns every event in `all_events` and needs about 0.9 KB of
+  memory for each, 1.8 GB for two million: give a long run with many switching actions a
+  directory (in Python also `keep_rows=False`, [python.md](python.md#binary-results-and-load_result)).
 - `openkeito scan <model> --out <dir>` writes `scan.csv` and `summary.json` in the same way
   (see [Frequency scan](#frequency-scan)).
 - `--result-format csv|binary` (`run`, `scan` and `batch`; default `csv`) chooses the file of
@@ -169,8 +175,9 @@ complete list (42 components and 42 control blocks in format version `"0.24"`).
 `summary.json` is the commit record of a run or a scan: it says how the run ended.
 
 - The result files are written while the run goes on (`result.csv` and `scan.csv` row by row,
-  `result.okbin` and `scan.okbin` in chunks of rows). `summary.json` is written last, after they
-  are closed.
+  `result.okbin` and `scan.okbin` in chunks of rows, `events.csv` whenever 4,096 events wait; a
+  run with fewer events writes it at its end). `summary.json` is written last, after they are
+  closed.
 - It is never there in part. It is written into a temporary file in the same directory
   (`.summary.json.tmp.<process>.<number>`), synced to the disk, and only then renamed to
   `summary.json`.
@@ -183,17 +190,111 @@ complete list (42 components and 42 control blocks in format version `"0.24"`).
   file is read by its length ([partial files](#binary-result-files)): after a failure of the
   run its rows are whole, and after a failed write the rows of the chunk that could not be
   handed to the writer are not in `result.rows`.
-- Without it, there is no result: the run is still going on, was killed, or could not
-  write its files. What the CSV files hold then is not a result, however complete it looks.
+- With `--output-thread` the solver is ahead of the file: by at most eight blocks of 256 rows
+  and the 256 that it collects, about 2,300 recorded rows (that many steps times
+  `output_interval_steps`). So after a failed write (E210) `solver.steps`, the other counts of
+  `solver`, the events in the summary and `events.csv` can reach up to that far beyond the row
+  at which the file failed. The switching events go ahead of their file too: by at most nine
+  batches of 4,096, about 37,000 events, and by more in a circuit in which thousands of them lie
+  at one instant (a batch takes in the whole of an instant). After a failed write of the rows
+  those handed over are still written, so that `events.csv` has every event that the summary
+  counts, without a gap. A run that is killed loses up to as many rows and events more.
+  A failure of the solver itself loses none: the rows computed before it are all written.
+- After a failed write (E210) of `result.csv`, `result.rows`, `result.last_time_s` and
+  `result.statistics` are those of the rows handed to the file. Of `result.okbin` a whole chunk
+  is lost: the rows that first reach 64 KiB together (2,731 rows of the time and two columns),
+  or fewer at the end of the run. `result.rows` leaves them out, but `result.last_time_s` and
+  `result.statistics` can include them. This holds with and without `--output-thread`; with it
+  the solver can thus be about 2,300 recorded rows and those of the chunk beyond
+  `result.rows`.
+- Without `summary.json`, there is no result: the run is still going on, was killed, or could
+  not write its files. What the CSV files hold then is not a result, however complete it looks.
+  This holds for `events.csv` too: of a run with more than 4,096 events it can be there
+  without its last events, and nothing in the file says so. Read during the run, or left by a
+  run that was killed or could not write, its last line can be cut in the middle.
   A killed process can leave the temporary file behind; it can be deleted.
 - With `--force`, `summary.json` is the first of the old files to be removed. When another
   of them cannot be removed (E300, exit code 2, nothing runs), what stays has no
-  `summary.json`. A file that cannot be written after the rows (`events.csv`,
-  `phasors.csv`, `summary.json` itself) ends the run with E300 and exit code 1, and no
-  `summary.json`. A panic (a bug) ends the command without one too.
+  `summary.json`. When `events.csv` cannot be written, the run ends there, during the run or
+  after it, with E300 and exit code 1, and no `summary.json`; so it does when `phasors.csv` or
+  `summary.json` itself cannot be written after the run. `events.csv` is finished between the
+  two: without `phasors.csv`, one begun during the run stays without its last events; without
+  `summary.json`, it holds them all. A panic (a bug) ends the command without a `summary.json`
+  too.
 - This holds against a process that ends at any point. The CSV files are not synced, so
   after a crash of the system or a loss of power, check the number of rows of the CSV
   against `result.rows`.
+
+### What a failed run leaves
+
+The rows, the events, the counts of `solver` and the reported error of a run that fails do not
+depend on the number of threads either (to the last bit). The times, and the record of how the
+threads were chosen (`solver.threads`, `timing`), are something else. It is not promised in
+these cases:
+
+| Exception | What holds then |
+|---|---|
+| A failed write with `--output-thread` | The failure arrives late, so the rows, the events, the counts and the reported error can differ. A failure of the calculation itself leaves the same with this option too, as long as every write succeeds |
+| `summary.json` cannot be written | There is no result; the exit code says so |
+| A panic | A bug in the program; no `summary.json` is left |
+| A run that is killed | Without `summary.json` there is no result |
+
+- The rows end before the step that failed, and `solver.steps` does not count it. The events of
+  that step up to the failure are there.
+- When several parts of a divided circuit fail in the same step, the error is that of one of
+  them: a failure at the start of the step (the switching actions there) comes before one in its
+  solution, and that before one of the control blocks. Among failures of the first two kinds it is
+  that of the first part, among those of control blocks the one that one thread meets first.
+
+### Writing the rows on a thread of their own
+
+By default the solver turns 256 rows at a time into text (or bytes) and writes them itself,
+and the step that does so takes that much longer
+([performance.md](performance.md#effect-of-result-output-compute-only-vs-binary-okbin-vs-csv)).
+With `openkeito run --output-thread` (in Python `run(..., output_thread=True)`) it hands the
+rows to a thread that writes the result file, keeps the statistics and, in Python, keeps the
+rows in memory. The switching events go to the same thread, which counts them for the summary
+and writes `events.csv`. The files and the summary are the same, but for the times. No row and
+no event is left out: when all eight blocks of rows, or eight batches of 4,096 events, wait for
+the thread, the solver waits too. So it does where a circuit switches faster than the thread
+can write, and `waits` (below) says so.
+
+It is meant for runs whose steps must all be short, with CSV rows or a circuit that switches
+often, and it needs a free processor beside those of the solver
+([measurements](performance.md#the-switching-events-on-the-output-thread)):
+
+- Use at least one solver thread fewer than the process may use processors (`--threads N`), on
+  a processor with P cores and E cores one fewer than the P cores. With as many threads as
+  processors the option hardly makes the slow steps shorter, and `--threads auto` may use them
+  all.
+- For the shortest steps restrict the process to P cores (`start /affinity` on Windows). Not
+  restricted, the option helps less, and in some runs not at all.
+- It is no guarantee, and the longest single step of a run cannot be said to get shorter: some
+  runs still had one of about 20 ms.
+- With `--result-format binary` no gain could be measured for the rows. Binary rows alone
+  already make the steps that write rows short. Where a circuit switches often, the option
+  still takes the writing of the events out of the steps (#366): 4,096 of them, counted and
+  written, take the solver about 2 ms in one step without it.
+
+On Windows the thread that writes keeps off the processor on which the solver last handed
+something over, because Windows otherwise often wakes it there, in the place of the solver, also
+with others idle. It moves only itself, within the affinity mask of the process: the thread that
+called and those of the solver keep theirs. The processors of the other threads of the solver are
+not avoided, and CPU Sets are not looked at. On Linux and macOS nothing is done about it, and in
+WebAssembly there is no such thread.
+
+The blocks take at most 16 MiB (a block has at most 2 MiB and at least one row), and the events
+that wait about 5 MiB. Control DLLs and a Python controller stay on the thread of the solver.
+The run writes its rows and events itself, as without the option, when it has one logical
+processor or the system refuses the thread.
+
+`timing.output_thread` of the summary, present only when the thread wrote the rows:
+
+| Field | Content |
+|---|---|
+| `rows_per_block` | The most rows handed over at a time (256, fewer from 1,024 columns on) |
+| `waits`, `wait_s` | How often and how long the solver waited because no block was free, or no room for more events (part of `timing.output_s`) |
+| `write_s` | The time the thread spent on the rows and the events, beside the solver |
 
 ### Binary result files
 
@@ -202,7 +303,7 @@ digits and back. `--result-format binary` (`result_format="binary"` in Python an
 tools `run_model` and `scan_frequency`) writes the rows of a run as `result.okbin`, and those of
 a scan as `scan.okbin`: the numbers as they are in memory, 8 bytes each. The file is
 about half the size of the CSV file for a typical row, writes in a twentieth of the time and
-reads without parsing (numbers in [Performance](performance.md#binary-result-files)).
+reads without parsing (numbers in [Performance](performance.md#binary-result-files-issue-25)).
 The values are bit for bit those of the run in memory; the CSV file holds the shortest text that
 reads back to the same bits, so the two files agree to the last bit.
 
@@ -469,9 +570,13 @@ Every structured document that the tool writes names itself at its top level:
   voltage within t_q after the instant it stopped conducting turns it on again whatever
   the gate (a commutation failure); after t_q it needs its gate again. The instant of the
   turn-off and the instant of the forward voltage are those of the switching (grid points,
-  or instants within a step with `"switching": "interpolated"`), and t_q counts from a
+  or instants within a step with `"switching": "interpolated"`; when a capacitor ends the
+  current within the step after an action, about the end of the current), and t_q counts from a
   turn-off after the thyristor had conducted at the end of a step (see
-  [numerical-method.md](numerical-method.md#switching-elements)). A pulse of the gate that starts and ends within one time step is seen only with
+  [numerical-method.md](numerical-method.md#switching-elements)). Without it the thyristor is ideal:
+  any reversal of its current puts it out, also one of some nanoseconds that snubbers make. W278
+  tells of most of the reversals shorter than 5 µs with time steps up to 5 µs, and of fewer of 1 to 5 µs with
+  longer ones (see [diagnostics](#diagnostics)). A pulse of the gate that starts and ends within one time step is seen only with
   `"switching": "interpolated"` and only when a `triangle_wave` turns within it (as for a
   `controlled_switch`; see
   [numerical-method.md](numerical-method.md#switching-instants-within-a-step)).
@@ -495,7 +600,11 @@ Every structured document that the tool writes names itself at its top level:
 - PWM edges fall on grid points: the duty realized differs from the reference by less than
   `time_step_s × frequency`. Choose a duty or carrier whose crossings do not fall exactly
   on grid points (D = 0.4 with 100 steps per period does), or rounding decides them.
-- `simulation.switching`: `grid` is what the four items above describe.
+- A reference limited to exactly the maximum or the minimum of a `triangle_wave` (a clipped
+  modulation) switches nothing at the vertices of the carrier. A `comparator` ignores the last
+  1e-7 · `time_step_s` around a vertex, so it cannot find the peak of a carrier with a level closer
+  to it than that ([numerical-method.md](numerical-method.md#switching-instants-within-a-step)).
+- `simulation.switching`: `grid` is what the five items above describe.
   `interpolated` places every switching instant within its time step and splits the step
   there: a `switch`, a `fault` and a `step` waveform act at their times, a diode and a
   contact that opens at a current zero at the zero crossing, a `controlled_switch` at the
@@ -506,14 +615,38 @@ Every structured document that the tool writes names itself at its top level:
   themselves, no longer grid points. The error of a switching instant falls from first to
   second order in `time_step_s`: a 10 kHz buck converter at 10 µs is 1000 times more
   accurate than with `grid` at 1 µs, for about 20 % more time per step. The summary counts
-  the instants (`solver.instants_within_steps`). The default depends on the format
+  the instants (`solver.instants_within_steps`) and the steps that were divided
+  (`solver.split_steps`). The default depends on the format
   version: `interpolated` for a model of version `"0.10"` or later, `grid` for an older
   one, so that the events and rows of existing models stay as they were (reading a model
   of `"0.10"` without the field sets it to `"interpolated"`, and the summary reports
-  it). **For power electronics (PWM, rectifiers), use `interpolated`**; a model of an
-  older version sets it (`examples/buck_interpolated.json` against `examples/buck.json`). See
+  it). **For power electronics (PWM, rectifiers) and for diodes at the end of a line, use
+  `interpolated`**; a model of an older version sets it (`examples/buck_interpolated.json` against `examples/buck.json`). See
   [numerical-method.md](numerical-method.md#switching-instants-within-a-step)
-  for the method and its limits (W270).
+  for the method and its limits (W270, W276). The commands act at their own times, to 1e-6 of a
+  step. In an ill-conditioned circuit (a contact of micro-ohms beside ordinary resistances) the
+  matrix of a short part of a step can be singular although that of the step is not. The part is
+  then solved with the matrix of a longer one, and the run gives W276 and the summary has
+  `moved_instants` (absent otherwise): `moved` (the number of commands, zero crossings and
+  corners of sources beside such parts), `largest_shift_s` (how late their effect can come at
+  most), `component_count`, and `components` (the names of the first 10, in the order of the
+  model). The row at the end of such a part shows voltages of up to one step later, and can be far
+  off; the currents of coils are those of its own time. A diode, a thyristor, a gap or a contact that
+  waits for a current zero beside it can switch up to one step early. `vanished` is 0: no command is taken at the time of another any more. What the commands
+  of one time do in one component (the phases of a breaker, the parts of a transformer whose tap
+  changes) counts once.
+- With both methods and both settings, a step in which a cut current (or a discharged voltage)
+  would overshoot into a diode, a thyristor, a gap or a `nonlinear_resistor` that keeps it is
+  solved again in short parts, and the steps after it while it still oscillates
+  ([numerical-method.md](numerical-method.md#overshoots-into-a-one-way-element)). In these steps
+  the zero crossings are placed within the step also with `grid`: a diode, a thyristor and a
+  contact that opens at a current zero then act between grid points, and
+  `solver.instants_within_steps` and `solver.split_steps` count them. Scheduled actions and gate
+  signals stay on the grid. W275 tells when an oscillation was too fast or too long to be
+  followed; a run without it can still be wrong. With `grid` this does not help a coil that is
+  cut at the very grid point at which a diode opens too, which is common in a PWM converter with
+  fewer than 100 steps in a period: use `interpolated` there. Converters with snubbers and few
+  steps in a period take several times as many solves.
 - `simulation.output_interval_steps` (default 1) records one row every n steps.
 - `simulation.linear_solver`: `auto` (default: dense LU below 16 unknowns, sparse LU from
   there on), `dense` or `sparse`. The summary reports the solver used and the largest
@@ -541,8 +674,10 @@ Every structured document that the tool writes names itself at its top level:
   or small, and measures during the run whether the threads gain in the steps with
   switching actions (they do when the parts have much to do in a step, such as converters
   with many switching instants, and not when they have little). `openkeito run --threads N`
-  (or `--threads auto`) overrides the model. The rows, events and counts do not depend on
-  the number of threads (to the last bit). Every
+  (or `--threads auto`) overrides the model, and `--thread-search once|off` measures only
+  near the start or not at all (below). The rows, events and counts do not depend on
+  the number of threads (to the last bit), also those of [a run that
+  fails](#what-a-failed-run-leaves). Every
   part takes its own switching actions and instants within a step, and a part in which
   nothing happens takes a regular step (`solver.switching_by_parts`; not when a line
   between parts has a travel time of one step or is a `frequency_dependent_line` or a
@@ -580,7 +715,7 @@ Every structured document that the tool writes names itself at its top level:
   which is the most the search tried, not the number it chose.
   How the run chose its threads is in `timing.thread_choice`, present only in a run that
   searched (the parts take their own switching actions, the run has more than one thread
-  and does not use `OPENKEITO_EXACT_THREADS`, and it ran long enough to end a search;
+  and uses neither `OPENKEITO_EXACT_THREADS` nor `--thread-search off`, and it ran long enough to end a search;
   otherwise the key is absent, not `null`). It is in `timing` because it depends on the
   machine and on the moment, like the times, and it is not among the counts of `solver`.
   Its fields:
@@ -590,7 +725,7 @@ Every structured document that the tool writes names itself at its top level:
   | `candidates` | The numbers of threads that could be chosen, from 1 to the threads of the run (a number that leaves the heaviest thread as busy as a smaller one is left out) |
   | `guess` | The number the first search started from (the work of the parts) |
   | `threads` | The number chosen by the last search |
-  | `searches` | Searches made: one after the first 64 steps, then every 16384 steps |
+  | `searches` | Searches made: one after the first 64 steps, then every 16384 steps (with `--thread-search once` always 1) |
   | `measured_steps` | Steps spent measuring candidates |
   | `decisions` | The first 8 searches: `step` (steps solved by parts when it ended), `threads` chosen, `us_per_step` (microseconds per step of every candidate measured, each with the smaller of its measurements) and `stopped` (candidates whose measurement ended early because they were much slower) |
   | `decisions_truncated` | `true` when there were more than 8 searches |
@@ -606,6 +741,21 @@ Every structured document that the tool writes names itself at its top level:
     "decisions_truncated": false
   }
   ```
+
+  `openkeito run --thread-search` (in Python `thread_search`) says how often the run
+  measures; it is an option of the run and not a field of the model:
+
+  | Value | Meaning |
+  |---|---|
+  | `repeat` | The default: near the start, and again after every 16384 steps |
+  | `once` | Near the start only. The number chosen then holds to the end, also when it is a slow one or the load of the parts changes later. Not recommended |
+  | `off` | Never. Every step is solved on the threads asked for (`--threads` or `simulation.threads`), at most one per logical processor and one per part, also when fewer would be faster; there is no `thread_choice` |
+
+  The rows, events and counts are the same with all three. When it is not `repeat`, the
+  summary repeats it as `simulation.thread_search`. When the fast number of threads is known, use
+  `--threads N --thread-search off`, otherwise the default: `once` kept a slow number in 5 of 20
+  runs of one model and in 9 of 20 of another, and those runs took 12 to 45 % longer
+  ([measurements](performance.md#the-output-thread-the-search-for-threads-and-lighter-csv-text)).
 
   The times are those of the search, a few dozen to a few hundred steps each, not of the
   run. The variable `OPENKEITO_THREAD_LOG` (set to anything but `""` or `0`) also writes every
@@ -771,11 +921,18 @@ on an R-C circuit of 1 µs at steps of 1 µs has an error of 1.4e-4 of the large
 table of 10 points per step, every one of which divides it, and of 1.1e-2 to 1.4e-2 with 11 to
 200 points per step (1e-1 with `"switching": "grid"`); a front of 5 µs on a circuit of 5 µs has
 5e-6 and 6e-4 (2e-3). These errors are those of 2S-DIRK. Under the trapezoidal rule, that of the
-1.2/50 µs surge with more than 10 points per step is ten times as large: at 50 points per step, a
-circuit of 1.1 µs and 20 places of the start within a step, the median was 7.3e-2 and the largest
-1.3e-1, against 8.2e-3 and 1.3e-2 under 2S-DIRK (the built-in `double_exponential` has the same
-errors under both). Times that are not ascending and tables without one value per time are E242,
-other values out of range E130.
+1.2/50 µs surge with more than 10 points per step is about half as large: at 50 points per step, a
+circuit of 1.1 µs and 20 places of the start within a step, the median was 3.3e-3 and the largest
+3.8e-3, against 7.8e-3 and 1.3e-2 under 2S-DIRK; for the built-in `double_exponential` 5.9e-3 and
+7.8e-3, against 7.8e-3 and 1.3e-2. (Up to 0.39.2 the trapezoidal rule gave 7.3e-2 and 1.4e-1 for
+both.) It solves the two steps after every such point with
+[three stages](numerical-method.md#the-steps-after-a-corner-of-a-source-waveform), so a table with a
+point in every step takes about three times the solves: use 2S-DIRK, or a coarser table. Behind a
+line its rows can still alternate after a corner; use 2S-DIRK there. With `"switching": "grid"` a
+circuit with an [`artificial_line`](#artificial-one-step-lines), or with a `bergeron_line` whose
+travel time is exactly one step, does not take the three stages, and its rows can alternate near the
+source too. Times that are not ascending
+and tables without one value per time are E242, other values out of range E130.
 
 - The peak of a double exponential is below `amplitude`: it is at x = ln(β/α)/(β − α).
 - The factor η of the function of Heidler is an approximation for T1 short against T2. For n =
@@ -788,7 +945,10 @@ other values out of range E130.
   the same rows to rounding (2.6e-13 of the largest value) in a circuit without storage, under
   the trapezoidal rule, and for waveforms of straight lines whose corners lie on grid points.
   Under 2S-DIRK a curved waveform differs within a step: the controlled source follows its
-  chord, the independent one the function itself.
+  chord, the independent one the function itself. Under the trapezoidal rule a
+  `double_exponential` differs so in the two steps after its start, and a circuit with storage
+  gives the same rows only where a corner of an independent source in the same part of the
+  circuit gives it the same stages: the corners of a controlled source are not known.
 - With `"initialization": "steady_state"` these waveforms count with their value at t = 0, as a
   dc source (format `"0.16"` on): a surge that starts later is 0 there, and the circuit starts
   in the steady state of its sines. The comparison with the steady state ends when the waveform
@@ -1105,7 +1265,7 @@ for a `coupled_rl`. Sequence values describe three phases only (E232 otherwise).
   `I(LINE1.1.N)` at the second, a `coupled_rl` `I(Z.1)` … `I(Z.N)` from the first end to
   the second; the branch voltages are `U(LINE1.k)` = V(nodes[0][k−1]) − V(nodes[1][k−1]).
 - A `bergeron_line` of N conductors has N modes, those of L·C ([Numerical
-  method](numerical-method.md#travelling-wave-line)), with the checks of three phases:
+  method](numerical-method.md#travelling-wave-lines)), with the checks of three phases:
   every mode needs a travel time of at least `time_step_s` (E230), and the resistance
   matrix must be nearly diagonal in the modes (E231 above 0.1, W231 above 0.01). The
   resistance of an untransposed line with an earth return couples the modes more:
@@ -1146,7 +1306,7 @@ frequencies ([Python](python.md#frequency-dependent-line)):
 - `transform` is W, N×N: row k gives the voltage of mode k from those of the conductors
   (v_mode = W v); the currents of the conductors are i = Wᵀ i_mode, as in a
   `bergeron_line`. W is real and the same at every frequency ([J. Marti
-  1982](numerical-method.md#frequency-dependent-line)).
+  1982](numerical-method.md#frequency-dependent-lines)).
 - `modes` has one entry per conductor, in the order of the rows of W: the delay
   `travel_time_s` (τ, at least `time_step_s`, E230), the characteristic admittance
   Yc(s) = `constant_s` + Σ r/(s − p) in S, and the propagation function without its delay,
@@ -1156,6 +1316,8 @@ frequencies ([Python](python.md#frequency-dependent-line)):
 - `fit` is a record of how the line was fitted. The solver does not use it; it goes to the
   summary (`frequency_dependent_lines`, with the number of poles and the delay of every
   mode), and an error of the fit above 1e-3 (relative for Yc, absolute for A) is W232.
+  `fit_line` records the largest errors over the band, at the points of its table and between
+  them; in lines fitted with version 0.39 or older they are those at the points only.
 - The validation also checks, on a dense grid of frequencies, conditions that every mode of
   a passive line meets (Re Yc > 0 and |A| ≤ 1, W233): they are necessary, not sufficient, for
   the passivity of the two-port (whose admittances are Yc·(1 ∓ A)/(1 ± A)), so a line that
@@ -1177,8 +1339,8 @@ frequencies ([Python](python.md#frequency-dependent-line)):
   `python/tests/test_fd_line.py` (50 km, 0.12 Ω/km: 6 Ω), fed with 100 V at one end and
   shorted at the other, from rest (`"initialization": "none"`, 300 s), showed 6.04 Ω after
   1 s, 8.22 Ω after 10 s, 12.07 Ω after 30 s and 12.29 Ω from 100 s on (2.05 times the
-  true value); the three phases of that file 11.4 to 11.5 Ω per phase after 30 s, and
-  15.3 to 16.2 Ω with the ground wire as a fourth conductor (true 6 Ω). The error builds
+  true value); the three phases of that file, one at a time with the others open, 11.6 to
+  13.1 Ω after 30 s, and 17.3 to 17.6 Ω with the ground wire as a fourth conductor (true 6 Ω). The error builds
   up over seconds (the rise is around 10 s), so transients above about 0.1 Hz and the
   steady state at 50 Hz do not see it. For dc transmission, or a run in which a dc
   component lasts for seconds, use a [`phase_domain_line`](#phase-domain-line) fitted with
@@ -1198,7 +1360,7 @@ ground wires over earth of high resistivity), which a constant transformation of
 of rational functions, and the propagation function of the current waves is a sum of groups,
 each a delay and an N×N matrix of rational functions, all with common poles within a matrix
 ([Morched, Gustavsen and Tartibi 1999; Gustavsen and Nordstrom
-2008](numerical-method.md#phase-domain-line)). The ends are those of a `bergeron_line`
+2008](numerical-method.md#phase-domain-lines)). The ends are those of a `bergeron_line`
 (`buses` for three phases, or `nodes` for 1 to 12 conductors):
 
 ```json
@@ -1242,9 +1404,9 @@ each a delay and an N×N matrix of rational functions, all with common poles wit
   (W237, with the least eigenvalue and its frequency). A line that is not passive can grow
   without bound in a run.
 - `fit` is a record of how the line was fitted (`fit_phase_domain_line` writes it). The
-  solver does not use it; it goes to the summary (`phase_domain_lines`). A recorded error of Yc (relative) or of H (absolute) above
-  1e-3, of the two-port at dc and at the fundamental above 3e-3, a correction above 1e-5 of
-  the norm of `constant_s`, or a departure of the trapped charge above 1e-2 is W236. Under the
+  solver does not use it; it goes to the summary (`phase_domain_lines`). A recorded error of
+  Yc (relative) or of H (absolute), at the points of the table and between them, above 1e-3,
+  of the two-port at dc and at the fundamental above 3e-3, a correction above 1e-5 of the norm of `constant_s`, or a departure of the trapped charge above 1e-2 is W236. Under the
   trapezoidal rule a pole of Yc or of the correction faster than 2/`time_step_s` is W238 (its
   state would oscillate from step to step after a jump). A residue of a group above 10 times
   its pole is W239 (groups that cancel each other with large residues magnify the error of
@@ -1310,6 +1472,13 @@ The solver never inserts artificial lines automatically.
   fault-dominated AC networks. Circuits with continuous switching (PWM converters, diodes,
   thyristors) fall back to whole-circuit serial stepping on every step and should not use
   `artificial_line` ([performance.md](performance.md#artificial-one-step-lines-and-explicit-decoupling)).
+- **Corners of source waveforms under the trapezoidal rule.** With `"method": "trapezoidal"` and
+  `"switching": "grid"`, a circuit with an artificial line keeps an alternation from step to step
+  after a corner of a source (a point of a `table`, a `ramp`): more than 5 % of
+  the largest value in 71 of 300 random circuits. W277 can tell of it, but not always. Use
+  `"method": "2s-dirk"` (the default), or `"switching": "interpolated"`, with which the steps after
+  a corner damp it near the source (208 of 300 circuits got better there and 28 worse)
+  ([numerical-method.md](numerical-method.md#the-steps-after-a-corner-of-a-source-waveform)).
 - **Restrictions and diagnostics.**
   - **E102**: `"artificial_line": true` in a model with `version` `"0.23"` or older.
   - **E350**: invalid use—a shunt branch (all nodes of one end equal to `"gnd"`), a `coupled_rl`
@@ -1386,11 +1555,10 @@ name, nodes, gate and resistances, and nothing is approximated.
   (`crates/openkeito-cli/tests/instant_timer.rs`, with a gate of the user's own, a chain of
   timers and an off-delay that alone holds a switch). This is exact to the rounding of the
   switching instants within a step: a switching instant of an element — where a gate switches
-  one or where the delay runs out and switches one — closer than the shortest part of a step
-  (`min_part`, 1e-6 of the step, up to 5 % of it for an ill-conditioned matrix) to a grid
+  one or where the delay runs out and switches one — closer than 1e-6 of a step to a grid
   point or to the instant before it is moved there (the bisected instant that `take_instant`
   takes in where nothing switches ends no part and is not itself rounded), so the dead time
-  is `dead_time_s` to within `min_part` (4 ps at 5 µs where a gate changes within 4 ps of a
+  is `dead_time_s` to within 1e-6 of a step (4 ps at 5 µs where a gate changes within 4 ps of a
   grid point); the 1e-12 s above is what the examples and tests give, not a bound.
   A bridge with a dead time and `interpolated` solves its switching steps over the whole
   circuit, not part by part (`solver.switching_whole_reason` `"a latch"`, see
@@ -1672,10 +1840,14 @@ capacitor is open, an inductor an exact short circuit (0 V, with its current as 
 voltage and current, and the dc side of a converter draws the power that the sources of the
 converter deliver in the phasor solution (the power of its operating point plus R·|i|² of
 its reactor; the value of `<name>.p_dc` at t = 0) as a constant power, solved by Newton's
-method from the rated dc voltage: where two voltages give that power (a source behind a
-resistance) the higher one, and none at or below a tenth of the rated dc voltage. These
-operating points are iterated until they agree with the solution (at most 50 solutions, and
-with diodes 50 more that start from conducting diodes;
+method from the rated dc voltage, and none at or below a tenth of the rated dc voltage. Several
+voltages can give that power (a source behind a resistance gives it at two). The run starts from the
+solution that this iteration finds, mostly the higher one, and warns where it does not last (W299) or is
+far too high (W298). Only where it finds none, a second search raises the powers from 0, and W228 says that the
+start is from there: one that lasts if the inductances of the dc side are left out ([ADR 0045](adr/0045-search-again-for-a-dc-start-only-where-there-was-none.md)). These
+operating points are iterated until they agree with the solution (at most 50 solutions, with
+diodes 50 more that start from conducting diodes, and where that does not settle a last search with
+refined solutions, [numerical-method.md](numerical-method.md#the-dc-part);
 E206 otherwise, also for a direct current into a node of the dc part that only capacitors
 reach, which has no steady state). After the dc solution, the dc side of a converter whose
 solved voltage limits its source below the voltage its operating point needs
@@ -1693,6 +1865,17 @@ diode blocking) cannot carry, or a blocking diode that the sine turns on (#150).
 Controlled sources are not on the dc part: their value at t = 0 comes from the controls, after
 the steady state. Before `"0.16"` a dc source is E180 and dc components on the dc nodes of a
 converter are W294, as before.
+
+**Initial values are not used.** The currents of the inductors and the voltages of the capacitors
+come from the steady state alone. An `initial_voltage_v`, `initial_current_a` or
+`initial_flux_linkage_wb` that is not 0 in an included component is left out, and W242 names the
+component (from format `"0.16"` on). Up to v0.39.2 a circuit without a sine source added it to the
+dc solution: a capacitor that charges to 10 V started at 20 V where 10 V was written. The value is used in a component
+of `"initialization": "exclude"` (below), with `"initialization": "none"` in `simulation`, and, in a run without a
+sine source, in a component that is not on the dc part (a charged capacitor across a resistor, joined to no source).
+A capacitor that alone holds a node, such as a charged one behind an open switch, cannot be excluded (E183): use `"none"` there. This holds
+also where the dc solution leaves a value open: the current that circulates in inductors in
+parallel, and the charge of a node that only capacitors touch, are those of the next points.
 
 Inductors on the dc part:
 
@@ -1727,9 +1910,53 @@ Inductors on the dc part:
   capacitors in series), is not such a part: it starts at 0 V, as up to v0.27.0, also between a
   capacitor to the bus and one to gnd. That is a steady state too and gives no warning, but not
   the one the circuit arrives at from rest (250 V in that divider). A direct current into such
-  a part (a current source) has no steady state and is E206. Only capacitors and controlled
+  a part (a current source) has no steady state and is E206, unless a `nonlinear_resistor` there
+  carries it. One with a segment of constant current (a limiter, a dead band) starts at a voltage
+  at which its characteristic takes the current; where it takes less at every voltage, the run
+  stops with E206, which names it: give the last segment of its table a slope, put a resistor in
+  parallel, or set `"initialization": "none"`. Where a range of voltages is steady (within a dead
+  band), the run starts from one of them, not always the one that it would arrive at from rest. It
+  can be another one than up to v0.39.2, and another one when the components are written in another
+  order or the other way round. To choose it, let the circuit decide: resistances to gnd (the
+  insulation of the two poles of an ungrounded dc system) that leave one voltage. Or set
+  `"initialization": "none"` in `simulation` and give every capacitor its `initial_voltage_v` and
+  every inductor its `initial_current_a`. Up to v0.39.2 an element
+  with such a segment was left out of the dc part, and the run could start far from the steady state.
+  Now that it is on it, so are the components behind it: one without a dc model there is E184
+  (`"initialization": "exclude"` on the nonlinear resistor leaves both out, as before). The
+  operating points can fail to settle, or their equations be singular (E206), although there is a
+  steady state. With dependent sources that is more frequent, also in a circuit that started before.
+  Without them it happens beside a converter: often where one
+  diode feeds its dc node and another leads from there to a source of a higher voltage, also without a
+  nonlinear resistor, and seldom otherwise. An ungrounded dc system starts at the potential to gnd that
+  its insulation gives, also beside cables of mΩ. There are two exceptions. With an arrester that has a dead band
+  (a segment of 0 A) from a pole to gnd, a very large insulation can seldom give a wrong start, with
+  the arrester at the end of its dead band: where rounding hides that one is at its breakpoint, without a warning; beside a dependent source, or where a few of them hold each other there, mostly with W229; and
+  after 50 tries, with W227 ([ADR 0050](adr/0050-leave-the-steeper-segment-at-a-breakpoint-in-the-dc-solution.md), [ADR 0061](adr/0061-a-solution-of-twice-the-precision-tells-the-side-of-a-breakpoint.md)). And a
+  dependent source that acts as a negative conductance and nearly cancels the insulation can stop the run with E206
+  ([numerical-method.md](numerical-method.md#the-dc-part)). Otherwise `"initialization": "none"`
+  runs it from its initial values. Only capacitors and controlled
   capacitors count in the sum; a part that other capacitances (lines, loads, converters) hold is
   taken as if those were open.
+- A start can be a steady state that the least disturbance leaves while the powers of the converters are constant.
+  Then W299 gives the time in which a disturbance grows by a factor of e, where that is shorter than the run. The start
+  itself is not changed:
+  - Where a control holds the dc voltage through the power of a converter, the start can last all the same,
+    as in a dc link of two converters. Look at the dc voltage in the run.
+  - Without such a control, lower the powers or the resistances to the sources. A photovoltaic array written as a
+    nonlinear resistor and a current source can start on the wrong side of its largest power, also when
+    `dc_voltage_kv` is the voltage of the right side.
+  - All this is judged with the inductors as short circuits. With the inductance L of its cable a dc side can also
+    oscillate and leave the start, and neither W299 nor W228 says so. With one converter
+    of power P at the voltage V and its capacitor C, behind a cable of resistance R, that is where R/L < P/(C·V²).
+    So a start with W228 can leave too: 16 of the 2,945 in an independent check with random circuits. Look whether the dc voltage stays.
+  - With inductances the time in W299 can be too long (up to 2.65 times in the same check), and W299 can be missing.
+  - W299 is not given in two cases, although the start does not last: in a run shorter than that time, and in any circuit with a dependent source
+    on the dc part, where there is no second search either. This is a limit decided in
+    [ADR 0045](adr/0045-search-again-for-a-dc-start-only-where-there-was-none.md). Run longer than the slowest change you
+    expect on the dc side, and look whether the dc voltage stays.
+- W298 is a start above 2 times the rated dc voltage of a converter and above 2 times what the voltage
+  sources alone give it: mostly power that is fed in and that only leakage takes.
 - The dc side of a converter needs a capacitor when an inductor is at its dc node: the
   converter is there a current source one time step behind its power, and the run leaves the
   dc solution, which it starts from, at once (W220).
@@ -1875,7 +2102,14 @@ relative to the largest amplitude. Only what the phasor solution determines is c
 node that no included component holds (one that only excluded components, or the dc side of
 a converter, are at) and the current of an excluded component start from their own initial
 values and are left out. It is of the size of the integration error,
-(2πf·time_step_s)² or less; above 1e-3 a warning W220 is given. `phasors.csv` lists the
+(2πf·time_step_s)² or less; above 1e-3 a warning W220 is given. A smaller step does not help where the
+row of t = 0 itself departs: a resistance of some µΩ (a bus, a contact) with a reactor on one side and
+only a leakage on the other leaves the rounding of its current in the reactor, up to some percent of
+the voltage in that row. A run whose first row departs by more than 1e-5 starts again with refined phasors, which removes
+it ([ADR 0068](adr/0068-start-again-with-refined-phasors-where-the-first-row-departs.md)). It cannot with an external
+controller, a control DLL or a component of `"zero_state"` or `"operating_point"`, nor where a switch, a gate or another action
+falls on t = 0, anywhere in the circuit: the comparison with the steady state ends there, and W220 does not name the departure either. There, and beside W222, give the node its
+stray capacitance (some pF) or the bus a resistance of 1 mΩ or more. `phasors.csv` lists the
 phasors (rms, angle with cosine reference, real and imaginary parts) of every node voltage
 and every recorded quantity. With a dc part, the node voltages there are compared with
 their dc value plus the sine (`max_dc_voltage_deviation_v` and
@@ -2403,7 +2637,8 @@ build with the feature `dll` (off by default; `cargo build --release -p openkeit
   matrix is factorized again, the diode states are settled, and the step after it has the
   stages that follow an action (those of a regular step under 2S-DIRK; two backward-Euler
   half steps under the trapezoidal rule). A signal that changes at every step therefore
-  makes the trapezoidal rule backward Euler; use `"2s-dirk"` (the default). A resistance
+  makes the trapezoidal rule backward Euler; use `"2s-dirk"` (the default). Warning
+  [W279](#diagnostics) tells of it when it holds for more than half of the steps. A resistance
   that the signal leaves unchanged costs nothing. A signal outside the limits is held at the
   limit, and warning W272 counts the grid points at which it was below and above.
 - Before the controls are first evaluated at t = 0, and in the phasor solutions of the
@@ -2972,7 +3207,9 @@ solutions (`solver.operating_point_iterations`); segment changes are not events.
   `events.csv`: `close` at the sparkover and `open` at the clearing; a gap that clears and
   at the same instant sparks over the other way has both. With `"switching":
   "interpolated"` they lie within the time step; on the grid they take effect at the grid
-  point after the step in which they happened, as a diode's do. While the gap is open the
+  point after the step in which they happened, as a diode's do. Where other elements change at
+  the same instant, the gap is decided after them
+  ([numerical-method.md](numerical-method.md#gaps-are-decided-last)). While the gap is open the
   component does not connect its nodes (E141 counts it as open). Steady-state
   initialization and frequency scans take the gap open; a steady-state voltage that reaches
   the sparkover voltage gives W262. The gap clears only where the voltage changes sign: a
@@ -2984,7 +3221,7 @@ solutions (`solver.operating_point_iterations`); segment changes are not events.
   Without the field there is no gap and nothing changes.
 - `nonlinear_inductor`: points of flux linkage (Wb = V·s, peak) against current, both > 0
   and strictly increasing; the origin is implied and the characteristic is symmetric.
-  `initial_flux_linkage_wb` sets the flux at t = 0. There is no hysteresis and no remanence.
+  `initial_flux_linkage_wb` sets the flux at t = 0 (not in a start from the steady state: W242). There is no hysteresis and no remanence.
 - `saturation` of `transformer` and `three_phase_transformer`: the same for the magnetizing
   branch, in per unit of the peak rated values of winding 0 (of one unit of a three-phase
   bank): flux on √2·V/(2πf), current on √2·S/V. The first point lies on the unsaturated
@@ -3011,10 +3248,11 @@ implicit Runge-Kutta, second order, L-stable) and `trapezoidal`. See
 `trapezoidal`, the step after t = 0 is taken as two half steps of backward Euler when a
 component starts from zero state or t = 0+ needed a widened interval (W222), and also when the
 first two steps of the trapezoidal rule from t = 0, tried before the run in a second circuit
-built from the model, alternate more than they change (a start from rest or from initial values
-that sets off a mode far faster than the step, or an algebraic quantity; a model with control
+built from the model, alternate more than they change in some zone, compared with the voltages and currents there (a
+start from rest or from initial values that sets off a mode far faster than the step, or an algebraic quantity; a model with control
 DLLs is not tried, and no external controller is called by it)
-([numerical-method.md](numerical-method.md#the-step-after-an-action)). A start that the trial
+([numerical-method.md](numerical-method.md#the-step-after-an-action)). Only that zone and what
+lines join to it takes the half steps, and the outputs of the model do not matter. A start that the trial
 finds consistent runs as before, to the last bit.
 Under `trapezoidal` a circuit of index 3 (a capacitor whose voltage contains another algebraic
 derivative) grows an alternation from step to step that no step size stops: the run completes
@@ -3033,7 +3271,7 @@ with W225 ([below](#diagnostics)); use `2s-dirk` there.
 A stack of electrolysis cells in series (format `"0.16"`). The cell is given in one of two
 forms, which exclude each other: the empirical form of Ulleberg (2003) with the three
 coefficient fields below, or, from format `"0.22"`, the physical Tafel form of a PEM cell in
-the block `tafel` ([below](#pem-cells-in-the-tafel-form)). Without `tafel`, `ohmic_coefficients`,
+the block `tafel` (below, "The block `tafel`"). Without `tafel`, `ohmic_coefficients`,
 `overvoltage_coefficients` and `current_density_coefficients` are all needed; with it, none of
 them is allowed (E291 for both, and for a model that has neither or only some of the three).
 The voltage of a cell at the
@@ -3097,7 +3335,7 @@ dc source gives the same voltage within 5.4e-8 and 6.2e-8 through a step of 30 %
   - A change of the resistance is a switching action without an event, as for the
     `controlled_resistor`: the matrix is factorized again, and under the trapezoidal rule two
     backward-Euler half steps follow. A temperature that changes at every step does that at every
-    step; pass it through a `sampler` (a period of the order of 0.1 to 1 s, long against the
+    step (warning [W279](#diagnostics)); pass it through a `sampler` (a period of the order of 0.1 to 1 s, long against the
     time step) so that it changes rarely, at the price of a temperature that is held between the
     samples. A
     signal that equals `temperature_c` gives the same coefficients, the three elements answer
@@ -3483,15 +3721,15 @@ errors, with W warnings.
 | E120–E126 | validation | names of components, nodes and buses; the ends of a component of N conductors (E126: both `buses` and `nodes`, neither, or ends of different lengths or of more than 12 nodes) |
 | E130–E138 | validation | values of components (and of the `hold_angle_minimum_pu` of a `pll`, which is 0 or more and below 1): not finite or out of range, orders of times and values, matrices that are not symmetric or positive definite, vector groups, phases of a fault |
 | E139 | validation | a coupled branch whose resistances and inductances differ by too many orders of magnitude between the sequences to be solved, checked for every stage coefficient that the run uses |
-| E140–E145, W142–W145 | validation | topology: no reference, nodes not connected to `gnd`, loops of ideal branches, nodes whose voltage nothing holds (now, or later in the run: W142 and W143 follow the times of the switches and faults, and for a `switch` or `three_phase_switch` with a `command` the state that the command can lead to, "if its command opens/closes it"); gains of dependent sources that make the equations singular (E144), equations with dependent sources that are singular for any gains (E145: a loop of a `vcvs` output and a sense port whose measured current does not change the voltage that the `vcvs` measures, a node that only current sources and control ports reach), a loop of outputs and sense ports whose current only the gains determine (W144: the transresistance of a `ccvs`, or a measured current that changes the voltage that the `vcvs` of the loop measures); a part of the circuit that reaches gnd only through capacitances, with a conductance within it at least 1e9 times C / `time_step_s` (W145: a floating secondary winding with stray capacitances; the run refines the solutions of the part that holds it, [numerical-method.md](numerical-method.md#floating-parts)) |
+| E140–E145, W142–W145 | validation | topology: no reference, nodes not connected to `gnd`, loops of ideal branches, nodes whose voltage nothing holds (now, or later in the run: W142 and W143 follow the times of the switches and faults, and for a `switch` or `three_phase_switch` with a `command` the state that the command can lead to, "if its command opens/closes it"); gains of dependent sources that make the equations singular (E144), equations with dependent sources that are singular for any gains (E145: a loop of a `vcvs` output and a sense port whose measured current does not change the voltage that the `vcvs` measures, a node that only current sources and control ports reach), a loop of outputs and sense ports whose current only the gains determine (W144: the transresistance of a `ccvs`, or a measured current that changes the voltage that the `vcvs` of the loop measures); a part of the circuit that reaches gnd only through capacitances, with a conductance within it at least 1e9 times C / `time_step_s` (W145: a floating secondary winding with stray capacitances; the run solves the balance of its charge in place of one node equation and refines the solutions of the part that holds it, [numerical-method.md](numerical-method.md#floating-parts)) |
 | E150–E155 | validation | outputs: nodes, components and buses that do not exist, quantities that are not defined, an output listed twice |
 | E160 | validation | a model without components |
 | E170–E173 | validation | controls: a signal that does not exist, a loop without a state, inputs and signs, a measurement that names no column |
-| E180–E185, W183–W188 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`); the voltage of a capacitance of zero state steps at t = 0 on a closed path of ideal branches (capacitances, voltage sources, closed switches) with a branch that holds a voltage, under 2S-DIRK (W188, `"0.19"`) |
+| E180–E185, W183–W188, W242 | validation | steady-state initialization: sources that are not sines of one frequency (or, from `"0.16"`, dc sources), components without a phasor, excluding all components or disconnecting/ungrounding the steady-state subcircuit (E183); a component without a dc model on the dc part (E184, `"0.16"`); `"zero_state"` or `"operating_point"` on a component that does not accept it (E185, `"0.19"`); controls start on their own (W183); no sine source (W184); series component excluded from the phasor solution (W185); a nonlinear resistor on the dc part together with a sine source (W186); initial values that the steady state replaces (W242); the current of a component of zero state finds only inductances at t = 0 (W187, `"0.19"`); the voltage of a capacitance of zero state steps at t = 0 on a closed path of ideal branches (capacitances, voltage sources, closed switches) with a branch that holds a voltage, under 2S-DIRK (W188, `"0.19"`) |
 | E190, E191, E194, W192, W193 | validation, scan | the frequency scan. W192 (diodes, controlled switches and thyristors are taken as off) is reported by `validate`, `run` and `scan` alike for a model that has a `frequency_scan` and such components; W193 names the frequencies at which the network is singular, or at which rounding errors alone fix its solution (E208's condition) |
-| E200–E208 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207); the equations can be solved, but rounding errors alone fix their solution (E208, below) |
+| E200–E208 | run | the equations are singular (E200; E203 for the phasor solution), a value is not finite (E201), the diode states or the operating points did not settle (E202, E205), a component cannot be solved (E204), the dc solution of the steady state failed: singular, or its operating points (segments, diodes, the power of the dc side of a converter) did not settle, also not when the powers of the converters were raised from 0 (E206); the currents of voltage-dependent loads did not settle in the phasor solution (E207); the equations can be solved, but rounding errors alone fix their solution (E208, below) |
 | E210 | run | writing the result failed |
-| W220–W225 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0; the run still completes); a factorization whose componentwise condition could not be bounded away from the limit of E208 within the iterations of its examination, so that it is neither shown unique nor shown not unique (W224: the run, the dc or phasor solution of the steady state, or the scan completes with the solution it has); under the trapezoidal rule, the alternation from step to step of the derivative of a capacitance or an inductance was growing at the end of the run (W225: a circuit of index 3; the run still completes) |
+| W220–W229 | run | the waveforms left the steady state (W220); a switch still waits for a current zero at the end (W221); `t = 0+` was solved over a widened interval `ε` because the default `1e-6·time_step_s` was singular, or its second solution was; the row of t = 0 then holds the values `ε` after the start, not those at 0+ (W222); output columns whose values were still growing fast at the end of the run (W223: doubling from twentieth to twentieth of the rows over the last five, the last twentieth above 1e3 times the first twentieth in which the column is not 0, and the column not 0 in at least three of the five, so that a step or a straight line that starts from 0 late in the run is not reported; a divergence of a column that is exactly 0 until the last tenth of the run is therefore not reported either, and a longer run shows it; the run still completes); a factorization whose componentwise condition could not be bounded away from the limit of E208 within the iterations of its examination, so that it is neither shown unique nor shown not unique (W224: the run, the dc or phasor solution of the steady state, or the scan completes with the solution it has); under the trapezoidal rule, the alternation from step to step of the derivative of a capacitance or an inductance was growing at the end of the run (W225: a circuit of index 3; the run still completes); the voltages at an instant of switching could be computed only by sums of node equations, and by these no open gap or blocking thyristor turns on, or the run went on after another failure (W226: the run still completes, but compare its results before you rely on them, below); the dc solution of the start left nonlinear resistors at a breakpoint after 50 tries of the flatter segment, so they can start there although the steady state lies elsewhere (W227, [ADR 0050](adr/0050-leave-the-steeper-segment-at-a-breakpoint-in-the-dc-solution.md)); the dc solution of the steady state was found only by the second search, which raises the powers of the converters from 0 (W228: look whether it is the state you mean and whether it stays, as the inductances of the dc side are not looked at); the dc solution of the start holds nonlinear resistors at a breakpoint by the steeper segment although the equations, solved with twice the precision, put them on the other side, and no segments that agree were found, or none were looked for beside a dependent source (W229: voltages at t = 0 can be wrong; make the resistances to gnd smaller, [ADR 0061](adr/0061-a-solution-of-twice-the-precision-tells-the-side-of-a-breakpoint.md)) |
 | E230, E231, W230, W231, W235 | validation | `bergeron_line`: travel time below the time step, resistance that couples the modes or exceeds the characteristic impedance (W230 also for a `coupled_rl` with `artificial_line: true` when R_k > L_k / h); E230 also for a mode of a `frequency_dependent_line` and a group of a `phase_domain_line`; a travel time below two time steps, read by a straight line (W235, all three lines) |
 | E233, W232–W234 | validation | `frequency_dependent_line`: poles and residues that do not fit together or a pole outside the left half plane, a transformation that is not invertible, one mode per conductor, a conductance that is not positive at a stage coefficient of the run or between them (E233); a recorded error of the fit above 1e-3 (W232); fitted functions that fail a necessary condition of passivity, Re Yc > 0 or |A| ≤ 1 (W233); poles of Yc faster than 2/`time_step_s` under the trapezoidal rule (W234) |
 | E232 | validation | a matrix of a component of N conductors that is not N×N (3×3 for `buses`), or sequence values for N ≠ 3 |
@@ -3500,9 +3738,9 @@ errors, with W warnings.
 | E250–E252 | run | a loop of control blocks did not settle; a control signal is not finite; a controller callback failed or returned a non-finite value |
 | E260–E264, W260–W263 | validation, run | nonlinear characteristics and saturation; a steady-state voltage that reaches the sparkover voltage of a gap (W262); a gap whose voltage still fell fast when the backward-Euler steps after its sparkover reached their limit (W263) |
 | E270 | validation | a `switch` or `three_phase_switch` with both a `command` signal and `close_time_s` or `open_time_s` |
-| W270–W274 | run; validation (W273) | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor`, or the `temperature_signal` of an `electrolyzer_stack`, outside its limits (W272); a delay shorter than 10 time steps counted from grid points although it starts within a step (W273): with `interpolated`, a `timer` with `count_from` `"grid"` whose input changes within steps (it follows a carrier, a sine, a ramp, a time series, a `step` between grid points or the angle of a `pll` through blocks that follow their inputs within the step), and with `grid`, the `dead_time_s` of a `two_level_bridge` that is not a whole number of steps; a diode or fired thyristor held blocking at 10 grid points in a row by the rounding part of its voltage threshold alone, its forward voltage above 1e-6 of the largest voltage but not above 1e-14 times the condition estimate times the potential of its terminals (W274: a part of the circuit held to gnd only by small capacitances, [numerical-method.md](numerical-method.md#diode-states)) |
+| W270–W279 | run; validation (W273) | more switching instants within a step than are placed; default resistances of diodes, controlled switches and thyristors that block more than one device does; the signal of a `controlled_resistor`, `controlled_inductor` or `controlled_capacitor`, or the `temperature_signal` of an `electrolyzer_stack`, outside its limits (W272); a delay shorter than 10 time steps counted from grid points although it starts within a step (W273): with `interpolated`, a `timer` with `count_from` `"grid"` whose input changes within steps (it follows a carrier, a sine, a ramp, a time series, a `step` between grid points or the angle of a `pll` through blocks that follow their inputs within the step), and with `grid`, the `dead_time_s` of a `two_level_bridge` that is not a whole number of steps; a diode or fired thyristor held blocking at 10 grid points in a row by the rounding part of its voltage threshold alone, its forward voltage above 1e-6 of the largest voltage but not above the rounding of the potentials of its terminals (1e-14 times the condition estimate times the potential, or the measured rounding where that is smaller) (W274: a part of the circuit held to gnd only by small capacitances, [numerical-method.md](numerical-method.md#diode-states)), and a gap that this part alone held open beyond its sparkover voltage, or conducting after its voltage changed its sign (W274 too; a run without W274 is not thereby right, [numerical-method.md](numerical-method.md#where-the-rounding-part-alone-holds-a-state)); an oscillation, set off by a switching action, that the short parts of a step damped instead of following it (W275, [numerical-method.md](numerical-method.md#overshoots-into-a-one-way-element)); switching commands beside a part of a step that an ill-conditioned matrix does not allow to be solved as it is, whose effect can come late (W276); under the trapezoidal rule, a current C dv/dt or a voltage L di/dt that alternates from step to step and goes on doing so (W277, below); with `interpolated`, thyristors that a reversal of their current for less than 5 µs put out, as far as the time step shows it (W278, below); under the trapezoidal rule, a resistance that follows a signal and changes at more than half of the steps, which makes them backward Euler (W279, below) |
 | E280–E284, W280–W282 | validation, run | synchronous machines: order of reactances and time constants, q-axis windings, the masses, sections and torque shares of a `shaft` (E283), the open-circuit curve and `q_axis` of `saturation` (E284); an unbalanced start; a time step long for the torsional natural frequencies of a shaft (W281); an air-gap flux beyond the open-circuit curve (W282) |
-| E290–E293, W290–W297 | validation; run (W293 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` or `pll_hold_angle` without `pll_freeze_voltage_pu`; of a `pll`: `hold_angle_inputs` without `hold`, `hold_angle_minimum_pu` without `hold_angle_inputs`; of an `electrolyzer_stack`: `tafel` together with the coefficients of Ulleberg, and neither or only some of the three coefficient fields without `tafel`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297) |
+| E290–E293, W290–W299 | validation; run (W293, W298 and W299 after the dc solution of the steady state, W296) | grid-following and grid-forming converters: names of their signals (E290 also those of the blocks of a `two_level_bridge` and an `electrolyzer_stack`), a field of a converter that needs another one (E291: a virtual impedance as the current limit without an LC filter, the constants of the phase-locked loop of a machine damped against the reference frequency, `blocked_behavior` `"diodes"` without `dc_nodes`, `blocked_behavior` without `block`, `pll_release_voltage_pu` or `pll_hold_angle` without `pll_freeze_voltage_pu`; of a `pll`: `hold_angle_inputs` without `hold`, `hold_angle_minimum_pu` without `hold_angle_inputs`; of an `electrolyzer_stack`: `tafel` together with the coefficients of Ulleberg, and neither or only some of the three coefficient fields without `tafel`), a fixed `priority` written beside a control block of that name in format `"0.16"`, or a fixed priority written in other letter cases (E292), `"limit_gain_scaling": "voltage_reference"` without the virtual impedance of the current limit (E293), time step against the current control, operating point and references, dc voltage, dc nodes held in the phasor solution (W294), a current of the operating point above the limit of a grid-forming converter (W295), a grid-forming converter at its current limit (the saturation or the virtual impedance) within the last 0.5 s of the run (W296), a current of the operating point above the threshold of its virtual impedance, a steady state that a steep virtual impedance makes unstable (W297), a start at a dc voltage above 2 times the rated one and 2 times what the voltage sources give (W298), a start whose dc voltages leave it within the run if the converters draw constant powers (W299: a control of the dc voltage can hold it, see [the steady state](#steady-state-initialization)) |
 | E300, W300 | command | the request: a file that cannot be read or written, an output directory that already holds a result (or a `topology.json`), a batch or schedule file given to `topology`; failed to write `model.json` into a batch case directory (W300) |
 | E301, W301 | validation, run | `threads` |
 | E302 | command | the threads of a batch could not be started (`--jobs`, `jobs=` in Python): no case ran and the output directory was left as it was |
@@ -3535,12 +3773,37 @@ condition, which is the lower bound that the examination found (a bound of the c
 |A⁻¹|E, not an estimate: it is at most ρ, and it may be below the value that earlier versions
 gave, which was the last ratio of an iteration that had run out); the hint names the components whose contributions to the equations of that unknown
 cancel (or, where no single entry cancels, the components that write into them). Change a gain
-or a value, or add a small resistance (to gnd, or in the loop). In the same circuit, the order
+or a value, or add a small resistance (to gnd, or in the loop). The cause can also be a very small
+resistance that the circuit already has (1e-9 Ω between nodes that little else holds, where a switch has
+opened or an arrester has gone to a flat segment): its conductance hides the others in the rounding.
+Make that one larger, or leave it out and join its nodes; another small resistance does not help. The
+same holds for E200. In the same circuit, the order
 of the components decides whether the sum cancels exactly (E200) or to a rounding error (E208).
 Values that are singular as written are singular to the rounding too (0.3 S fed back
 beside 10 Ω and 5 Ω); a value rounded to a few digits off the singular one (0.333333 for 1/3),
 or one that differs from it by 1e-10 of itself or more, is not, and runs as before, to the last
 bit. There is no option to turn the check off.
+
+E208 has three more texts. All belong to circuits in which a small resistance (1 mΩ) joins nodes that
+little else holds, such as inductances alone, and which `t = 0+` solves by sums of node equations
+([numerical-method.md](numerical-method.md#nodes-that-a-small-resistance-joins-and-that-little-else-holds)):
+
+- `the solution at t = ... is not resolved: rounding errors reach V(x)`: the condition of a later matrix
+  is above 1e12, for example because a switch has opened that held the nodes, or because an action lies very
+  near a grid point. Leave the small resistance out, make it larger, or add a resistance to gnd.
+  A part of the circuit that floats, or did, can stop with this text too: once the balance of its charge has
+  carried the run past a matrix that would have stopped it, every later matrix of that part must meet the
+  same limit ([numerical-method.md](numerical-method.md#the-charge-of-a-floating-part)).
+- `the solution at t = 0 s is not resolved: V(x) reaches ... V there, more than 1e10 times the largest voltage of the
+  first step`: an initial current or an initial voltage contradicts the circuit (the current of an inductor
+  has no way on: an open switch, or another inductor with another current; a current source that is
+  not 0 at `t = 0`, such as a cosine, feeds an inductor that starts from 0 A). Make
+  `initial_current_a` and `initial_voltage_v` agree with the circuit and with the states of the
+  switches at `t = 0`.
+- `the solution at t = 0 s is not resolved: V(x) reaches ... V there, and the rounding of the first step after it
+  moves V(y) by up to ... V, more than 1e-6 of the largest voltage once the impulse is over` (trapezoidal rule):
+  the same, where a controlled source or another inductor makes a larger voltage of the impulse, which
+  the first step does not end. Change the initial states as above, or use a longer `time_step_s`.
 
 **W224: a solution that the examination could not decide.** Where the iterations of the
 examination end with ρ between a lower bound at most 5.6e14 and an upper bound above it (a
@@ -3549,12 +3812,12 @@ the circuits of the tests and of the study gave), the factorization is kept and 
 the circuit is as likely sound as not, and no option could turn the check off for it. The run,
 the dc or the phasor solution of the steady state, or the scan, ends with one W224, which gives the
 unknown, the two bounds, the number of unknowns of the connected set and the iterations made. A
-run gives one warning for all its factorizations: their number and the first time. A scan keeps
+run gives one warning for all its factorizations: their number (of those made; [rounds that come again](numerical-method.md#finding-the-segment) are left out) and the first time. A scan keeps
 the rows of such frequencies and names them (the first ten, as W193 does). Run again with the
 other `linear_solver` or the components in another order: a solution that rounding errors alone
 fix changes, a unique one agrees to rounding; a small resistance moves ρ away from the limit. The matrix of the nodal equations at `t = 0+`
-is not examined (there C/ε and ε/L stand side by side, and a sound circuit reaches 7e16), nor are
-the trial factorizations that settle the diodes at t = 0: its second solution is, and where that is
+is not examined (there C/ε and ε/L stand side by side, and a sound circuit reaches 7e16), except in
+the trial that settles the diodes at t = 0, where a refusal does not end the run by itself: its second solution is, and where that is
 singular at the default ε, ε is widened (W222).
 
 **W225: an alternation that grows under the trapezoidal rule.** The stability function of the
@@ -3582,3 +3845,191 @@ that the watch costs about 5 % of a run (see [performance.md](performance.md)). 
 values of the run are not changed by the watch, and a run with `"method": "2s-dirk"`, the
 default, is not watched. Use 2S-DIRK for the circuit; a shorter step does not stop the growth
 ([numerical-method.md](numerical-method.md#the-step-after-an-action)).
+
+**W226: the voltages at an instant were computed by sums.** With `"switching": "interpolated"` the open
+gaps and the thyristors that a gate fires are asked with the sources at the instant of an action. Where the
+matrix of that solution is refused (E208) or singular (E200) because an arrester or another piecewise-linear
+element has left its segment, the voltages are computed from sums of node equations. If none turns on, the run goes
+on and gives one W226 with the first such error; otherwise it ends with the error. The circuit
+is ill-conditioned there, mostly because a resistance is far smaller than all others at its nodes. Do not rely
+on the results before you have compared them: make the small resistance 100 to 1000 times larger, or join its two
+nodes into one, and run again. In 148,000 random circuits of this kind, 1,631 runs that ended before complete with W226, and
+97 % of them agree with the circuit without the small resistance within 1e-3 of the largest voltage. The others
+differ, half of them by 0.3 to 7.6 times the largest voltage; half gave W276 too, the rest only W226. How many
+agree depends on the circuits: of 200,000 built in another way, it was 92 of 112 (82 %). In
+those looked at, most were wrong in one row, at an action taken at the grid point instead of up to 5 % of a step
+before it. Where the operating points do not settle at the instant (E205), nothing is computed anew and there is
+no W226.
+
+One W226 can also tell of five other failures after which the run went on, each with its first error:
+
+- **Whether a gap or thyristor should have turned on is not known.** One that is beyond its threshold at the instant is asked
+  again over a shorter and shorter time, and the matrix of such a short step was refused or singular. It stayed open.
+- **The states were settled all at once.** They did not hold with the gaps decided last, and a gap sparked over that another
+  element may protect.
+- **A step after a switching action could not be checked.** Under the trapezoidal rule a trial solution tells whether a cut
+  current goes on in a diode, a gap or a `nonlinear_resistor` that should have ended
+  ([numerical-method.md](numerical-method.md#overshoots-into-a-one-way-element)). Its matrix was refused, or
+  its operating points did not settle, and the step stayed as it was. Such a run can be right: of 228 near the limit
+  whose exact solution is known, 96 were off by more than 10 %, as many as without the check.
+  Where a matrix was refused, a smaller `time_step_s` makes that more likely.
+- **The solution at t = 0+ could not be confirmed by a second one.** The run started from it all the same.
+- **The solution at t = 0+ before the control signals act has no answer.** The controls and the gates of thyristors were given
+  values that rounding had fixed, and the circuit was solved again with what they did
+  ([ADR 0040](adr/0040-settle-the-start-by-sums-where-rounding-hides-the-solution.md)).
+
+Where the short step of the first of them fails because operating points (E205) or the states of diodes (E202) do not settle, there is no
+warning.
+
+The cause and the remedy are the same. In 44,000 random circuits with a resistance of 3e-12 to 3e-8 ohm, 189 of 25,133
+completed runs met one of the first three, and 110 of these were wrong. With 1e-6 to 1e-3 ohm it was 33 of 25,483, 29 of them wrong.
+
+**W278: a thyristor put out by a very short reversal of its current.** Without `turn_off_time_s` a
+thyristor is ideal: once its gate is off, any reversal of its current puts it out. When another
+thyristor is fired, the snubbers can make such a reversal of a few microseconds or less. Real
+thyristors take from several microseconds to several hundred to turn off, and would conduct on. The
+currents can then be far off: by up to 60 % of their largest value in rectifiers with
+snubbers of unusual values (#487). With `"switching": "interpolated"` the run then completes with one
+W278 for all thyristors that it finds put out by a reversal of less than 5 µs. It names the first six, with the
+number of times and the first time of each. The results do not change. The length is found in two ways: from the trial
+steps that settle the states after an action, and from the voltage of the thyristor at the ends of the steps and their
+parts, from the zero of its current until a forward voltage is back (#493). What both find counts once.
+
+- **What to do:** set `turn_off_time_s` (format `"0.14"` or later) of these thyristors to the
+  turn-off time in the data sheet of the device, run again and compare. With 5 µs or more there is
+  no W278. Where the result changes, that with the turn-off time is usually nearer to the device: the
+  error of the time step remains (of 342 runs that changed by more than 1 %, 333 came nearer to a run
+  with a twentieth of the step).
+- **A W278 that goes away with a smaller step is not solved:** the thyristor still goes out, and only the
+  warning is gone (this can happen with steps longer than 5 µs, see below). Set `turn_off_time_s`.
+- Where the device turns off in less than 5 µs and its own value is set, the run already uses it, and a
+  W278 that still comes (a reversal of 4 µs with 3 µs set, for example) can be left as it is. Do not set a larger
+  value than that of the device only to be rid of it.
+- A thyristor whose `turn_off_time_s` is as long as the reversal conducts again, and is not named.
+- It also comes where the result is right for an ideal thyristor: a commutating capacitor that holds the
+  current in reverse for less than 5 µs. A real thyristor would hardly go out there either.
+- **To look for short reversals, take a time step of 5 µs or less, and better 1 µs.** With a longer one, a reversal that begins and ends
+  within one step can be too long for the trial steps to measure and too short for the voltage at the ends of the
+  step to show. Of 100 circuits for each step whose reversal of 1 to 5 µs is known in closed form, all gave W278 with
+  steps of 1, 2 and 5 µs, 75 with 10 µs, 82 with 20 µs and 90 with 50 µs; of 700 with a longer reversal, none did.
+- **Some are missed with steps of 2 to 5 µs, too.** Where the action of another element makes the forward voltage jump back
+  within a step, the time is measured on a line through that step and comes out too long: of 30 such reversals of 1 to 5 µs
+  30 were named with a step of 1 µs, 27 with 2 µs and 22 with 5 µs. A shallow reversal that lies within one step may not
+  put the thyristor out in the run at all, and then there is nothing to name: with a step of 5 µs this was so for 8 of 36
+  reversals of 1 to 5 µs under a smooth voltage.
+- **Some that are a little longer than 5 µs are named** where the voltage returns smoothly and the step is long: with a
+  step of 5 µs reversals up to about 7 µs (10 to 14 of 40 between 5.2 and 10 µs), and longer ones the longer the step is
+  (with 50 µs, 3 to 7 of 40 between 10 and 50 µs). With a step of 1 µs there was none.
+- **It can come for a thyristor that the step put out too early** (#523). With a long step an arm can go out while some amperes still
+  flow, and the forward voltage that this leaves for some microseconds is taken for the end of a short reversal. In 47 runs of
+  converters with thyristors it was so in one (trapezoidal rule, 20 µs), for two of them, whose voltage is really in reverse for 1.6 and
+  3.2 ms, and there it was gone with a step of 10 µs and with 2S-DIRK. Solve again with a shorter step before you take a W278 for a short reversal.
+  It can also change the result, where a **capacitor without a series resistor** lies across a diode (a freewheeling diode, a half-controlled bridge),
+  with both methods and with short steps, too. The diode closes with a small forward voltage left, and the capacitor discharges through the thyristor
+  that conducts, by the on-state resistances alone. That current puts the thyristor out.
+  - In bridges with ordinary values and an R-C snubber across every device it is rare: in one set (nine kinds, 1,617 circuits at 20, 50 and
+    100 µs) no result was off by more than 1 % for this reason, in another (eleven kinds, 1,100 circuits) one was, by 1.3 % at 20 µs. There
+    the firing of a thyristor reverses a diode and a conducting thyristor at the same instant, and a shorter step does not help;
+    `turn_off_time_s` does. With capacitors alone across the diodes it was so with 2S-DIRK for 7 of 1,131 circuits at 100 µs, and in the
+    second set for 1 of 600 at 20 µs, by 40 %, and for 1 of 600 at 50 µs, by 1.6 % (none in the first). With values far from ordinary it is
+    more frequent: 82 of 585 runs in one set.
+  - W278 came in nearly every one of them, but do not rely on it: a bridge with a resistor in series with its capacitors was off by 2.4 %
+    with W278 at 20, 30 and 60 µs and without it at 40 and 50 µs, and a few bridges with capacitors alone were off by up to 3.3 % without it
+    at 100 µs with the trapezoidal rule. A result can also be off for other reasons without W278: a step too long for the waveform, or an
+    on-state resistance below about 1e-5 of V/I.
+  - Put a resistor in series with the capacitor, as real snubbers have: 0.3·√(L/C), with the inductance L of the commutation, left none of
+    115 such circuits off at 200 steps in a period, where 52 were without it. Or give the thyristors their `turn_off_time_s`: 16 were left.
+    In a second set of 360 such circuits, 27 were off without either, 5 with the resistor and 11 with a `turn_off_time_s` of 50 µs; none of
+    those 11 had W278, and what is left there is the error of the step. The two can be used together.
+  - A step that avoids it in most cases: ω·h of at most about 4·√(r·I/V), with ω = 1/√(L·C), the on-state resistance r, the current I and
+    the voltage V. A somewhat shorter step does not always help (#537): of 195 such random bridges, some of them with R-C snubbers, 58, 49,
+    27, 10 and 5 were off by more than 1 % at 200, 400, 1,000, 2,000 and 4,000 steps in a period. With at least 60 steps in 2π·√(2·L·C), a
+    period of the swing of L with the capacitors C across the diodes, 13 of 193 runs were, and 3 of 224 in a second set, all three with
+    W278.
+- **No W278 does not mean that every reversal was long enough.** One of 5 µs or more can still be too short for the
+  device. With steps longer than 5 µs the estimate from the trial steps is too long with a snubber, so that a real
+  reversal of 3 or 4 µs can be taken for one above 5 µs. A reversal below about 1 ns
+  can pass unseen with every step: the thyristor then conducts on in the run, too, as with a shallow one within a step.
+  In a part that `t = 0+` solved by sums there are no such trial steps, and reversals are found with steps up to 5 µs only.
+  Runs with `grid` are not looked at: a current ends there, and a forward voltage is back, up to a step late ([numerical-method.md](numerical-method.md#diode-states),
+  [ADR 0031](adr/0031-ask-a-conducting-thyristor-over-a-short-time.md)).
+
+**W277: an alternation that lasts under the trapezoidal rule.** The same rule does not damp what is
+faster than the step: after a switching, a step of a source or behind a line, the current of a
+capacitance or the voltage of an inductance can go on from step to step above and below its
+value, without growing. The run then completes with one W277 (#385). It names the value with the
+largest alternation in proportion, how large it is, from about when it was there, and how many
+other values do the same. The values of the run do not change. The time can be late, because it is
+that of the first steps watched in which at least half of the alternation lasted: in 103 runs of
+4500 steps the median delay was 20 steps; 7 were later by more than 200 steps, one by 2286.
+
+- Watched are the same currents C dv/dt and voltages L di/dt as for W225, also those that are no
+  output. It is mostly they that alternate: a node voltage often shows little of it.
+- To see it, put into `outputs` the `branch_current` of the component for a current C dv/dt, and
+  the `node_voltage` of its nodes for a voltage L di/dt. The warning can name a part of a
+  component: `T1.0` a winding of the transformer `T1`, `TR:b.1` one of the bank `TR`, `PL_B:c1`
+  the capacitances of a node of the line `PL_B`. `outputs` take the component only (`T1`, `TR`,
+  `PL_B`; the part is E151) and show it as a whole, not the value that the warning names. In
+  `examples/data_center.json` with the trapezoidal rule the voltages at the transformer alternate
+  by up to 78 % of their largest value, and its current by nothing that can be seen. For a
+  capacitance inside a line (the sections of a pi line, for example), the current put into
+  `outputs` as the hint says can alternate by too little to be seen.
+- The alternation has to last for 12 differences (16 steps) and to be at least 5 % of the largest
+  absolute value **in the steps watched**. A long run is not watched in every step (next item), so
+  a peak in between is not seen, and the part that the warning gives can be too large: of 103
+  warnings in runs of 4500 steps 38 gave at least 1.5 times the part of the largest value of all
+  steps, 30.8 times at most, and in 15 it was below 4.5 % of that. All 15 were real
+  alternations. In runs of 300 steps, which are watched almost whole, it was 1.1 times at most.
+  What the rounding of the voltages and currents can make is left out.
+- **No W277 does not mean no alternation.** Of random circuits built to alternate, at 10 µs, 92 of
+  120 in 300 steps and 81 of 119 in 4500 steps gave it. A long run is watched in bursts of 6
+  steps, and in 10 more where those alternate: every 16 to 47 steps from 1280 steps on, and every
+  48 steps from 3840 on. One that lasts for fewer than some 50 steps is easily missed (10 of 32
+  that lasted for less than 12 steps beyond the 16 needed, 24 of 35 up to 48).
+- **A model that itself changes at every step gives W277 too**: a PWM whose period is only a few
+  steps, or a control loop that acts at every step (`benchmarks/models/pwm_inverters_8_divided.json`
+  with the trapezoidal rule). 2S-DIRK then shows the same alternation, and the step is too long
+  for the model.
+- A run with W223 or W225 has no W277, also when another value alternates without growing.
+- 2S-DIRK, the default, damps these alternations and is not watched. It is the first thing to
+  try. A shorter step alone may not help: straight across an ideal source the alternation stays at
+  every step length, and its current grows as the step gets shorter.
+
+**W279: the trapezoidal rule as backward Euler.** A change of the resistance of a
+`controlled_resistor`, or of an `electrolyzer_stack` with `temperature_signal`, is handled like a
+switching action, and under the trapezoidal rule two backward Euler half steps follow it. Where the
+signal changes at every step (a load that follows its voltage, an arc), the whole run is one of
+backward Euler, of first order. One warning at the end tells of it (#532) when all of these hold:
+
+- `"method"` is `"trapezoidal"`.
+- Such a resistance changed at more than half of the steps. Several that change at the same step
+  count once. Steps that only follow a switch, a diode or a fault do not count. In a circuit
+  divided at its lines whose parts take their own actions, each part counts its own, and the part
+  with the most decides, because the half steps are those of the part alone. Where the actions are
+  taken for the whole circuit (`solver.switching_whole_reason` in the summary), all count together.
+- Something is integrated in that part: an inductance, a capacitance, a machine. In a circuit of
+  resistances alone the two rules solve the same equations.
+- The run has at least 100 steps. In a shorter one the few tens of steps in which the controls
+  settle at the start are already the half.
+
+The warning gives the part of the steps and names up to six of the elements, those that changed
+most often first. The values of the run do not change. What backward Euler adds is the same as
+losses: at the angular frequency ω and the step h every inductance L gets a series resistance of
+ωL · ωh/4, and every capacitance C a parallel conductance of ωC · ωh/4.
+
+| Frequency and step | 50 Hz, 100 µs | 50 Hz, 50 µs | 1 kHz, 10 µs | 10 kHz, 1 µs |
+|---|---|---|---|---|
+| Added resistance over the reactance, ωh/4 | 0.79 % | 0.39 % | 1.6 % | 1.6 % |
+
+It is small in one period and matters where little else damps: a line of small resistance, the
+swings of a machine, an oscillation over many periods (its amplitude falls by the factor
+exp(−ω²ht/4) in the time t).
+
+- **Use `"2s-dirk"`, the default.** Its stages are the same after a change of a resistance, and it
+  does not give this warning.
+- A shorter step makes the error smaller only in proportion.
+- A `sampler` before the signal takes the warning away, but the resistance is then held between the
+  samples, which is an error of its own. It fits a quantity that is slow against the period of the
+  sampler, such as the temperature of a stack.
+- The warning tells which rule solved the steps, not that the result is wrong: that depends on
+  the circuit and the step. A run without it can have the same error in up to half of its steps.

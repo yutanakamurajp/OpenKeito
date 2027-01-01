@@ -31,6 +31,7 @@ required-features = ["native"]
 [[example]]
 name = "realtime_bench"
 required-features = ["native"]
+test = true
 
 [features]
 default = ["native"]

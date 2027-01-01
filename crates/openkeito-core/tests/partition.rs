@@ -472,12 +472,15 @@ fn diodes_in_one_part_switch_as_in_the_undivided_circuit() {
             "{}",
             joint.stats.events.len()
         );
-        // The instants within steps agree to 5.7e-11 s on Windows and
-        // 4.76e-10 s on Linux (1e-12 up to 0.36.0): a remap weight is an
-        // overlap over the length of a cell, so an instant moved by rounding
-        // within a short part moves what the lines read by that over the
-        // length of the part.
-        let instants = if switching == "grid" { 1e-12 } else { 1e-9 };
+        // The instants within steps agree to 1.13e-9 s on Linux and 9.51e-10 s
+        // on Windows (1e-12 up to 0.36.0), for two reasons. The shortest part
+        // is 0.64 ns in the undivided circuit and 0.10 ns in the divided one,
+        // which moves DPb by 0.95 ns. And a remap weight is an overlap over
+        // the length of a cell, so an instant moved by rounding within a
+        // short part moves what the lines read by that over the length of the
+        // part: over 1001 source voltages one rounding apart, DNa moves by up
+        // to 2.0 ns.
+        let instants = if switching == "grid" { 1e-12 } else { 3e-9 };
         for (a, b) in whole.stats.events.iter().zip(&joint.stats.events) {
             assert!((a.time_s - b.time_s).abs() < instants, "{a:?} {b:?}");
         }

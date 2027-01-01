@@ -28,6 +28,12 @@ impl Element for IdealTransformer {
     fn name(&self) -> &str {
         &self.name
     }
+    fn isolated_ports(&self) -> Option<Vec<super::Port>> {
+        Some(vec![
+            (self.p1, self.q1, Some(self.k)),
+            (self.p2, self.q2, Some(self.k)),
+        ])
+    }
     fn aux_count(&self) -> usize {
         1
     }

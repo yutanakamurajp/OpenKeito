@@ -1,0 +1,722 @@
+{
+ "format": "openkeito-model",
+ "version": "0.24",
+ "simulation": {
+  "time_step_s": 1.45e-08,
+  "end_time_s": 2.9e-07,
+  "method": "trapezoidal",
+  "switching": "interpolated",
+  "partitioning": "every_line"
+ },
+ "components": [
+  {
+   "type": "voltage_source",
+   "name": "AEC",
+   "nodes": [
+    "Ac1",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 100.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "ARC",
+   "nodes": [
+    "Ac1",
+    "Ac2"
+   ],
+   "resistance_ohm": 1.0
+  },
+  {
+   "type": "inductor",
+   "name": "ALC1",
+   "nodes": [
+    "Ac2",
+    "Ac3"
+   ],
+   "inductance_h": 0.003,
+   "initial_current_a": 0.0
+  },
+  {
+   "type": "resistor",
+   "name": "ARCm",
+   "nodes": [
+    "Ac3",
+    "Ac4"
+   ],
+   "resistance_ohm": 0.0001
+  },
+  {
+   "type": "inductor",
+   "name": "ALC2",
+   "nodes": [
+    "Ac4",
+    "Ac5"
+   ],
+   "inductance_h": 0.002,
+   "initial_current_a": 0.0
+  },
+  {
+   "type": "resistor",
+   "name": "ARCl",
+   "nodes": [
+    "Ac5",
+    "gnd"
+   ],
+   "resistance_ohm": 50.0
+  },
+  {
+   "type": "resistor",
+   "name": "ARP",
+   "nodes": [
+    "Ac1",
+    "Ap"
+   ],
+   "resistance_ohm": 1000.0
+  },
+  {
+   "type": "resistor",
+   "name": "ARF",
+   "nodes": [
+    "Ac1",
+    "Af"
+   ],
+   "resistance_ohm": 0.1
+  },
+  {
+   "type": "capacitor",
+   "name": "ACF",
+   "nodes": [
+    "Af",
+    "gnd"
+   ],
+   "capacitance_f": 1.4500000000000002e-09,
+   "initial_voltage_v": 0.0
+  },
+  {
+   "type": "voltage_source",
+   "name": "BE0",
+   "nodes": [
+    "Bbs0",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 65.5
+   }
+  },
+  {
+   "type": "vcvs",
+   "name": "BWE0",
+   "control": [
+    "Bu",
+    "gnd"
+   ],
+   "output": [
+    "Bs0",
+    "Bbs0"
+   ],
+   "gain_v_per_v": -40.0
+  },
+  {
+   "type": "resistor",
+   "name": "BRg0",
+   "nodes": [
+    "Bs0",
+    "Bn0"
+   ],
+   "resistance_ohm": 100
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "BD0",
+   "nodes": [
+    "Bn0",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     1.353,
+     17.27,
+     26.76,
+     27.85,
+     27.99
+    ],
+    "current_a": [
+     0.0,
+     0.003201,
+     0.02545,
+     55.91,
+     56.18
+    ],
+    "symmetric": true
+   }
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "BD1",
+   "nodes": [
+    "Bn1",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     0.2391,
+     5.138,
+     7.002,
+     30.7,
+     31.22
+    ],
+    "current_a": [
+     3.381,
+     3.544,
+     3.578,
+     44.14,
+     44.14
+    ],
+    "symmetric": true
+   }
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "BD2",
+   "nodes": [
+    "Bn2",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     23.36,
+     24.44,
+     39.82
+    ],
+    "current_a": [
+     0.008803,
+     2.564,
+     2.645
+    ],
+    "symmetric": true
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "BE3",
+   "nodes": [
+    "Bbs3",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 95.5
+   }
+  },
+  {
+   "type": "vcvs",
+   "name": "BWE3",
+   "control": [
+    "Bu",
+    "gnd"
+   ],
+   "output": [
+    "Bs3",
+    "Bbs3"
+   ],
+   "gain_v_per_v": -140.0
+  },
+  {
+   "type": "resistor",
+   "name": "BRg3",
+   "nodes": [
+    "Bs3",
+    "Bn3"
+   ],
+   "resistance_ohm": 50
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "BD3",
+   "nodes": [
+    "Bn3",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     5.09,
+     5.625
+    ],
+    "current_a": [
+     0.0,
+     9.425
+    ],
+    "symmetric": true
+   }
+  },
+  {
+   "type": "voltage_source",
+   "name": "BE4",
+   "nodes": [
+    "Bbs4",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": -9.5
+   }
+  },
+  {
+   "type": "vcvs",
+   "name": "BWE4",
+   "control": [
+    "Bu",
+    "gnd"
+   ],
+   "output": [
+    "Bs4",
+    "Bbs4"
+   ],
+   "gain_v_per_v": 10.0
+  },
+  {
+   "type": "resistor",
+   "name": "BRg4",
+   "nodes": [
+    "Bs4",
+    "Bn4"
+   ],
+   "resistance_ohm": 2
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "BD4",
+   "nodes": [
+    "Bn4",
+    "gnd"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     4.512,
+     4.648,
+     4.815
+    ],
+    "current_a": [
+     0.008159,
+     0.008159,
+     0.9702
+    ],
+    "symmetric": true
+   }
+  },
+  {
+   "type": "vcvs",
+   "name": "BT0_0",
+   "control": [
+    "Bn0",
+    "gnd"
+   ],
+   "output": [
+    "Bt0_0",
+    "gnd"
+   ],
+   "gain_v_per_v": 0.1
+  },
+  {
+   "type": "vcvs",
+   "name": "BT0_1",
+   "control": [
+    "Bn1",
+    "gnd"
+   ],
+   "output": [
+    "Bt0_1",
+    "Bt0_0"
+   ],
+   "gain_v_per_v": 10
+  },
+  {
+   "type": "vcvs",
+   "name": "BT0_2",
+   "control": [
+    "Bn2",
+    "gnd"
+   ],
+   "output": [
+    "Bt0_2",
+    "Bt0_1"
+   ],
+   "gain_v_per_v": 4
+  },
+  {
+   "type": "vcvs",
+   "name": "BT0_3",
+   "control": [
+    "Bn3",
+    "gnd"
+   ],
+   "output": [
+    "Bt0_3",
+    "Bt0_2"
+   ],
+   "gain_v_per_v": -10
+  },
+  {
+   "type": "vcvs",
+   "name": "BT0_4",
+   "control": [
+    "Bn4",
+    "gnd"
+   ],
+   "output": [
+    "Bt0_4",
+    "Bt0_3"
+   ],
+   "gain_v_per_v": -0.5
+  },
+  {
+   "type": "cccs",
+   "name": "BF0_0",
+   "sense": [
+    "Bt0_4",
+    "Bx0_0"
+   ],
+   "output": [
+    "Bn0",
+    "gnd"
+   ],
+   "gain_a_per_a": 0.1
+  },
+  {
+   "type": "cccs",
+   "name": "BF0_1",
+   "sense": [
+    "Bx0_0",
+    "Bx0_1"
+   ],
+   "output": [
+    "Bn1",
+    "gnd"
+   ],
+   "gain_a_per_a": 10
+  },
+  {
+   "type": "cccs",
+   "name": "BF0_2",
+   "sense": [
+    "Bx0_1",
+    "Bx0_2"
+   ],
+   "output": [
+    "Bn2",
+    "gnd"
+   ],
+   "gain_a_per_a": 4
+  },
+  {
+   "type": "cccs",
+   "name": "BF0_3",
+   "sense": [
+    "Bx0_2",
+    "Bx0_3"
+   ],
+   "output": [
+    "Bn3",
+    "gnd"
+   ],
+   "gain_a_per_a": -10
+  },
+  {
+   "type": "cccs",
+   "name": "BF0_4",
+   "sense": [
+    "Bx0_3",
+    "Bx0_4"
+   ],
+   "output": [
+    "Bn4",
+    "gnd"
+   ],
+   "gain_a_per_a": -0.5
+  },
+  {
+   "type": "resistor",
+   "name": "BRL0",
+   "nodes": [
+    "Bx0_4",
+    "gnd"
+   ],
+   "resistance_ohm": 20
+  },
+  {
+   "type": "switch",
+   "name": "BSW3",
+   "nodes": [
+    "Bn3",
+    "gnd"
+   ],
+   "close_time_s": 5.800000000000001e-09
+  },
+  {
+   "type": "voltage_source",
+   "name": "BEQ",
+   "nodes": [
+    "Bq",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 1.0
+   }
+  },
+  {
+   "type": "vcvs",
+   "name": "BTK",
+   "control": [
+    "Bn0",
+    "gnd"
+   ],
+   "output": [
+    "By",
+    "gnd"
+   ],
+   "gain_v_per_v": 0.001
+  },
+  {
+   "type": "resistor",
+   "name": "BRK",
+   "nodes": [
+    "By",
+    "Bq"
+   ],
+   "resistance_ohm": 1.0
+  },
+  {
+   "type": "voltage_source",
+   "name": "BEU",
+   "nodes": [
+    "Buu",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 1.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "BRU",
+   "nodes": [
+    "Buu",
+    "Bu"
+   ],
+   "resistance_ohm": 1.0
+  },
+  {
+   "type": "capacitor",
+   "name": "BCU",
+   "nodes": [
+    "Bu",
+    "gnd"
+   ],
+   "capacitance_f": 7.25e-09,
+   "initial_voltage_v": 0.0
+  },
+  {
+   "type": "resistor",
+   "name": "CRD",
+   "nodes": [
+    "Cd1",
+    "Cd"
+   ],
+   "resistance_ohm": 1.0
+  },
+  {
+   "type": "nonlinear_resistor",
+   "name": "CD",
+   "nodes": [
+    "Cd",
+    "Cq"
+   ],
+   "characteristic": {
+    "type": "table",
+    "voltage_v": [
+     1.0,
+     2.0,
+     3.0
+    ],
+    "current_a": [
+     1.0,
+     1.0,
+     2.0
+    ],
+    "symmetric": true
+   }
+  },
+  {
+   "type": "switch",
+   "name": "CS",
+   "nodes": [
+    "Cd",
+    "Cw"
+   ],
+   "close_time_s": 5.800000000000001e-09
+  },
+  {
+   "type": "resistor",
+   "name": "CRS",
+   "nodes": [
+    "Cw",
+    "Cq"
+   ],
+   "resistance_ohm": 0.5
+  },
+  {
+   "type": "resistor",
+   "name": "CRH",
+   "nodes": [
+    "Cd",
+    "Cq"
+   ],
+   "resistance_ohm": 1e+17
+  },
+  {
+   "type": "voltage_source",
+   "name": "CEQ",
+   "nodes": [
+    "Cq",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": 1.0
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "CRI",
+   "nodes": [
+    "Cq",
+    "Ci1"
+   ],
+   "resistance_ohm": 1.0
+  },
+  {
+   "type": "inductor",
+   "name": "CLI",
+   "nodes": [
+    "Ci1",
+    "Ci2"
+   ],
+   "inductance_h": 7.25e-09,
+   "initial_current_a": 0.0
+  },
+  {
+   "type": "voltage_source",
+   "name": "CEI",
+   "nodes": [
+    "Ci3",
+    "gnd"
+   ],
+   "waveform": {
+    "type": "dc",
+    "value": -0.5
+   }
+  },
+  {
+   "type": "cccs",
+   "name": "CFQ",
+   "sense": [
+    "Ci2",
+    "Ci3"
+   ],
+   "output": [
+    "gnd",
+    "Cd1"
+   ],
+   "gain_a_per_a": 1.0
+  },
+  {
+   "type": "bergeron_line",
+   "name": "L1x",
+   "nodes": [
+    [
+     "Ap"
+    ],
+    [
+     "Bq"
+    ]
+   ],
+   "length_km": 10.0,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.0
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      3.625e-06
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      3.625e-12
+     ]
+    ]
+   }
+  },
+  {
+   "type": "resistor",
+   "name": "RJ",
+   "nodes": [
+    "Ac5",
+    "Aj"
+   ],
+   "resistance_ohm": 100.0
+  },
+  {
+   "type": "bergeron_line",
+   "name": "L2x",
+   "nodes": [
+    [
+     "Aj"
+    ],
+    [
+     "Cq"
+    ]
+   ],
+   "length_km": 10.0,
+   "per_km": {
+    "type": "matrix",
+    "resistance_ohm_per_km": [
+     [
+      0.0
+     ]
+    ],
+    "inductance_h_per_km": [
+     [
+      3.625e-06
+     ]
+    ],
+    "capacitance_f_per_km": [
+     [
+      3.625e-12
+     ]
+    ]
+   }
+  }
+ ],
+ "outputs": [
+  {
+   "type": "node_voltage",
+   "node": "Af"
+  }
+ ]
+}

@@ -54,6 +54,12 @@ pub const MAX_LOOP_ITERATIONS: u64 = 100;
 /// the largest output of the loop.
 const LOOP_TOLERANCE: f64 = 1e-12;
 
+/// A pulse shorter than this fraction of a time step has no width: rounding
+/// makes it, or a reference that only touches its carrier (ADR 0041). It is far
+/// above the rounding of a signal or of a time, and below the shortest part of
+/// a step.
+pub(crate) const NO_WIDTH: f64 = 1e-7;
+
 /// What a block is evaluated with.
 pub(crate) struct Context<'a> {
     /// Time of the grid point.
@@ -234,6 +240,9 @@ pub(crate) struct Build<'a> {
     /// The compiled expression of an `expression` block, by the index of
     /// the block (`ValidatedModel::compiled_expression`).
     pub expression: &'a dyn Fn(usize) -> model::CompiledExpression,
+    /// The tips of the carriers that the block compares, when it is a
+    /// comparator with carriers.
+    pub tips: Option<&'a std::sync::Arc<blocks::Tips>>,
 }
 
 impl Build<'_> {
@@ -483,6 +492,7 @@ impl Controls {
             ranges.push((first, count));
             first += count;
         }
+        let tips = blocks::Tips::of(controls, &plan, index, names.len(), h);
         let blocks: Vec<Option<StoredBlock>> = controls
             .iter()
             .enumerate()
@@ -493,6 +503,7 @@ impl Controls {
                     h,
                     block: i,
                     expression,
+                    tips: tips[i].as_ref(),
                 };
                 match (c, dlls.get_mut(i).and_then(Option::take)) {
                     (model::Control::Dll(d), Some(opened)) => Some(StoredBlock::External(
@@ -540,7 +551,15 @@ impl Controls {
                 .all(|(c, r)| r.1 <= MAX_OUTPUTS || matches!(c, model::Control::Dll(_))),
             "a block has more than {MAX_OUTPUTS} outputs"
         );
-        let ir = ir::compile(controls, &blocks, &ranges, &plan, &names, &measurement);
+        let ir = ir::compile(
+            controls,
+            &blocks,
+            &ranges,
+            &plan,
+            &names,
+            &measurement,
+            &tips,
+        );
         Controls {
             ir,
             detail_timing: false,
@@ -1026,6 +1045,60 @@ mod tests {
         // At t = 0.45 ms the carrier is 1 - 2*0.1*2 = 0.8 > 0.4.
         k.evaluate(4.5e-4, &[0.2]).unwrap();
         assert_eq!(k.values[0], 0.0);
+    }
+
+    /// A carrier from -1 to 1, as it is and moved to 4 to 0 by `gain` and `sum`
+    /// blocks, against its own ends: the comparators see it end 5e-13 s (half of
+    /// `NO_WIDTH`) before its vertices, at grid points, in the
+    /// preview, and along both ways of evaluation. Its signal goes to the ends.
+    #[test]
+    fn comparators_cut_the_tips_of_carriers_and_leave_their_signals() {
+        let h = 1e-5;
+        let (slope, half) = (4000.0, 5e-13);
+        // `depth` seconds of the slope inside the ends.
+        let make = |depth: f64| {
+            let inside = 1.0 - slope * depth;
+            controls(
+                h,
+                serde_json::json!([
+                    {"type": "triangle_wave", "name": "c", "frequency_hz": 1000.0, "minimum": -1.0, "maximum": 1.0},
+                    {"type": "gain", "name": "twice", "input": "c", "gain": 2.0},
+                    {"type": "constant", "name": "two", "value": 2.0},
+                    {"type": "sum", "name": "moved", "inputs": ["twice", "two"], "signs": [-1.0, 1.0]},
+                    {"type": "constant", "name": "top", "value": inside},
+                    {"type": "constant", "name": "bottom", "value": -inside},
+                    {"type": "constant", "name": "high", "value": 2.0 + 2.0 * inside},
+                    {"type": "comparator", "name": "over", "inputs": ["c", "top"]},
+                    {"type": "comparator", "name": "under", "inputs": ["bottom", "c"]},
+                    {"type": "comparator", "name": "over_moved", "inputs": ["moved", "high"]},
+                ]),
+            )
+        };
+        let gates = |v: &[f64]| (v[7], v[8], v[9]);
+        for (depth, seen) in [
+            (-1e-17, 0.0),
+            (0.0, 0.0),
+            (0.9 * half, 0.0),
+            (1.1 * half, 1.0),
+        ] {
+            let mut k = make(depth);
+            for (t, end, expected) in [
+                (0.0, -1.0, (0.0, seen, seen)),
+                (0.5e-3, 1.0, (seen, 0.0, 0.0)),
+                (1.0e-3, -1.0, (0.0, seen, seen)),
+            ] {
+                k.evaluate_reference(t, &[], &[], false).unwrap();
+                assert_eq!(gates(&k.values), expected, "blocks, {depth} {t}");
+                k.evaluate(t, &[]).unwrap();
+                assert_eq!(gates(&k.values), expected, "{depth} {t}");
+                assert_eq!(k.values[0], end);
+                let mut out = vec![0.0; k.values.len()];
+                k.preview(t, &mut out);
+                assert_eq!(gates(&out), expected, "preview, {depth} {t}");
+                k.preview_reference(t, &mut out, &[]);
+                assert_eq!(gates(&out), expected, "preview by blocks, {depth} {t}");
+            }
+        }
     }
 
     #[test]

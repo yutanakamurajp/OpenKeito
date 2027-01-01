@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -199,6 +200,59 @@ def test_run_threads_argument_and_schedule_validate_hint():
     report = openkeito.validate(sched)
     assert report["valid"] is False
     assert "validate_schedule" in report["errors"][0]["hint"]
+
+
+def test_thread_search_changes_no_value_and_is_checked_before_the_run():
+    model = EXAMPLES / "line_areas.json"
+    repeat = openkeito.run(model, threads=2)
+    assert "thread_search" not in repeat.summary["simulation"]
+    for search in ("once", "off"):
+        other = openkeito.run(model, threads=2, thread_search=search)
+        called = openkeito.run(model, threads=2, thread_search=search,
+                               controller=lambda t, state: None)
+        for result in (other, called):
+            assert result.summary["simulation"]["thread_search"] == search
+            assert ("thread_choice" in result.summary["timing"]) == (
+                search == "once" and _available_cpus() >= 2)
+            for col in repeat.columns:
+                assert np.array_equal(repeat[col], result[col])
+    for bad in ("never", None, True):
+        with pytest.raises(ValueError, match="thread_search"):
+            openkeito.run(model, thread_search=bad)
+
+
+@pytest.mark.parametrize("result_format", ["csv", "binary"])
+def test_output_thread_changes_no_value_and_is_checked_before_the_run(tmp_path, result_format):
+    model = EXAMPLES / "line_areas.json"
+    caller = threading.get_ident()
+
+    def controller(t, state):
+        assert threading.get_ident() == caller
+
+    name = {"csv": "result.csv", "binary": "result.okbin"}[result_format]
+    for call in (None, controller):
+        kind = "called" if call else "alone"
+        one, two = (openkeito.run(model, tmp_path / f"{kind}-{on}", controller=call,
+                                  result_format=result_format, output_thread=on)
+                    for on in (False, True))
+        for col in one.columns:
+            assert np.array_equal(one[col], two[col])
+        assert ((tmp_path / f"{kind}-False" / name).read_bytes()
+                == (tmp_path / f"{kind}-True" / name).read_bytes())
+        assert "output_thread" not in one.summary["timing"]
+        assert ("output_thread" in two.summary["timing"]) == (_available_cpus() >= 2)
+    for bad in ("yes", None, 1):
+        with pytest.raises(ValueError, match="output_thread"):
+            openkeito.run(model, output_thread=bad)
+
+
+def test_an_error_of_the_controller_comes_through_the_output_thread():
+    def stops(t, state):
+        if t > 0.01:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        openkeito.run(EXAMPLES / "line_areas.json", controller=stops, output_thread=True)
 
 
 def _available_cpus() -> int:

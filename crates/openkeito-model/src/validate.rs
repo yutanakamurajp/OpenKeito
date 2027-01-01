@@ -327,15 +327,15 @@ fn check_floating_islands(model: &Model, d: &mut Vec<Diagnostic>) {
 }
 
 const FLOATING_ISLAND_HINT: &str = "In a part that floats with its stray capacitances, such as \
-    the secondary winding of a transformer, the rounding of the solutions moves the common \
-    potential at every step. Every solution of the part of the circuit that holds it is refined \
-    once or twice with a residual of twice the precision, which reduces that error by orders \
-    of magnitude but does not remove it (these solutions take two to four times as long). If its \
-    potential to gnd does not matter, a resistance from one of its nodes to gnd, \
+    the secondary winding of a transformer, the rounding of the solutions would move the \
+    common potential at every step. The run solves the balance of the charge of such a part in \
+    place of the equation of one of its nodes and refines every solution of the part of the \
+    circuit that holds it with a residual of twice the precision; these solutions take longer. \
+    If its potential to gnd does not matter, a resistance from one of its nodes to gnd, \
     with a conductance well above C / time_step_s and well below the conductances of the \
-    circuit (1 Mohm beside picofarads at a step of microseconds), holds it and makes the \
-    refinement unneeded. At long time steps the equations of such a part can become singular \
-    (E200): shorten time_step_s or add that resistance.";
+    circuit (1 Mohm beside picofarads at a step of microseconds), holds it and makes both \
+    unneeded. Where the run stops with E200 or E208 in such a part, add that resistance or \
+    shorten time_step_s.";
 
 /// Column names that `o` produces in `result.csv`.
 fn output_columns(o: &Output, model: &Model) -> Vec<String> {
@@ -2257,7 +2257,9 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
     if has_excluded {
         check_included_subcircuit(model, d);
     }
-    if !solves_dc {
+    if solves_dc {
+        check_unused_initial_values(model, &dc, d);
+    } else {
         check_converter_dc_sides(model, d);
     }
     if !model.controls.is_empty() {
@@ -2274,6 +2276,59 @@ fn check_initialization(model: &Model, d: &mut Vec<Diagnostic>) {
              controlled source needs its phasor in steady_state.",
         ));
     }
+}
+
+/// W242: initial values that a steady-state start replaces. The phasor solution
+/// sets the states of every included component; without a sine source the dc
+/// solution sets those of the dc part, and the other components keep their
+/// own. The states of a component of `"zero_state"` are 0. Before format 0.16
+/// W294 speaks of the capacitor of a dc side.
+fn check_unused_initial_values(model: &Model, dc: &crate::dc::DcPart, d: &mut Vec<Diagnostic>) {
+    const LISTED: usize = 6;
+    let has_sine = source_frequency(model).is_some();
+    let mut unused = Vec::new();
+    for (i, c) in model.components.iter().enumerate() {
+        let (field, value) = match c {
+            Component::Capacitor(k) => ("initial_voltage_v", k.initial_voltage_v),
+            Component::Inductor(l) => ("initial_current_a", l.initial_current_a),
+            Component::NonlinearInductor(l) => {
+                ("initial_flux_linkage_wb", l.initial_flux_linkage_wb)
+            }
+            _ => continue,
+        };
+        let replaced = match c.initialization() {
+            ComponentInitialization::Exclude => false,
+            ComponentInitialization::ZeroState => true,
+            _ => has_sine || dc.component[i],
+        };
+        if value != 0.0 && replaced {
+            unused.push((c.name(), field));
+        }
+    }
+    if unused.is_empty() {
+        return;
+    }
+    let mut listed: Vec<String> = (unused.iter().take(LISTED))
+        .map(|(name, field)| format!("{field} of \"{name}\""))
+        .collect();
+    if unused.len() > LISTED {
+        listed.push(format!("{} more", unused.len() - LISTED));
+    }
+    d.push(
+        Diagnostic::warning(
+            "W242",
+            "simulation.initialization",
+            format!(
+                "the run starts from the steady state and does not use the initial values: {}",
+                listed.join(", ")
+            ),
+            "Remove these values if the run is to start from the steady state. To start from \
+             them, give the component \"initialization\": \"exclude\" (the steady state is then \
+             that of the circuit without it), or set \"initialization\": \"none\" in simulation \
+             and give every capacitor and inductor its initial value.",
+        )
+        .about_components(unused.iter().map(|(name, _)| name.to_string())),
+    );
 }
 
 /// W312: a power of a load that is a signal and has no value in the

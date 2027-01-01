@@ -46,7 +46,7 @@
 
 use faer::traits::ComplexField;
 
-use crate::linalg::{Factors, Scalar};
+use crate::linalg::{Columns, Factors, Scalar, LANES};
 
 /// The estimate of step 2 skips step 3 only when it is below `LIMIT` by this
 /// factor: it can be below the norm it estimates.
@@ -60,6 +60,38 @@ pub(crate) const TRIGGER: f64 = 1e-6;
 /// The componentwise condition above which the solution is not unique to
 /// working precision: 1 / (8 eps), about 5.6e14.
 pub(crate) const LIMIT: f64 = 1.0 / (8.0 * f64::EPSILON);
+
+/// The limit for a part that t = 0+ solved by sums (`crate::sums`): there
+/// the examination of the second solution, which would have stopped the run,
+/// no longer stands before the matrices of the steps. A solution has a
+/// rounding of about the condition times 1.1e-16, 1e-4 here.
+pub(crate) const SUMMED_LIMIT: f64 = 1e12;
+
+/// What an examination asks of a matrix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Demand {
+    /// The largest componentwise condition that passes.
+    limit: f64,
+    /// The pivots of step 1 that start the examination.
+    pub trigger: f64,
+    /// A matrix that the bounds cannot decide does not pass.
+    certain: bool,
+}
+
+/// The solution is unique to working precision.
+pub(crate) const UNIQUE: Demand = Demand {
+    limit: LIMIT,
+    trigger: TRIGGER,
+    certain: false,
+};
+
+/// The condition is shown to be at most `SUMMED_LIMIT`. Every pivot starts
+/// the examination: one in a weak row does not show a weak set (step 1).
+pub(crate) const RESOLVED: Demand = Demand {
+    limit: SUMMED_LIMIT,
+    trigger: f64::INFINITY,
+    certain: true,
+};
 
 /// An entry whose sum is below this fraction of the magnitudes written into
 /// it cancels: the elements that wrote it are named in E208.
@@ -277,12 +309,16 @@ impl Sets {
 }
 
 /// Examines the factors `f` of the matrix that `entries` wrote (steps 2 and
-/// 3); `pivots` holds the column of every pivot and its p of step 1.
+/// 3) for what `demand` asks; `pivots` holds the column of every pivot and
+/// its p of step 1. The limit is that of `demand` where these pages say
+/// `LIMIT`.
 pub(crate) fn examine<T: Scalar + ComplexField>(
     f: &Factors<T>,
     entries: &[(usize, usize, T)],
     pivots: &[(usize, f64)],
+    demand: Demand,
 ) -> Uniqueness {
+    let limit = demand.limit;
     let n = pivots.len();
     let merged = merge(entries);
     let mut sets = Sets((0..n).collect());
@@ -292,7 +328,7 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
     let set: Vec<usize> = (0..n).map(|k| sets.find(k)).collect();
     let mut examined = vec![false; n];
     for &(col, p) in pivots {
-        if p.is_nan() || p < TRIGGER {
+        if p.is_nan() || p < demand.trigger {
             examined[set[col]] = true;
         }
     }
@@ -303,7 +339,7 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
             g[e.row] += e.written;
         }
     }
-    if skeel(f, &g) * SKEEL_MARGIN <= LIMIT {
+    if skeel(f, &g) * SKEEL_MARGIN <= limit {
         return Uniqueness::Unique;
     }
     // Step 3, set by set: not unique where the lower bound is above LIMIT
@@ -312,9 +348,9 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
     let mut doubt: Option<Inconclusive> = None;
     for root in (0..n).filter(|&k| set[k] == k && examined[k]) {
         let members: Vec<usize> = (0..n).filter(|&k| set[k] == root).collect();
-        let r = spectral_radius(f, &members, &merged, &set, test_budget());
+        let r = spectral_radius(f, &members, &merged, &set, limit, test_budget());
         let rho = r.lower;
-        if rho.is_nan() || rho > LIMIT {
+        if rho.is_nan() || rho > limit {
             let worse = match worst {
                 None => true,
                 Some((w, _)) => !w.is_nan() && (rho.is_nan() || rho > w),
@@ -322,7 +358,7 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
             if worse {
                 worst = Some((rho, r.unknown));
             }
-        } else if r.upper > LIMIT && doubt.as_ref().is_none_or(|d| r.upper > d.upper) {
+        } else if r.upper > limit && doubt.as_ref().is_none_or(|d| r.upper > d.upper) {
             doubt = Some(Inconclusive {
                 unknown: r.unknown,
                 lower: r.lower,
@@ -331,6 +367,9 @@ pub(crate) fn examine<T: Scalar + ComplexField>(
                 iterations: r.iterations,
             });
         }
+    }
+    if demand.certain && worst.is_none() {
+        worst = doubt.as_ref().map(|d| (d.upper, d.unknown));
     }
     let Some((condition, unknown)) = worst else {
         return doubt.map_or(Uniqueness::Unique, Uniqueness::Inconclusive);
@@ -483,6 +522,7 @@ fn spectral_radius<T: Scalar + ComplexField>(
     members: &[usize],
     merged: &[Entry<T>],
     set: &[usize],
+    limit: f64,
     budget: Option<usize>,
 ) -> Radius {
     let n = set.len();
@@ -497,26 +537,10 @@ fn spectral_radius<T: Scalar + ComplexField>(
         .filter(|e| set[e.row] == root && e.written > 0.0)
         .map(|e| (local[e.row], local[e.col], e.written))
         .collect();
-    let mut unit = vec![T::ZERO; n];
-    let mut column = vec![T::ZERO; n];
-    let mut solve = |k: usize, column: &mut [T]| {
-        unit[k] = T::ONE;
-        f.solve(&unit, column);
-        unit[k] = T::ZERO;
-    };
     // Dense factors hold an m x m matrix already: |A^-1| costs as much again.
     let explicit = m <= EXPLICIT || matches!(f, Factors::Dense(_));
     // |A^-1| of the set, row by row.
     let mut inverse = Vec::new();
-    if explicit {
-        inverse = vec![0.0; m * m];
-        for (j, &k) in members.iter().enumerate() {
-            solve(k, &mut column);
-            for (i, &u) in members.iter().enumerate() {
-                inverse[i * m + j] = column[u].magnitude();
-            }
-        }
-    }
     let budget = budget.unwrap_or(if explicit {
         ITERATIONS
     } else {
@@ -533,6 +557,7 @@ fn spectral_radius<T: Scalar + ComplexField>(
         unknown: members[0],
         iterations: 0,
     };
+    let mut columns = Columns::new(f);
     while radius.iterations < budget {
         radius.iterations += 1;
         // The cut x only after a row was above LIMIT; x squared is x in the
@@ -549,6 +574,17 @@ fn spectral_radius<T: Scalar + ComplexField>(
             }
         }
         if explicit {
+            if inverse.is_empty() {
+                inverse = vec![0.0; m * m];
+                columns.each(members, |first, count, rows| {
+                    for (u, x) in rows.filter(|(u, _)| set[*u] == root) {
+                        let at = local[u] * m + first;
+                        for (a, x) in inverse[at..at + count].iter_mut().zip(x) {
+                            *a = x.magnitude();
+                        }
+                    }
+                });
+            }
             for i in 0..m {
                 let row = &inverse[i * m..(i + 1) * m];
                 for k in (0..3).filter(|&k| used[k]) {
@@ -556,22 +592,28 @@ fn spectral_radius<T: Scalar + ComplexField>(
                 }
             }
         } else {
-            for (j, &k) in members.iter().enumerate() {
-                if ev[0][j] == 0.0 && (!used[2] || ev[2][j] == 0.0) {
-                    continue;
+            let asked: Vec<usize> = (0..m)
+                .filter(|&j| !(ev[0][j] == 0.0 && (!used[2] || ev[2][j] == 0.0)))
+                .collect();
+            let unknowns: Vec<usize> = asked.iter().map(|&j| members[j]).collect();
+            // Each sum goes over the columns in their order.
+            columns.each(&unknowns, |first, count, rows| {
+                let mut weights = [[0.0; 3]; LANES];
+                for (w, &j) in weights.iter_mut().zip(&asked[first..first + count]) {
+                    *w = [ev[0][j], ev[1][j], ev[2][j]];
                 }
-                solve(k, &mut column);
-                for (i, &u) in members.iter().enumerate() {
-                    let a = column[u].magnitude();
-                    y[0][i] += a * ev[0][j];
-                    if used[1] {
-                        y[1][i] += a * ev[1][j];
+                for (u, x) in rows.filter(|(u, _)| set[*u] == root) {
+                    let i = local[u];
+                    let mut sums = [y[0][i], y[1][i], y[2][i]];
+                    for (x, w) in x.iter().zip(&weights).take(count) {
+                        let a = x.magnitude();
+                        for (s, w) in sums.iter_mut().zip(w) {
+                            *s += a * w;
+                        }
                     }
-                    if used[2] {
-                        y[2][i] += a * ev[2][j];
-                    }
+                    [y[0][i], y[1][i], y[2][i]] = sums;
                 }
-            }
+            });
         }
         if !used[2] {
             let (x, squared) = y.split_at_mut(2);
@@ -617,11 +659,11 @@ fn spectral_radius<T: Scalar + ComplexField>(
             radius.lower = lo_cut;
             // The unknown of the part that holds rho, not of the vector
             // that hides it.
-            if lo_cut > LIMIT {
+            if lo_cut > limit {
                 radius.unknown = members[top_cut.unwrap_or(top)];
             }
         }
-        if radius.upper <= LIMIT || radius.lower > LIMIT {
+        if radius.upper <= limit || radius.lower > limit {
             return radius;
         }
         // The next x, its cut and its square.
@@ -631,8 +673,8 @@ fn spectral_radius<T: Scalar + ComplexField>(
             let r = y[0][i] / v[0][i];
             let x = (y[0][i] / scale).max(f64::MIN_POSITIVE);
             v[0][i] = x;
-            v[1][i] = if r > LIMIT { x } else { 0.0 };
-            above |= r > LIMIT;
+            v[1][i] = if r > limit { x } else { 0.0 };
+            above |= r > limit;
             v[2][i] = (x * x).max(f64::MIN_POSITIVE);
         }
     }
@@ -1026,7 +1068,7 @@ mod tests {
         let merged = merge(entries);
         let set = vec![0; n];
         let members: Vec<usize> = (0..n).collect();
-        spectral_radius(&f, &members, &merged, &set, budget)
+        spectral_radius(&f, &members, &merged, &set, LIMIT, budget)
     }
 
     #[test]
@@ -1210,5 +1252,83 @@ mod tests {
         let (entries, n) = defective(0.99 * LIMIT, 0);
         let r = radius(&entries, n, false, Some(1));
         assert!(r.lower <= LIMIT && r.upper > LIMIT, "{r:?}");
+    }
+
+    /// What `demand` says of `entries` with `budget` iterations of step 3.
+    fn asked(
+        entries: &[(usize, usize, f64)],
+        n: usize,
+        sparse: bool,
+        budget: usize,
+        demand: Demand,
+    ) -> (Result<(), NotUnique>, Option<Box<Inconclusive>>) {
+        let assemble = |m: &mut dyn Stamp| {
+            for &(r, c, v) in entries {
+                m.add(r, c, v);
+            }
+        };
+        let mut doubt = None;
+        let solver = Solver::new(sparse, n, assemble);
+        let made = with_budget(budget, || {
+            solver.factor_unique_reusing(assemble, None, None, demand, &mut doubt)
+        });
+        match made {
+            Err(FactorError::NotUnique(e)) => (Err(e), doubt),
+            Err(FactorError::Singular(k)) => panic!("singular at {k}"),
+            Ok(_) => (Ok(()), doubt),
+        }
+    }
+
+    #[test]
+    fn a_resolved_matrix_is_examined_without_a_low_pivot() {
+        // A = L L^T with 1 on the diagonal of L and -1 below: all are small
+        // integers, every pivot is 1 and the largest entry of a row at most
+        // n, so no pivot is below TRIGGER. The entries of L^-1 are powers of
+        // two; the radius of |A^-1| |A| is from integers without rounding.
+        for (n, rho) in [(20, 366_503_875_926.0), (23, 23_456_248_059_222.0)] {
+            let mut entries = Vec::new();
+            for i in 0..n {
+                for j in 0..n {
+                    let v = if i == j { i + 1 } else { i.min(j) } as f64;
+                    entries.push((i, j, if i == j { v } else { v - 1.0 }));
+                }
+            }
+            for sparse in [false, true] {
+                assert!(factor(&entries, n, sparse).is_ok(), "{n} {sparse}");
+                let (made, _) = asked(&entries, n, sparse, ITERATIONS, RESOLVED);
+                match made {
+                    Ok(()) => assert!(rho < SUMMED_LIMIT, "{n} {sparse} passed"),
+                    Err(e) => {
+                        assert!(rho > SUMMED_LIMIT, "{n} {sparse} {e:?}");
+                        // The iteration ends at a lower bound above the limit.
+                        assert!(e.condition > SUMMED_LIMIT, "{e:?}");
+                        assert!(e.condition < rho * (1.0 + 1e-3), "{e:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_resolved_matrix_has_to_be_decided() {
+        // One iteration leaves a radius of 0.99 of the limit undecided: that
+        // is enough for `UNIQUE` (W224), not for `RESOLVED`. With the
+        // iterations of a run it is decided, and passes.
+        let (entries, n) = defective(0.99 * SUMMED_LIMIT, 0);
+        let lenient = Demand {
+            certain: false,
+            ..RESOLVED
+        };
+        for sparse in [false, true] {
+            let (made, doubt) = asked(&entries, n, sparse, 1, lenient);
+            let doubt = doubt.expect("inconclusive");
+            assert!(made.is_ok() && doubt.lower <= SUMMED_LIMIT, "{doubt:?}");
+            assert!(doubt.upper > SUMMED_LIMIT, "{doubt:?}");
+            let (made, _) = asked(&entries, n, sparse, 1, RESOLVED);
+            let e = made.expect_err("undecided");
+            assert_eq!(e.condition, doubt.upper);
+            let (made, doubt) = asked(&entries, n, sparse, ITERATIONS, RESOLVED);
+            assert!(made.is_ok() && doubt.is_none(), "{doubt:?}");
+        }
     }
 }

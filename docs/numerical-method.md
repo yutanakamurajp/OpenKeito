@@ -88,9 +88,171 @@ with two steps, 1.8 V and 3.6 V with one, and grew to 5.7e9 V unrefined
 residual and a solution more per step: runs of 1 s at 1 µs took 1.83 times as long with
 one step (the delta, trapezoidal) and 2.9 to 4.0 times with two (the delta under 2S-DIRK,
 the transformer 1:1). Parts without a floating island are solved as before, to the bit.
-At long steps `C / (α h)` can fall below the pivot threshold (1e-13
-of the largest entry of its row) and the matrix is singular (E200); refinement does not
-change the matrix.
+
+These figures are those of the refinement alone. At long steps `C / (α h)` falls below the
+pivot threshold (1e-13 of the largest entry of its row) and the matrix is singular (E200),
+which refinement does not change; and the islands that validation finds are those of t = 0,
+so one that a switch made later drifted without a warning. The equation of the charge (#310)
+takes both away.
+
+#### The charge of a floating part
+
+Let S be the nodes of a floating part. Every current that stays within S leaves one of its
+nodes and enters another, so it cancels in the sum of the node equations of S. What is left
+is the balance of the charge of the part: the currents of the capacitances to the rest. In
+exact arithmetic the sum can stand in place of the equation of any one node of S. In
+floating point it is lost beside the large conductances of each row, so it is formed from
+the entries as the elements wrote them (`charge.rs`): the pairs +v and −v that one element
+writes into a column cancel exactly, and only the rest enters the matrix. Values of two
+different elements are not cancelled: the conductance of a resistance and the dependent
+source that takes its current back stay side by side in the sum, where the examination of
+the matrix sees that rounding alone fixes what they leave ([Solutions that rounding alone
+fixes](#solutions-that-rounding-alone-fixes)). The right-hand side of the sum is the sum of
+all that the elements and the line ends write there for the nodes of S, with the rounding of
+those additions kept. It asks no entry which elements cross the border of S: a current that
+does not depend on the voltage (a source, or the segment of a characteristic where the
+current is constant) has none, or one of 0. A current that its own equation fixes (that of
+an open switch) stands there too.
+
+**The search.** What joins the nodes is taken from the entries of the matrix of the regular
+stages: the pairs that an element writes, with their value as the strength, the equations of
+ideal branches as infinitely strong. The nodes are joined the strongest first (Kruskal's
+algorithm). Where two sets are joined by something 1e9 times weaker than the largest entry
+within one of them, that one floats, if nothing but capacitances joins it to gnd. A floating
+set can hold others (two windings that only 10 Gohm join): each takes a sum of its own, in
+place of a node equation that is independent of the sums taken before. The windings of an
+ideal transformer are told apart by its ports (`Element::isolated_ports`), since at a ratio
+of 1:1 its coefficients are those of a join. The search is made when a state of the part
+changes, so that it finds the islands that switches make. Which sets float never follows
+from the length of a stage: in a short part of a step a stray capacitance looks stiff. The
+other way round, a set that an inductance joins to the rest can look afloat over a short
+part alone, where h / L is small; it gets no sum. A part in which the elements whose state never
+changes, and the diodes, thyristors and controlled switches (those of a bridge, too), which conduct
+a little where they block, already join every node to gnd is not searched, and is solved as before,
+to the bit. (That is asked of a set that nothing but capacitances joins to gnd; the next paragraph
+says when the others are searched for.) The result of a search is kept for the 256 states met last (fewer in a very large
+part), and used again where the elements that can change write the same entries, to the last bit,
+into the matrix of the regular stages: a converter comes back to the same states in every period.
+Whether the nodal matrix of the regular stages passes (below) is kept with it.
+
+**Sets that are held, but weakly.** A set that something other than capacitances joins to gnd, but
+1e11 times more weakly than it is joined within (the tap of a divider of gigaohms behind a contact, a
+winding with nothing but its insulation, nodes that inductances alone hold at a small `time_step_s`), takes its
+sum, too: its node equations lose what holds it in the same way
+([ADR 0057](adr/0057-sums-for-sets-that-a-large-resistance-alone-holds.md)). The ratio is larger than
+the 1e9 of a floating set, so that the parts that the node equations solve well stay as they are. At
+t = 0+ these sets take no sum; the second solution settles what the rounding leaves there. What
+holds a set counts its capacitances to gnd, too, as the steps write them (about 3.4 C / `time_step_s`
+under 2S-DIRK, 2 C / `time_step_s` under the trapezoidal rule): at 10 µs, nodes joined by 1 mohm take no
+sum with 5 pF to gnd, nor without a capacitance with less than 100 Mohm to gnd. They are
+searched for only where the weakest join on the strongest way from some node to gnd is 1e11 times
+weaker than the largest entry of the part: every set is joined to the rest at least that strongly. The
+two numbers are found once in a run, from what the elements conduct in any state.
+
+**What is asked of the matrix.** Every matrix of a stage becomes factors in one place
+(`PartRun::accept`), whatever asked for it. With sums it must have a condition of at most 1e12,
+examined at every pivot. Where it has more, the sums are used under the usual limit (5.6e14), and
+only if the nodal matrix passes it, too. If the nodal matrix is refused (E200, E208) where the sums
+pass, the part is marked to the end of the run: each of its later matrices, with sums or without,
+must meet 1e12, or the run stops with E208. Without this rule a run that used to stop could go on to
+a state in which rounding decides. The refused matrix of a part of a step, or of the three stages
+after a corner ([below](#the-steps-after-a-corner-of-a-source-waveform)), is an exception where the
+matrix of the regular stages passes in the same states: then the length of the stage alone refused
+it. A very short part has a far larger coefficient than the regular stages; half steps of backward
+Euler over most of a step have a smaller one than those of 2S-DIRK, and a stray capacitance can be
+too little for them alone. Where the gate asked the matrices of longer parts instead, 18 of 29,700
+random circuits stopped with E208 at a later matrix. With this rule they complete: 7 are within 1e-4
+of the largest voltage, and the others 0.04 % to 2 % off (rms) against a two-hundredth of the step.
+The first interval at t = 0+ is another exception: a singular matrix does not end the run there, it
+widens the interval (W222). With the sums the matrix passes, and the second solution is examined;
+where that is refused, the interval of the whole circuit is widened as it was without the sums. The
+trials that settle the diodes at t = 0+ ([below](#the-trial-at-t--0)) are not held to the mark: only
+the states are kept of them. They can set it, though, for a part that floats only in states that
+such a trial passes through, before a gap has closed for example. The shorter trials that ask a gap
+or a thyristor after an action can set the mark although nothing else is kept of them; in 6,000
+random circuits with pulsed thyristors none did. And where the matrix of a short part of a step is
+refused in a marked part, the matrix of a longer part can still solve it, with W276, as in any other
+part ([Switching instants within a step](#switching-instants-within-a-step)), unless t = 0+ itself
+was solved by sums ([below](#nodes-that-a-small-resistance-joins-and-that-little-else-holds)).
+
+**The solutions.** Those with sums, and every later one of a part that had them, are refined
+until the corrections reach the rounding or stop shrinking by half, at least twice, however
+short the stage: the trapezoidal rule passes the rounding of a stage that covers the
+fraction f of a step on to the next one 1/f times larger. Where the rounding of a voltage is
+measured ([below](#where-the-rounding-part-alone-holds-a-state)), it is measured with the sum in the
+place of the node equation, so a floating part at a high potential no longer hides the voltage of an
+element in it.
+
+With it, the delta above with 1e-6 ohm and 1e-14 F keeps its common potential within 1e-8 V
+at 50 and 100 µs, where the run used to stop with E200; a delta of 1e-13 F that a switch
+lets go of gnd at 5 ms keeps the potential of that instant within 1e-8 V; and an island let
+go 5e-6 of a step before a grid point keeps 1000 V within 1e-6 V
+(`crates/openkeito-core/tests/floating_charge.rs`).
+
+**The steps after a switching instant.** The sums lower the condition of the regular matrix, often
+from 1e10 to 1e7, and with it the [shortest part of a step](#switching-instants-within-a-step), from
+5 % of a step down to 1e-6 of it. Two things follow. A rest of a step between 1e-6 and 5 % would no
+longer bring half steps into the next step under the trapezoidal rule. The [three stages after an
+action](#the-steps-after-a-corner-of-a-source-waveform) (#363) damp what is left: the sums rely on
+them, and without them a voltage behind a floating winding of 10.6 kV alternated by 6.4 kV. But they
+follow actions that go on for 20 steps only. So once a part has had sums, every rest below 5 % of a
+step after an action brings the half steps, in place of the three stages in that step: a capacitor of a
+floating part that two switches charge and discharge every 3 steps, 1e-2 to 2e-4 of a step before a grid
+point, follows the closed form within 0.2 %, where 1.2 times the voltage alternated without them
+(`crates/openkeito-core/tests/action_ringing.rs`). And
+currents of several diodes that reach zero within 5 % of a step are no longer taken at one instant.
+
+What it does not solve:
+
+- **A set that anything but a capacitance joins to gnd is solved as before where it is held less than
+  1e11 times more weakly than it is joined.** Its potential can drift with the rounding as it did
+  without the sums, and no warning tells of it: a busbar of 5 pF between open contacts of 2 and 3 Gohm,
+  joined by 0.04 µohm, was 2.2 % off after 2,500 steps of 50 ns.
+- A set that a large resistance alone holds from t = 0 on can still stop there with E200, seldom E208,
+  also with contacts of 50 µohm to 10 mohm (windings of transformers, floating neutrals, gaps, diodes in
+  series).
+- **A contact that waits for a zero of its current can open wrongly where only a leakage current
+  flows**, once that current is smaller than the rounding of the voltages at the contact: the sign of
+  the current is then that of the rounding. At 1.2 kV and 0.6 µA a contact beside 0.044 µohm opened, and
+  the voltage was 504 V in place of 706 V; from 1 µohm on none did. Take a contact resistance of 1 µohm
+  or more.
+- Two contacts in series can open one after the other, not at one instant, as the leakage current that is
+  left after the first one says.
+- W276 can go away where such a set is solved with its own matrix now, while the result stays off for
+  another reason: 7 of 42,000 random circuits, 2 of them more than before.
+- Neither do the sums take in a machine with an isolated neutral, the two sides of a
+  `three_phase_ideal_transformer` with a phase shift, or nodes that the end of a line holds.
+- Under 2S-DIRK, diodes that commutate at nearly the same instant in a part that floats can open one
+  after the other, where they used to be taken together: in one of 24,486 random circuits a diode
+  that carried almost nothing stayed on for 40 steps, with voltages up to 10 % off. A tenth of the time
+  step gives the same as before.
+- Under the trapezoidal rule, contacts in such a part that act again and again within 8 steps of the
+  last action are followed by the three stages for 20 steps only. A rest above 5 % of a step then
+  leaves an alternation, as in every other circuit. 1,087 random choppers in a floating part,
+  switched with a period of 2 to 24 steps, were compared with a fiftieth of the step (rms, relative
+  to the largest voltage). Against the same rule without the sums none was more than twice as far
+  off, and 288 were less than half as far. Runs within 1 % rose from 204 to 320, and those above
+  10 % fell from 129 to 81; W277 told of 13 of the 81. Of 5,593 others with a period of 2 to 26 steps 4
+  were more than twice as far off (the worst 4.5 % instead of 0.5 %) and 1,099 less than half as
+  far. **Take at least 16 steps to the period of such switching, and compare with a run at a tenth
+  of the step**: 77 of the 2,600 choppers with longer periods were above 10 %, and 379 of the 4,080
+  with shorter ones. 2S-DIRK does not help here: of 1,094 of the first circuits it left 90 within
+  1 % and 228 above 10 %.
+- In a loop closed through a control the half steps after a short rest can start a growth, as the
+  three stages can ([below](#the-steps-after-a-corner-of-a-source-waveform)): in 3 of 10,500 random
+  current controls in a floating part that add the measured bus voltage the voltage passed the
+  largest one of the exact solution, in one 10,000 times over. Without them these three were 34 % to
+  49 % off. Take a shorter step.
+- A set below the ratio of 1e9 is solved as before; the rounding of a long run adds up
+  there.
+- A marked part can stop with E208, where it ran before, at a later matrix above 1e12. The
+  mark can come from a trial at t = 0+ alone: before the sets that are held weakly took sums, 4 of
+  44,000 random circuits with gaps and thyristors, made to have a condition near the limit, stopped for
+  this once a large resistance alone held them, although they were solved rightly before. These 4 are
+  solved rightly now (errors up to 2.6e-4), and of 50,000 circuits of the same kind none stops. A
+  contact resistance ten times larger, a resistance to gnd a hundred times smaller or a tenth of the
+  time step let the two of them that were tried complete.
+- The phasor solution of a steady state (E203) is not changed.
 
 ## Integration as one stage formula
 
@@ -110,8 +272,13 @@ computed by the previous stage.
 | 2S-DIRK | 2 | 1/(γh) | (1-γ)/γ | t + h |
 | Trapezoidal | 1 | 2/h | 1 | t + h |
 | Backward Euler, half step | 1, 2 | 2/h | 0 | t + h/2, t + h |
+| Trapezoidal, after a corner of a source or an action within a step | 1 | 1/(gh) | 0 | t + 0.186h |
+| | 2 | 1/(gh) | 1.925 | t + 0.543h |
+| | 3 | 1/(gh) | 1.464 | t + h |
 
-with γ = 1 - 1/√2. The 2S-DIRK rows are the two-stage, stiffly accurate, L-stable
+with γ = 1 - 1/√2 and g = 0.18555
+([the steps after a corner](#the-steps-after-a-corner-of-a-source-waveform)).
+The 2S-DIRK rows are the two-stage, stiffly accurate, L-stable
 diagonally implicit Runge-Kutta method of order 2 (Butcher tableau
 `A = [[γ, 0], [1-γ, γ]]`, `b = [1-γ, γ]`). Its stability function is
 `R(z) = (1 + (1-2γ) z)/(1 - γ z)^2`, with the error constant
@@ -126,7 +293,8 @@ history current source:
 | Capacitor | i = C dv/dt | alpha C | alpha C v - C (alpha v_start + c f_prev) |
 
 `alpha` is the same in every stage of a method, so the system matrix is constant and is
-factorized once. It is factorized again only when a switch changes state.
+factorized once. It is factorized again only when a switch changes state, or when a step takes
+other stages than the regular ones.
 
 ## Start of the run
 
@@ -156,7 +324,9 @@ nonsingular (otherwise it stops with E200) and widens ε by powers of ten up to
 `1 / α_regular` until the matrix is factorizable with condition estimate at most
 `max(1e11, 10 · cond_reg)` (the final candidate `1 / α_regular` is accepted without the
 condition cap). When ε is widened, the solver emits warning `W222` and compares row 0 of
-a steady-state run against the phasor solution at `t = ε`; under the trapezoidal rule,
+a steady-state run against the phasor solution at `t = ε`. The row of t = 0 then holds the values
+at the end of the widened interval, ε after the start, not those at 0+: where something changes
+within ε, which can grow to a tenth of the step and more, the two differ visibly. Under the trapezoidal rule,
 committing the first `t = 0+` stage shifts initial states by O(ε·dy/dt), and the step after
 t = 0 is then taken with two backward-Euler half steps ([the step after an
 action](#the-step-after-an-action)). Circuits for which ε = 1e-6 h succeeds are unaffected.
@@ -188,13 +358,47 @@ leaves. The second solution replaces the first where the two differ:
   5 kA, moved 1 nF from a pole to gnd by 2.7 V over the first step of 50 µs, #157; of 1296 links of
   1 and 10 mF and 864 of 30 mF to 10 F with 1 to 100 nF from the poles to gnd, 7 and 67 were off by
   more than 1e-3 of the source voltage, and none is),
-- another current by more than 1e-5 of itself (and 1e-9 of the largest).
+- another current by more than 1e-5 of itself (and 1e-9 of the largest),
+- or where they agree, but the second one puts an element with segments (an arrester, a
+  saturable reactor) outside the segment in which it settled with the first, by more than the
+  rounding of its voltage (#425).
+
+The last one is for nodes that a small resistance R joins and that little else holds. The rounding of the
+current through R, about 1e-16·V/R, acts on the set of these nodes, which at t = 0+ is held by
+
+G = ε/L + 1/R_gnd + C/ε,
+
+the sum over the inductors, resistances and capacitances that lead out of it. Where R·G is below about 1e-13
+that rounding can carry an arrester from its dead band into its steep segment. There the matrix is well
+conditioned and the two solutions agree, both at the breakpoint. A dc source of 125.7 kV, a reactor of 91.5 H, 0.34 mΩ and an
+arrester that conducts from 147.4 kV on gave 147.4 kV in the row of t = 0 without a warning, in some orders of
+the components, and under the trapezoidal rule such an error could swing on to the end of the run. In random circuits with
+realistic values this was so in 0.010 % of 100,000 with joints of 1e-4 to 1 Ω and in 0.053 % of 100,000 with 1e-6
+to 1e-3 Ω; the shares depend on how the circuits are chosen. In these, all that came from this are right now, and none that was right
+is lost ([ADR 0065](adr/0065-the-second-solution-at-the-start-must-lie-in-the-segments-too.md)). What to know:
+
+- A stray capacitance or a load keeps a circuit out of this range only at the same set of nodes, those that the small
+  resistances join. A load behind a reactor does not: with one, a node at +30.3 kV started at −750 kV.
+- A run whose first row was wrong without a warning, and that went on to its end, can now stop with E208 on the way. With
+  the right first row the part may need [sums of node equations](#nodes-that-a-small-resistance-joins-and-that-little-else-holds), whose
+  stricter limit holds for the rest of the run; where the first row was right, the versions before stopped at the same place.
+- With resistances below 1 µΩ the row of t = 0 of 4 random circuits that were right is now off by up to 0.5 % of the largest voltage, each with
+  W222, and 3 circuits stop newly with E208.
+- A steady-state start beside insulations of 1e9 Ω and more that was right can stop with E200 (0 to 3 of 10,000 made to be
+  difficult; most of them stopped in some orders of the components before; in 10,000 with realistic values none got worse).
+- Two circuits with a small resistance and a very weak path to gnd still start wrong without a warning (#516), as can one
+  whose breakpoint equals the voltage of the element to the last one or two digits.
+- So can a circuit where the segment beyond the breakpoint is so steep that its slope times the small resistance is
+  about 1e-3 or more
+  (#520; seen with dynamic resistances of about 10 mΩ and less, as in a stiff clamp):
+  the wrong solution then lies beyond the breakpoint by no more than the rounding of the voltage, however far the right one is.
 
 The operating points then follow the second solution. So they do where they do not settle with the
 first one: the limiter of a link between two reactors was thrown to and fro by the wrong voltage
 (E205 in 25 of 84 runs, and in none now). Where rounding errors alone fix the solution of the
 second system, the run stops with E208 ([Solutions that rounding alone
-fixes](#solutions-that-rounding-alone-fixes)). Elsewhere, and where the refinement of the second
+fixes](#solutions-that-rounding-alone-fixes)), unless sums of node equations solve it ([Nodes that a
+small resistance joins](#nodes-that-a-small-resistance-joins-and-that-little-else-holds)). Elsewhere, and where the refinement of the second
 solution does not settle, the first one stays, to the last bit. A matrix of the second solution that
 is singular to working precision widens ε (W222), at the default ε as while ε is being widened, and
 only at the widest ε does the first one stay (#2: a `vccs` whose gain cancels C/ε of a capacitor at
@@ -330,9 +534,10 @@ controlled switch on, the diode states are settled again and `t = 0+` is solved 
   positive voltage as a fired one is (at a grid point, by the logic of the diode states;
   with `"switching": "interpolated"`, by its zero-crossing function, the reverse voltage,
   so that it turns on again at the zero crossing of the voltage). A crossing that the
-  solver places after t_off + t_q leaves it blocking. A turn-off that only a trial of the
-  diode logic made (on and off again within the settling at one instant, never committed
-  as conducting) starts no turn-off time. t_q = 0 is the thyristor without the field, bit
+  solver places after t_off + t_q leaves it blocking. When the current ends some time after an
+  action, t_off is about that time and not the action ([below](#gaps-are-decided-last)). A
+  turn-off that only a trial of the diode logic made (on and off again within the settling at one
+  instant, never committed as conducting) starts no turn-off time. t_q = 0 is the thyristor without the field, bit
   for bit. The boundary is exact: in `crates/openkeito-core/tests/thyristor_turn_off.rs`
   the forward voltage comes 3 ms (on the grid) or 3.03 ms (within steps) after the
   turn-off, and t_q one nanosecond longer turns the thyristor on again at that instant
@@ -350,7 +555,12 @@ controlled switch on, the diode states are settled again and `t = 0+` is solved 
   the jump keeps the regular trapezoidal stage (the stale derivative, an error proportional
   to h); with the half steps it is within 1.4e-2 V of the two exponentials (3.5e-3 V at
   5 µs), and under 2S-DIRK, whose first stage needs no derivative, within 9.4e-4 V
-  (2.3e-4 V). Two values of R at grid points give the
+  (2.3e-4 V). Where R changes at every step, the trapezoidal rule is therefore backward Euler with
+  half the step. At ω it sees s = (1 − e^(−jωh/2))/(h/2) = jω + ω²h/4 + … in place of jω, so that an
+  inductance gets the series resistance ωL · ωh/4: the current of 1 Ω and 10 Ω of reactance at
+  50 Hz and 100 µs is within 1e-4 of that of 1.079 Ω, 7.8e-3 from the right one
+  (`crates/openkeito-core/tests/backward_euler_warning.rs`). W279 tells of it where more than half
+  of the steps are such ([model.md](model.md#diagnostics)). Two values of R at grid points give the
   bits of a `controlled_switch` with these resistances, under both methods and both kinds
   of switching. A resistance that changes continuously, R(t) = R0 (1 + t/τ) in series with
   an inductance, is held over each step, so the current approaches the closed form
@@ -363,9 +573,11 @@ controlled switch on, the diode states are settled again and `t = 0+` is solved 
 The states of all switching elements are constant over a time step: both 2S-DIRK stages
 use the same matrix. A diode state is judged at the end of a step only, on the
 solution of the last stage (the solution at the grid point; the method is stiffly
-accurate). The value of the first stage (t + γh) is not judged: when the true switching
-instant lies between the two stages, no constant state agrees with both, and judging both
-would make the state go back and forth. 2S-DIRK's first stage does not use the derivative
+accurate). With `"switching": "grid"` the value of the first stage (t + γh) is not judged: when
+the true switching instant lies between the two stages, no constant state agrees with both, and
+judging both would make the state go back and forth. With `"interpolated"` the step is split at
+that instant, and the first stage is looked at too
+([below](#switching-instants-within-a-step)). 2S-DIRK's first stage does not use the derivative
 of the previous step (c = 0), so a change of state at a step boundary needs no special
 treatment.
 
@@ -381,8 +593,18 @@ At every grid point t_k:
    backward-Euler step of length 1/alpha (γh for 2S-DIRK, h/2 for the trapezoidal rule)
    that is not kept; the states of inductors and capacitors stay as they are. Every
    contradicted diode is changed and the solution repeated, until no diode is
-   contradicted. Backward Euler is used because it damps fast modes without changing their
-   sign: when a switch opens while an inductor carries current, the current that is forced
+   contradicted. The open [gaps](#arresters-with-a-series-gap) come last, because a gap does
+   not go back once it has sparked over ([below](#gaps-are-decided-last)). Backward Euler is used because it damps fast modes without changing their
+   sign. The sources of this step are those at its end: at a zero crossing the voltage or
+   the current is zero and only what follows decides the state (ADR 0016 has the exception,
+   [below](#switching-instants-within-a-step)). Beside a line they can answer for another wave
+   than that of the rows: a line gives each stage of a step the waves of the same stage one
+   travel time back, this solution reads those of the first stages, and after a jump they can
+   stay apart from those of the ends of the steps for as long as the wave runs to and fro. With
+   `"switching": "grid"` a diode can then be contradicted by every row and closed again at
+   every grid point. Its state is the same after the settling as before, so no event is written
+   (#443). With diodes at the end of a line, use `"interpolated"`. When a switch opens while an inductor
+   carries current, the current that is forced
    into blocking resistances shows up as the large voltage it drives, which turns the
    freewheeling diode on. A settling solution with a much shorter interval would make the
    equations ill-conditioned (a capacitor conductance of 1e8 S or more against 1e-6 S of
@@ -399,12 +621,15 @@ kept changing.
 Thresholds: `ε_v` and `ε_i` are 1e-6 of the largest node voltage and the largest current
 (sources, ideal-closed switches, diodes) of the time steps completed so far (excluding the
 `t = 0+` solution, whose negligible interval ε turns inconsistent initial conditions into
-artificial impulse spikes), and never less than 1e-12 V and 1e-12 A (a circuit that is
+artificial impulse spikes, and excluding the steps that are solved in
+[short parts](#overshoots-into-a-one-way-element)), and never less than 1e-12 V and 1e-12 A (a circuit that is
 still at rest has no peaks yet). When 1e-14 times the condition estimate κ of the LU (the
 reciprocal of its smallest scaled pivot) is larger than 1e-6, the voltage threshold of a
 diode, a thyristor or a gap grows with it: 1e-14 κ multiplies the larger potential of the
 two terminals of that element in the present solution,
-`ε_v,e = max(ε_v, 1e-14 κ max(|V_a|, |V_b|))` (ADR 0011). `ε_i` does not grow with κ
+`ε_v,e = max(ε_v, 1e-14 κ max(|V_a|, |V_b|))` (ADR 0011). Where that part alone keeps an
+element in its state, the rounding of its voltage is measured and takes its place
+([below](#where-the-rounding-part-alone-holds-a-state)). `ε_i` does not grow with κ
 (ADR 0013): the rounding that κ measures in a floating part lies in its common potential,
 which moves both terminals of a conducting element together, not in the current through it.
 In a divided circuit whose parts take their own switching actions, each part tracks its own
@@ -428,16 +653,274 @@ and in a divided circuit, and the currents of its conducting elements change by 
 1e-11 A when the solution is refined (#313). At the slopes of switching circuits these
 thresholds move a decision by nanoseconds, far less than a step.
 
+#### Where the rounding part alone holds a state
+
+κ follows the weakest place of the circuit (of the part, in a divided one), which can lie away
+from the element: 5e-7 Ω between two inductances widened the threshold of a gap of 2 V at 40 kV to 2.6 V, and
+its sparkover at 3.1 V was missed (#391). So the elements are looked for that `ε_v,e` leaves in their
+state and `ε_v` would change. Where there are none, nothing more is done. For each of them the
+rounding of its voltage v = cᵀx is measured ([ADR 0032](adr/0032-measure-the-rounding-where-it-alone-holds-a-state.md)):
+with Aᵀy = c and the residual r = b − Ax of twice the precision,
+
+    |yᵀr| + 4ε Σ|yᵢ| (|A||x| + |b|)ᵢ
+
+is the error of v in this solution and the rounding of the entries and of the right-hand side, the
+componentwise condition of this one voltage (Arioli, Demmel, Duff 1989). A common potential that
+the equations fix only weakly drops out of y. The largest of these measures, relative to the
+potentials of the terminals, replaces 1e-14 κ where it is smaller. The solution does not change.
+
+The measure bounds the rounding of one solution. It does not see the errors that the states of
+inductances and capacitances have gathered over the steps: they are in b. Over whole runs, compared with a
+solution of 200 bits, the error of the voltages passed the measure in about half of the circuits built for
+it, and the threshold in 14 of 1,541, as the former one did in nearly the same circuits. 1e-6 of
+the largest voltage of the run stays the least threshold: a thyristor with 3 V forward on a secondary at 1e7 V
+does not fire, and no warning says so.
+
+A run can also stop where it went on before, because the right state meets a limit of its own
+(E200, E202, E208). In 8,500 random circuits made hard on purpose (no measure of how often it happens in ordinary
+models) 101 did; 100 of them had been wrong before, and one had been right. It takes a resistance
+of the order of nanoohms between inductances, or a part that floats at tens to hundreds of kilovolts
+on stray capacitances below about 1e-12 F alone. Take a larger resistance, or put in the real
+capacitance or resistance to gnd (this should avoid it; it has not been tried systematically).
+
+Elements in series at a high potential can get more actions than before, although the number falls
+in all: the narrower threshold closes one earlier, and the gathered error of the solution opens it again. Where
+the currents of elements in series, such as a gap and a diode, come to zero at the same time, the equations can
+hold whichever opens first, and the run can settle on either order.
+
 A diode or a fired thyristor whose forward voltage lies above `ε_v` but not above its
 `ε_v,e` at 10 grid points in a row is held blocking by rounding alone: the run warns with
 W274 (the element, the first instant, its forward voltage and the two thresholds). Its
 part of the circuit needs a resistance to gnd whose conductance is well above
 `C / time_step_s` of its small capacitances, larger capacitances, or a shorter step.
 
+A [gap](#arresters-with-a-series-gap) that this rounding alone holds open is reported by the
+same warning (#391). It conducts on once it has sparked over, so one solution beyond its
+sparkover voltage is enough to miss a sparkover. The warning comes when the voltage falls below
+the sparkover voltage again while the gap is open, after 10 grid points in a row, or when the
+run ends meanwhile. The trial solutions that settle the states after an action count too: a gap
+can be beyond its voltage there alone. A gap that sparks over at one of the next steps is late
+and not reported. A conducting gap that this rounding keeps from clearing carries a reverse
+current until it clears, and is reported at the first grid point. The last row of a run is not
+looked at: the states are checked at the start of the next step.
+
+**A run without W274 is not thereby right.** The warning tells only of states that this rounding held.
+It does not see an element that 1e-6 of the largest voltage holds, one that is a few steps late,
+or a solution whose gathered error is larger than the threshold. In 7,500 of the random circuits above
+623 runs were off by more than 5 % of the largest voltage, and 577 of these had no W274; most have other causes than this
+threshold. In a badly conditioned circuit compare with a run whose small resistances and stray
+capacitances are larger ([ADR 0032](adr/0032-measure-the-rounding-where-it-alone-holds-a-state.md)).
+
+### The trial at t = 0+
+
+The trial solution that settles the diodes at `t = 0+` is kept for nothing else. Every matrix of it is
+examined for a unique solution, whatever its pivots, with the limit 1e12 of a part that sums solve. Where one is
+refused, rounding alone can fix its solution, often with the wrong sign, and the states would follow it: a gap of 100 V
+sparked over with no source above 70 V (#412, `tests/sums_at_start.rs`). There the states follow the solution by
+[sums of the node equations](#nodes-that-a-small-resistance-joins-and-that-little-else-holds)
+([ADR 0040](adr/0040-settle-the-start-by-sums-where-rounding-hides-the-solution.md)). Where the sums give none
+either, the nodal solution stays, without a warning.
+
+The controls act between two such solutions. When the first has none with the states found in this way, the
+controls and the gates of thyristors are given the nodal one, and everything else of it is dropped. The run then goes on
+with W226. If the controls change nothing, no second solution follows, and the run ends with the error.
+
+### Gaps are decided last
+
+A diode that the settling changes wrongly is contradicted in the next solution and changes
+back. A gap that sparked over conducts on until its current comes to zero, whatever voltage
+sparked it over. The states are therefore settled in an order (#359,
+[ADR 0025](adr/0025-decide-a-gap-last-and-over-a-short-time.md)), with both kinds of switching:
+
+- While another element is contradicted, the gaps wait. A diode that clamps a bus conducts
+  before a gap on that bus is asked.
+- Of several gaps beyond their sparkover voltages, the one that reaches it first sparks over,
+  and the others are judged by the solution after that. The instants are those of straight
+  lines through the voltages at the ends of the last steps and in the present solution. Gaps
+  within 1e-9 of a step of each other spark over together.
+- When a gap had to wait, the gaps that are still open are asked again. Within the trial step
+  the current of the diode can charge a capacitor whose voltage cannot jump at the action, so
+  that the gap has its full voltage at first and little at the end. The states are settled
+  again with trial steps shorter by a factor of 4 each, always down to 1e-6 of the step. A gap
+  that sparks over does not end the search: another one can lie beside a smaller capacitor, or
+  in a circuit of its own. It is held until time moves on, so that a shorter trial does not
+  take it back. A trial at which no states hold is passed over; one whose matrix is refused in a part that
+  [sums solved at `t = 0+`](#nodes-that-a-small-resistance-joins-and-that-little-else-holds) ends the
+  run with E208, because the gap that could not be asked may have to spark over. In the end the states and the
+  solution are those of the last trial in which a gap sparked over, or those found before when
+  none did. All this is done only when something acted at which a voltage can jump: an element
+  at its time or on its signal, or a sparkover.
+- The trial steps may be shorter than the shortest part of a step
+  ([below](#switching-instants-within-a-step)), which grows to 5 % of the step in a poorly
+  conditioned circuit. Nothing of a trial solution is kept but the states, and the thresholds
+  that decide those follow the condition estimate of the trial matrix itself
+  ([above](#diode-states)). With a contact of micro-ohms that estimate even falls in the
+  shorter trials. In a floating circuit it grows; a gap that this alone leaves open beyond its
+  sparkover voltage is judged by the measured rounding of its voltage
+  ([above](#where-the-rounding-part-alone-holds-a-state)). The rounding, found by comparing 163
+  floating circuits with the same circuits at gnd, stayed below 1e-9 V up to κ = 1e13, a
+  millionth of 1e-14 κ of the potentials.
+- With `interpolated`, the open gaps are asked in the same way when none of them had to wait
+  (#326): the sources of the trial step are those at its end, and a gap can be beyond its
+  sparkover voltage at the action itself but not there. The circuit is solved with the states
+  and the matrix of the trial step, but the sources at the instant. While a gap is beyond its
+  voltage in that solution, the trial step was too long for what the sources do, and the next
+  shorter one follows; when none is, the search ends. That solution does not decide by itself,
+  since it lets a capacitor move on with sources that are over at once. Where its matrix is refused
+  because an arrester has left its segment, the gaps are asked once more by sums of node equations
+  ([below](#solutions-that-rounding-alone-fixes)). A gap that was beyond
+  its sparkover voltage at the instant and sparks over against it in a shorter trial does so
+  at a later time, when the source has changed its sign: that trial is passed over. A gap that
+  was below it does not count, because the sparkover of another one can put it in reverse.
+  After a mere zero crossing no gap is asked. With `grid` only gaps that waited are asked.
+- With `interpolated`, a blocking thyristor whose gate fires it, or that has not recovered, is
+  asked together with the gaps, its forward voltage in the place of a voltage beyond the
+  sparkover voltage (#360). Once fired it conducts on like a gap, so a forward voltage that is
+  over at the end of the trial step must not be missed. It does not wait for the other elements
+  as a gap does: fired wrongly, it has a reverse current and changes back.
+- With `interpolated`, a conducting thyristor whose gate is off is asked with shorter trial steps,
+  too, whether its current ends (#397,
+  [ADR 0031](adr/0031-ask-a-conducting-thyristor-over-a-short-time.md)). A capacitor that commutates
+  it can be empty long before the end of the trial step, and the thyristor would conduct on, in a leg
+  together with the other arm to the end of the run. The trial steps then end before the next
+  command, which can be what keeps the thyristor conducting (a longer one is taken when the matrix is
+  refused; the change of an input of a `timer` that counts from the instant is a command, too); one
+  that is fired changes before one whose current ends; and a trial counts only when it ends the current
+  from the states before the instant as well. The trials go down to 1e-4 of the step, and are left out
+  where the current changes slowly. The turn-off time counts from the zero of
+  the line through the current before the action and that at the end of the longest trial step that
+  does not end it. None of this is done in a part that
+  [`t = 0+` solved by sums](#nodes-that-a-small-resistance-joins-and-that-little-else-holds), where the
+  refused matrix of a trial would end the run: such a thyristor can conduct on as before to the end of the
+  run, and no warning tells of it. When the switching is solved over the whole circuit
+  (`solver.switching_by_parts` is `false`), one such part leaves the thyristors of all parts unasked.
+  A thyristor can also be put out wrongly, without a warning of its own: when a contact that waits for a
+  zero of its current (`open_at_current_zero`) lies in the way of the commutating current and should
+  open first, with smaller steps, too (#466); and, where the snubbers are fast against the step, when the
+  firing of another arm of a bridge takes its current nearly to zero (a third to a quarter of the step
+  was right, #468). W278 tells of either only where the reversal is found to be shorter than 5 µs (below).
+  When a thyristor is fired again within the step in which it went out, the row right after
+  can be far off (#467). The trial steps cost time: a step took 8 % longer in one bridge of thyristors, 43 %
+  in 16 bridges on one bus and 53 % in 4 bridges on one bus with an RC snubber at every thyristor
+  ([ADR 0031](adr/0031-ask-a-conducting-thyristor-over-a-short-time.md), #475). These times are from before
+  [ADR 0055](adr/0055-keep-the-order-of-the-entries-and-the-vectors-of-the-sparse-factors.md), which makes a
+  sparse factorization cheaper; in instructions, 16 bridges and the 4 with snubbers still take 19 % and
+  17 % more than without the trial steps. The times have not been measured again.
+- For the voltage of a capacitor behind one time constant and a source that falls, a step of
+  backward Euler with the source at its end never passes the peak: from v₀ it gives (v₀ +
+  kE)/(1 + k), with k the step over the time constant and E the source at the end, and the true
+  voltage at the end is at least e⁻ᵏv₀ + (1 − e⁻ᵏ)E, which is not less when E > v₀; otherwise
+  the trial lies below v₀. With several time constants it passes the peak rarely and by about 1
+  %. At a node that the source reaches directly, or beside a sharp peak of the source within
+  the step, it can pass it by more.
+- W278 tells of the conducting thyristors that a shorter trial step put out although their current was in reverse
+  for less than 5 µs, unless their turn-off time is as long as the reversal (#487). The length comes
+  from what is solved anyway: with i₀ the current before the instant and i₁ that at the end of T₁, the
+  longest trial step that does not end it, it is T₁ (1 − i₁/i₀), but no less than the trial step that ends
+  the current and no more than T₁. A trial step is one step of backward Euler, so (i₀ − i₁) T₁ is the
+  charge that the circuit takes from the thyristor, and the reversal lasts until i₀ has brought as much. For
+  a capacitor with the voltage V that takes a steady current over it is C V/i₀, which is exact. A
+  snubber of the time constant τ takes K e^(−t/τ), and in one step of backward Euler
+  K/(1 + T₁/τ), which is more: the estimate is then too long, and a reversal of 3 or 4 µs can go
+  unreported. Nothing is solved for this, and no result changes. An arm put out by the first trial
+  step is not measured so. That step is the first stage: 0.29 of the time step with 2S-DIRK and half of
+  it with the trapezoidal rule, less after a command within the step.
+- **The voltage of the thyristor tells of the others** (#493). After each part of a step that is kept, a thyristor that went
+  out at the start of the part, or since, looks at its voltage at the end of the part. The time counts from the start of the
+  part in which it blocked first, or from the end of its current where a capacitor ended that later, until the voltage is
+  forward again: on the line between the two ends of the part in which it changes sign. When it is forward at the end
+  of every part for 5 µs, the reversal lay within the first part, and the length of that part takes its place; the sign alone
+  says nothing in the parts of some nanoseconds after the zero, where it is that of the rounding. Forward is a voltage
+  above 1e-6 of the largest so far, as for a thyristor that is fired. A gate signal ends the watch, as the thyristor need not
+  block then. What is shorter than 5 µs, and longer than the turn-off time, counts for W278, once with what a trial step
+  counted at the same instant. Nothing is solved, and no result, event or count changes. With steps longer than 5 µs a
+  reversal within one part has no length but that of the part, and is left to the trial steps. The line between the ends
+  of a part is right to the second order of its length where the voltage is smooth, and can be up to a part off where it
+  jumps: a forward voltage that the action of another element brings back within the part seems to come later, so that a
+  reversal below 5 µs can go unreported with steps of 2 to 5 µs, and a smooth one a little above 5 µs can be reported with steps of
+  5 µs or more ([model.md](model.md#diagnostics) has the counts). A shallow reversal within one part, at whose end the current is
+  forward again, does not put the thyristor out, and nothing tells of it. With `grid` nothing is
+  measured, because both ends of the time are up to a step late ([model.md](model.md#diagnostics)).
+- A gap that is beyond its voltage in the solution at a grid point, and has to wait there, is
+  settled with the sources at the grid point instead of those at the end of the trial step,
+  at which they can have fallen again.
+- When no states hold in this order, all contradicted elements change at once.
+
+On random circuits built for this case (10 µs, judged against 20 ns; arresters in series and
+side by side, dc buses behind rectifiers, line ends) the gaps that spark over falsely fell from
+184 to 20 of 2680 circuits (2S-DIRK) and from 195 to 12 (trapezoidal rule) with `interpolated`,
+and from 101 to 9 and from 89 to 6 of 1152 with `grid`. In 397 circuits with two or three gaps,
+each beside a diode that charges a capacitor of its own size, the missed sparkovers went from
+89 to 86 and from 101 to 86 (`interpolated`), and from 97 to 1 and from 107 to 1 (`grid`). In
+356 circuits with such gaps and a contact of 1 µΩ in front of 10 pF, the wrong ones went from
+87 to 51 and from 99 to 52 (`interpolated`). Of 1232 thyristors in random circuits whose
+sources reverse within a step after the action, 62 (2S-DIRK) and 108 (trapezoidal rule) were
+missed at 10 µs before they were asked, and 0 and 1 since.
+
+Limits, all without a warning but the stops with E202:
+
+- The straight lines can give the wrong order where two gaps are reached almost together:
+  0.01 µs apart in the case found, which a shorter step did not mend.
+- A few circuits are newly wrong: 1 (2S-DIRK) and 3 (trapezoidal rule) of the 2680, and 7 and 3
+  of the 1152 with `grid`. The latter come from the coarse step: 9 of the 10 agree with the
+  reference from 2 µs on, the last from 0.5 µs on. Compare with a shorter step.
+- A gap that waited at a grid point, and is below its voltage once the other elements have
+  changed there, is not asked again with shorter trial steps. A sparkover at a grid point can so
+  be missed; in the case found 5 µs instead of 10 µs mended it.
+- A gap whose voltage passes its sparkover voltage only between two of the trial steps, or for
+  less than the shortest of them, is not found. Neither is one whose circuit has no states that
+  hold at the trial steps it would need.
+- A thyristor whose voltage turns forward only shortly after the action can be fired at the
+  action by a shorter trial step, and goes out again within some nanoseconds (1 to 25 ns in 2 of
+  1099 circuits with a gap that waits and a thyristor).
+- With `grid` a thyristor is not asked again: a forward voltage at the action that is over within
+  the trial step does not fire it, and a reverse current that is over does not put it out.
+- A conducting thyristor whose own gate ends after the action but before a forward voltage returns
+  (0.0005 to 0.015 of a step in the circuits found) is not asked: at the action it is still fired,
+  and the end of a gate does not settle the states again (#418). Nor is one whose current begins to
+  fall slowly (#419). A leg can then conduct through both arms to the end of the run. Where a
+  forward voltage returns within the turn-off time and the part of the step after the action, or the
+  current ends shortly before the next command, the answer can be wrong either way (#420). Compare
+  with another time step.
+- A gap that had to wait and passes its sparkover voltage only some nanoseconds to microseconds
+  after the action, while the capacitor behind the diode is charged, can be missed although it
+  has the voltage for much longer than the shortest trial step (5 ns to 17 µs in the circuits
+  of an independent review). Compare with a shorter step.
+- A gap that has to wait for the first time in one of the shorter trial steps is not asked down
+  to the shortest one, but only while a gap is beyond its voltage with the sources at the
+  instant. Going on in 7200 random circuits mended 2 and spoiled 3.
+- With `interpolated`, a gap that sparks over and clears again within a small part of the step
+  can be taken as cleared at the instant of the sparkover; `events.csv` then shows neither. It
+  can also stay closed, because its current zero is not seen.
+- Gaps that spark over and clear many times within a small part of a step can reach the limit
+  of instants (W270); the rest of the step then has no further action.
+- A gap beside a diode that conducted already before the action does not wait, and is not
+  asked again. Where the diode charges a capacitance behind the gap much faster than the step,
+  the sparkover is missed, as before: 226 of 1072 runs built for it (`grid`: 242).
+- In a circuit that floats at a voltage far above its own, the thresholds were wide (1e-14 κ of
+  its potentials, [above](#diode-states)), also that of the diode that should clamp the bus: it
+  could stay open, and the gap beside it then sparked over falsely. Behind a transformer whose
+  primary side floated at 8e4 to 9e7 V, 12 of 335 circuits of an independent review did so (274
+  before #359). Since #391 the rounding is measured there; the 335 have not been run again. 1e-6 of the
+  potential stays.
+- Circuits with dependent sources that produce energy can stop with E202 where they did not
+  before, and the other way round (32 and 78 of 41 600 runs of the prototype). So can a
+  rectifier with gaps on its dc bus: in 500 random ones none did, but near the one circuit
+  found it is frequent (values within ±40 %, 2S-DIRK: 71 new stops of 150 at 10 µs, 11 at 5 µs,
+  1 at 2 µs). Take a shorter step.
+- A contact that cuts the current of a coil with a free-wheeling diode: when the path of the
+  diode has a small inductance, the voltage passes the sparkover voltage of a gap across the
+  contact for picoseconds only, and the gap no longer sparks over. The model leaves out where
+  that current goes: put the stray capacitance of the coil into it (with 10 pF or 100 pF none of
+  the 14 circuits looked at sparked over; with 1 pF two did).
+
 ### The step after an action
 
 - **Trapezoidal rule**: the step that follows any action is replaced by two backward-Euler
-  half steps, which use the same matrix (critical damping adjustment [Marti, Lin]).
+  half steps, which use the same matrix (critical damping adjustment [Marti, Lin]). After an
+  action within a step they cover only the rest of it, and the parts that start less than two time
+  steps after the action then take the three stages of the
+  [next section](#the-steps-after-a-corner-of-a-source-waveform) (#363).
 - **2S-DIRK** continues over an action without change: it is L-stable and does not use the
   derivative from before the action. One exception: when a diode stops conducting because
   its current crossed zero (step 1 above), it cuts a current of up to `|di/dt|·h`. If an
@@ -448,10 +931,52 @@ part of the circuit needs a resistance to gnd whose conductance is well above
   would conduct and block in turn through the whole idle interval of a converter in
   discontinuous conduction (33 changes per period in the test, and an average output 1.6 %
   too low). That step is therefore solved with two backward-Euler half steps, which damp
-  the mode without a change of sign. At a current zero the circuit varies slowly, so the
-  first-order error of this one step is small.
+  the mode without a change of sign. Without a capacitance at that
+  node the circuit varies slowly at a current zero, so the first-order error of this one
+  step is small. With a snubber or a stray capacitance C there, the coil L swings with it
+  once the diode is open, with ω = 1/√(L·C). The half steps then take part of the first
+  swing (#522). What the mean values depend on most is the phase: in each step of h the
+  swing falls behind by about 0.04·(ωh)³ rad with 2S-DIRK, which adds up to 1.4° in a
+  period of 20 steps, and by (ωh)³/12 with the trapezoidal rule. The next pulse then
+  starts from another current (#525).
+  The swing that the half steps take away matters by itself where it decides when, or
+  whether, the next diode closes, as in a dual active bridge with snubbers (#522, #530): the
+  mean current of the coil or the power is then off, without a warning. In random dual
+  active bridges with 50 to 200 steps in a switching period 75 of 4,800 runs were off by
+  more than 1 %, other causes included, the largest by 24 %; at light load (a phase shift of
+  0.5 to 4 % of the period) 253 of 1,200 were, the error of the power taken as a share of
+  the power transferred. Take h of at most 0.1·√(L·C), and 0.05·√(L·C) at light load: none
+  of 1,600 and none of 600 runs with these steps was off by more than 1 % (the largest by
+  0.6 % and 0.9 %). With 0.2·√(L·C) it was 1 of 1,600 (by 2.1 %), with 0.14·√(L·C) also 1 of
+  1,600 (by 3.0 %), and at light load with 0.2·√(L·C) 12 of 400 (by up to 12 %). L is the
+  whole inductance in series between the two bridges, the leakage of the transformer plus an
+  external coil. C is the sum of the capacitances of the two devices of one leg. Refer both
+  to the same side of the transformer (a capacitance on side 2 counts (N2/N1)² times on side
+  1), and take the bridge with the smaller C; if only one bridge has capacitances, take that
+  one. When both legs of a bridge swing at once, as they usually do, the period seen in the
+  waveform is 2π√(L·C/2): 0.1·√(L·C) is then about 44 steps in it. That half the step gives
+  the same result does not show that it is right: one bridge was off by 8.6 % with 50 steps
+  and with 100, and another by 5.5 % with 50, 100 and 200. The step after the opening keeps
+  its half steps: with 2S-DIRK stages in their place 77 of 4,840 random runs came within 1 %
+  and 12 others went beyond it, most of them converters near or in discontinuous conduction,
+  and single runs took up to 3.2 times as many factorizations.
 - **Both methods, after a gap sparks over**: backward-Euler half steps over a whole time step
   ([arresters with a series gap](#arresters-with-a-series-gap)).
+- **Both methods, after an instant without an action in a step in which the states were
+  settled again at one instant** (#318, [below](#switching-instants-within-a-step)):
+  backward-Euler half steps in the rest of the step, and under the trapezoidal rule also in
+  the whole step after it. After a corner of a source waveform the trapezoidal rule takes
+  the three stages of the [next section](#the-steps-after-a-corner-of-a-source-waveform) in
+  place of these half steps (ADR 0022). Such an instant is a corner of a source waveform, or
+  a change of a gate or another signal that changes no state. At a corner the current of a
+  capacitance or the voltage of an inductance jumps, and where the time constant is far
+  shorter than the step the trapezoidal rule would ring about the solution and 2S-DIRK
+  overshoot it. The half steps take energy from a resonance in the same matrix as well (at
+  20 points per period 0.8 % of its amplitude the first time under 2S-DIRK and 2.9 % under
+  the trapezoidal rule, against 0.3 % and 0.2 % without them; the numbers for the
+  trapezoidal rule are from before ADR 0022, and hold now where the instant is no corner).
+  Under 2S-DIRK the regular stages go on after any other corner, and that overshoot remains
+  (the limits below).
 - **Trapezoidal rule, after t = 0**: when a component starts from zero state, or t = 0+ was
   solved over a widened interval (W222, above), the step after t = 0 is also taken as two
   backward-Euler half steps. Such a start does not fit the solution. Some parts of the circuit
@@ -486,19 +1011,47 @@ part of the circuit needs a resistance to gnd whose conductance is well above
     solution. Before the run, a second circuit built from the model (so that nothing of it
     reaches the run: its states, the memory of its machines and controls, its counts and
     events) solves the first two steps of the trapezoidal rule from t = 0, `x0`, `x1`, `x2`. For
-    every voltage and current among the unknowns, and every output column named `V(...)` or
-    `I(...)`, it takes the alternation `a = |x2 − 2 x1 + x0| / 4` and the smooth change
-    `s = |x2 − x0| / 2`, at least 5 % of the largest value of its kind. If `a / s` of any of
-    them is above 1, the step after t = 0 takes the half steps. Otherwise the run is the run
+    every voltage and current among the unknowns, every node voltage and the current of every
+    component, whatever the model records, it takes the alternation
+    `a = |x2 − 2 x1 + x0| / 4` and the smooth change `s = |x2 − x0| / 2`, at least 5 % of the
+    largest value of its kind in the same zone: what lies between lines. (What happens at one
+    end of a line reaches the other a travel time later; the currents of the line itself are
+    left out, as the voltages at its ends show the same.) If `a / s` of any of them is above 1,
+    the step after t = 0 takes the half steps in that zone and in all that lines join to it. A
+    circuit that nothing connects to it, which may lie in the same model, takes the steps that
+    it takes alone ([ADR 0038](adr/0038-judge-the-start-by-zone.md)); a control block that
+    measures in one and acts in the other connects nothing here, but a
+    `vcvs` does, also where only its control side is connected. Where no zone needs them, the run is the run
     without the trial, to the last bit (checked on the 47 examples and 3 benchmark models run
     with the trapezoidal rule, which hold machines, loads and controls: their rows, events,
-    warnings and counts are the same, except the three that take the half steps). A start
+    warnings and counts are the same, except the three that take the half steps). A circuit
+    whose operating points do not settle in the trial, or whose matrix cannot be used there, is
+    not judged, nor is what lines join to it: it runs as without the trial, no warning says so, and
+    the circuits that nothing connects to it are judged all the same. (Where an element of it
+    was [in doubt](#finding-the-segment) in the step of the trial that failed, it takes the half
+    steps instead, with what lines join to it. Where
+    [t = 0+ solved by sums](#nodes-that-a-small-resistance-joins-and-that-little-else-holds) a part of the
+    circuit, at whichever end of its lines, a refused matrix ends the run instead, with E208 or E200,
+    unless the circuit takes the half steps anyway or did not settle in the trial before
+    that step, at t = 0+ or in the first one; so it does beside an element in doubt.) In the trial,
+    operating points that do not settle in 50 solutions without a doubt are therefore not searched further
+    ([several elements](#finding-the-segment)): a search that settled them would change runs
+    that need no search. A start
     that fits has a ratio of at most 1/4 (a value that starts as t² has exactly that); the
     starts below had 2.3 to 20. The trial costs the build of the circuit once more and two
     steps, and is not made under 2S-DIRK, nor in a model with control DLLs (which it would have
     to load again). The second circuit calls no external controller either (a callback of the
     Python or WebAssembly interface), so an alternation that only the first output of such a
     controller sets off is not found by the trial.
+    Within one zone the 5 % still hide a small part beside a large one: 10 V into 1 Ω and
+    10 nH beside 10 kV and 3000 A, with 1 MΩ between them, alternates by its whole current at
+    10 µs and starts without half steps. Three things still act on circuits that nothing
+    connects: a widened t = 0+ (W222) is one interval for the whole model, so that all of it
+    takes the half steps; `"partitioning": "off"` solves them as one part, which takes the half
+    steps when any of them needs them; so does a step over the whole circuit (a latch with
+    `"interpolated"`, a line of one step) when a switching instant or a corner of a source lies
+    in its first step. A trial that ends before its first step, because the states of the diodes at
+    t = 0 do not settle in it, or with a value that is not finite, judges no circuit.
     At 50 µs, a sine current source through an inductor with 1 MΩ across it, from rest, was off
     from 2S-DIRK at h/50 by 1.5e5 of the largest value in the last 20 rows, and is off by
     0.025 (2S-DIRK at 50 µs: 2.9e-3); a current source of phase 0 by 0.46 and 2.5e-5
@@ -545,6 +1098,463 @@ part of the circuit needs a resistance to gnd whose conductance is well above
     only reads and is not made under 2S-DIRK, and a run of fewer than 80 steps is not judged
     ([model.md](model.md#diagnostics)).
 
+### An alternation that lasts (W277)
+
+What the trapezoidal rule leaves of a quantity faster than the step need not grow: it goes on from
+step to step with a factor near −1. The same values as for W225 are watched for it (#385,
+[ADR 0029](adr/0029-warn-of-an-alternation-that-lasts-under-the-trapezoidal-rule.md)), and the
+values of the run are not changed.
+
+- With d_n the fourth difference of a value over 16, s_n = (−1)ⁿ d_n keeps its sign as long as
+  the value alternates from step to step. A single spike, a ramp or an oscillation of more than about
+  2.2 steps per period changes the sign within 12 differences. The smallest |s_n| of 12 in a row
+  with one sign is the alternation that was held.
+- It is reported from 5 % of the largest |value| in the steps watched on; a peak between two
+  bursts of a long run (below) is not seen. That largest value counts at least 1e-3 of the largest
+  of its kind, and at least what rounding can make: 1e8 ε (2C/h) times the largest voltage for a
+  current C dv/dt, 1e8 ε (2L/h) times the largest current for a voltage L di/dt, with ε = 2.2e-16.
+  The solution at t = 0+ takes an interval of 1e-6 h, in which a rounding of some ε of the voltage
+  is a current of some 1e6 ε (2C/h) V, and the rule carries it on: 1.0e6 at most in 100 circuits
+  at rest, which divided by the 5 % makes 2e7. An alternation below about 1.1e-9 of the largest
+  voltage is so left out.
+- A run of fewer than 1280 steps is watched in every step. A longer one is watched in bursts of 6
+  steps, 16 to 48 steps apart (48 from 3840 steps on). A burst goes on to 16 steps when its two
+  differences have one sign and reach the 5 % already. Whether it goes on is decided in the order
+  of the steps, so that the warning does not depend on the number of threads.
+
+On 1000 random circuits (23 kinds: lines, converters, machines, controls, switches, resonances; 10 µs
+in most), against 2S-DIRK at 1/100 of the step, where a real alternation is one of more than 5 % of
+the largest value of the reference:
+
+| Steps | Real | Reported | None | Reported all the same |
+| --- | --- | --- | --- | --- |
+| 300 | 120 | 92 | 379 | 7 |
+| 4500 | 119 | 81 | 382 | 6 |
+
+- Of the 13 in the last column, 11 alternate by more than 5 % once a sharp peak of the reference is
+  left out of its largest value. The other 2 are converters whose PWM has a period of a few steps:
+  there the alternation belongs to the model, and 2S-DIRK keeps it.
+- What is missed: alternations of a few steps in long runs, those of a value with a large peak
+  elsewhere, and those of nonlinear inductors and machines, which are not watched. In 6 and 1 of the
+  missed ones the run had W223 or W225 instead.
+- In 1600 circuits at rest none gave it but 29 of 266 whose capacitances were started off their
+  voltage by up to 1e-13 of it.
+- Of the 54 examples and benchmark models none gives it as written. With the trapezoidal rule 4 do:
+  `data_center`, `transformer_inrush` and `artificial_line_two_area`, in which the reference
+  has no alternation, and `pwm_inverters_8_divided`, whose PWM alternates in the reference too.
+
+### The steps after a corner of a source waveform
+
+At a corner of the waveform of an independent source (a point of a `table`, the corners of a
+`ramp`, the start of a `double_exponential`) the slope of the source jumps, and with it the
+derivative of every quantity that follows the source faster than the step: the voltage of a
+capacitance behind a small resistance, or one that the circuit fixes. The trapezoidal rule
+starts the next step with the derivative from before the corner, and its stability function is
+near −1 for such a quantity, so what that derivative lacks used to stay as an alternation from
+step to step that hardly decayed (#325). 1 mΩ into 0.1 µF beside 10 Ω, behind a source that
+rises to 40 V between 203 and 207 µs, showed 2.00 and 6.00 A in turn for 4.00 A at 10 µs. An
+even number of steps between two corners could cancel it, so that the result depended on the
+step.
+
+Under the trapezoidal rule, every part of a step that starts less than two time steps after a
+corner is therefore solved with three stages that use no derivative from before them
+([ADR 0022](adr/0022-three-stages-after-a-corner-of-a-source-under-the-trapezoidal-rule.md)).
+With `"switching": "grid"`, where no part ends at the corner, the step that holds it is solved
+so too, but a circuit with a line of exactly one step takes none of these stages (below).
+The stages are those of a diagonally implicit Runge-Kutta method with one coefficient g, at the
+fractions g, u and 1 of the step:
+
+```
+Y1 = y0 + h g f1
+Y2 = y0 + h ((u − g) f1 + g f2)
+y1 = y0 + h ((1 − g − b) f1 + b f2 + g f3)
+```
+
+g = 0.18555, u = 0.54277 and b = 0.45723 follow from four conditions: order 2; order 2 also for
+the derivative f3 of a quantity that the circuit fixes, with which the next step starts;
+`1 − g − b = u − g`, so that an element keeps one derivative as in every other step; and the last
+stage ends the step. The stability function is
+`R(z) = (1 + (1−3g) z + (½−3g+3g²) z²)/(1−gz)³`: zero at infinity, and not below −0.0082 on the
+negative real axis (2S-DIRK: −0.207). One such step leaves up to 0.106 of a mode with h/τ ≥ 20,
+two leave 0.011. The issue's circuit gives 4.00 A at steps of 10, 5, 2 and 1 µs
+(`crates/openkeito-core/tests/corner_ringing.rs`).
+
+- Which parts take the stages depends on the time alone, not on the size of the jump: a linear
+  circuit so still superposes.
+- All that lines join follows the same corners, also where a corner has not yet arrived. Solved
+  whole or [divided at its lines](#parts-of-a-circuit-that-are-solved-on-their-own) a circuit so
+  takes the same steps, and with `"switching": "grid"` gives the same rows up to rounding.
+  Circuits of one model that nothing joins follow their own corners when the parts take their
+  own switching steps. **When the steps with switching are solved over the whole circuit, they
+  follow the corners of all of them**, also with `"partitioning": "auto"`: the corners of one
+  circuit then change the rows of another that nothing joins to it. `solver.switching_whole_reason`
+  in the summary gives the reason when that is so, and is null otherwise. Reasons are
+  `"partitioning": "off"` (`"one part"`), and between two parts an artificial line of one step or
+  an ordinary line whose travel time is exactly one step (`"a travel time of one step"`), or a
+  frequency-dependent or phase-domain line (`"a link without separate ends"`); the others are in
+  [the switching of the parts](#parts-of-a-circuit-that-are-solved-on-their-own). A line of
+  exactly one step does not keep its own circuit out of this. Of 60 circuits with a
+  frequency-dependent line and a sine source, beside one with corners, 33 got better and 3 worse
+  (41 and 5 at another phase of the sine); with corners of their own 6 and 12. In one that got worse
+  a wave had arrived in the last step that followed a corner of the other circuit. To keep such
+  circuits apart, put them in models of their own, or use 2S-DIRK, which has no such steps.
+- After a switching action the half steps above come first, and a part shorter than 5 % of a
+  step takes them too: its error is of the order of the square of its length, and no part so has
+  a larger stage coefficient than before (E139).
+- The zero-crossing functions are read after each of the three stages, and a zero is placed on
+  the line between the two solutions around it. The current of a diode in series with 10 Ω and
+  an inductance, which falls to zero in the step after a corner, is cut 0.013 to 0.021 of a step
+  early where it was 0.047 to 0.099 (a ramp from 50 to −150 V in one step, L/R from 0.1 to 0.5 of
+  a step); where the ramp is steeper the error is larger, 0.055 of a step at most in the 30
+  circuits measured, where it was 0.151.
+- A corner costs four to six more solves, and at most one more factorization, than the same
+  steps without the three stages. **A `table` with a point in every step needs about three times
+  the solves** (6008 in place of 2008 in 2000 steps of an R-C circuit; 2808 with a point in
+  every tenth step, 2088 in every hundredth), because every step then follows a corner. Use
+  2S-DIRK, or points further apart than the step.
+- 2S-DIRK does not change: it does not use the derivative from before the step.
+
+The same three stages follow a **switching action within a step** (#363,
+[ADR 0030](adr/0030-three-stages-after-an-action-within-a-step.md)). The
+half steps after it go over the rest of the step only. A rest much shorter than the time constant of a
+fast mode leaves most of what the action started, and the trapezoidal rule kept it with a change
+of sign at every step. The parts that start less than two time steps after the action now take the
+three stages, after the half steps: those of the rest and, where the rest is below the
+[shortest part](#switching-instants-within-a-step), or below 5 % of a step in a part that [has
+floated](#the-charge-of-a-floating-part), those of the step after it too. An action at a grid point has
+a whole step of half steps after it, which damp enough: it changes nothing there, nor with
+`"switching": "grid"`. Of 4,100 random circuits with switches and diodes 770 got better by a factor
+of two or more in the rms error and 5 worse, at 1.10 times the solves.
+
+**Actions that go on, one within 8 steps of the last, are followed for 20 steps in all**; then the
+steps are the ordinary ones again, with the half steps after each action, until 8 steps have passed
+without one. A control reads the circuit one step late, and in a loop closed through it three stages
+in every step can make grow what settles under the trapezoidal rule and in the exact solution: a
+current control that adds the measured bus voltage, with a load switched twice in 3.1 steps,
+multiplied its deviation by 1.003 a step where the exact factor is 0.998. So in a circuit that
+switches this fast, an alternation as described above can remain after the first 20 steps;
+[W277](#an-alternation-that-lasts-w277) tells of it in most cases. Such a loop can also grow within
+the 20 steps: in 2 of 7,000 random loops that switch twice in 2 to 6 steps the largest voltage
+passed three times that of the plain rule there (613 V in place of 183 V for one step, 5.6 kV in
+place of 1.6 kV), and the run came back to that of the rule within 200 steps; in 1 of 1,000 other
+loops, with thyristors or a three-phase current control, a current reached 26 A in place of 3.3 A
+and came back within 400 steps. Take a shorter step,
+at least 8 to the shortest time between two actions. Where the actions go on and pause in turn, the
+20 steps start again after every pause of more than 8 steps, and the limit does little: with actions
+for 10 to 30 steps and pauses of 8.5 to 14 steps, random loops took 1.61 times the solves of the plain
+rule, against 1.64 times without the limit.
+
+**A second abrupt change one or two steps after an action can leave a larger alternation than the
+plain rule did** (#478). The three stages end there, and the steps after it keep what it starts. In
+two large models the alternation after such a change was 7.5 V in place of 0.1 V, at a voltage of about
+130 V, and ±36 kV in place of ±11 kV where the right value is nearly 0; the latter decays in about
+10 ms. W277 told of both. Use 2S-DIRK, which has no such alternation.
+
+**A peak shorter than about two steps right after an action is flattened, and a gap can miss its
+sparkover there.** Of 1,162 random circuits in which a gap behind a switch must spark over, 259
+missed it, where 193 did before; of 1,047 in which it must not, 10 sparked over on the alternation,
+where 77 did. No warning tells of it. **Where a gap must be judged on the surge right after an action under the
+trapezoidal rule, take a tenth of the time step**: 244 of the 259 (94 %) are found with it, 192 with a
+quarter and 111 with half of the step.
+
+Each part of a divided circuit follows its own actions, as with the half steps after an action;
+solved whole, the circuit follows all of them, and counts them together for the limit of 20 steps:
+also those of circuits that are not connected to each other. Actions that go on in one circuit then
+end the three stages in the other too.
+
+What remains under the trapezoidal rule. Of the alternations [W277](#an-alternation-that-lasts-w277)
+tells in most cases but not in all; of the rest no warning tells:
+
+- A gap beside a capacitance behind a small resistance can miss a voltage that passes its
+  sparkover voltage and falls again between two corners. The steps after the action read it too
+  low, with and without the three stages (197 V where it is 243 V in one circuit); but before, the
+  alternation after a later corner could spark the gap over in its place, by chance and too late.
+  In 1210 random circuits of this kind at 10 µs, against the closed form of the voltage, 15
+  sparkovers are newly missed and 3 newly found (18 missed before, 30 now), while the false ones
+  fell from 191 to 7. Compare with a shorter step.
+- **At the far end of a line the alternation remains.** A corner travels along a
+  [line](#travelling-wave-lines) and arrives at the other end one travel time later, and that
+  end does not treat the arrival as a corner (#362). Against a reference at 1/100 of the step,
+  150 circuits with one line and 150 with two, with fast time constants at the far end, 10 µs:
+
+  | `switching` | Far end better | Far end worse | Last rows more than 1 % off, before and now |
+  | --- | --- | --- | --- |
+  | `"interpolated"` | 63 | 14 | 161, 151 |
+  | `"grid"` | 20 | 45 | 144, 154 |
+
+  With `"interpolated"` most circuits that change get better, but the alternation remains in
+  many. **With `"grid"` more get worse than better, and an alternation that was not there before
+  can go on**: in one circuit with two lines it had ended after two rows, and now starts at
+  ±100 % of the value when the corner arrives and is still ±35 % after 150 steps. Use 2S-DIRK
+  for a circuit with a line and fast time constants behind it.
+- **With `"switching": "grid"` a circuit with a line whose travel time is exactly one step does not
+  take the three stages at all**, and the alternation of #325 remains in it, near the source too: in
+  71 of 300 random circuits with artificial lines it was more than 5 % of the largest value there.
+  Which stages follow a corner, by the lines of the circuit (all that lines join):
+
+  | Line | `"interpolated"` | `"grid"` |
+  | --- | --- | --- |
+  | None, or lines longer than one step | three stages | three stages |
+  | `frequency_dependent_line`, `phase_domain_line` | three stages | three stages |
+  | [`artificial_line`](#artificial-one-step-lines) | three stages | as before |
+  | `bergeron_line` with a mode of exactly one step (to 1e-9) | three stages | as before |
+
+  One line of the last two kinds decides for the whole circuit. An artificial line and an ordinary
+  one of the same travel time are the same line. With the three stages more of these circuits got
+  worse than better, while of 120 circuits with a frequency-dependent line 57 got better and 1
+  worse near the source, 4 and 1 beyond the line
+  ([ADR 0022](adr/0022-three-stages-after-a-corner-of-a-source-under-the-trapezoidal-rule.md)).
+  Use 2S-DIRK, or `"interpolated"`: of 300 circuits with artificial lines 208 got better with it and
+  28 worse near the source, 43 and 21 beyond the lines, where the alternation can remain as at the
+  far end of any line.
+- After a step of a controlled source, or another turn of a value that a control sets, the same
+  alternation remains (#363). Three stages there too made some loops oscillate that settle without
+  them ([ADR 0030](adr/0030-three-stages-after-an-action-within-a-step.md)). Use 2S-DIRK.
+- After an element with a characteristic of straight pieces changes its piece (an arrester that
+  stops conducting beside a coil and a small capacitance) the same alternation remains: that is no
+  action.
+- An alternation of up to 1.1 % of the jump remains after the two steps, and up to 10.6 % in the
+  one row right after the corner.
+- With `"switching": "grid"` the rows after a corner can look worse than before in a circuit that
+  switches: an element opens at a grid point only and carries the reverse current until then,
+  which the alternation had made smaller. Use `"interpolated"`.
+
+### Overshoots into a one-way element
+
+A stage with `c ≠ 0` starts from `y* = y_start + (c/α) f_prev`. When a state decays within a
+small part of the step, as the current of an inductor does that a contact has cut, `f_prev`
+belongs to a transient that is over, and `y*` lies on the other side of the solution: `y₁ − √2
+(y_start − y₁)` in the second stage of 2S-DIRK, `y_start + (h/2) f_prev` under the trapezoidal rule.
+In a linear circuit the fast mode takes that
+back. A diode does not: 10 A cut beside a table of a diode flowed on as −14 A. Nor is every
+reversal an error: with a stray capacitance of 100 pF beside the diode, 10 A in 10 mH do swing
+to −9.9 A within half a period of π√(LC) = 3.1 µs, and the diode keeps them.
+
+The solver therefore looks at the last solution of a step (of the two steps after
+an action, and of every part of a divided step) for two signs that come together: a state (the
+current of an inductance, the voltage of a capacitance, a phase current of a machine) whose
+derivative has fallen below a tenth or has turned round, and that `y*` missed by more than 1e-4
+of its own largest value and a tenth of its value at the start; and a `nonlinear_resistor` in a
+segment of another slope than in the stage before, or a diode, thyristor or gap that the
+solution contradicts. A state is measured by its own largest value, so that a coil of 1 A is
+judged alike alone and beside a circuit of 20 kA, whether or not a line divides the two; an
+overshoot below 1e-9 of the largest current (or voltage) of the circuit or part counts as
+rounding.
+
+Backward-Euler half steps hide the first sign, since they bring a state to rest whether it
+decays or swings. Where a state came to rest, with `interpolated`, in the half steps after a
+diode opened at a current zero while another element acted at the same instant, also another
+diode or thyristor that closed, a step of 2S-DIRK is solved and discarded. It tells whether the
+state overshoots. The same holds for the half steps that follow states settled again at one
+instant ([Switching instants within a step](#switching-instants-within-a-step)), whatever acts
+in them; the short parts then take their place. After a gap sparked over the half steps stay,
+also among short parts, and are not looked at. After a diode alone opened, there is nothing to
+look for: it cut at most what one step late leaves, and the half steps take that away.
+
+**Under the trapezoidal rule** the half steps follow every action, so that each of them is looked at in
+this way. The step of 2S-DIRK that tells has 1.7 times the stage coefficient of the half steps, and near
+the limit of E208 its matrix can be refused where theirs is not, or its operating points may not settle.
+The half steps then stay, and W226 says that the step could not be checked. (Under 2S-DIRK such a refusal ends the
+run: its steps have that coefficient anyway.) The steps that take
+[three stages](#the-step-after-an-action) are all looked at, for something else as well: where a
+`nonlinear_resistor` was in another segment after any of the stages than at the start of the step, the
+step is solved again. The last stage starts from 1.46 times the derivative of the one before, the other
+way. Where the resistor stopped a current, the voltage of its coil at the end is then as wrong, up to
+1.46 times the one that brought the current down, and the rule keeps it with a change of sign at every step.
+The short parts are steps of 2S-DIRK here too. Under both methods a current (or a voltage) that comes to rest in one of them is
+also measured by the largest value it had since the last command or signal acted, or since the start of the step that
+overshot, and not only by that of the whole run: 100 A in 10 mH that have decayed to 1.7 A when a contact cuts them
+could otherwise end in a part of any length, and 0.7 A stayed in a diode the other way. Every state is
+asked by itself, above what rounding leaves (1e-9 of the largest current or voltage of the matrix), so that what
+happens beside it, in the same matrix or not, does not excuse its error. It is asked in
+the parts that begin at most twice their own length after that. 2S-DIRK overshoots a decay only in a part
+longer than 2.4 of its time constants, and two such lengths later 0.8 % of it is left. What comes to rest later
+than that is an oscillation; where it is small beside what the coil once carried it is not followed. A command
+or a signal that acts among the short parts begins a new transient, which has 64 parts of its own: ten coils
+that are cut one after the other in one step are each resolved. What the circuit brings about itself, a diode, a
+thyristor or a contact that switches at its zero, or a gap that sparks over, belongs to the transient that is going on and has a share in
+its 64 parts. An oscillation has such elements act in every half swing. If each of these had 64 parts again, the parts would
+never grow, and the step would come to the limit of its instants (W270) instead. The step after the last of them is one of 2S-DIRK, to damp what is
+left of an oscillation, which the rule would keep. Where the matrix of a short part was refused,
+half steps solve the rest of the step in place of it, since they have the coefficient of an ordinary step.
+
+With `grid` an element that waits for a zero (a diode, a thyristor, a gap, a contact that opens
+at a current zero or closes at a voltage zero) acts up to a step after it, and the current that
+has turned round by then never flowed. It must not be followed: in short parts it would charge a
+small capacitance until it had taken up its energy, and a diode would keep that. The step after such an element is therefore taken as without the short parts
+and is not looked at, whatever else acts at the grid point. With `interpolated` the element acts
+at its zero, and nothing is left, except where that instant had to be moved to a grid point
+(W270, W276): such a step is not told apart.
+
+**Short parts.** The step is discarded and solved again in short steps, with both settings of
+`switching`. Their length `d` follows from the difference
+between their solution and that of first order, `e = d |f₂ − f₁| γ`, over the largest value of
+the state, which needs no further solution. For an oscillation of the angular frequency ω it is
+`γ(1−γ)(ωd)²`; the limit 0.04 is `ωd ≤ 0.44`, seven parts or more per half swing, each with an
+error of at most `0.04 (ωd)³ = 3.4e-3`. A part above the limit is taken again with an eighth of
+its length; where twice the length would stay below a quarter of the limit, the next one is twice
+as long, so that parts of one length share their factors. The first length (h/1024) is only a
+guess. No part is shorter than 1e-4 h, nor than twice the shortest part of a divided step; one of
+that length is solved with backward-Euler half steps, since a state that decays within it would
+overshoot in it again. So is what is left of a step where it is up to twice as long as the
+shortest part and 2S-DIRK has too large an error in it. After 64 parts in a step they grow
+whatever their error, and W275 says so where it is above √2 − 1, from which 2S-DIRK overshoots a
+decay. The part that ends the step is also taken again when a `nonlinear_resistor` stopped a
+current within it. Its error is small beside a current that was larger before, and the current is
+right, but the derivative at its end is not: the voltage of the coil in that row was 6.1 kV
+behind 12 kV where the current had already ended. In the parts before it this voltage is left as
+it is: the next part starts without the derivative, and the rows and the controls take the values
+at the end of the step. Only the sparkover of a gap is judged by it (see the limits). Where the
+matrix is singular in floating point at such a length, or rounding alone fixes its solution
+(E208), the parts are made longer. That comes of two coils that a small resistance joins and that
+nothing else holds: 1 µΩ between two of 1 H has a solution over 10 µs and none over a
+ten-thousandth of it. Where a zero crossing would divide a part into one whose matrix is refused,
+it is taken at the start of the part. What is left of the step, and cannot be made longer, is
+solved with the matrix of a longer part, as beside a
+[switching command](#switching-instants-within-a-step). All this holds as well in a part of the
+circuit that sums started, where a refused matrix otherwise ends the run
+([Nodes that a small resistance joins](#nodes-that-a-small-resistance-joins-and-that-little-else-holds)):
+the short part gives up the matrix that it asked for itself, and the longer one is examined as
+strictly. A refusal that a trial step of a gap met is never given up. Zero crossings are placed within the parts, also with `switching` `grid`,
+and the diode states are settled for the short part that follows and not for the rest of the
+step. Below 0.05 h a contact that is found at its zero together with a diode waits for it, as
+after an action. A command can leave a rest of the step that is no longer than the shortest part.
+Nothing can take that apart. It is solved with the half steps, and an element that blocks is asked
+after the first of them too, since the states at its start were settled over a longer trial and may
+be wrong.
+
+**The steps after it.** When the parts are still shorter than half a step at its end, the next
+step begins with them: a whole step would take away what still oscillates, and with it the
+current zero at which a thyristor turns off (a capacitor discharged through 0.47 nH). After 32
+such steps, or where the parts could not follow, the rest is damped, and W275 says so if both a
+voltage and a current still changed too much for their part (or in two of the shortest parts of
+one step), or if a whole step would have an error as large as the state (half swings below 1.4
+steps).
+
+**What it costs.** The solves rise where the steps are coarse for the converter and a snubber or a
+leakage inductance rings faster than the step, since then the step after every action is solved
+again. Under 2S-DIRK with `grid`, over 12 periods of 20 random circuits of each kind: with 100 steps
+or more in a period of the PWM a buck converter, a three-phase two-level bridge and a phase-shifted
+full bridge took 1.0 to 1.5 times the solves (3.3 at most), with 10 to 20 steps 1.0, 3 and 5 times
+(25 at most). A snubber costs more than the kind of the converter: of ten kinds, 12 random ones of
+each with values as in practice, a buck converter without snubbers and a two-level bridge took at
+most 1 to 2 % more solves, and a bridge of six switches, mostly with snubbers, 4.3, 2.8, 1.9 and 1.4
+times on average with 20, 50, 100 and 200 steps in a period (`grid`; with `interpolated` 2.9, 2.1,
+1.6 and 1.3). Over all ten it was 2.1, 1.4, 1.2 and 1.1 times (7.7, 3.6, 2.4 and 1.7 at most), and
+with `interpolated` 1.8, 1.2, 1.1 and 1.0 (14.3, 2.9, 2.0 and 1.4). Under the trapezoidal rule six of
+each took 2.4 and 1.4 times the solves with 20 and 100 steps (`grid`) and 2.1 and 1.2 times
+(`interpolated`), 15.3 and 3.9 at most. The times are in [ADR
+0028](adr/0028-solve-an-overshoot-again-in-short-parts.md). A step without an action costs what it
+did.
+
+Measured (`crates/openkeito-core/tests/overshoot.rs`): with 10 pF and 100 pF the kept current is
+within 1 % of the closed form with both settings, in the whole circuit and in a part.
+
+Limits:
+- Under the trapezoidal rule the steps in which nothing acts are not looked at, as under 2S-DIRK. Where
+  the table of a diode ends a current in one of them, the alternation of the voltage remains.
+- About 0.04 of what was cut can stay with the other sign (the limit of the error of a part). An overshoot below
+  1e-4 of the largest current that the coil ever had is not looked for: of a coil that carried 100 A, up to about 1.25 times what
+  was cut can stay with the other sign where 3 to 7 mA or less were left.
+- Where commands act several times within a step beside a discharge that swings fast, each of them has short parts of its own, and the
+  step can come to the limit of its instants (W270). A current can then be missing in a single row.
+- A capacitor that is discharged behind a diode or a thyristor can be left at a
+  voltage of the other sign below which none of them conducts, 1e-6 of the largest voltage of the circuit.
+- A capacitor that a thyristor, or a contact with a one-way element, discharges through a stray inductance swings many times within
+  a step. Which way the current goes on after it follows from swings that the step does not show, and can be
+  further off than without the short parts, also with a smaller step. W275 mostly tells of it.
+- With `grid` under the trapezoidal rule, the current of a thyristor that comes close to zero and rises again when another
+  one is fired can be taken through zero by a coarse step, and the thyristor then turns off, without a warning. It did so in a
+  converter with 50 steps in a period, where the current goes from 50 A to 2 A and back. With 1.4 times as many steps it stays on;
+  other converters needed 1.2 to 6 times as many. The highest voltage of a snubber was up to 3 times the true one. 2S-DIRK had the
+  same error at the same step in 5 of the 8 circuits that were followed.
+- An oscillation with half swings of 0.6 or more of the part that follows the action (the whole
+  step only where nothing else divides it) does not stop within that part and is not found: the
+  current kept by the diode is then off by about 30 %, as without the short parts.
+- Steps without an action at their start or in the step before are looked at only where they are
+  divided. A current that an arrester or a source brings to zero there, and the corner of a
+  waveform with `grid`, are not.
+- What an earlier step left wrong stays wrong: the short parts go on exactly from there. In a
+  circuit at a coarse step whose errors happened to cancel, or whose oscillation a coarse step
+  happened to damp, the result can become worse.
+- In a circuit divided at its lines only the part in which something overshot is solved again.
+  With `grid` the diodes beyond the line then still act at grid points, where in the undivided
+  circuit they act within the step, and single rows can differ by one step of such a diode. In the
+  same way two circuits that nothing joins share their short parts where they are solved as one.
+- With `grid`, a current that a contact cuts at the very grid point at which an element that
+  waited for a zero acts, in the same circuit or part, still ends at 0 where a capacitance would
+  turn it round, and a capacitor that a diode begins to charge there stops short of the peak, as
+  without the short parts. `interpolated` has no such case.
+- With `grid`, a diode also closes up to a step late, when a voltage has already passed the one at
+  which it should have held it. The short parts follow the swing that this excess sets off: a
+  small capacitor that a coil charges into a clamp can go back and forth by the excess, and a
+  coil can keep a wrong current for tens of steps (1 A where −0.3 A flows). Rarely a later
+  switching comes out differently, with voltages far from the true ones. A contact that waits
+  for its current zero does not open in the inrush that the excess drives through it: in the
+  short parts of such a step it is not asked. With `interpolated` the diode closes at the zero.
+- A diode or thyristor that closes within a step does so at an interpolated instant, with
+  `interpolated` and in the short parts of `grid`. What is left of its voltage there drives an
+  inrush that never was, and a contact that waits for its current zero can open in it, at tens of
+  amperes or more, with voltages far from the true ones. That was rare: of 928 runs of random
+  circuits with such contacts 6 became more than twice as wrong as without the short parts, and 90
+  at most half as wrong. Mostly nothing warns; `events.csv` shows it, with a contact that waits for a
+  current zero and opens at a current that is not small.
+- The zero of a current in a `nonlinear_resistor` is not placed. Where it comes in a whole step,
+  the voltage of a coil in its way is wrong in the row at the end of that step, by up to 1.4 times
+  the voltage that brought the current down under 2S-DIRK; under the trapezoidal rule by up to
+  that voltage, which it then keeps for some rows with a change of sign. Short parts or not, this
+  is the same. A `diode` with `interpolated` has no such row.
+- The same wrong voltage can spark a gap over that should hold: one whose sparkover voltage is up
+  to about 1.4 times the voltage that does stand across it, when a `nonlinear_resistor` stops the
+  current of a coil beside it, in a whole step or in a short part that does not end the step.
+- Where large inductances meet at a node that nothing else holds but a small resistance, such as
+  the floating neutral of an unloaded transformer, and the matrix of a whole step is already near
+  the limit of E208, a part may not be much shorter than the step. From about 1 µΩ per henry
+  between them at 10 µs down, the longer parts follow an oscillation less closely, and what is left
+  can be far from the true value. A run can also stop with E208 that ends
+  without the short parts. That was so in 10 of 643 runs of random circuits that sums started, in
+  34 of 14,620 whose node between two such coils a contact lets go near the limit, and in none of
+  9,073 others. In a second study it was so in 501 of 69,608 runs made to have a refused matrix or no
+  operating point, in 14 of 29,371 with many kinds of elements laid over each other, all with a part that
+  floats behind an open contact, and in none of 7,000 ordinary ones. Of 109 of these runs whose true
+  solution was found, 69 had been within 10 % of it before. Near the limit rounding decides whether a matrix is refused, so that a
+  circuit solved as a whole can stop where it ends when it is divided at its lines, and the other
+  way round.
+- Where only large resistances, such as those of open contacts and blocking diodes, join a part of the
+  circuit to the ground, its matrix is badly conditioned and the shortest part that it allows is longer,
+  about a tenth of a step in one that was looked at. A fast oscillation is then followed badly or not at all. Of 3,800 runs of
+  random circuits that hung on an open contact or a small capacitor 13 became more than twice as
+  wrong as without the short parts, and off by more than 10 %; 10 of these were right with the same
+  circuit grounded. (561 came nearer to the exact solution, 31 got further from it.) This was counted
+  before the sets that are held 1e11 times more weakly than they are joined took sums
+  ([ADR 0057](adr/0057-sums-for-sets-that-a-large-resistance-alone-holds.md)), and not again. A resistor or a
+  capacitor to the ground of the size that the real circuit has usually mends it.
+- W275 tells of an oscillation that was not followed, and of nothing else: a run without it can
+  be wrong, and one with it right. Of 18,950 runs of random circuits 496 gave it, and 217 of these were
+  within 1 % of the exact solution. A run with a smaller step tells.
+- A row that lies within an oscillation shows it at the phase that the short parts give it, not quite
+  the true one. A step without them damps the oscillation and shows its mean, which can be nearer. In
+  eight 12-pulse diode rectifiers with floating secondary windings and 1 nF from them to the ground, solved
+  with 20 µs, the dc voltage rings by about 33 V around 600 V for some 10 µs after a diode
+  opens. In the row after one of them it was off by 6.8 % with the short parts and by 3.8 % without
+  them; the next rows agree. Over all 6,000 rows the short parts are nearer: the rms error is 1.3e-3 of
+  the largest value, against 1.8e-3.
+- With `grid`, the steps after the short parts place their zeros on the grid again. A thyristor
+  whose current comes to zero just after a grid point is then cut a whole step late, as always
+  with `grid`.
+- The short parts follow a reversal of some nanoseconds that snubbers make, and a thyristor without
+  `turn_off_time_s` goes out in it, as the ideal one does. W278 tells of it from the voltage at the ends of the
+  short parts (#493).
+- The steps solved in short parts do not count for the thresholds `ε_v` and `ε_i` of the later steps:
+  a coil that a contact cuts beside nothing but blocking resistances reaches 1 MV and more there, for
+  nanoseconds, and with 1e-6 of that a rectifier of some 100 V in the same matrix never conducted again.
+  (Of 900 random circuits of that kind the rectifier was further off than without short parts in 179
+  with `grid` and in 120 with `interpolated` where they counted, and in none where they do not.) A
+  spike that a step without short parts shows in its last solution still counts, as when the coil is
+  cut just before a grid point with `interpolated`: a diode of a much lower voltage can then stay off
+  without a warning. That leaves the rectifier more than 10 % off in 31 of the 900 (53 without short
+  parts), and in 2 with `grid` (7).
+
 ## Operating points within a stage
 
 Some elements are linear only around an operating point that depends on the solution: the
@@ -555,8 +1565,11 @@ element that disagrees moves its operating point and says whether its conductanc
 only its source; the solver then factorizes the matrix again (or keeps the factors) and
 solves the same stage again, with the same states and history terms. The stage is accepted
 when no element moves, so no delay of a step is left between the element and the circuit.
-After 50 further solutions of one stage the run stops with E205 and names the elements that
-still moved. The run summary counts the further solutions (`operating_point_iterations`,
+After 50 further solutions of one stage, or where an element doubts its segment, the segments of
+all piecewise-linear elements of the part are searched together
+([several elements](#finding-the-segment)). Where that does not end
+either, or there are none, the run stops with E205 and names the elements that still moved
+after the 50. The run summary counts the further solutions (`operating_point_iterations`,
 and the largest number in one stage). A circuit without such elements is solved exactly as
 before: the solver keeps a list of them, and nothing is asked when it is empty.
 
@@ -718,17 +1731,193 @@ characteristics: down a curve i ∝ v^q Newton's method moves by about v/q per t
 segments of a fine table.
 
 A solution on a breakpoint may be in either segment (both give the same current): x counts
-as inside a segment up to 1e-12 of the largest |x| of the table beyond its ends. When a
+as inside a segment up to its rounding beyond the ends, 4 ε (|s| (|v_a| + |v_b|) + |d|), where v_a and v_b are the
+potentials of the two terminals, x = s v + d, and ε = 2.2e-16, and never more than 1e-12 of the largest |x| of the table. Until
+#364 it was always the latter: 1e-7 V where a table ends at 100 kV, which beside a segment of 1e9 S is a current of 100 A that is
+not on the characteristic, without a warning ([ADR 0053](adr/0053-the-bounds-of-a-segment-are-the-rounding-of-its-voltage.md)). When a
 trial contradicts the range (the solution was above a segment and is now below a higher one),
-the element accepts its segment if x is within 1e-6 of the largest |x| of its ends (rounding
-of an ill-conditioned solution; the relative threshold of the diode states), and otherwise
-opens the range again.
+the range is opened again. If x is then within 1e-6 of the largest |x| of the ends of its
+segment (the relative threshold of the diode states), the element stays there and is *in doubt*:
+the rounding of an ill-conditioned solution does this, and then both segments give the same
+current, but so does the move of another element, and then they do not.
 
 *Several elements.* Every element searches for itself, and all move in the same pass. The
 range of one element is then only right while the others stay; when they move, it can
 contradict itself and is opened again, which leaves Newton's method on all of them together.
-The solution is still unique, but this is not a proof that the search ends: the limit of 50
-solutions (E205) guards it. In the coupled circuits of the tests (two resistors on a divider,
+The solution is still unique, but the search need not end: Newton's method can go around the
+same sets of segments for ever. For the linear complementarity problem of a P-matrix, which
+this is in another form, such cycles exist from three unknowns on and not with one or two [Ben
+Gharbia, Gilbert]; three resistors with one breakpoint each, coupled by ideal transformers,
+do it here (`crates/openkeito-core/tests/segments_together.rs`). Rounding does it too, with two
+elements: where only small conductances hold the potential of some nodes, the error of a
+solution can be larger than the distance to a breakpoint, and no set of segments agrees with
+its own solution.
+
+*The common search.* When the 50th further solution of a stage does not settle, or when nothing
+moves any more and an element is in doubt, and not before, all elements are searched together
+(`sim/segments.rs`). Every element j sees the rest of the part through its voltage v_j and its
+current i_j. The (v, i) that satisfy the equations of the rest
+form a linear set, which holds every solution of the stage, whatever segments it was computed
+with. The search keeps one point of that set. It solves the stage with the segments of the point,
+goes from the point towards the solution as far as the co-content of the part falls, and takes the
+segments there. Along the line the derivative of the co-content is Σ dv_j (f_j(v_j) − i_j)
+(the rest of the part contributes −Σ dv_j i_j by Tellegen's theorem), so it needs the elements
+alone, and between two breakpoints it is a straight line, so its zero is exact. The zero can lie
+beyond the solution (down a steep characteristic). Every solution of the search is refined as in
+[parts with a floating island](#floating-parts), against the rounding. The search ends when
+every segment holds its solution within the narrow bounds above (the rounding of x; the wide ones, 1e-6, are
+not used) and the other operating points of the part agree too; where one of these moves, the
+search begins again.
+
+*A segment in doubt.* The common search answers the doubt: it solves the stage again, refined, from
+the present segments. Where rounding was the cause, its first solution lies in them; where another
+element was, it finds the right ones. A refined solution still has the rounding of the node
+voltages, which at a high potential exceeds the narrow bounds (at 100 kV, 1.5e-11 V against the 1e-12 V that
+a table that ends at 1 V allows at most). In a stage in which any element was in doubt, the search therefore
+widens the bounds by 4 ε (|s| (|v_a| + |v_b|) + |d|), the same rounding, once more. So it does after the 50th further solution too: with
+several elements on their breakpoints the doubt can go from one to another while the others move,
+for ever.
+
+That is the rounding of two voltages, not that of the equations. Where only large resistances hold
+a node, the rounding of the terms of its equation moves the node by more. After 20 solutions of the
+search in such a stage the bounds of an element that misses its segment therefore also take in
+8 ε |s| Σ_k |y_k| (|b_k| + Σ_l |A_kl x_l|), where A y = c and c is the difference of the two
+terminals: the rounding of every term, carried to the voltage of the element by the matrix of the
+stage. The matrix is taken as symmetric, so the estimate is rough beside dependent sources. It counts for no
+more than 1e-6 of the largest |x| of the table, the distance from a breakpoint at which a search can be in
+doubt: where only inductances hold some nodes at t = 0+ it can be 1e47 V, and any segments would pass. In
+a part that [sums solved](#nodes-that-a-small-resistance-joins-and-that-little-else-holds) it is not
+bounded at t = 0+, where the search only gives the sums another place to begin, and it is 0 in the steps, whose
+solutions are refined until only the rounding of the voltages is left. In
+such a stage the nodal equations at t = 0+ are refined too; in a search without a doubt they are
+not in its first 100 solutions.
+
+*A search that goes on.* Two kinds of rounding are left that can keep a search going round where only large
+resistances hold a node. Branches that agree with every other solution are never in doubt, so the bounds stay narrow. And the
+segments decide which numbers the right-hand side of a node adds up: what such a sum loses, up to ε times its largest
+number, moves the node by that times its resistance, and refining the solution does not bring it back. After 100 solutions, half
+of the limit, the search therefore takes both in, doubt or not: the bounds are widened as above, with the estimate, and
+every solution is refined until what the next step would correct is no longer smaller, against a right-hand side that
+keeps what its sums lose, as in a part that sums solved. A search that ends before is the same to the last bit (ADR 0051).
+
+A doubt is treated differently in three places:
+
+- The first attempt at t = 0+ does not search. A segment in doubt counts there as one that did not
+  settle, and the second solution ([start of the run](#start-of-the-run)), which does not have the
+  rounding of the capacitances, decides.
+- The trial of the start of a trapezoidal run searches in a stage in which an element was in doubt,
+  and in no other: accepting the segment could answer from a wrong current, and stopping there
+  would leave runs without an answer that had one. Where the search does not settle such a stage,
+  the circuit takes the half steps, with all that lines join to it (ADR 0038). Without them it would take the two steps of the trial and stop at
+  the same stage, if no switching and no breakpoint of a waveform lies in these steps; the stages
+  after half steps are others and may have a solution where that one has none. The trial leaves out
+  the switchings and the breakpoints. A run with one of them there may have settled without half
+  steps and stop with them (E205); a circuit that is not passive was made to show it.
+- The dc initialization has no common search. An element in doubt moves on there with its range
+  open, and from its first doubt on its bounds are widened as above. The state the run starts
+  from is therefore that of the right segments; the first stage would not correct the voltages
+  of the capacitances. From the first doubt on every dc solution is refined, also without an
+  inductor: where only large resistances (1e5 ohm and more in the circuits tried) hold a node, the
+  error of the solution can exceed the widened bounds. So is every one once the iteration has not
+  settled ([the dc part](#the-dc-part)).
+
+*A right segment that is left.* The bounds take in the rounding of the voltages, not the error of the solution. Where only large
+resistances hold a node, or small ones split it, that error can be larger, and an element whose solution lies nearly on a breakpoint then leaves the right
+segment. With the matrix of the other one the run can stop: with E208 (the solution is not resolved) or E200 (singular, where the
+segments left hold the node no more), rarely with E205. It stops also where the run was right with the wider bounds before
+#364. In 18,550 random runs made to be difficult 15 stop that did not, 13 with E208 and 2 with E200; each of them was off by more than 1e-5 of the largest value
+before. With more seeds that is not so: of 98,550 runs of the same kinds, those included, 83 stop (73 with E208, 10 with E200), and 8 of these were right within 1e-6 before;
+43 were off by more than 1e-3. Of 4,305 circuits in which the long search or the check of the steeper segment acts 6 stop, 3 with E208 and 3 with E200, whose voltages were right within 3e-9 in the first row. None of
+6,520 ordinary runs with rectifiers, machines, lines, reactors and arresters does.
+
+When a right run stops was looked at in 17,000 more dc circuits made like these 6. 20 stop, 12 of them right within 1e-6 before, all of the 20 among the 9,500 with a
+wide range of values (insulations up to 1e17 Ω, resistances down to 1 nΩ). None of the 7,500 with realistic values does: insulations of 1 MΩ to 1e12 Ω, ungrounded systems of 48 V to 500 kV, and nodes split by 1 µΩ to 1 mΩ. In the 12 two things come together:
+
+- Nothing holds a part to gnd but insulations above about 1e12 Ω, or a resistance of a few nΩ splits a node.
+- The voltage of an arrester or a diode lies within about 1e-10 V of a breakpoint (in one of the 12, at 210 kV, within 7e-9 V).
+
+Where a capacitance or a smaller resistance to gnd is part of the real system, writing it holds the node.
+
+*A start that takes several times as many factorizations.* The same error can cost time where it stops nothing (#479). In a start from the steady state an arrester whose solution lies on a breakpoint
+can miss the end of its segment by more than the rounding of its voltage, by 1e-14 V to 1e-9 V in the circuits looked at. It then goes to the next segment, whose solution lies far back, returns, and misses the end
+again, in a round of a few solutions. After 50 solutions (100 with diodes) the start takes [the path from breakpoint to breakpoint](#the-dc-part), which settles it.
+
+The rounds in between are left out ([ADR 0056](adr/0056-leave-out-the-rounds-of-an-iteration-that-comes-again.md)). Where the solution, the states of all elements and whether one was in doubt are the same to the last bit as after an earlier solution, what lies between
+comes again. The iteration then moves its count on by as many whole rounds as fit before the limit and makes the last solutions in the same phase, so the path begins from the same solution as with all rounds, and every value is the same. Each solution is
+compared with that after the 4th, 8th, 16th or 32nd of its fifty, and with none from before the iteration started anew (after 50 and 100 solutions). A stage of a step does the same where all of its elements with an
+operating point are piecewise linear. The solutions left out count toward the limit and in `max_operating_point_iterations_per_stage`, not in `factorizations`, `solves` and `operating_point_iterations`; the number of factorizations that W224 gives can be smaller for it.
+
+What is left is the first rounds and the path. Of 1,341 random circuits with arresters on a breakpoint 1 takes more than 3 times as many solutions with a factorized matrix as before #364, and 21 more than 1.5 times (12 and 24 with all rounds).
+
+| Circuit | Factorizations before #364 | With all rounds | Now |
+| --- | --- | --- | --- |
+| Small ones, 13 of the 24 | 9 to 14 | 58 to 167 | 17 to 47 |
+| 960 arresters, 5,040 components (one run; the rounding alone moves the last two between 398 and 4,548) | 289 | 4,288 | 3,862 |
+
+The values agree with those before #364, within 2.5e-9 of the largest one. The large circuit gains little, since most of its work is on the path and not in rounds. It does not end within 400 s with the dense solver that its model asks for, where it ended within 90 s
+before #364; with `"linear_solver": "sparse"` it ends. Presumably other circuits with many arresters on their breakpoints are slower in the same way; that was not measured. None of the
+examples and benchmark models takes more.
+
+*A steep segment beside a weakly held node.* The bounds take in a voltage, and times the conductance of a steep segment that is a current. Where only a high resistance holds a node to gnd, this current is not
+small beside the leakage currents that decide its potential, and the voltages to gnd can still be off. No warning names this. Two three-phase rectifiers with sources of 54 kV, whose tables end at 131 kV, show it:
+
+| Slope of the diodes | Resistance of the dc side to gnd | Off by, of the largest voltage | Before #364 |
+| --- | --- | --- | --- |
+| 8.3e5 S | 370 MΩ | 0.011 | 1.0 |
+| 5.8e3 S | 5.1 GΩ | 0.0010 | 0.38 |
+
+With tables that end at 1 V, where 1e-12 of the table is the smaller bound, both are right within 1e-6. So a table that ends near its last breakpoint is a way to look for this error, though not a proof: a few of the
+rectifiers were off with the shorter table too. In all, 250 runs of rectifiers were compared with an exact solution of the same difference equations, among them all 173 that a shorter table changes by more than 1e-6. 8 were off by more than 1e-3, by 0.045 at most, 4 of them
+without any warning. One of the 8 is the first of the table above. The other 7 are off by more than 1e-3 with the shorter table as well, so the end of the table is not what puts them off.
+
+*Limits.* The run can still stop although there is a solution: a stage with E205. Where only resistances of 1e5 Ω and
+more hold a node whose solution lies on a breakpoint, fewer stop since the search takes in all the rounding after 100
+solutions: 9 more of 9,500 random circuits made in this way complete, and none stops that did not before. It does not end every search. In an
+independent check 124 of 48,000 circuits searched longer than 100 solutions (median voltage of the nodes of those that
+complete 1e11 V): 111 complete now and 13 still stop (12 with E205, 1 with E208). It was also seen once
+beside a load whose current depends on the voltage, and once in a circuit with dependent sources that is
+not passive. The limit of the estimate stops a run at t = 0+ that was
+right in 1 of 40,200 random circuits. Where the second solution at t = 0+ gives no answer, the stage ends with
+the nodal equations, which nothing confirms, and W226 says so (#411): one random circuit that had stopped
+with E205 goes on after a doubt, with voltages off by 13 % in the first row. The bounds can be narrower than the error of the
+solution, or the moves go round without end. Before, the segment was accepted there, and it could be a
+wrong one. In the dc initialization the same happens beside nearly ideal diodes of 1 mΩ and
+1 MΩ and where only resistances of 1e5 Ω to 1e11 Ω hold a node. There the solution is then followed
+along a path, which settled every such circuit seen ([the dc part](#the-dc-part), with the limits of
+the path).
+
+*Small currents beside a small resistance at a high potential.* The equations are solved for the voltages of the
+nodes to gnd. Where a small resistance joins two nodes at a high potential, the last digit of these voltages alone makes a current in
+it: at 500 kV the last digit is 5.8e-11 V, and in 4.6 mΩ that is 1.3e-8 A. Nonlinear elements beside the resistance whose currents are
+smaller than this can be solved in a wrong segment, and no warning comes. The voltages to gnd stay right (within
+1.2e-5 of the largest), but the voltage across such an element and its current can be wrong by many times. It was
+seen in circuits made to be hard, against their exact solution in fractions: nodes at 229 kV and 500 kV joined by a few mΩ that
+carry 3.5 kA to 14.3 kA, beside them a loop of elements with breakpoints near 1 V that carry 1e-12 A to 1e-9 A. In 95 of 97 such
+circuits the voltage across an element was off by more than 1 % of its largest value in some row. The error falls about
+in proportion as the resistance grows with the same voltage across it. This limit is older than the long search: the same rows were wrong before it. But the
+long search lets runs complete that stopped with E205 before, and these can have such rows: of 63 of these circuits with a search of more
+than 100 solutions, all complete now, 42 with a wrong row and 40 of them without any warning (#461, open).
+
+Without rounding, in a reciprocal and passive rest whose matrix at the terminals is positive
+definite, this ends: the co-content is then a strictly convex function made of quadratic
+pieces, and every solution is a Newton step on it, taken to the smallest value along its line, so
+the points converge to the solution of the stage. Near it every segment that holds the point has
+the solution in it or at its end, and the next solution is exact. No bound on the number is
+proven. A characteristic i ∝ v^q takes some ln(ratio of the currents) solutions, not one per
+segment: tables of arresters from 1 µA to 100 kA took up to about 30. The search stops after
+200, and a circuit whose rest is not passive (dependent sources) may have no solution, or
+several: then the search can fail to find one, or find one that is not the nearest to the row
+before. Where it fails, the run stops with E205 as it would have without the search, with the
+solutions of both counted in the message; the solution that failed the check of the 50 is not
+looked at again. A stage that the search settled can still carry the rounding of the sums on its
+right-hand side, which no refinement of the solution removes: up to 0.12 V in the potential of
+nodes held by 10 MΩ beside large capacitances, and 1.2e-7 A in the elements. The search works at
+t = 0+ only when there is no second solution ([start of the run](#start-of-the-run)) or that one
+has not settled the stage either, and in the trial of the start of a trapezoidal run only where a
+segment is in doubt. The number of solutions in the message of E205 includes those of the search,
+also of one that began with a segment in doubt before the 50th.
+
+In the coupled circuits of the tests (two resistors on a divider,
 three saturating units on an isolated star point, a reactor in series with a diode) no stage
 took more than one additional solution.
 
@@ -808,7 +1997,8 @@ without a warning: it has no operating point.
 
 A nonlinear resistor with a segment of constant current is an open circuit there (g = 0,
 as an open switch). It does not count as a connection to gnd in the check of floating nodes
-(E141), because in that segment nothing else would hold the node.
+(E141), because in that segment nothing else would hold the node. The [dc part](#the-dc-part)
+of the steady state takes it as any other nonlinear resistor.
 
 ### With diodes
 
@@ -837,8 +2027,9 @@ and is one of the diodes of [the section above](#diode-states):
 s is the sign of the voltage at the sparkover, the direction of the voltage and the current
 while the gap conducts (the element keeps the voltage of the last solution it was given and
 takes the sign from it when it changes to the sparked-over state; for a sparkover placed at
-the start of a part that is discarded, below, that is the voltage at the end of that part,
-which can have reversed since). The current comes to zero
+the start of a part that is discarded, below, the circuit is solved once more with the
+sources at that instant, since the voltage can have reversed by the end of the part). The
+current comes to zero
 where the voltage does: the characteristic passes through the origin and does not decrease,
 so i and v have the same sign, and a segment of zero current around the origin is an open
 circuit in which the gap may clear at any instant without a difference. The voltage is the
@@ -1035,23 +2226,31 @@ holds a switch (`crates/openkeito-cli/tests/instant_timer.rs`; 1e-17 s in those 
 h = 5 µs and d = 2 µs, where counting from the grid point was up to 5 µs late). A part that
 a zero crossing cuts short gives back the instants that the timers took in after the
 crossing (`rewind`), and the search from the crossing finds them again: kept, an off-delay
-whose input rose after the crossing would hold its 1 before that rise. A switching instant
+whose input rose after the crossing would hold its 1 before that rise. A part that is solved
+again because its matrix is refused (W276) gives back those after its start in the same way
+(`a_part_solved_again_gives_the_timers_their_inputs_back` in
+`crates/openkeito-core/tests/commands_at_their_time.rs`); a pulse that is over within 1e-6 of a
+step after that start is lost by it (limits, below). A switching instant
 of an element — where a gate switches one or where the delay runs out and switches one —
-within `min_part` of a grid point or of the instant before it is moved there (see the
-shortest part, below), whereas the bisected instant that `take_instant` takes in where
-nothing switches ends no part and is not itself rounded; the delay still counts to within
-`min_part` (1e-6 of the step, up to 5 % of it for an ill-conditioned matrix), and the
-1e-12 s is what the runs give, not a bound. A pulse
-of the input that begins and ends within one part is seen only where the preview looks, as
-for a gate. An input that changes only at grid points (a measured quantity, a block of
-dynamics) counts from the grid point, which is exact for it. W273 warns of a timer that
-counts from grid points under `interpolated` whose input changes within steps and whose
-delay is shorter than 10 steps (its delay then comes up to one step late). The solver previews
-the time t_s + d itself, as it does the vertices of a carrier, so that a delay that runs
-out just before its input falls at the end of the step still closes the switch for the
-rest of the step (with h = 100 µs, an input true over [1.0, 1.3) ms and d = 0.25 ms: closed
-at 1.25 ms, open at 1.3 ms). When the solver switches an element at an instant within a
-step, the flip-flop, the hysteresis and a timer that counts from instants take the inputs previewed there into their state
+within 1e-6 of a step of a grid point or of the instant before it is moved there, whereas
+the bisected instant that `take_instant` takes in where nothing switches ends no part and
+is not itself rounded; the delay still counts to within 1e-6 of a step, and the
+1e-12 s is what the runs give, not a bound. A pulse of the input that begins and ends within one part is
+seen where the preview looks for a gate too: at the vertices of the carriers and where a delay
+runs out. The first change found there is taken in first, so the delay counts from the start of
+the pulse, and a delay that is running starts again after a gap shorter than a step. An input
+that changes only at grid points (a measured quantity, a block of dynamics) counts from the grid
+point, which is exact for it. A change that holds at a vertex alone, and not 5e-8 of a step
+before or after it either, is no change of the input: two delays that run out together but for
+rounding differ there for no time at all. One search for the end of a part takes in at most 64
+changes of the inputs (limits, below). W273 warns of a timer that counts from grid points under
+`interpolated` whose input changes within steps and whose delay is shorter than 10 steps (its
+delay then comes up to one step late). The solver previews the time t_s + d itself, as it does
+the vertices of a carrier, so that a delay that runs out just before its input falls at the end
+of the step still closes the switch for the rest of the step (with h = 100 µs, an input true
+over [1.0, 1.3) ms and d = 0.25 ms: closed at 1.25 ms, open at 1.3 ms). When the solver switches
+an element at an instant within a step, the flip-flop, the hysteresis and a timer that counts
+from instants take the inputs previewed there into their state
 (`accept`): a set pulse that begins and ends within one step keeps the switch it closed,
 and the grid point after it shows the latch set (a triangle from −1 to 1 at 100 Hz above
 0.99 over [4.975, 5.025] ms, within the step [4.8, 5.1] ms: the switch closes at 4.975 ms
@@ -2058,7 +3257,8 @@ Both are functions of Z·Y that agree up to the first order in R; the term is th
 difference of their second-order terms. Validation warns when R exceeds Z_c (W230).
 
 **History.** The stages of a step are solved at t + γh and t + h (2S-DIRK), t + h
-(trapezoidal rule), t + h/2 and t + h (the half steps after an action), and the solutions
+(trapezoidal rule), t + h/2 and t + h (the half steps after an action), t + 0.186h, t + 0.543h
+and t + h (the trapezoidal rule after a corner of a source), and the solutions
 at t = 0+ and the trial solution of the diode states at their own times; each needs a_o
 and a_e one travel time earlier. The element keeps a of both ends from the solution of
 every stage of every step: the grid points and the stages between them. A stage reads the
@@ -2165,7 +3365,8 @@ steps, never a value of another stage.
   backward Euler, from the end of the last stage that ends one (`commit`) to the end of its
   own. A stage of the cell n reads, one travel time back, every cell j that the cell n moved
   back by τ overlaps, with the weight w_nj = |(C_n − τ) ∩ C_j| / L_n, and from the cell j
-  its value of the same rank: the stage of the same number from a cell of two stages, the
+  its value of the same rank: from a cell of two stages the value x̃_i of the stage of the
+  same number (below, x_i itself where C_n is as long as C_j or longer), the
   one value from a cell of one, and (1 − γ)·x_γ + γ·x_1, the weights b of the method, from
   a cell of two stages for a cell of one. The weights are not negative, the same for every
   stage, add up to 1, and weighted by the lengths of the cells that read add up to at most
@@ -2203,7 +3404,7 @@ steps, never a value of another stage.
   parts; originally verified on 310 000 frequency points to 1 + 3e-12 and 200 000 random
   steps to 8e-16). A backward-Euler half step satisfies the same inequality with the scalar
   norm (M = 1, G = 1) and the same V(x). Between cells, the stage-rank maps are
-  non-expansive: identity on equal ranks, y ↦ (y, y)ᵀ is an isometry (1ᵀ M 1 = 1), and its
+  non-expansive: identity on equal ranks (or its share towards the mean, below), y ↦ (y, y)ᵀ is an isometry (1ᵀ M 1 = 1), and its
   adjoint x ↦ bᵀ x = (1ᵀ M) x satisfies (bᵀ x)² ≤ ‖x‖²_M by Cauchy–Schwarz (with exact
   defect γ² (x₁ − x₂)²; bᵀ is the unique constant-preserving contraction from two stages to
   one, as (b + α(1, −1)ᵀ)ᵀ M⁻¹ (b + α(1, −1)ᵀ) = 1 + (6 + 4√2) α²). By Jensen's inequality
@@ -2224,6 +3425,23 @@ steps, never a value of another stage.
   are included; nonlinear passive elements, active elements, pre-lock steps, lines with
   poles, `phase_domain_line` and the trapezoidal rule are not).
 
+  *A cell shorter than the one it reads*
+  ([ADR 0044](adr/0044-a-short-cell-reads-its-share-of-the-change-over-a-long-one.md)). With
+  L_n < L_j, both of two stages, the stage i reads x̃_i = m + (L_n/L_j)·(x_i − m), where
+  m = bᵀx is the mean of the two values by the weights b. A wave that rises by d over C_j then
+  rises by (L_n/L_j)·d over C_n. From 0.37.0 to 0.39.2 the stage read x_i itself, and the wave jumped
+  by the whole d over C_n however short it was: a diode at the end of the line that the jump
+  took past zero was found to switch in every part of a step, opened, was closed again at the
+  same instant, and the rest of the step was solved with the same result, 10 to 20 times down
+  to the shortest part, in one step after another; and the rows held the current of a
+  conducting diode after a jump that is not there, up to several times the rated current
+  backwards. The bound holds for x̃ as for x: 1·bᵀ is symmetric in M (M·1 = b, so
+  M·1·bᵀ = b·bᵀ), hence the orthogonal projection onto equal values, x̃ is the convex
+  combination (1 − r)·1bᵀx + r·x with r = L_n/L_j in (0, 1), and ‖x̃‖²_M =
+  (bᵀx)² + r²·‖x − 1bᵀx‖²_M ≤ ‖x‖²_M. The place of C_n within C_j is not used, so this
+  reading too is of first order; a part of a step whose waves come from regular steps still
+  holds both stages near m.
+
   The reading of 0.24.1 mixes the stages (the first stage reads the
   samples of the second) and is not a contraction in P, which is the growth of #161; a
   remap that read the half steps as part of a cell of two stages, or passed the first-stage
@@ -2239,8 +3457,8 @@ steps, never a value of another stage.
   grew in none of the scans but has no proof. The cost is accuracy: the root mean square
   error of a PWM load (3-phase RL switched every k steps, h = 1 µs) on a three-conductor
   `bergeron_line`, against a twentieth of the step, is 11.68, 13.35, 9.03, 6.71 and 5.22 % in
-  0.36.0 and 17.73, 20.81, 17.40, 10.59 and 6.92 % now at k = 1, 2, 5, 20 and 100 (+33 to
-  +93 % for k = 5 to 100); `pwm_inverters_8_divided` changes (the other examples do not, to
+  0.36.0 and 17.31, 21.60, 17.11, 10.53 and 6.92 % now at k = 1, 2, 5, 20 and 100 (+32 to
+  +89 % for k = 5 to 100; 17.73, 20.81, 17.40, 10.59 and 6.92 % from 0.37.0 to 0.39.2); `pwm_inverters_8_divided` changes (the other examples do not, to
   the bit), and in a divided run whose parts take their own actions the remap follows the
   parts' own split steps (`partition.rs`).
 - In a step that is split at switching instants the stages lie at the times of the parts;
@@ -2444,8 +3662,11 @@ Yc(s) = sqrt(Y_k / Z_k)            A(s) = exp(-sqrt(Z_k Y_k) l) = exp(-s tau) P(
 ```
 
 with Yc and P = A·e^{sτ} fitted as d + Σ r/(s − p) (P with d = 0 when it has poles) by vector
-fitting [Gustavsen, Semlyen 1999]; τ is the delay that leaves P closest to a rational
-function ([Python](python.md#frequency-dependent-line)).
+fitting [Gustavsen, Semlyen 1999]; τ is the delay, not below ℓ/c, that leaves P closest to a
+rational function over the band, between the points of the table too
+([Python](python.md#frequency-dependent-line), ADR 0021). Where the table is not smooth in a part
+of the band and Yc misses the tolerance there with any number of poles, the number is chosen by
+the error where the table is smooth (ADR 0047); that of P is not.
 
 **Time domain.** With currents into the line, at end k of a mode whose other end is m,
 
@@ -2542,10 +3763,10 @@ state is the two-port of the fitted functions to 1e-12, and a run from it stays 
 of 50 km energized at one conductor behind 100 ohm and 2 mH (`test_fd_line.py`) follow the
 modal solution in the frequency domain (the same constant W, the exact Yc and A, no fit)
 within 1 ms after the arrival to 1.2e-3 of the source voltage for one conductor and
-5.6e-3 to 7.0e-3 for three phases with and without a ground wire at h = 1 µs; the largest
-differences are at the fronts and fall with the step (3 phases: 5.7e-3, 3.8e-3, 8.7e-4 and
-6.6e-4 at 1, 0.5, 0.25 and 0.1 µs; up to 0.24.1 8.4e-4 for one conductor, 6.2e-3 with
-the ground wire, and 1.3e-3 and 6.4e-4 at 0.25 and 0.1 µs). What the constant transformation leaves out is measured
+5.0e-3 to 6.7e-3 for three phases with and without a ground wire at h = 1 µs; the largest
+differences are at the fronts and fall with the step (3 phases: 5.5e-3, 2.1e-3, 1.2e-3 and
+3.7e-4 at 1, 0.5, 0.25 and 0.1 µs). With the fits up to 0.39, whose delays could lie below ℓ/c,
+the four were 5.7e-3, 3.8e-3, 8.7e-4 and 6.6e-4. What the constant transformation leaves out is measured
 against the exact solution in the phase domain (the modes of Z·Y at every frequency): 3.4 %
 of the source voltage for the untransposed three phases (`transform_error` 0.049), the same
 with the ground wire eliminated (0.048), and 12.6 % with the ground wire kept as a fourth
@@ -2674,7 +3895,7 @@ under 2S-DIRK (E201); with the convolution per stage it stays bounded under both
 (`line_stability.rs`), and so do 300 circuits around it in which the convolution over the
 whole step grew in 30. In the divergence sets of the prototype (its fits of 2 to 200 km between L and C: 450, 440 and 9 circuits, 1e5 steps, both methods, 1,798 runs) none grows by more than 3 (the criterion of [the lines](#travelling-wave-lines)); none does with the convolution over the whole step either, so these sets do not tell the two forms apart.
 
-**Cost.** Per stage and end, the line takes the conductance of Yc and Yp (kept for each coefficient of a stage), the known currents of their states, the states of every P_g and g = C_g·f + Σ Re(R·z) (an N×N product per pole), and the link solves the states of Yc and Yp of both ends again. A 6-conductor line of 200 km (Yc of 18 poles, 4 groups of 10 poles, a correction of 2 poles) takes 9.2 µs per step under 2S-DIRK and 4.6 µs under the trapezoidal rule (11.1 and 6.6 µs with its 12 currents as outputs: a column computes its row of the end alone, and what the end receives once per stage), against 0.60 and 0.32 µs with a `bergeron_line` of 6 conductors in the same circuit ([performance](performance.md#phase-domain-line-m13-stage-7)).
+**Cost.** Per stage and end, the line takes the conductance of Yc and Yp (kept for each coefficient of a stage), the known currents of their states, the states of every P_g and g = C_g·f + Σ Re(R·z) (an N×N product per pole), and the link solves the states of Yc and Yp of both ends again. A 6-conductor line of 200 km (Yc of 18 poles, 4 groups of 10 poles, a correction of 2 poles) takes 9.2 µs per step under 2S-DIRK and 4.6 µs under the trapezoidal rule (11.1 and 6.6 µs with its 12 currents as outputs: a column computes its row of the end alone, and what the end receives once per stage), against 0.60 and 0.32 µs with a `bergeron_line` of 6 conductors in the same circuit ([performance](performance.md#phase-domain-line-issue-117)).
 
 ### Transformers
 
@@ -3438,7 +4659,7 @@ current until the first switching action and reports it in the summary.
 
 ### The dc part
 
-From format 0.16 the steady state is the phasor solution plus a dc solution: the same
+From format 0.16 the steady state is the phasor solution plus a dc solution (added to 0 where there is no phasor solution, not to the initial values of the model): the same
 equations at ω = 0, driven by the sources with a constant value at t = 0 (a dc waveform,
 the value before a step), the dc sides of the converters and the electrolyzer stacks, over
 the dc part (the sets of nodes that hold such a source, `model::dc_part`). On a linear
@@ -3496,9 +4717,13 @@ place of 0; one of 27 447 random circuits). Now all 80 orders and solvers of tha
 The dual of a loop of inductors is a part of the circuit that only capacitors (and open
 switches) join to the rest, such as a filter behind an open breaker. The capacitors are open in
 the dc solution, so the potential of that part is free and the matrix singular. Such islands are
-found in the pattern of the matrix: the node rows are joined through their entries, except
-through unknowns that nothing but their own row reaches, and a group whose columns of the node
-rows sum to 0 (to 64ε of the largest entry: no conductance to the rest, no source) is an island.
+found from what each element writes, before anything is added up: a current that leaves one node for
+another joins the two, and an entry in one node row alone joins that row to its column, except
+through unknowns that nothing but their own row reaches. What an element writes with both signs into
+a group is nothing that leaves it. A group whose columns of what leaves it sum to 0 is an island (to
+64ε of the largest of these entries, for a dependent source whose gain cancels a conductance). An
+insulation thus counts as a connection to gnd however large it is beside the other resistances, and a
+dependent source joins the nodes between which its current flows, not those it reads.
 The node equations of an island add up to the direct current into it, which must be 0 (E206
 otherwise, with the current and the nodes); one of them is therefore redundant and is replaced
 by the charge of the capacitors that cross the boundary of the island, Σ C·(v_inside −
@@ -3508,6 +4733,25 @@ capacitors in series from a bus to gnd start with the node between them at 0 V, 
 not their divider. A circuit that starts from rest, with no direct
 current into the island, keeps that charge 0, as a loop keeps its flux linkage: this is where it
 arrives. Only `capacitor` and `controlled_capacitor` (with its initial value) enter the sum.
+
+A nonlinear resistor in a segment of constant current leaves an island too, while its other
+segments may not. Where the direct current into such an island is not 0, its voltage goes up (or
+down) to the nearest end of such a segment, the element enters the segment beyond, and the system
+is solved again, for one island at a time. All islands are judged in the same solution before an
+element moves. Where no segment ends in that direction, the elements cannot carry the current at any
+voltage, whatever the other islands do, and the run stops with E206, which names the elements.
+Where a whole range of voltages is a steady state (exactly the constant current, or no current
+within a dead band), the run starts from one of them: the end of a segment that the search reaches,
+or the voltage of the charge 0 where the elements allow it. Where the end is that of a steeper segment, the charge 0
+is tried from there ([ADR 0050](adr/0050-leave-the-steeper-segment-at-a-breakpoint-in-the-dc-solution.md)): of 4,000 random circuits with
+such parts, 2 started more than 1e-3 of the largest voltage apart in 6 orders of their components, and 64 before. The numbers that follow are from before that. It is not always the one that a run from
+rest arrives at: in 317 random circuits with such a range, 51 arrived elsewhere. The start can also
+be another steady state than up to v0.39.2: of 483 random circuits that started at a steady state
+before and do now, 41 start at another one (most of them apart by 0.2 % to 90 % of the largest
+voltage), and stay there. Which one is taken can depend on the order and the directions of the
+components: in 2 of 120 networks of limiters, by 60 % and 77 % of the largest voltage, in 4 circuits
+of photovoltaic strings, by at most 5e-5 of it, and in none of 240 circuits of two other kinds.
+[model.md](model.md#steady-state-initialization) says how to choose the start.
 
 **Dependent sources.** The equation of the output needs the voltage or the current that controls
 it. Where a dc source reaches the set of those nodes, directly or through other dependent
@@ -3533,13 +4777,247 @@ the components and with the dense and the sparse LU: inductors to gnd, in a retu
 diodes and nonlinear resistors, parallel to 1 µΩ, beside a circuit at 200 kV. In a grid of 196
 nodes, 70 of them start within 3.2e-10 A of the currents of up to 200 A that the grid was made
 from; on both sides of an electrolyzer stack they agree with its equation within 1e-9. A dc part
-without inductors is solved once, as the stages of the run are.
+without inductors is solved once, as the stages of the run are, unless one of its equations is a sum
+(see "Nodes that little holds" below).
 
 The elements whose operating point follows from the solution are iterated as within a
 stage ([Operating points within a stage](#operating-points-within-a-stage)), up to 50
 solutions from blocking diodes and, where they do not settle, up to 50 from conducting ones (a
-converter behind a diode cannot draw its power through the resistance of the blocking diode): a
-piecewise-linear resistor moves to the segment of its dc voltage, a diode to
+converter behind a diode cannot draw its power through the resistance of the blocking diode).
+The converters then start again from their rated voltage and the nonlinear resistors from the segment
+of 0 V: an arrester that the first start left far up its characteristic would feed a current back
+that turns the diodes off again. A limiter draws far too much in that segment at a higher voltage, so
+where this does not settle either there are up to 50 more solutions, with the diodes and the converters
+as before and the nonlinear resistors in the segments in which the first start left them.
+Several nonlinear resistors that move together can go round the same segments for ever. Where that
+happens the solution is then followed along a path: from the last solution towards the one of the
+present segments, only as far as the first breakpoint, where that one element enters the next
+segment, and so on [Katzenelson 1965]. Without a nonlinear resistor there is no path, and the
+iteration goes on for 50 more solutions. In both cases every solution from there on is refined, also
+without an inductor (#387). The path and the refinement begin only where the run would have stopped, and a
+start found in the first 50 solutions is the same as before. One found with conducting diodes
+is the same but for rounding (1.1e-10 of the largest value at most in 40,500 random circuits), or, in 4
+of them, another of the two voltages at which a source behind a resistance gives a converter its power.
+
+Where all this ends with E206 and the dc part has a nonlinear resistor and a diode or a converter, the
+solution is tried again from the same states, in two other ways, one after the other. First the
+iteration starts again with conducting diodes while the nonlinear resistors go on with their searches,
+each in the range of segments that it has found. Then the path begins at once, from the first solution
+with conducting diodes and the converters at their rated voltage; they keep these states until the path
+arrives. With a blocking diode a converter that takes power can be all that holds its node. It is a
+negative conductance there, −P/V², and the two sides of a breakpoint can point at each other until the
+number of solutions ends the path. A start that is found without these attempts is the same as before to
+the last bit. When none of them settles, and the second search with the
+powers of the converters (below) finds nothing either, all are made once more with wider points of the path (next
+paragraph). Where that finds nothing either, the run stops with the E206 of the first. The
+attempts cost solutions wherever the first one fails. The following counts of factorizations were made on
+2026-12-26 on synthetic circuits; they are examples, not a bound. Where every attempt goes to its limit they about
+doubled: with 203 nodes and 60,000 segments and a power that no voltage gives, 360,351 in place of 180,151.
+Where the first attempt ends at once, because no element can carry the current of an island, the ratio can be
+larger: 54 in place of 3 in one circuit made for it, and 105 in place of 3 with a feeder of 300 nodes beside it.
+Of 38,400 random circuits 3,928 stopped, 12 of them after more than three times as many as before. A circuit
+that starts only by these attempts pays for those that failed: 7 of 52 feeders of 300 and 600 nodes with a steady
+state started after about 18,000 to 36,000 factorizations.
+
+Where several elements are at a breakpoint at the same point of the path, rounding could send them
+back and forth in turn for ever. The breakpoints crossed are therefore remembered until the point
+moves by more than 1e-9 of the largest voltage of a connected set (the nodes that conducting paths join), and an element that would go back
+through one of them, but by no more than that part of the largest voltage of its own set, stays where it is. Up to v0.39.2 it was
+the largest voltage of the whole solution: a source of 1e11 V in a circuit that does not touch this one made the points 100 V wide, and an arrester
+started 100 V away from its breakpoint, with W220 at most (#453). This ended the search in every one
+of 5,400 passive random circuits that have a steady state, but it is no proof: a search can still go on,
+and stops with E206 after three solutions for each segment of the characteristics.
+
+The two solutions at a breakpoint can be apart by a little more than 1e-9. Then the element goes back and forth all the same,
+with as few as a source, a capacitor and two arresters. So where the run would stop with E206 and a path has ended without a
+solution, all attempts are made once more from the first states with points of 1e-8. A converter that draws power is a negative
+conductance, and with it the two solutions can point at each other at a breakpoint where there is no steady state, which a wide point takes for
+an element at its breakpoint. The start found so is therefore taken only where it lasts (below) with every element within a point of its breakpoint in the flatter of the
+two segments. Beside a dependent source, where that look does not hold, nothing is tried again. In 48,000 random circuits this took 23 that
+stopped to the right start, and none to a wrong one.
+A run that stops after a path takes up to about twice the factorizations until it does. A start that is
+found without this is not looked for again ([ADR 0060](adr/0060-measure-a-point-of-the-dc-path-by-its-own-circuit.md)).
+
+The refinement is what lets two kinds of circuits start. In an ungrounded dc system whose rated
+voltage lies on breakpoints of its arresters, large resistances hold the poles, and the error of
+solutions that are not refined exceeds the width of the path. And a diode is not on the path: its
+state is judged at the solution the path arrives at. Without a load, one rounding of the voltage
+across its on resistance is a reverse current, while its voltage is just above the threshold when
+it blocks, so it went back and forth. Without the refinement 176 of 4,100 random supplies of
+diodes, cables and capacitors without a nonlinear resistor stopped, and 63 of 3,100 with an
+arrester; with it none did, nor did any of 5,500 random chains of nonlinear resistors and diodes (3
+before). This is no proof either.
+
+An independent set of 5,000 passive circuits (photovoltaic strings, limiters, arresters with a dead
+band, supplies joined by diodes, large voltages beside small ones) stopped in 5 that have a
+steady state, before the sums described below: an ungrounded dc system whose arresters have a dead band and in
+which only one pole has an insulation, of 2e10 Ω or more, beside cables of mΩ. With the sums all 5 start.
+Up to v0.39.2 an element with a segment of constant current was left out of the equations, so a circuit
+can also stop now that started right: before the sums, 1 of 7,200
+passive circuits (conductances of 8 MS and 3e-8 S at one node), and 8 of 3,202 in which 1e-9 Ω to 1e-5 Ω
+split some nodes. Of 95,100 circuits with ordinary values, most of them with one or two converters (400 V
+to 100 kV, the power in both directions, one to three supplies, stacks, machines on the ac side), 2 stop
+that started right up to v0.39.2, both with their steady state at more than three times the voltage of the
+source, and 2 that started within 1e-3. None that started right starts wrong. With a steady
+state 2,871 of them stop, 7,535 did up to v0.39.2. Most of these have two diodes in opposite directions at
+the dc node of a converter, one that feeds it and one to a higher voltage: the state has one of them
+conducting, and the iteration starts with none or with both. That stops without a nonlinear resistor too.
+
+*Several steady states with a converter.* A source behind a resistance gives a converter its power at two
+voltages. The iteration starts at the rated voltage and mostly ends at the higher one, which lasts.
+It ended at a lower one in 272 of the 95,100 circuits (up to v0.39.2: 118). In 97 of them the lower
+state does not last. 7 of the 272 had started at the higher one up to v0.39.2, for
+example one that now starts at 103.9 kV, which does not last, in place of 112.0 kV.
+
+A solution that the iteration finds stays the start, to the last bit, and is only judged ([ADR 0045](adr/0045-search-again-for-a-dc-start-only-where-there-was-none.md)):
+
+- *Does it last?* The capacitors take the current that the conductances leave: a small disturbance v moves as
+  C dv/dt = −M v, where a converter that draws the constant power P at the voltage V adds −P/V² to M. v grows more
+  slowly than exp(t/T) where M + C/T is positive definite. Without these converters it is, so with
+  them it is where I − S Z S is, with the resistances Z that the rest shows at their nodes and
+  S = diag(√P/V). That is one factorization, and one solution for each converter that draws. With T the length of
+  the run a solution that fails gives W299; 12 more such looks, with T halved in its logarithm, give the time in the
+  text (one that fails ends at the first converter that shows it), or "less than a time step" where even that is long enough. A run too short to leave its start is so not warned, and a longer one of the same model is.
+- *Is it in range?* Up to 2 times the rated dc voltage. Where the voltage sources alone, without the powers and the current
+  sources, give a converter more than its rated voltage, that counts instead. Above it is W298.
+
+*The second search.* Where the iteration finds no solution, the powers of all converters are raised from 0 together. Without them the
+circuit has one steady state, with the highest voltages that the sources give; a power drawn lowers them, and the
+first solution on the way down is the highest one, which lasts. A
+step takes all of the rest, is halved where its solution does not settle, does not last (now for T without end) or is
+out of range, and doubled after one that does; below 1/32 the search ends with the E206 of the iteration. Every solution is refined. At full
+power the look at the breakpoints follows (*A breakpoint from its steeper side*, below), as after the iteration, and the result must last and be in range again. W228 always says
+that a start came from there. In 51,000 random circuits, most of them with little margin, 6,264 stopped; the search starts
+1,467 of these, all at a state that lasts in range with the inductors as short circuits, and changes no start of the other 44,736.
+
+What this does not see:
+
+- An oscillation of an inductor with the capacitors: the inductors are short circuits here. With one
+  converter behind a cable R, L and with the capacitor C the start leaves where R/L < P/(C·V²). W228 comes with such a start
+  as with any other from the second search: in an independent check with random circuits 16 of the 2,945 that newly start leave.
+  The time in W299 leaves the inductances out too: with them it can be too long (up to 2.65 times, median 1.006, in 42
+  circuits), and W299 can be missing, also where nothing oscillates.
+- The controls. W299 holds for constant powers.
+- Dependent sources on the dc part: M is then not symmetric. Nothing is searched there, and W299 is not given.
+- Two maxima of the power (an array in partial shade): the upper branch can end before the powers are
+  complete, with the state that lasts on the lower one. Then E206 stays.
+
+*Nodes that little holds.* In an ungrounded dc system the insulation alone fixes the potential of the
+poles to gnd. In the matrix it is added to the conductance of the cables: 1e-11 S beside 1e5 S keep few of
+their digits or none. So, as [at t = 0+](#nodes-that-a-small-resistance-joins-and-that-little-else-holds)
+but in every dc solution and not only after a refusal, the equation of one node of each set held 1e9
+times weaker than it is joined is replaced by the sum of the equations of the set, formed from the values as
+each element wrote them, the known currents included. The conductances within the set cancel before anything is
+rounded, and only what leaves the set stays. A solution with such a sum in it is refined, also without an
+inductor: a system just inside the ratio is not summed, and beside a weaker one in the same matrix the refinement
+takes its error away ([ADR 0043](adr/0043-solve-weakly-held-nodes-by-sums-in-the-dc-solution.md), #433). A dc
+source of 1500 V with a cable of 1 mΩ, a load of 100 Ω and insulations of 10 GΩ and 20 GΩ at the two poles
+starts at 499.99500 V to gnd, which is what the two currents of the insulation give (499.8773 V before).
+
+Before the sums the potential could start wrong without a warning, by up to the whole voltage, while the
+voltages between the poles were right, and other circuits of this kind stopped with E206 or E208. In random
+circuits compared with an exact solution in fractions, most of them held by large resistances alone, with
+arresters, limiters, diodes, converters and electrolyzer stacks:
+
+| | circuits | off by more than 1e-3, before / now | not started, before / now |
+|---|---:|---:|---:|
+| independent review of the design | 51,900 | 2,787 / 2 | 13,115 / 2,131 |
+| other seeds, the change as merged | 51,674 | 3,232 / 1 | 13,321 / 2,099 |
+| independent check of the change as merged, circuits of its own | 18,000 | 800 / 14 | 11,094 / 2,426 |
+
+None that started right stops or is off by more than 1e-3. Two kinds of wrong starts are left in these circuits.
+The 14 have an arrester with a dead band to gnd, off by 4 to 65 % of their largest voltage (the next paragraph). The three of the first two sets have
+resistances of about 1e-9 Ω that split nodes: two were wrong in the same way before, and the third (4.5e-9 Ω) used to stop with E208 and has
+W220. What does not start now did not start before; many of these have converters, and most of those that were looked at stop
+also with one pole on gnd.
+
+*A breakpoint from its steeper side.* An element is accepted in a segment up to the rounding of its voltage beyond the
+ends. In a steep segment that says little. (The numbers of this paragraph are from before #364, when it was 1e-12 of the largest voltage of its table. The end of a segment is
+still looked for within that distance, so that nothing is tried less often.) The first solution of the iteration can lie far off and put an arrester with a dead band
+into the segment beyond it. There the solution comes to lie at the breakpoint, within the voltage that the current of the insulation takes in that
+segment, wherever the steady state is. So the arrester stayed at the end of its dead band without a warning where that current was
+below 1e-12 of the voltage times the conductance beyond the dead band (#446): in a circuit of 11 components with 3 V across the
+insulation, from 4.0e11 Ω on with 1 A at 2.76 V beyond the dead band, and from 4.0e7 Ω on with 10 kA. With the
+line of the flatter segment the solution goes to the side on which the steady state lies. So where all elements agree, each that is at an end of its
+segment with a flatter one beside it, judged by a solution of twice the precision (below), is put into that one, one at a time, and the iteration goes on. If the first
+solution brings it back over the breakpoint, it is at the breakpoint; then, and where no solution is found, the solution of before
+stays. That circuit starts right now with both, up to 1e20 Ω. This needs a circuit whose conductance, the other elements held in their segments, and that of the flatter segment add up to more than 0.
+Where a converter makes it negative the element stays where it is. Where only capacitors are left to hold the nodes, the sum is 0 and the charge of
+these capacitors decides instead: they are the limit of very small conductances. That guards the move of one element, not of several together, nor the
+stability of the circuit after it (of 6,000 circuits made for this, with converters that only arresters hold, 6 went from stable to unstable segments at the same voltages); a circuit with a dependent source can pass it and be unstable, so beside one nothing is tried. The start takes one
+factorization or more for each try, 50 tries at most. Where many steep arresters are held by large resistances alone, that is most of the start: with 40 of
+them it took 6.82 ms in place of 1.05 ms, once for a run (measured on one PC). The elements take turns, one that came back has another try as long as the segments of all elements together are new, and W227 tells of those left over ([ADR 0050](adr/0050-leave-the-steeper-segment-at-a-breakpoint-in-the-dc-solution.md)). In the 18,000 circuits above 11 of the 14
+start right and 3 stay as they were, beside a dependent source. The steps and t = 0+ do not have this check (#447).
+
+In the steps an arrester can therefore stay at the end of its dead band without a warning, where only an insulation holds the node. With the
+insulation R, the slope g (A/V) of the segment next to the dead band, the voltage Vb of the breakpoint and the right voltage V, it stays from about
+
+    R·g > 1/(4ε)·(Vb − V)/Vb,  1/(4ε) = 1.1e15
+
+on (ε = 2.2e-16). The voltage is then off by Vb − V. An error of 0.1 % takes R·g of about 1e12, one of 1 % 1e13, one of 10 % 1e14. The
+formula met the limit found by bisection within 18 % in 13 circuits with one arrester. In 20,000 random circuits with 1 MΩ to 100 GΩ
+and 100 V to 500 kV 3 were off, by 0.7 % at most; all had an arrester made of a dead band and one straight line of kiloamperes. With tables in the shape of a
+data sheet (9,944 of them) none was. To avoid it, use a smaller insulation, or a table whose first segment
+beyond the dead band is not that steep. The stray capacitance of the node avoids it too, and is what the real circuit has; but then the voltage follows with the time constant
+R·C, which is 10 s with 10 GΩ and 1 nF, and does not go to V at once. A check in the steps was designed and tried and
+was not taken: it needs about 550 lines, and in some circuits with inductors and capacitors the factorizations grew with the number of steps.
+
+The voltage of an element at a breakpoint can round to the breakpoint itself, and the right-hand side can lose a small current beside the
+intercept of a very steep segment (#448). So the side is asked of the solution x + `lo`: `lo` comes from the
+residual b − A·x − A·`lo` in twice the precision, with what the intercepts and the sums of b leave out by rounding, solved with the same
+factors until the corrections end. The start itself keeps x. The answer counts where the distance to the breakpoint
+is above 16·ε²·Σ|yᵢ|·(|A|·|x| + |b|)ᵢ, with Aᵀ·y = c and cᵀ·x the voltage of the element, plus twice the last correction and the
+rounding of `lo`. Elements for which it counts are tried first, then those that are at the breakpoint within the
+rounding of their voltage. Where an element is still on the other side when nothing is left to try, W229 names it, also beside a dependent source, where nothing is tried ([ADR 0061](adr/0061-a-solution-of-twice-the-precision-tells-the-side-of-a-breakpoint.md)).
+
+What remains:
+
+- An arrester with a dead band beside a very large insulation can still start at the wrong breakpoint in the
+  cases that [the check of the steeper segment](#the-dc-part) leaves: beside a dependent source, and where two or three
+  arresters hold each other there. W229 names it in both where the solution of twice the precision tells it; else there is no warning. After 50 tries it can too, with W227; elements that are at their breakpoint use up tries as well, after the others.
+  With two or more arresters at a wrong end the start can depend on the order of the components, also with an insulation (13 of 13,500 random circuits in 7 orders).
+- An ungrounded dc system without a resistance to gnd, or whose potential only leakage currents decide, starts less exactly than others (#365).
+  Without an inductor and without sums the dc solution is refined only from the first doubt on, so the error of one solution stays, without a warning. In 2,000 random
+  systems with realistic values the currents of the arresters in the first row, which are leakage currents, were off by more than 1e-6 of the largest one in 16, and by 1.6e-5 at most.
+- Where only capacitances hold the potential of a part to gnd, the rounding of its equations moves it by a little in every step
+  ([parts with a floating island](#floating-parts)). An arrester at its breakpoint used to hide this, with a small current against the sign of
+  its voltage; since #364 it does not. In one of 4,305 circuits the potential then moves by 3.1e-6 V per step of 10 µs (2e-8 of the voltage), as it did before
+  with the breakpoint 5 % away.
+- Rounding can put an arrester farther from its breakpoint than the 1e-12 of its table. It is not tried in the flatter segment then, and there is no
+  warning: 6 of 13,500 random circuits, with segments from 3e-3 S on.
+- A negative conductance that nearly cancels the insulation (1e-6 of it left or less, tried down to 3e-14, beside
+  insulations of 10 kΩ and 1 MΩ and cables of 1 mΩ) stops with E206. Before, it started wrong without a warning
+  where 1e-9 or less was left of 10 kΩ. From insulations of 100 MΩ on it starts right.
+- Without an inductor, a system just inside the ratio of 1e9 is neither summed nor refined. It is off by
+  3.3e-7 of the largest voltage at most in ordinary circuits, and by 5.0e-5 in the worst one found, with
+  resistances of very different sizes.
+- Resistances of a few nΩ that split nodes can still start wrong (the third circuit above: 8 % of the largest voltage,
+  with W220) or stop with E208 at t = 0+. Join the nodes instead.
+- In 9,000 dc circuits whose nodes resistances of 1e-9 Ω to 1e-5 Ω split, with sources of 1e6 V to 1e13 V, both kinds of error are
+  more frequent. Compared with v0.39.2 and its corrections up to #412, 11 that were right stop (10 with E205, 1 with E200, at t = 0 or t = 0+): 9 of the 10
+  and the E200 because a segment in doubt is no longer accepted, 1 because of the sums. And 808 that stopped complete without a warning, off by more than 1e-5 of the
+  largest current. Counted by the voltages, 33 are off by more than 1e-3 of the largest, by up to 2 %, 18 of them only in the row at
+  t = 0. In 10,000 circuits with ordinary values none stops that was right, and the 69 that newly complete are right in every row.
+- A circuit with dependent sources and an element with a segment of constant current can start, without a warning, at voltages that
+  are not a steady state (1 of 2,000 made with both: -0.328 V where +0.328 V is steady, which the run reaches after some seconds). It stopped with E206 before.
+- Without any capacitor the steps that follow the start can still stop or drift (#393).
+
+What the steps do about [a segment in doubt](#operating-points-within-a-stage) acts here only in part. An
+element in doubt widens its own bounds and has the solutions refined, as above. The estimate of the
+rounding of the equations, and its limit, belong to the common search, which the dc solution does not
+have. Its [sums](#nodes-that-a-small-resistance-joins-and-that-little-else-holds) are its own: the inductors
+are short circuits in it, and often hold the nodes that only the sums find at t = 0+, so it can have none where
+t = 0+ needs them. The two corrections then follow each other. In 64 of the 3,202 circuits the dc solution alone was not enough,
+since t = 0+ stopped with E208, and without the segments of constant current 28 of these started wrong
+or not at all; with both, all 64 start right.
+
+Large circuits needed up to 1.42 solutions for each segment, so the work grows with the tables: a
+circuit of 201 nodes with 60,000 segments took 78,833 factorizations to its solution. With dependent
+sources E206 remains more often where there is a steady state, also because the equations of the
+segments on the way can be singular ([ADR
+0027](adr/0027-constant-current-segments-in-the-dc-solution.md)).
+
+In the iteration a piecewise-linear resistor moves to the segment of its dc voltage, a diode to
 the state of its voltage and current (below 1e-13 of the largest of its connected set they
 count as 0, without inductors below 1e-9), the overvoltage of an electrolyzer stack to the line
 through its current (Newton's method, a step across zero current stopping at zero), and the
@@ -3551,7 +5029,7 @@ v changes by at most 1e-13. At 99.9999 % of the largest power that the dc side c
 voltage is right within 1e-12, with and without an inductor there; at 100.01 % the solution
 fails (E206).
 Where P_dc can be drawn at two voltages (V(E − V)/R = P_dc from a source E behind R) the
-iteration from the rated voltage ends at the higher one; a voltage at or below a tenth of
+iteration from the rated voltage mostly ends at the higher one (above); a voltage at or below a tenth of
 the rated one, where the controls divide by that tenth, is not taken, and the solution
 then fails with E206, as does a direct current into a part that only capacitors reach
 (above). The dc current source starts at
@@ -4311,7 +5789,7 @@ agreement therefore improves as h² (below).
 
 ## Error of switching at grid points
 
-With `"switching": "grid"` (the default) switching instants are grid points. The error of
+With `"switching": "grid"` (the default up to format `"0.9"`) switching instants are grid points. The error of
 such a run has two parts, which the tests measure separately
 (`crates/openkeito-core/tests/power_electronics.rs`); the second part is what
 [switching instants within a step](#switching-instants-within-a-step) remove:
@@ -4393,6 +5871,17 @@ Where the instants come from:
   there and its edges by bisection between the start of the part and the vertex. A pulse
   that begins and ends within one step while the end of the part shows a switch (three
   edges in one part), or that no vertex of a carrier holds, is not seen.
+- **The tip of a carrier.** A `comparator` sees the `triangle_wave` blocks behind its inputs, as
+  they are or through `gain` and `sum` blocks, with their tips cut off by what they cover in
+  5e-8 h (1e-7 · f · h of their height). A reference that is
+  limited to exactly the maximum or the minimum of its carrier therefore switches nothing at the
+  vertex, within a step or on a grid point, with `"switching": "grid"` too, and whatever the
+  rounding of the reference. The same holds for a comparator in a loop of blocks, whose output goes
+  back to its own reference through a delay or a lag. A pulse at a vertex keeps its two edges when
+  it is longer than 1e-7 h, and is gone when it is shorter (1e-7 h / (1 - s²) where the reference
+  moves with s times the slope of the carrier). The signal of the carrier itself keeps its exact value
+  (`crates/openkeito-cli/tests/clipped_reference.rs`,
+  [ADR 0041](adr/0041-comparators-cut-the-tips-of-their-carriers.md)).
 - **Zero crossings** (a diode or thyristor; a contact that opens at a current zero or
   closes at a voltage zero): each
   such element has a zero-crossing function, positive while its state holds (the current
@@ -4401,9 +5890,34 @@ Where the instants come from:
   across a contact that waits to close, in its direction at the command). The solver evaluates it at the start of a part, after
   the first stage and at the end. When the value at the end contradicts the state, the
   crossing is placed by linear interpolation between the two neighbouring values, the part
-  is discarded and solved again up to the crossing. A discarded part leaves nothing in the
-  elements but the starting points of their iterations and, in a spark gap, the voltage that
-  gives a sparkover at the start of that part its direction: nothing in the recovery of a
+  is discarded and solved again up to the crossing. **A value that contradicts the state after the
+  first stage (after a stage before the last, where there are more) is a crossing as well, also when
+  the state holds again at the end**; it is placed between the start and that stage. A coil that a
+  switch cuts swings with the stray capacitance of its node: where the period is 0.3 to 1.2 steps
+  and the switch opens just before a grid point, the diode that must take over the current is
+  forward in the course of the next step and would block again at its end. The coil then had no
+  path, and the node of an ordinary 100 V chopper rose to 10 kV without a warning (#408,
+  [ADR 0037](adr/0037-a-diode-is-looked-at-after-every-stage-of-a-step.md),
+  `crates/openkeito-core/tests/inner_stages.rs`). What is forward only between the first stage and
+  the end is still not seen, and neither is anything right after an action, where the value at the start is
+  not known, but in a part below 5 % of a step (below).
+  A trapezoidal step has no stage to look at, but for the parts of three stages after a corner of a
+  source.
+  **The part up to a crossing is looked at in the same way**: where its own solution shows a crossing
+  before the middle of it, the first place was too late, and it is solved again up to the earlier one,
+  at most three times. A stray capacitance turns the voltage of a node well within a stage, and the
+  straight line over the stage puts the closing of the diode up to 0.05 of a step late; meanwhile the
+  coil works against the stray capacitance and loses up to a tenth of its current (#421,
+  [ADR 0042](adr/0042-place-a-zero-crossing-again-where-an-earlier-one-shows.md)). Only a function that
+  held at the start counts here: a diode that has just closed carries next to nothing, and a short
+  part can show its current on the wrong side of zero. The voltage of a gap is not placed again, and
+  nothing is where the value at the start is not known (#429): a crossing there stays a little late, and
+  a few runs get worse for it, without a warning. **At the far end of a line** the voltage of a diode stays
+  as it was until a wave arrives, and then jumps. A straight line does not find such an instant, placed once or
+  more often: it can be off by some tenths of a step, late or early, without a warning. In 20,774 circuits with
+  lines and cables, placing it again brought 1,042 closer to the truth and took 264 further from it. A
+  shorter step makes the error smaller. A discarded part leaves nothing in the
+  elements but the starting points of their iterations: nothing in the recovery of a
   thyristor from its turn-off, nor in the values that the warnings W271, W282 and W331
   report. After an action the value at the start
   is not known (voltages and currents jump there); the line through the stage value and
@@ -4417,33 +5931,364 @@ Where the instants come from:
 At every instant the logic of a grid point applies: the actions are taken, the diode
 states are settled with the trial solution (backward Euler over 1/α of the rest of the
 step), simultaneous changes are made at once, and E202 stops a run whose states do not
-settle. The part that follows uses the stages of [the step after an action](#the-step-after-an-action).
+settle. When the part that follows is contradicted from its very start, the trial solution
+had answered for the later time of its sources. The actions are then taken again at the same
+instant, and the states are settled with the sources at that instant (the same matrix). An
+element that the start of the part contradicted keeps its new state until time moves on, and
+a zero crossing of it in the next part is placed from its value in that solution
+([ADR 0016](adr/0016-settle-again-with-the-sources-at-the-instant.md)).
+
+The part that follows uses the stages of [the step after an action](#the-step-after-an-action).
 The grid point itself keeps its checks too: what the placing left there (a crossing within
 the last part of 1e-6 of a step, a gate signal that changed with the new measurement) acts
 at the grid point as with `"switching": "grid"`.
 
 Limits:
 
-- No part is shorter than 1e-6 of a step; an instant closer than that to a grid point or
-  to the instant before it is moved there. A short part has a large stage coefficient
+- A command (a time of the model, a gate signal) acts at its own time, to 1e-6 of a step: one
+  closer than that to a grid point or to the instant before it is taken there. Two commands
+  within 1e-6 of a step are one instant
+  ([ADR 0034](adr/0034-switching-commands-act-at-their-own-times.md)).
+- A zero crossing can be moved further. A short part has a large stage coefficient
   (conductances αC grow and 1/(αL) shrink against the blocking and conducting
   resistances), so the condition estimate of its matrix grows as 1/f at most. The solver
-  keeps the estimate for a part below 1e11 (the smallest scaled pivot 100 times above the
-  threshold of a singular matrix, the diode thresholds at 1e-3): with the largest estimate
-  c of the regular matrices so far (of that part alone in a divided circuit whose parts take
-  their own switching actions; ADR 0009), the shortest part is c·1e-11 of a step, and never
-  more than 5 %. A buck converter (c below 1e6) keeps 1e-6; a diode bridge with a capacitor
-  on a floating DC side (c = 3e9 at h = 1 µs) has 3 %.
-- At most 20 + 2·(two-state elements + zero-crossing functions) instants are placed within
+  keeps the estimate for a part that a zero crossing ends or begins below 1e11 (the smallest
+  scaled pivot 100 times above the threshold of a singular matrix, the diode thresholds at
+  1e-3): with the largest estimate c of the regular matrices so far (of that part alone in a
+  divided circuit whose parts take their own switching actions; ADR 0009), the shortest part is
+  c·1e-11 of a step, not less than 1e-6 and never more than 5 % of it, and a zero crossing closer
+  than that to a grid point or to the instant before it is moved there, without a warning. A buck
+  converter (c below 1e6) keeps 1e-6; a diode bridge with a capacitor on a floating DC side
+  (c = 3e9 at h = 1 µs) has 3 %. Up to version 0.39.2 the commands were moved in the same way: a
+  switch closed from 0.03 of a step before a grid point to 0.03 after it, in series with 1 µΩ,
+  stayed open, and a capacitor behind it at 0 V instead of 100 V (#329,
+  `tests/moved_instants.rs`).
+- After an action with a rest of the step below that shortest part, the trapezoidal rule takes
+  the next step in half steps too: the rest is too short to damp a mode slower than it and
+  faster than the step, which the rule would carry on with alternating signs
+  (`tests/commands_at_their_time.rs`). 2S-DIRK damps it itself, but overshoots once by up to
+  21 %, as after every action. In a part that [has floated](#the-charge-of-a-floating-part) every
+  rest below 5 % of a step counts as too short.
+- The matrix of a part can be refused as singular to rounding (E200, E208) where that of the
+  whole step is not. The part is then solved with the stage coefficient of a longer one: ten
+  times as long, up to 5 % of a step, then twice as long, up to the whole step. One stage of
+  backward Euler gives the derivatives, and every state moves on by its derivative over the length
+  l of the part itself (`Stages::stiff_part`, `Element::keep_share`). With z = w/T for the longer
+  length w and x = l/T, a mode of the time constant T keeps 1 − x/(1 + z) of its value: between 0
+  and 1, and never less than the exact e^(−x). What is slow against w moves on as it should; what
+  is fast waits for the next part, so the effect of a command comes late by l at most (and by no
+  more than w − l). The commands keep their times and their order. The row at the end of such a
+  part shows the solution with the longer part: of a change that settles with the time constant T,
+  about w/(w + T) instead of the part that the time l has brought. That is one row, early by at most
+  w − l. A line records it there too, so its other end can show it as well, in one row one travel
+  time later, and the reflections carry it on. The value just after the action is taken back from the
+  place that this solution belongs to, w after the action (`History::solved_for`), so that no more
+  than this one value is early. In 958 random runs with one to three lines of 50 to 200 km, contacts
+  of 0.1 to 10 mΩ and steps of 1 to 50 µs no part was refused. When the states after an action are
+  refused in this way, they are settled with the matrix of the regular stages, as at a grid point.
+  The parts up to a zero crossing do the same. In a part of the circuit that
+  [sums solved at `t = 0+`](#nodes-that-a-small-resistance-joins-and-that-little-else-holds) a refused
+  matrix ends the run, so none is tried: a part of a step below the shortest part is solved with the
+  coefficient of a whole step from the start, and the diodes at its start are settled with the matrix of
+  the regular stages (`tests/sums_at_start.rs`). After every such part the trapezoidal rule takes half
+  steps of backward Euler to the end of the step, or of the next one after a part that ends a step: its derivatives are those of a solution that
+  lies ahead, and a commutation went on with them to ten times its current. The currents that are
+  states (`inductor`, `coupled_rl`, `controlled_inductor`, `nonlinear_inductor`, the phases of a
+  `synchronous_machine`) are given in the row, and to the controls, as they are at the end of the
+  part: i_a + (l/w)(i − i_a) with the i of the solution and the i_a at the start of the part, which is
+  the state that the element goes on from (`Element::share_of_current`; the saturable coil shares its
+  flux). The voltages, the currents that follow them and those that are unknowns of the solution stay
+  up to w − l ahead, and so do the signals of the machines: the voltage just after an action does not
+  follow from the states alone. A zero crossing at the fraction θ of that solution lies at θ w/l of the
+  part, and is not taken when that is after its end: a thyristor whose gate falls at the end of the part
+  does not fire on a voltage that turns later. Where the states settle at an action, a diode or
+  thyristor, a gap and a contact that waits for a current zero are judged by the same solution, so they
+  can switch up to w − l early. Warning W276 and `moved_instants` of the summary name the
+  components whose commands (or zero crossings, or corners of a source) bound such parts, however
+  short these are, and give the largest delay
+  ([ADR 0018](adr/0018-report-the-switching-commands-that-the-shortest-part-moves.md)). The
+  circuits are those with contacts below about 1e-9 of the other resistances, and those with a
+  node that comes to float between coils.
+- The states at an action are settled over a trial of at least 5 % of a step, and a part can be far
+  shorter. A diode that conducts for 0.4 % of a step more opens in that trial, and would cut the current
+  of a coil in a rest of 1.5e-6 of a step: a chopper of 4.5 kV showed 2.5 MV in that row, without a warning. So a
+  part below the shortest part is taken back at its start when a diode did not hold from there
+  (`split::latest_crossing`), and the same instant is settled again without it, as in a long part. So is a part
+  solved over a longer length w below 5 % of a step; over 5 % or more the solution says nothing of the
+  start. Where a diode opened at its start, a part below the shortest part takes two half steps of
+  backward Euler under 2S-DIRK too.
+- In a part after an action that is shorter than that trial, the inner stages are asked as well as the end.
+  A state that cuts the current of a coil puts the stages of 2S-DIRK at γh and h on opposite sides of the
+  threshold, and the end agrees with the wrong state: a clamp that has to take 10 A when a switch opens stayed
+  open, and a chopper of 100 V showed −2.8e5 V; one whose switch closes 1e-4 of a step before a grid point
+  showed 4.1e4 V. An element that blocks and that the first stage contradicts is taken back at the start of
+  the part; one that only the second of three stages contradicts, at the first (`Crossings::locate`,
+  `tests/commands_at_their_time.rs`). One that conducts is not asked: the first stage can carry a current
+  through zero that is right at the end. A part of 5 % of a step or more is not either: its trial was as long as
+  the part itself, and a source that moves can contradict a right state in an inner stage.
+- In such a short part a contact that waits for a zero (or a fault to be cleared at one) is judged after the diodes
+  and thyristors found at the same instant, as a gap is: they act, the part is solved again, and the contact acts when it
+  is found without them (`split::contacts_wait`). It does not go back once it has opened, and in states that are not settled
+  the current of a contact can turn its sign: one cut 5.9 A of a coil, 7.8e7 V. In a longer part it is judged together with
+  the diodes (#436). The contact opens where its own current comes to zero, the leaks of the blocking diodes included:
+  behind a diode that opens first it stays closed when the leak goes on in the old direction. What is left
+  ([ADR 0034](adr/0034-switching-commands-act-at-their-own-times.md)): a capacitor switched onto the node behind the
+  contact and its diode can turn the leak back before the contact is asked, and the contact misses its zero (the first
+  of the four forms below); with some 25 diodes or more at the same zero the instant can repeat up to its limit (W270).
+- **A diode waits until the capacitance at its node is charged** (#513, [ADR 0064](adr/0064-let-a-diode-wait-for-the-charge-of-its-node.md)). When a switch opens, the
+  current I of a coil L charges the capacitance C at the node of the diode that takes over, for the time tc: about C·(V/I − Rs) while the current hardly
+  changes, with V the voltage that the node swings through and Rs the resistance in series with C. The trial solution that settles the states reaches over
+  0.293 (2S-DIRK) or 0.5 (trapezoidal rule) of the rest of the step, or of 0.05 of a step where less is left, and shows the diode forward when the charge ends within it.
+  - With 2S-DIRK and `interpolated` the diode is asked for its voltage at the instant itself: that at the end of the trial, less what the capacitors on the
+    way between its terminals have moved by within it (`switching::reverse_at_start`). Where that is a reverse voltage the diode stays open, and the part that
+    follows ends where it is forward (`Crossings::end_of_wait`). No solution is added to find this out. The place is a linear interpolation, and the part is
+    solved again, up to 3 times, where its solution shows the diode forward before 0.9 of it.
+  - A diode waits only where the end of the charge can be placed: where the shortest part (1e-6 of a step, more with a badly conditioned matrix; see the limits above) is at most
+    0.001 of a step, that is with a condition estimate of at most 1e8 (`switching::may_wait`). Where the circuit is solved as a whole this
+    is the condition of the whole matrix, so one badly conditioned part keeps the diodes of the others from waiting too. Past the end of
+    the charge the solution of a part runs on and takes the current from the coil. In longer parts this went so far that other diodes were opened while they carried current (#539).
+  - A charge that seems shorter than 0.001 of a step is not waited for: the diode closes at the command. The same is asked again wherever the part that follows
+    shows the diode forward earlier than it was placed, and where the next command makes that part as short as the shortest one. The trial solution alone does not tell how short a charge is:
+    when it is far longer than the charge it takes most of the current from the coil, the voltage at its end stays far below that of a steady charge, and the charge seems to last up to about
+    0.1 of a step. A diode that closed only then would find a node that has run on to up to 100 kV, and the coil would have lost up to all of its current (#539).
+  - So a diode can wait for a charge shorter than 0.001 of a step, too, and longer than it lasts, where the current starts from about zero (after a zero of the diode itself) or where
+    a second node takes longer. Among [short parts](#overshoots-into-a-one-way-element) an end within the shortest of them is solved with half steps of backward Euler, and the coil
+    loses half as much as without the wait.
+  - At `t = 0` no diode waits, neither for a command there nor where the run starts with a current in the coil and the switch open.
+  - Where no diode waits, the rows and the events are to the bit those of a solver without the wait.
+  - The way may lead through capacitors, voltage sources and one resistor (the least one, where several would do): the snubber across the diode, the capacitance across the
+    switch, and a capacitance from the node to gnd are found alike.
+  - Of 2,240 runs of random converters (eight kinds, 20 to 200 steps in a period, the capacitance across every device), 272 had an output off by more than 1 % before and 15 have now, by
+    up to 2.9 %, all but two of them dual active bridges; none is newly beyond 1 %. The factorizations grow by 20 % in the mean at 20 steps in a period and by 2 to 4 % at 100 and 200. At 20 or 50
+    steps single runs of dual active bridges, boost and buck converters took 3 to 5 times as many, mostly because the look for an overshoot also divides the first solution of a part in
+    which a diode waits, which is thrown away. The time of a dual active bridge grew by 93 % in the mean at 20 steps in a period and by 12 % at 100.
+  - After `t = 0` a diode waits after every action, not after a command alone: also where another diode has reached its zero. In bridges that mix thyristors and diodes
+    the last of these gives W278 more often without cause (of 250 circuits at 20 steps in a period 21 before and 49 now).
+  - **Without the wait the diode closes at the command**, and the coil loses (V − Rs·I)·tc/(2L) each time, always towards zero current, without a warning. This is still so
+    - under the trapezoidal rule, and with `grid` (at the grid point);
+    - at `t = 0`, and where the condition estimate is above 1e8, as with contacts of some tens of microohms in a circuit that only a large resistance holds to ground;
+    - for a thyristor whose gate is on, and for a gap, which sparks over at the command. No diode waits in a part of the circuit that has a gap. In a converter in which thyristors
+      stand for some of the diodes, only the others wait, and errors that cancelled before can show;
+    - where the way leads through anything else, such as an inductance, a second resistor, a controlled source, or the capacitance of a line, a load or a machine;
+    - in a part whose `t = 0+` was solved by sums of node equations, where the matrices of short parts can be refused.
+
+    There, with 2S-DIRK, a step shorter than 3 times tc avoids it wherever the command lies in the step, with tc that of the largest current that is switched.
+  - What can still be off by some percent: a charge that is far from linear in time, because a switch that closes drives it or because the coil swings with C within the step. Its end is then
+    placed up to some hundredths of a step late. In a dual active bridge take a step of at most 0.1·√(L·C), at light load 0.05·√(L·C)
+    ([the step after an action](#the-step-after-an-action)).
+  - A run can also be further off with the wait than without it, mostly because two errors cancelled before. Of 2,706 random dual active bridges, most of them with longer steps than that, 31 were
+    newly off by more than 1 % and 128 no longer. In another 8,422 the largest rise of the error of the coil current was from 1.2 % to 12 %, with a step of 40 times
+    0.1·√(L·C) (C the capacitance of a leg); at 0.1·√(L·C) it was 0.05 %.
+  - A diode that carries current can be opened at an instant because its current comes to zero later in the trial step (#546). In phase-shifted full bridges some rows can then show too
+    high a voltage. This fault is older than the wait.
+  - With the trapezoidal rule a step shorter than 2 times tc ends the early closing. The rest of the step after the command is still solved by two
+    backward Euler half steps, which take too large a mean for the voltage that the charge puts against the coil. The coil loses V·l²/(4·L·tc) each
+    time, always towards zero current, with l the part of the charge that lies in the rest of that step: V·tc/(4L) at most (#517). In two sets of
+    random dual active bridges and converters between stiff voltages, an output was off by more than 1 % in 4 of 286 runs with a step below tc/4
+    (by up to 2.9 %), in 32 of 384 between tc/4 and tc/2, and in 391 of 1,003 between tc/2 and 2·tc (by up to 27 %). Hardly any of them gives a
+    warning. The half steps stay all the same: [ADR 0066](adr/0066-keep-the-half-steps-after-an-action-under-the-trapezoidal-rule.md).
+  - How much an early closing matters depends on what limits the current. In random converters with 100 and 200 steps per period it moved an output by more than 1 %
+    only where the coil lies between stiff voltages with little resistance and no current control: dual active bridges, and boost converters, buck
+    converters and inverters on a stiff output (by 1 to 13 % with a resistance of 0.5 to 4 %, and by more with less). Converters with a resistive or
+    R-L load stayed below 1 %. In 12 boost converters with a control of the mean current the current was right, and the duty cycle was off by up to 0.002. Use 2S-DIRK for such circuits.
+- **A commutation that succeeds or fails by a hair can turn the other way** (#488). In the one or two steps after an action, such
+  as the firing of another arm of a bridge, a thyristor whose gate is off can carry a small rest of its current. It goes out only
+  if that comes to zero. Where the true current passes zero, or stays above it, by no more than the error of the step, the
+  sign can come out wrong: the thyristor conducts on although it should go out, or the other way round, and every current
+  after that is that of another course of events, often to the end of the run. No warning.
+  - In the twelve-pulse rectifier of #488 (50 µs, trapezoidal rule) 0.23 A of a largest 260 A is left at the grid point after a firing. The
+    exact current ends within that step, and would come to no more than −0.32 A if the arm conducted on. The two half steps of
+    backward Euler after the action are about 0.26 A off, 0.1 % of the largest current. The arm currents are then off by up
+    to 167 % (rms) of the largest one. With 2S-DIRK they are off by 0.12 % there, but 2S-DIRK can fail in the same way.
+  - How often: of 2,994 random rectifiers and inverters with ordinary values (steps of 10 to 50 µs), compared with an exact solution, 5 with
+    2S-DIRK and 12 with the trapezoidal rule were off by more than 1 % without a warning, 1 and 2 of them by more than 10 %. **These
+    counts hold other causes than this one, too**, such as a start at which the current just does or does not become
+    continuous. Of 800 circuits made from that of #488 with its values moved by up to 20 %, it was 34 and 73. Small extinction angles
+    and faults at the ac bus make it more likely.
+  - What to do: use 2S-DIRK, and compare with a fifth of the step wherever a bridge runs near a commutation failure. In 34 circuits
+    solved again so, all were within 0.02 % of the exact solution at a fifth of the step; half the step was not always enough. A result that
+    changes from success to failure between two steps lies on the edge, and small changes of the real circuit would change it as well.
+  - `turn_off_time_s` does not help against it: it says what happens once the current has ended, not whether it ends. W278 tells of
+    it only where the thyristor goes out and a forward voltage is back in less than 5 µs.
+  - Where a commutating capacitor that is almost empty decides it (#543), `turn_off_time_s` does help: a device that needs microseconds
+    to turn off conducts on, whatever the sign of the remainder. With 20 µs set, the share of runs off by more than 10 % fell from
+    42 % to 6 % (2S-DIRK) and from 51 % to 9 % (trapezoidal rule) in 849 circuits of this kind. A fifth of the step is not enough
+    there: 8 % and 14 % of the runs were still off by more than 1 %, and about 1 % at a twentieth.
+- **Four forms in which a command within a step still gives a wrong result**, with what removes them (counts in
+  [ADR 0034](adr/0034-switching-commands-act-at-their-own-times.md)):
+  1. *A contact that waits for a zero opens late or never.* A switch puts a charged capacitor behind the contact and its diode, and
+     the capacitor discharges within a few steps. W221 tells of it only when the contact still waits at the end of the
+     run, as with a dc source. With an ac source it opens at a later zero, up to half a period late, and no warning
+     comes: of 144 such runs 43 were wrong without a warning (36 while commands were moved). It happens
+     wherever the command lies in the step. Take a step of at most 1/30 of the time constant of the discharge, and look at the time at which the
+     contact opens in `events.csv`.
+  2. *One row is hundreds of times too large where [sums solved `t = 0+`](#nodes-that-a-small-resistance-joins-and-that-little-else-holds).*
+     A switch cuts a coil 2e-6 to 1e-5 of a step before a grid point (2S-DIRK). W222 and W276 come, but not the row. Put the command
+     on the grid point, or 2e-5 of a step or more away from it, or use the trapezoidal rule.
+  3. *Both diodes of a leg conduct until the next command* in a three-phase bridge whose dead time, or the time between two commands, is 1e-5
+     to 1e-3 of a step. No warning. It happened while commands were moved too, and is more frequent now only with contacts far
+     below 1 µΩ that block with more than 1e8 Ω. Use ordinary resistances (1 mΩ), and times between
+     commands and grid points that are 0 or 0.01 of a step or more; this removes what was added, not every case. Look for
+     a current of the dc side far above that of the load.
+  4. *A coil loses a small current when a switch opens, or when another phase switches.* The states there are settled over the rest of the step, not
+     up to the next command. A diode whose current would reach zero before the end of the step, but after the next command, can therefore open at once
+     (#464; older than the change of ADR 0034). No warning. Most of these cases are found and mended since the inner solutions judge the small rests of
+     a step (#334). In what was found to be left in bridges of two levels, the next command is 0.05 of a step or more away, and the voltage that drives the current down is less
+     than about 0.16 of the dc voltage V. In 8,000 openings of one leg made to show it, 9 of 4,000 (2S-DIRK) and 40 of 4,000 (trapezoidal rule) lost
+     more than 2 % of the current, and at most 0.012·V·h/L (h the step, L the coil): 0.012 A with 400 V, 5 µs and 2 mH. In 3,150 runs of random
+     converters with ordinary values it changed no coil current by more than 1 % of its rms value. These are the largest values found, not bounds.
+     A shorter step makes the loss smaller.
+
+     It can be much larger where a small inductance takes a current to zero soon after a switch acts, also without a second command (#546). The
+     states at the instant are found with one trial solution up to 0.2929 of a step ahead, and a diode whose current is reversed there opens at once,
+     whatever it carries: up to about 0.29·U·h/L, with U the voltage across the coil L just after the switch has acted. The same can happen where
+     another diode has just opened by itself.
+     - *Phase-shifted bridges with a rectifier.* The diodes of the rectifier carry a large part of the load current when the primary side switches,
+       and the leakage inductance can take it to zero within the step. Cut at once, it drives the voltage of a node too high for one or a few rows. Of 825
+       random bridges with 20 to 100 steps in a switching period, 758 of which could be compared with an exact solution (at 20 times in a step), 15 had a row with
+       a voltage above 1.2 times the true peak for this reason, 9 of them above 1.5 times. The error of a coil current mostly changes little.
+     - *Dual active bridges without capacitances.* One with 23.5 steps in a period cut the whole current of its coil (3.5 A) at such an instant and was off
+       by 15.7 %, with half the step by 0.35 %. With capacitances it happens too, in 20 % of 2,417 random bridges, but a trial repair moved the error
+       by more than one percentage point in only 13 of them, and made it larger in 9 of the 13.
+     - *One row of a dual active bridge* can show the voltage of a node too high for another reason, without a warning for that row: with a coarse step the next
+       diode closes some hundredths of a step after the switch has cut the current of the coil, and the node runs on until then. In one bridge (187 V) one row showed
+       510 V where 225 V was right, and the run as a whole was off by 0.2 %. Do not read a peak voltage from a single row; compare with a shorter step.
+     - *The step to take.* In a phase-shifted bridge at most 0.05·√(L·C), with L the leakage and any external inductance, and C the smaller of two
+       capacitances: the sum of those of the two devices of one primary leg, and that of the rectifier seen from the primary side. For a diode
+       bridge this is the sum for the two diodes of one leg times (N2/N1)², for a centre tap four times that of one diode times (N2/N1)², with N2 the
+       turns of one half. Of 800 random bridges one was then off by more than 1 % (by 1.2 %, a rectifier that feeds a stiff voltage without a coil), and
+       no voltage was above 1.01 times the true peak. With C of the primary leg alone 58 of the 800 were off by more than 1 %, by up to 9 %, nearly
+       all with a rectifier of less than a fifth of that capacitance: not through the early opening, but because its swing with L falls behind
+       ([the step after an action](#the-step-after-an-action)). In a dual active bridge take the step given there. Without capacitances there is no such
+       measure: compare with a shorter step.
+- What such a row can still show, without a warning, though every state is right. The voltage of a coil L against
+  what blocks, R, decays with x = l·R/L over a rest l. Where x is large it is gone, but 2S-DIRK leaves
+  (1 − (1 − 2γ)x)/(1 + γx)², about −4.8/x, of it, and two half steps of backward Euler 1/(1 + x/2)². With 1e6 V
+  that is far above the voltage of the circuit: one row of 1,830 times (2S-DIRK) and 149 times
+  (trapezoidal rule), both at x = 7.7, with an arrester that carries no current at that voltage; a clamp behind
+  a stray inductance does the same (#422). These are no bounds: 480 choppers with such a clamp gave up to 4.6e6 and
+  3,997 times. A snubber across the switch with a time constant of 0.1 of a step kept them below 10 times. Where x is below about 1 the voltage is really there. In
+  540 choppers the row after an action was off by up to 1.1 times the source in a part below 5 % of a step, and
+  by up to 0.95 times in a longer one, where the end alone is judged.
+- These half steps follow an action that changed a state. A command that changes none (a gate that falls
+  while its thyristor conducts) can end a part as short, and the trapezoidal rule can carry the error of its
+  derivatives on with alternating signs: seen in the voltage of a coil in 14 of 774 random circuits,
+  where [W277](#an-alternation-that-lasts-w277) tells of it. Half steps there too made more results worse than better (122 and 27 of 5,062
+  runs, by the mean error).
+- A pulse too short for its circuit, beside such a part, charges a capacitor less than it should,
+  and what is missing does not come later. A contact that waits for a current zero can miss one that
+  lasts no longer than such a part. W276 tells of the part. Compare with an ordinary contact
+  (milliohms).
+- With contacts below a few 1e-9 of the other resistances, the solution of a part shorter than about
+  1e-3 of a step that is not refused is rounded so far that a thyristor whose gate signal ends there
+  can turn off although it carries current. No warning tells of it.
+- An instant takes each command once. The solver keeps up to which time an instant has taken the
+  times of the model, and the time of the last gate signal it took (#352, #353,
+  `tests/commands_near_instants.rs`,
+  [ADR 0026](adr/0026-an-instant-remembers-which-commands-it-has-taken.md)). A contact that is
+  told to wait for a zero before a part of a step has ended since t = 0 or since it moved has
+  no current or voltage to judge by; the command is held until the next grid point (a command
+  at t = 0 itself is judged there). A zero before that grid point is missed, and the contact waits
+  for the next one, about half a period later.
+- Two thyristors or switches of one leg whose commands overlap by a small part of a step do
+  conduct together: with ideal contacts the row shows that short circuit. With contacts of 0.1 µΩ its current also
+  raises the current threshold of the diodes (1e-6 of the largest current so far) above the currents of the circuit,
+  and a diode can then carry a current backwards to the end of the run, without a warning. Use ordinary
+  resistances (1 mΩ), or leave a gap between the commands.
+- A thyristor whose current reverses for much less than a step after an action is asked with shorter
+  trial steps and goes out, but for the cases
+  [above](#gaps-are-decided-last) (#418, #419, #420): there it can conduct together with the one that
+  relieves it for longer than it should, without a warning. So it can with `grid`.
+- **A pulse or a gap that begins and ends within one step is seen for certain only when a
+  vertex lies within it, and no warning tells of one that is missed.** Vertices are the maxima
+  and minima of a `triangle_wave` and the times at which the delay of a `timer` runs out. This
+  holds for a gate, also when another gate has switched at the end of the same step
+  (`tests/commands_at_their_time.rs`), and for the input of a `timer` with
+  `"count_from": "instant"` (`crates/openkeito-cli/tests/instant_timer.rs`). Easily missed are
+  - the overlap of two carriers of different frequencies or phases behind an AND (`product`), when
+    it lies beside their vertices: of 260 random circuits with short pulses of this kind 134 had
+    wrong switchings;
+  - a window on the slope of a carrier, and a product of two `step` blocks;
+  - a second pulse about the same vertex.
+
+  A shorter step than the shortest pulse removes them.
+- A pulse or a gap shorter than 1e-7 of a step is not seen at a vertex, by design and without a
+  warning (above).
+- A `timer` that counts from grid points, the default, sees its input only there: a pulse between
+  two of them does not start its delay.
+- A `flip_flop` that is set only within one step, where neither a gate nor a `timer` with
+  `"count_from": "instant"` acts, does not keep it.
+- One search for the end of a part takes in at most 64 changes of the inputs of the timers with
+  `"count_from": "instant"` at which no gate switches. With more in one step (32 short pulses are
+  64 changes) the later ones are missed, without a warning.
+- An off-delay `timer` with `"count_from": "instant"` can lose a pulse of its input that is over within 1e-6 of a
+  step after a switching command, when the matrix of the part of the step after the command is refused
+  (W276, which does not tell of the pulse). The gate that the pulse switches acts at the command;
+  solving the part again then takes the pulse back, and the switch goes back at once instead of holding
+  for the delay. In random circuits made for it 90 of 200 had wrong switchings. A pulse that ends
+  later is kept: move the command 2e-6 of a step or more ahead of the pulse, or take a step so short
+  that the pulse ends more than 1e-6 of it after the command.
+- A reference limited to exactly the end of its carrier can still switch the gate at the vertex,
+  without a warning, when the carrier is not a `triangle_wave` (made by an `expression`, a table or
+  a DLL), when a signal multiplies it, or when the comparison is written in an `expression`: the
+  gate is off for the dead time that follows, or with `"switching": "grid"` for a step, when the
+  tip falls on a grid point. With `interpolated` the same happens when the tip
+  falls on the middle of a step in which another gate switches. A reference at exactly the flat top
+  of a sum of carriers can switch the gate anywhere on it. Limit the reference a little beyond the
+  carrier there.
+- A reference limited to a little less than the end of its carrier (0.9999 of it) gives a true
+  pulse at every vertex, however short, and the dead time follows it. No warning tells of such
+  pulses. Limit the reference to the end of the carrier or beyond it to have none.
+- At most 20 + 2·(two-state elements + zero-crossing functions + elements that act at times of
+  the model) instants are placed within
   one step. Beyond that the states stay until the grid point and the run continues there
   as with `"switching": "grid"`; warning W270 counts such steps.
 - The trial solution that settles the states after an action lies up to 1/α later than the
-  action. Where a voltage reverses in between, the states can be those of the later time
-  (#318): a thyristor under a reverse voltage whose gate still fires it can be closed for
-  the forward voltage to come, opened by the part that follows and closed again up to the
-  limit above, and then conducts without its gate (W270 counts the step); a gap that sparks
-  over at the start of a discarded part can take the direction of the later voltage and
-  conduct through the voltage zero, without a warning. A shorter step removes both.
+  action. Where a voltage reverses in between, the states can be those of the later time.
+  The part that follows corrects them where it starts with a contradiction (above). It does
+  not see the other cases, and no warning tells of them; a shorter step removes them:
+  - A thyristor or diode whose voltage is forward both in the trial solution and in the first
+    stage of the part closes with the action, up to 1/α before the zero of its voltage.
+  - A gap whose voltage is beyond V_s at the action but below it in the trial solution is asked
+    again with shorter trial steps ([above](#gaps-are-decided-last)). Where a capacitor or a
+    coil lies before the gap, a voltage shorter than the step can still be missed: 169 / 286 of
+    3327 random circuits of 21 kinds in which a gap must spark over (2S-DIRK / trapezoidal
+    rule, 10 µs; 248 / 338 before #326). Under the trapezoidal rule it was 219 before the [three
+    stages after a corner](#the-steps-after-a-corner-of-a-source-waveform) (#325): 78 are newly
+    missed and 11 newly found. 68 of the 78 had sparked over more than 0.5 µs late, the
+    other 10 at the right time. In the 2804 circuits in which no gap may spark over, false
+    sparkovers fell from 163 to 25. With gaps in series or in a bridge, one that would spark over
+    shortly after the first (0.02 to 1.6 µs in the cases found) can be missed too. A sharp
+    peak of the source within the step (from about 7 times V_s on) can spark a gap over
+    falsely. These circuits were counted before #360.
+  - A fired thyristor whose voltage is forward at the action but not in the trial solution is
+    asked in the same way.
+  - The solution with the sources at the instant can fail in a circuit with dependent sources
+    that produce energy. The search then ends with the states found before; the run can stop
+    with E205 in the step after it, where steps of 1 µs complete. It can fail too where an arrester
+    leaves its steep segment and nothing else holds a node that a small resistance joins. The run
+    goes on with W226 if sums of node equations show that no gap or thyristor turns on there, and
+    ends with E208 or E200 if one does or if they give no answer (#407).
+  - An element that the start of a part contradicted keeps its state for the instant, also
+    where the solution at that instant contradicts it. A gap opened at a false current zero
+    within the shortest part can so stay open with more than V_s across it, also after the
+    instant.
+- The row at t = 0 can disagree with `events.csv`. The row is the solution at t = 0+ with the
+  states that the look-ahead gave; when the first step corrects them at its start, the events
+  at t = 0 are those of the corrected states, and the row is not written again.
+- No warning is not a proof of the result: W270 counts only steps that reached the limit of
+  instants, and a run that no longer gives it since ADR 0016 can be as wrong as before.
+  Compare with a shorter step.
+- After a corner of a source waveform in a step without a second settling, the regular stages
+  of 2S-DIRK go on. Beside a time constant far shorter than the step (a small RC) it overshoots
+  by up to 21 % of what is left to settle; in rare cases that is enough to cut a thyristor at a
+  false zero or to spark a gap over. This includes the step after the half steps above: a gap
+  whose sparkover voltage is only a few percent above the voltage it settles to can spark over
+  there. A shorter step need not remove the overshoot. The trapezoidal rule takes [other
+  stages](#the-steps-after-a-corner-of-a-source-waveform) after a corner (#325), but it can still
+  ring, with the same errors, at the far end of a line (#362), after a controlled source
+  (#363), and with `"switching": "grid"` in a circuit with an artificial line
+  ([W277](#an-alternation-that-lasts-w277) tells of it in most cases).
 - The corners of source waveforms (the points of a `table`) divide a step that holds at most 10
   of them. A step with more is divided at its sharp corners only, at which the slope jumps by at
   least half of the steepest slope of the waveform in the step (and not at all when more than 10
@@ -4460,7 +6305,8 @@ Limits:
   follows; the two actions at one instant cancel and leave no event (a capacitor-input
   bridge at h = 50 µs: one closing and one opening per diode and period, the opening about
   ωh/(2√2) from the ideal angle; `a_diode_that_is_opened_too_early_leaves_one_event`).
-- Under the trapezoidal rule the part after an instant is two backward-Euler half steps.
+- Under the trapezoidal rule the part after an instant at which an element acts is two
+  backward-Euler half steps.
   Their error, (h²/4)·|x″| per instant, is of second order but can exceed the error of the
   rule itself by far where a derivative jumps (1.2e-2 A against 1.4e-5 A for 2S-DIRK in the
   discontinuous buck converter at h = 1 µs).
@@ -4624,7 +6470,14 @@ solutions, scans) matrices:
   equilibration), so that pivoting by magnitude is the scaled pivoting of the dense LU, and
   the smallest |u_kk| of the factors is the smallest scaled pivot: the singularity
   threshold (1e-13) and the condition estimate for the diode thresholds keep their meaning.
-  The singular unknown is found through the column order.
+  The singular unknown is found through the column order. The factors are faer's; a solution with
+  them is substituted in a loop of our own, with the operations of faer in the same order
+  ([ADR 0052](adr/0052-solve-with-the-sparse-factors-in-a-loop-of-our-own.md)). The order in which the entries
+  are sorted into columns and summed is kept for the last 4 lists of places that the elements wrote, and
+  the vectors of L and U are those of the factors that are replaced: nothing of their values is read, and
+  the new factors are the same to the last bit
+  ([ADR 0055](adr/0055-keep-the-order-of-the-entries-and-the-vectors-of-the-sparse-factors.md)). A part so keeps
+  one set of factors that it no longer needs: 2.5 MB more in a run of 30 MB with 2,052 unknowns.
 
 In the singularity test (threshold 1e-13), column scaling (`col[k]`, dividing by the
 largest entry of column `k` in the original matrix alongside row scaling) is applied so that
@@ -4678,10 +6531,13 @@ the sum. E holds, for every entry, the sum of the magnitudes written into it.
    "Genauigkeitsfragen bei der Lösung linearer Gleichungssysteme", ZAMM 46(7), 1966),
    decides, set by set: |A⁻¹| of a set is formed from its columns when the set has up to
    2000 unknowns or the solver is dense (whose matrix is in memory anyway), and a larger
-   sparse set solves them again at every iteration. ρ does not change with a scaling of the
-   rows or the columns and is at most Skeel's condition. It measures how near A is to a
-   singular matrix entry by entry: the least d for which some A + D with |D| ≤ d·E is
-   singular lies between 1/ρ and (3 + 2√2)·n/ρ (Rump, "Ill-conditioned matrices are
+   sparse set solves them again at every iteration. The sparse solver solves eight columns at a
+   time, with the operations that each takes alone
+   ([ADR 0049](adr/0049-solve-the-columns-of-the-examination-eight-at-a-time.md)).
+   ρ does not change with a scaling of the rows or the columns and is at most Skeel's
+   condition. It measures how near A is to a singular matrix entry by entry: the least d
+   for which some A + D with |D| ≤ d·E is singular lies between 1/ρ and (3 + 2√2)·n/ρ
+   (Rump, "Ill-conditioned matrices are
    componentwise near to singularity", SIAM Review 41(1), 1999). Above τ, a singular matrix
    lies within about 47·n·ε·E of A, a perturbation of the order of n times the rounding of
    the sums. The power iteration does not give ρ but an interval [lower, upper] that holds
@@ -4720,15 +6576,55 @@ the sum. E holds, for every entry, the sum of the magnitudes written into it.
    run with the other `linear_solver` or the components in another order, or a small
    resistance in the loop. The summary does not count them apart from the warning.
 
+**After a matrix that was refused.** Some trials may fail without ending the run: the shorter trial steps of
+[the gaps](#gaps-are-decided-last), and the solution with the sources at the instant of an action. The
+states can have changed in such a trial (an arrester has gone to another segment), and the steps that
+follow do not ask for a new matrix where their stage coefficient is that of before. So when a matrix is
+refused or singular, the part drops the factors of every other state and keeps the reason (`PartLu::failed`).
+A solution that would need them ends the run with that reason, E208 or E200; the time in the message is that
+of the solution. Before, it took the factors of the segment left behind with the currents of the new one,
+and gave 1 V where an arrester held 101 V, without a warning (#400). Factors of the same state for another stage coefficient
+stay, and so does the run where the states change back or a matrix that can be used is found first.
+
+The same holds where the segments of a stage did not settle, even with the common search (E205): the
+states have moved on, and the next solution that does not ask for a new matrix ends the run with E205.
+Two places, which do not use the common search, are excepted: the trial of the start under the trapezoidal
+rule ([the step after an action](#the-step-after-an-action)), and the second stage of
+`t = 0+` under that rule. There the elements move once more after the last solution of a stage that did not settle,
+and the factors of the segments before are kept. In the trial of the start this reaches only the
+choice of half steps for the first step.
+
+After the solution with the sources at the instant, to stop at the next solution would end sound runs: the
+steps that follow have the segments of before, whose matrix is good. So where the matrix of that solution is
+refused or singular after segments moved, the segments go back and the voltages are computed once more with [sums of node
+equations](#nodes-that-a-small-resistance-joins-and-that-little-else-holds), held to a condition of 1e12
+and refined. No voltage of this second solution enters the results. The operating points of machines and other elements without
+segments follow it, as they follow every solution: they are the first guesses of the next one, so the results can
+differ within the tolerance of that iteration. Where the operating points do not settle at the instant (E205),
+there is no second solution. When it shows no open gap beyond its sparkover voltage
+and no thyristor that would fire, the segments go back again, the matrix of the step is made again, and the
+run goes on with W226 (#407, [ADR 0036](adr/0036-ask-the-gaps-by-sums-where-the-instant-cannot-be-solved.md)).
+When it shows one, or gives no answer, the run ends there with the error of the failed solution. It is not left to
+the next solution: the operating points of machines have followed the sums, and with them that one
+can be solved: runs then went on without the gap, and without a warning. The search with shorter trial steps, which
+could find such a gap, would need the refused matrix.
+
+Those shorter trial steps can also be refused by themselves: the shorter the step, the less an inductance holds its
+node. The gap then stays open and the run goes on, with W226 if the matrix was refused or singular: whether the gap should
+have sparked over is not known (#411, [ADR 0039](adr/0039-say-where-a-run-went-on-without-an-answer.md)).
+W226 also says where the states were settled all at once because they did not hold with the gaps decided last, if a gap
+sparked over by it (a thyristor alone does not count), where no second solution confirmed the one at t = 0+, and where
+the controls were given a solution at t = 0+ that rounding had fixed ([above](#the-trial-at-t--0)).
+
 The factors are those of the factorization, to the last bit, wherever the solution is unique.
 Before a row is written, the matrix of the regular stages is factorized and examined after the
 solution at `t = 0+` (the steps reuse it), so a run whose steps would be fixed by rounding
 stops before its first row. The matrix of the nodal equations at `t = 0+` itself is not
 examined: C/ε and ε/L stand side by side there, and ρ of a sound circuit reaches 7.4e16. Its
 second solution, whose matrix has no large number, is, and where it is fixed by rounding the run
-stops with E208 instead of keeping the first solution. The trial factorizations that settle the
-states of the diodes at t = 0 share the nodal matrix and are not examined either; the matrix of
-the steps with the states they settle is. A frequency scan leaves the row of such a frequency
+stops with E208 instead of keeping the first solution (or solves it by sums, next section). The trial factorizations that settle the
+states of the diodes at t = 0 share the nodal matrix and are examined, with the limit 1e12
+([above](#the-trial-at-t--0)); a refused one does not end the run by itself, because its solution is not kept. A frequency scan leaves the row of such a frequency
 empty (W193); one that step 3 cannot decide keeps its row and is named in W224.
 
 The thresholds come from the random circuits of the study of #2, run in 8 orders of their
@@ -4767,9 +6663,114 @@ not reveal the rank, so a matrix singular to rounding whose pivots all stay abov
 was written into their rows (a matrix of the kind of Kahan's) would pass; no circuit of the
 study came near. Step 2 is an estimate (a lower bound of the norm, taken with a margin of 10):
 only step 3 gives bounds, and those of the computed |A⁻¹| E. A circuit that step 1 passes, and
-the nodal matrix at `t = 0+`, are not examined. Circuits of thousands of unknowns that are
+the nodal matrix at `t = 0+` (but for the trial that settles the diodes), are not examined. Circuits of thousands of unknowns that are
 built to be 1e-12 off the singular ones are not the ones of the study: a chain of 2,500 stages
 with the gains 1e-12 off has ρ above τ and stops with E208, in the version before as well.
+
+### Nodes that a small resistance joins and that little else holds
+
+A small resistance Rm (1 mΩ) between two nodes that inductances alone hold is sound: the sum of
+the two node equations fixes the common voltage of the nodes. In the assembled matrix, though,
+the conductance 1/Rm stands in the same diagonal entries as the ε/L (1e-13 S) that holds the pair at
+`t = 0+`, and its rounding hides it: ρ of the second solution is above τ, and the run stopped with
+E208 although the circuit fixes the solution. Three things together let such a run go on.
+
+1. **Sums at `t = 0+`** (`sums.rs`). Only where the matrix of the second solution is refused, the sets of
+   nodes are looked for that are joined to the rest 1e9 times weaker than within. In each, the equation
+   of one node is replaced by the sum of the equations of the set, formed from the values as every
+   element wrote them (+g and −g of one element), before any of them is rounded: what joins the nodes
+   of the set cancels exactly, and what holds the set remains. It is a change of rows that can be
+   undone. Values of different components are never paired: where those cancel, rounding fixes the
+   solution, and E208 stays. The new matrix must have a condition shown to be at most 1e12.
+2. **A limit of 1e12 in the steps.** A part that `t = 0+` solved by sums is marked to the end of the
+   run, and every later matrix of it (after a switch has opened, or over a short part of a step) must
+   have a condition shown to be at most 1e12, whatever its pivots. Otherwise the run stops with E208 and
+   the text "is not resolved". For a part of a step below the shortest part (`min_part`) that matrix is not
+   asked for: the matrix of a whole step solves it, with W276
+   ([below](#switching-instants-within-a-step)). Parts without the mark keep τ. A matrix refused in this way stays refused:
+   the refusal is kept (`PartLu::failed`), the factors of the part are dropped, and every later matrix
+   and every later solution of the part answers with it. So the run stops also where the matrix
+   belonged to a trial whose failure is otherwise passed over, such as the shorter trial steps of
+   [the gaps](#gaps-are-decided-last), the second order in which their states are settled, or the trial of the
+   first two steps of the trapezoidal rule (there also for a matrix refused in what lines join to the part,
+   but not where the part takes the half steps after t = 0 without the trial). It stops as well where nothing asks for a new matrix afterwards:
+   in the solution with the sources at the instant of an action an arrester can change its segment, and the
+   steps that follow have the stage coefficient of before. With the factors of the segment left behind they
+   gave 1 V where the arrester held 101 V. The time in the message is then that of the next stage, not
+   that of the action.
+3. **Refined solutions.** Every solution of a marked part is refined with a residual of twice the
+   precision, against the values as the elements wrote them and a right-hand side that keeps the rounding
+   of its additions, in at least two steps and until the corrections settle. Without it the trapezoidal
+   rule adds up the rounding of every step (3 V of 13 kV after 1,000 steps at a condition of 5e11).
+
+A synchronous machine in such a part forgets the operating point that it took from the first solution at
+`t = 0+`, which rounding fixed, and finds it again from the solution by sums. Where the operating points do
+not settle within 50 solutions, other parts go back to the nodal equations. In a marked part these hold
+rounding alone, and segments that agree with them say nothing: the [common search](#finding-the-segment)
+over the segments only gives another place to begin, and the stage at `t = 0+` ends with a second solution
+that every operating point agrees with, none in doubt, or with E205 (as in any other part where segments on the way give a
+matrix that E208 does not refuse). Where the refinement of the second solution does not settle, another
+part keeps the nodal equations; a marked part stops with the E208 that called for the sums. In the steps after `t = 0+` the common search
+serves a marked part like any other, with the refinement of point 3.
+
+**The start from the steady state.** The phasor equations hold the same 1/Rm. Their rounding leaves a
+difference δ between the currents on the two sides of Rm, and `t = 0+` makes L·δ/ε of it: 20 % of the
+largest voltage in one circuit. Refined phasors remove it, but would change the start of runs that need no sums.
+So the run starts as it always did. Only when its `t = 0+` is refused where a set of nodes is
+weakly held, or its first row departs from the steady state (below), is the circuit built again from the model and started a second time, with refined phasors
+and the sums allowed. Nothing of the first start is left but the reason of its refusal: states, operating
+points, control blocks, events and counts are those of a circuit built anew (`start_again_tests.rs`). The
+reason is kept because the second start can pass the examination by a hair where the first did not, and its
+second solution then not settle: the nodal equations, which hold rounding alone, would end `t = 0+` as if
+nothing had been refused (-1.1e9 V where 19 kV was right, in one circuit). So in a second start no part keeps a
+solution of the nodal equations that no second solution confirms, whether the first start refused
+that part or stopped before it; the run stops with the E208 of the first start. There is no second start, and E208 stays, in a
+model with control DLLs and where the refusal comes only after an external controller (a callback
+of the Python or WebAssembly interface) has been called for t = 0.
+
+Where `t = 0+` is not refused, the same δ gives a voltage of about 1.1e-16·Z/Rm of that of the circuit, with Z the least of
+L/ε, the leakage to gnd and ε/C at the node, whatever the voltage (#515). Behind 0.1 H, 10 µΩ and 1 GΩ it was 0.6 to 1.1 % of the voltage at steps
+from 0.1 to 100 µs. So the row of t = 0 is compared with the steady state, and
+where a node voltage departs from it by more than 1e-5 of its amplitude the run starts again with refined phasors, once
+([ADR 0068](adr/0068-start-again-with-refined-phasors-where-the-first-row-departs.md)). Such a start is not a refused one: the solutions of the
+nodal equations may stay, and a refusal still gives it one more start. Of 6,300 random circuits 372 had a first row off by more than 1e-3, and
+17 have. The example and benchmark models depart by 1.0e-7 at most and do not start again.
+
+**Initial states that contradict the circuit.** An inductor whose initial current has no way on gives
+L·i/ε at `t = 0+`. So does an inductor that starts from 0 A and that a current source feeds which is not 0 at
+`t = 0`. The last digit of that voltage X, 1.1e-16 X, stays in the states, and no refinement
+removes it. After `t = 0+` the largest voltage of a marked part is therefore set against that of a step from
+the same states, and above 1e10 times it the run stops with E208, whose hint names the initial
+current or voltage as the cause. Under 2S-DIRK the ratio stays near 3e5; under the trapezoidal rule it
+reached 1e15 in random circuits. In those with a ratio above 1e8 the error of a run was at most 22
+times 1.1e-16 of the ratio, 2.4e-5 at the limit.
+
+That step is one stage of backward Euler, and it can be an impulse as well. An inductance L₀ whose current
+i has no way on, read by a controlled source of g siemens that feeds two inductances (L together), gives
+g·L₀·i/ε amperes and so L·g·L₀·i/ε² at `t = 0+`: 3.3e24 V for 100 A in 0.5 H, 10 mS and 1 mH beside 2 mH at
+10 ns. The first of the two half steps of a damped start still has 6.7e18 V, 5e5 times less, and the second
+1.3e5 V. The states that the first leaves are computed from differences of its voltages, right to 1.1e-16 of the
+voltages themselves; the second makes voltages of what is lost, here 8.0e6 V. Under the trapezoidal rule the run
+therefore also measures this, once, in every marked part: each node voltage of the first stage is moved
+alone by a part of itself (2⁻²⁰, scaled back), the elements say what the next stage gets of it, and the changes of
+every voltage are added up without their signs. Where 1.1e-16 of that sum is above 1.1e-6 (the same 1e10) of
+the largest voltage of the same connected set in the second half step, the run stops with E208. Where
+the start is not damped, the two stages are whole steps, which carry the impulse on with a change of sign, and the
+voltage to compare with is still that of the second half step. It costs, once per run, a solution and an
+update of the states of all elements of the part per node whose voltage is not 0.
+2S-DIRK does without: it starts from the states before `t = 0`, not from those that the impulse leaves.
+
+**What stays.** The current that an inductance keeps from step to step is a double: its rounding u·I is
+a voltage u·I·L/h, which the trapezoidal rule adds up and 2S-DIRK damps (up to 5.6e-3 of the largest voltage in
+random circuits with large currents and short steps). The same circuit without the small resistance gives the
+same. A negative resistance that cancels a parallel resistance leaves a conductance that only the
+rounding of the data decides. Where initial currents contradict each other as well, the last digit
+of an input can fix the voltages, and the limits above do not see it: in 3 of 4,425 random runs that E208
+stopped before, the result was off by 1.6e-3 to 5.4e-2 without a warning, while one last digit of the data
+moved it by 1.8e-2 to 2.4. Those are the sizes in this sample and no bound: the error can be as large as what
+the last digit moves. The circuit without the small resistance gives the same values, also
+without a warning. Parts that `t = 0+` did not solve by sums are as before
+([capabilities.md](capabilities.md#what-it-cannot-do-yet)).
 
 ## Parts of a circuit that are solved on their own
 
@@ -4858,7 +6859,10 @@ the parts of the step against one over the whole), no longer settles its diodes 
 trial solution after an action elsewhere, and its line ends keep their own solution at
 the instant of an action elsewhere, where the run over the whole puts the straight line
 back through the two solutions after it. Each of these is an error of the method of the
-order of a step, not an approximation added. Against a solution at a tenth of the step,
+order of a step, not an approximation added. Under the trapezoidal rule a part also takes the
+[three stages after a corner](#the-steps-after-a-corner-of-a-source-waveform) only after the
+corners of the sources that lines join to it, not after those of a circuit apart from it.
+Against a solution at a tenth of the step,
 the diode bridge of `tests/partition.rs` is as far as the undivided run (each column within
 1 % in the largest difference and 5 % in the root mean square); eight PWM inverters on
 lines at 10 µs are up to 1.6 times as far (the undivided run splits every part at the
@@ -5009,7 +7013,11 @@ counted step, after 8 counted steps, is more than 1.25 times as slow as the best
 when its mean after 16 counted steps is more than 1.5 times as slow, so that a candidate
 that does not pay costs 16 to 24 steps (one thread on 1000 buses is 4.5 times slower than
 the best). The choice solves the next 16384 steps, and then the search starts again from the
-choice, the most threads and one thread. With `threads: N` the ladder ends at N (or at the
+choice, the most threads and one thread. A caller of the solver can ask for the first
+search only, whose choice then holds to the end of the run also when the load of the parts
+changes later, or for none, which solves every step on N threads (at most the cores and the
+parts) (`--thread-search once` and `off`, `Simulator::set_thread_search`; the rows, events and counts are the same). With
+`threads: N` the ladder ends at N (or at the
 cores and parts that allow fewer). (Short blocks of the candidates taken in turn favoured
 more threads: on the IEEE 39-bus system divided at every line, one thread looked like 24 to
 29 µs per step and 24 threads like 20, where runs held on them take 22.3 and 27.4.) The
@@ -5027,7 +7035,10 @@ a run uses exactly the threads it is given (for measurements of the time per num
 the most threads that solved a step, which can therefore
 differ between runs of the same model, while the rows cannot (see
 `docs/performance.md`). Sequential and parallel runs give the same rows, events and counts
-to the last bit, on any number of threads (tests: a ring with a fault under both methods,
+to the last bit, on any number of threads, also when they fail
+([ADR 0024](adr/0024-a-failed-run-leaves-the-same-on-any-number-of-threads.md))
+(tests: circuits that fail in every step of a hand-over, for six kinds of failure; a ring
+with a fault under both methods,
 also on one, two, three and eight threads in three orders of the parts, where the steps on
 the threads are one hand-over and those on one thread two;
 diodes with switching at grid points and within steps; a synchronous machine with surge
@@ -5527,6 +7538,9 @@ Harnefors and Francis et al.
 - IEEE Working Group 3.4.11, "Modeling of metal oxide surge arresters," IEEE Trans. Power
   Delivery, vol. 7, no. 1, pp. 302–309, 1992, doi:10.1109/61.108922 (characteristics
   i = p (v/V_ref)^q).
+- I. Ben Gharbia, J. Ch. Gilbert, "Nonconvergence of the plain Newton-min algorithm for linear
+  complementarity problems with a P-matrix," Mathematical Programming, vol. 134, pp. 349–364,
+  2012 (the abstract).
 - T. Fujisawa, E. S. Kuh, "Piecewise-linear theory of nonlinear networks," SIAM J. Applied
   Mathematics, vol. 22, no. 2, pp. 307–328, 1972, doi:10.1137/0122030 (existence and
   uniqueness of the solution).

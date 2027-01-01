@@ -797,7 +797,15 @@ fn the_compiled_preview_is_taken_for_a_plan_that_reads_forward_only() {
         group(vec![1]),
         group(vec![2]),
     ];
-    let program = ir::compile(&parsed, &c.blocks, &c.ranges, &wrong, &c.names, &|_| 0);
+    let program = ir::compile(
+        &parsed,
+        &c.blocks,
+        &c.ranges,
+        &wrong,
+        &c.names,
+        &|_| 0,
+        &vec![None; parsed.len()],
+    );
     assert!(!program.pv_ok);
     // A block that is not previewed may read forward: a lag of the gain
     // placed first does not count.

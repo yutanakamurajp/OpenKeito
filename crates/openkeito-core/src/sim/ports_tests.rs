@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::element::both_rhs;
 use crate::element::{inject, phasor, volt, Node, OperatingPoint, SignalResponse};
 use crate::linalg::{Complex64, Stamp};
 
@@ -73,8 +74,10 @@ impl Element for Piecewise {
         let i = self.a.unwrap();
         m.add(i, i, self.segments[self.segment].1);
     }
-    fn rhs(&self, _t: f64, _stage: &Stage, b: &mut [f64]) {
-        inject(b, self.a, None, self.segments[self.segment].2);
+    both_rhs! {
+        fn rhs(&self, _t, _stage, b) {
+            inject(b, self.a, None, self.segments[self.segment].2);
+        }
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
         let (_, g, j) = self.segments[self.segment];
@@ -201,6 +204,292 @@ fn operating_points_that_do_not_converge_end_in_e205() {
 }
 
 #[test]
+fn no_factors_are_left_where_the_operating_points_did_not_settle() {
+    // The circuit of the test above. Whoever drops its E205 gets it again with
+    // the next solution, not the factors of a segment that was left; a matrix
+    // that is asked for ends that.
+    let mut sim = with_piecewise(5.0, &THREE_SEGMENTS, 0);
+    let stage = Stages::new(sim.method, sim.h).regular[0];
+    sim.boundary_regular = sim.layout.boundary(&sim.elements, stage.alpha);
+    let mut lu = parts::Lu::new(1);
+    let mut counts = Counts::default();
+    let n = sim.labels.len();
+    let (mut b, mut x) = (vec![0.0; n], vec![0.0; n]);
+    let mut run = parts::PartRun {
+        part: &sim.layout.parts[0],
+        elements: &mut sim.elements[..],
+        lu: &mut lu.parts[0],
+        version: &mut sim.versions[0].0,
+        boundary: &sim.boundary_regular[0],
+        alpha_regular: sim.alpha_regular,
+        index: 0,
+        ports: &sim.layout.parts[0].ports,
+        together: true,
+    };
+    run.refresh(stage.alpha, 0.0, &mut counts).unwrap();
+    let unsettled = |e| matches!(e, Some(parts::PartError::NotConverged { .. }));
+    let first = run.stage(&stage, 0.0, &[], &mut b, &mut x, &mut counts);
+    assert!(unsettled(first.err()));
+    let solves = counts.solves;
+    let next = run.stage(&stage, 0.0, &[], &mut b, &mut x, &mut counts);
+    assert!(unsettled(next.err()));
+    assert_eq!(counts.solves, solves);
+    run.refresh(stage.alpha, 0.0, &mut counts).unwrap();
+    assert!(run.lu.active().is_ok());
+}
+
+/// 100 V - 1 ohm - La - x - 1 mohm - y - Lb - 50 ohm: at t = 0+ no current
+/// has built up, and V(x) = 100 Lb / (La + Lb) = 70 V. A vccs of 0.1 S takes
+/// V(x) to R2, from z to gnd, as a current of 7 A. The interval of t = 0+ is
+/// 1e-15 s: the conductances eps / L beside the 1000 S of the resistance are
+/// 0.6 and 1.4 times the last digit of 1000, and only the sums of the node
+/// equations (ADR 0017) give V(x).
+fn weak_pair(method: &str, solver: &str, r2: &str) -> Simulator {
+    let digit = 1000.0 * f64::EPSILON / 2.0;
+    let (la, lb) = (1e-15 / (1.4 * digit), 1e-15 / (0.6 * digit));
+    let text = format!(
+        r#"{{"format": "openkeito-model", "version": "0.24",
+            "simulation": {{"time_step_s": 1e-9, "end_time_s": 1e-8, "method": "{method}", "linear_solver": "{solver}"}},
+            "components": [
+              {{"type": "voltage_source", "name": "E1", "nodes": ["s", "gnd"], "waveform": {{"type": "dc", "value": 100.0}}}},
+              {{"type": "resistor", "name": "Rs", "nodes": ["s", "a"], "resistance_ohm": 1.0}},
+              {{"type": "inductor", "name": "La", "nodes": ["a", "x"], "inductance_h": {la}}},
+              {{"type": "resistor", "name": "Rm", "nodes": ["x", "y"], "resistance_ohm": 1e-3}},
+              {{"type": "inductor", "name": "Lb", "nodes": ["y", "b"], "inductance_h": {lb}}},
+              {{"type": "resistor", "name": "Rl", "nodes": ["b", "gnd"], "resistance_ohm": 50.0}},
+              {{"type": "vccs", "name": "G", "control": ["x", "gnd"], "output": ["gnd", "z"], "transconductance_s": 0.1}},
+              {{"name": "R2", "nodes": ["z", "gnd"], {r2}}}
+            ],
+            "outputs": [{{"type": "node_voltage", "node": "x"}}, {{"type": "node_voltage", "node": "z"}}]}}"#
+    );
+    let model = openkeito_model::load_str(&text).unwrap().model;
+    Simulator::from_model(&model).unwrap()
+}
+
+/// `weak_pair` with a piecewise-linear R2 that starts in segment 0.
+fn fed_by_a_weak_pair(method: &str, solver: &str, segments: &[(f64, f64, f64)]) -> Simulator {
+    let mut sim = weak_pair(
+        method,
+        solver,
+        r#""type": "resistor", "resistance_ohm": 1.0"#,
+    );
+    let z = sim.labels.iter().position(|l| l == "V(z)").unwrap();
+    let r2 = sim.elements.iter().position(|e| e.name() == "R2").unwrap();
+    sim.elements[r2] = Box::new(Piecewise {
+        name: "R2".to_string(),
+        a: Some(z),
+        segments: segments.to_vec(),
+        segment: 0,
+    });
+    sim.refresh_roles();
+    sim
+}
+
+#[test]
+fn a_part_solved_by_sums_does_not_settle_on_the_nodal_equations() {
+    // i = v below `end`, i = v + 0.2 above: no voltage gives a current
+    // between `end` and `end` + 0.2. With 7 A and `end` = 6.9 V segment 0
+    // gives 7 V (segment 1), and segment 1 gives 6.8 V (segment 0), for ever:
+    // nothing agrees with the solution, and the run has to stop at t = 0+. The
+    // nodal equations settle, on a V(x) that rounding alone fixes, and must
+    // not end the stage.
+    let gap = |end: f64| [(end, 1.0, 0.0), (f64::INFINITY, 1.0, 0.2)];
+    for method in ["2s-dirk", "trapezoidal"] {
+        for solver in ["dense", "sparse"] {
+            let mut rows = Vec::new();
+            let result = fed_by_a_weak_pair(method, solver, &gap(6.9)).run(|_, row| {
+                rows.push(row.to_vec());
+                Ok(())
+            });
+            assert!(rows.is_empty(), "{method}, {solver}: {rows:?}");
+            match result.unwrap_err() {
+                SimError::OperatingPointNotConverged {
+                    time_s, components, ..
+                } => {
+                    assert!(time_s < 1e-12, "{method}, {solver}: {time_s}");
+                    assert_eq!(components, ["R2"], "{method}, {solver}");
+                }
+                other => panic!("{method}, {solver}: {other:?}"),
+            }
+            // With the gap elsewhere the same circuit has a solution, 7 A in
+            // segment 1. The currents stay below 100 V x 10 ns / 21 mH = 0.05 mA:
+            // the resistances take less than 5 mV.
+            let (rows, _) = run_rows(fed_by_a_weak_pair(method, solver, &gap(5.0)));
+            for row in &rows {
+                assert!((row[0] - 70.0).abs() < 5e-3, "{method}, {solver}: {row:?}");
+                assert!((row[1] - 6.8).abs() < 5e-4, "{method}, {solver}: {row:?}");
+            }
+        }
+    }
+}
+
+/// A run in which the calls `none` of the second solution at t = 0+ give no
+/// solution: its rows, how it ended, and the number of calls.
+#[allow(clippy::type_complexity)]
+fn without_second(
+    sim: Simulator,
+    none: std::ops::Range<usize>,
+) -> (Vec<Vec<f64>>, Result<(), SimError>, usize) {
+    super::start::tests::give_none(none);
+    let mut rows = Vec::new();
+    let result = sim.run(|_, row| {
+        rows.push(row.to_vec());
+        Ok(())
+    });
+    let calls = super::start::tests::calls();
+    super::start::tests::give_none(0..0);
+    (rows, result.map(|_| ()), calls)
+}
+
+#[test]
+fn a_part_solved_by_sums_never_ends_a_stage_with_the_nodal_equations() {
+    // V(x) = 70 V whatever R2 does, and R2 takes 7 A. Once sums have solved the
+    // part, any one call of the second solution gives nothing, or all from one
+    // on: the run has these values or stops at t = 0+, because rounding alone
+    // fixes V(x) in the nodal equations.
+    type Build = fn(&str, &str) -> Simulator;
+    let circuits: [(Build, f64); 3] = [
+        (
+            |m, s| fed_by_a_weak_pair(m, s, &[(f64::INFINITY, 1.0, 0.0)]),
+            7.0,
+        ),
+        (
+            |m, s| fed_by_a_weak_pair(m, s, &[(5.0, 1.0, 0.0), (f64::INFINITY, 1.0, 0.2)]),
+            6.8,
+        ),
+        // 1 A at 1 V, 9 A at 2 V, 9.1 A at 3 V: from the segment at 0 V to the last (7 V)
+        // and back (-18 V) for ever, until the common search finds the solution
+        // between them, 1 V + 6 A / 8 S.
+        (
+            |m, s| {
+                let table = r#""type": "nonlinear_resistor", "characteristic": {"type": "table",
+                    "voltage_v": [0.0, 1.0, 2.0, 3.0], "current_a": [0.0, 1.0, 9.0, 9.1]}"#;
+                weak_pair(m, s, table)
+            },
+            1.75,
+        ),
+    ];
+    for (build, volts) in circuits {
+        for method in ["2s-dirk", "trapezoidal"] {
+            for solver in ["dense", "sparse"] {
+                let check = |none: std::ops::Range<usize>| {
+                    let what = format!("{method}, {solver}, {volts} V, {none:?}");
+                    let (rows, result, calls) = without_second(build(method, solver), none);
+                    for row in &rows {
+                        assert!((row[0] - 70.0).abs() < 5e-3, "{what}: {row:?}");
+                        assert!((row[1] - volts).abs() < 5e-4, "{what}: {row:?}");
+                    }
+                    if let Err(e) = &result {
+                        assert!(rows.is_empty(), "{what}: {rows:?}");
+                        let e = e.to_diagnostic();
+                        assert!(e.code == "E205" || e.code == "E208", "{what}: {e:?}");
+                    }
+                    (result.is_ok(), calls)
+                };
+                let (completed, calls) = check(0..0);
+                assert!(completed && calls > 0, "{method}, {solver}, {volts} V");
+                assert!(!check(0..usize::MAX).0, "{method}, {solver}, {volts} V");
+                // The last calls can be those of the trial of the start, a run
+                // of its own that may fail.
+                for from in 0..calls {
+                    check(from..from + 1);
+                    check(from..usize::MAX);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_part_solved_by_sums_is_known_in_a_trial_over_a_wider_interval() {
+    // Behind a line from s, a vccs cancels 10 ohm, 5 ohm and C / eps of a
+    // capacitor at the first interval of t = 0+ only, down to the rounding of
+    // the three: its second solution is singular there for some C, after the
+    // sums have solved the weak pair, and t = 0+ is solved again over a wider
+    // interval (W222). Under 2S-DIRK each trial asks once for the second
+    // solution of the pair, and only the first of all comes before the part is
+    // known. Where the next gives nothing the run stops.
+    let build = |farads: f64| {
+        let siemens = 0.1 + 0.2 + farads / 1e-15;
+        let line = r#""length_km": 60.0, "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]],
+            "inductance_h_per_km": [[1e-3]], "capacitance_f_per_km": [[1e-8]]}"#;
+        let more = format!(
+            r#""type": "resistor", "resistance_ohm": 1.0}},
+              {{"type": "bergeron_line", "name": "T", "nodes": [["s"], ["p"]], {line}}},
+              {{"type": "resistor", "name": "Rp", "nodes": ["p", "gnd"], "resistance_ohm": 300.0}},
+              {{"type": "resistor", "name": "Ra", "nodes": ["n", "gnd"], "resistance_ohm": 10.0}},
+              {{"type": "resistor", "name": "Rb", "nodes": ["n", "gnd"], "resistance_ohm": 5.0}},
+              {{"type": "vccs", "name": "Gn", "control": ["n", "gnd"], "output": ["gnd", "n"],
+                "transconductance_s": {siemens}}},
+              {{"type": "capacitor", "name": "C", "nodes": ["n", "gnd"], "capacitance_f": {farads}"#
+        );
+        weak_pair("2s-dirk", "dense", &more)
+    };
+    let mut known = 0;
+    for k in 1..=40 {
+        let farads = 7e-17 * k as f64;
+        let (rows, result, calls) = without_second(build(farads), 0..0);
+        if result.is_err() || calls == 0 {
+            continue;
+        }
+        known += 1;
+        assert!((rows[0][0] - 70.0).abs() < 5e-3, "{farads} F");
+        let (rows, result, _) = without_second(build(farads), 0..usize::MAX);
+        assert!(rows.is_empty(), "{farads} F: {:?}", rows[0]);
+        assert_eq!(result.unwrap_err().to_diagnostic().code, "E208");
+    }
+    assert!(known > 0);
+}
+
+#[test]
+fn a_dropped_trial_of_the_start_leaves_no_warning_of_its_solution() {
+    // Two circuits of their own. In the second, as above, the second solution is
+    // singular at the first interval of t = 0+ for some C, and t = 0+ is solved again
+    // over a wider one (W222). In that first trial nothing confirms the solution of the
+    // first circuit; in the trial that is taken the second solution does. W226 told of the
+    // dropped trial. Where nothing confirms the solution that is taken, it does so.
+    let run = |farads: f64, none: std::ops::Range<usize>| {
+        let siemens = 0.1 + 0.2 + farads / 1e-15;
+        let text = format!(
+            r#"{{"format": "openkeito-model", "version": "0.24",
+                "simulation": {{"time_step_s": 1e-9, "end_time_s": 1e-8, "method": "2s-dirk", "linear_solver": "dense"}},
+                "components": [
+                  {{"type": "voltage_source", "name": "E", "nodes": ["s", "gnd"], "waveform": {{"type": "dc", "value": 1.0}}}},
+                  {{"type": "resistor", "name": "R", "nodes": ["s", "gnd"], "resistance_ohm": 1.0}},
+                  {{"type": "resistor", "name": "Ra", "nodes": ["n", "gnd"], "resistance_ohm": 10.0}},
+                  {{"type": "resistor", "name": "Rb", "nodes": ["n", "gnd"], "resistance_ohm": 5.0}},
+                  {{"type": "vccs", "name": "Gn", "control": ["n", "gnd"], "output": ["gnd", "n"],
+                    "transconductance_s": {siemens}}},
+                  {{"type": "capacitor", "name": "C", "nodes": ["n", "gnd"], "capacitance_f": {farads}}}
+                ],
+                "outputs": [{{"type": "node_voltage", "node": "s"}}]}}"#
+        );
+        let model = openkeito_model::load_str(&text).unwrap().model;
+        let sim = Simulator::from_model(&model).unwrap();
+        super::start::tests::give_none(none);
+        super::start::tests::second_start();
+        let result = sim.run(|_, _| Ok(()));
+        let calls = super::start::tests::calls();
+        super::start::tests::give_none(0..0);
+        let codes = |stats: RunStats| stats.warnings.iter().map(|w| w.code).collect::<Vec<_>>();
+        (result.map(codes).unwrap(), calls)
+    };
+    let mut widened = 0;
+    for k in 1..=40 {
+        let farads = 7e-17 * k as f64;
+        // Four calls: both circuits in the first trial and in the one that is taken.
+        if run(farads, 0..0) != (vec!["W222"], 4) {
+            continue;
+        }
+        widened += 1;
+        assert_eq!(run(farads, 0..1).0, ["W222"], "{farads} F");
+        let taken = run(farads, 2..3).0;
+        assert_eq!(taken, ["W222", "W226"], "{farads} F");
+    }
+    assert!(widened > 0);
+}
+
+#[test]
 fn a_circuit_without_such_elements_is_not_iterated() {
     let sim = divider("2s-dirk", 6.0);
     assert!(sim.operating_points.is_empty());
@@ -289,8 +578,10 @@ impl Element for Controlled {
         "J1"
     }
     fn stamp(&self, _alpha: f64, _m: &mut dyn Stamp) {}
-    fn rhs(&self, _t: f64, _stage: &Stage, b: &mut [f64]) {
-        inject(b, None, self.b, self.held);
+    both_rhs! {
+        fn rhs(&self, _t, _stage, b) {
+            inject(b, None, self.b, self.held);
+        }
     }
     fn current(&self, _k: usize, _t: f64, _stage: &Stage, _x: &[f64]) -> f64 {
         self.held

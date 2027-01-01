@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 use openkeito_model::{LineModes, TRAVEL_TIME_TOLERANCE};
 
 use super::{
-    add, inject, phasor, stamp_conductance_matrix, volt, Element, LinkEnds, Mat, Node, Stage,
+    add, both_rhs, inject, phasor, stamp_conductance_matrix, volt, Element, LinkEnds, Mat, Node,
+    Stage,
 };
 use crate::linalg::{Complex64, Stamp};
 use crate::sim::Stages;
@@ -143,6 +144,27 @@ const LOCK_ACTIONS: u32 = 8;
 /// stages so where a cell of one stage reads it.
 const GAMMA: f64 = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
 
+/// What stage `rank` of a cell of two stages, `length` long, reads from a cell of
+/// two stages `of` long, whose values are `values`: their mean by the weights b of
+/// the method, and of the distance of its own value from it the share
+/// `length / of`, at most all of it. A wave that rises over the long cell rises
+/// over a part of it in proportion. With the whole distance every part of the long
+/// cell would see the wave jump as over all of it however short it is, and a diode
+/// at the end of the line would switch in every part, down to the shortest (#438).
+/// The mean is the projection onto equal values that is orthogonal in the inner
+/// product of the energy bound, so any share from 0 to 1 keeps the bound
+/// (docs/numerical-method.md, "Remap after the lock").
+#[inline(always)]
+fn stage_of_part(values: [f64; 2], rank: usize, length: f64, of: f64) -> f64 {
+    let share = length / of;
+    // Cells of one length, but for the rounding of their ends.
+    if share >= 1.0 - 1e-9 {
+        return values[rank];
+    }
+    let mean = (1.0 - GAMMA) * values[0] + GAMMA * values[1];
+    mean + share * (values[rank] - mean)
+}
+
 /// The cell that a stage reads by `LineConst::remap`: the step of the
 /// method that the stage belongs to, from `t0` to `t1` (in steps from
 /// t = 0), the number of the stage in it, and the number of its stages
@@ -188,8 +210,9 @@ enum Action {
     Taken(u8),
     /// The sample of the value just after the action has this number and
     /// place (in steps from t = 0), and holds the value of the first
-    /// solution after the action, which lies at the second place.
-    Sampled(u64, f64, f64),
+    /// solution after the action, which lies at the second place. The third is
+    /// the place that this solution was solved for (`History::solved_for`).
+    Sampled(u64, f64, f64, f64),
 }
 
 /// The history term of the stage that was solved last, so that the right-hand
@@ -683,6 +706,11 @@ struct History<const M: usize> {
     /// (number of samples, step, `action`, `last_mark`, `acted`,
     /// `last_act`, `actions`, `cell`) stored by `save`.
     saved: Saved,
+    /// The samples that the next solution changes (`Action::Sampled`), as `save`
+    /// found them: the number of the first, and their values.
+    saved_samples: Option<(u64, [Option<Waves<M>>; 2])>,
+    /// The time step (s), known once a step is split (`begin_part`).
+    step_s: f64,
     /// The part of the present time step being solved, when the step is
     /// split at a switching instant (`begin_part`): its start and its length
     /// as fractions of the time step, and whether it ends at the grid point.
@@ -770,6 +798,8 @@ impl<const M: usize> History<M> {
             actions: [0; 2],
             cell: (0.0, 0),
             saved: NOTHING_SAVED,
+            saved_samples: None,
+            step_s: 0.0,
             part: None,
             places: [None; 2],
             at_places: Vec::new(),
@@ -936,9 +966,10 @@ impl<const M: usize> History<M> {
                         *last = at;
                     }
                 }
-                self.action = Action::Sampled(total, at, position);
+                self.action =
+                    Action::Sampled(total, at, position, self.solved_for(stage, at, position));
             }
-            Action::Sampled(number, at, first) => {
+            Action::Sampled(number, at, first, solved_for) => {
                 // The second solution after the action: the value just
                 // after it is on the straight line through the two. A wave
                 // that jumps with the action and is then level stays as it
@@ -946,7 +977,7 @@ impl<const M: usize> History<M> {
                 // behind an inductance) is taken back to it, to second
                 // order.
                 self.action = Action::None;
-                if number >= self.dropped && position > first {
+                if number >= self.dropped && position > first && position > solved_for {
                     self.edits += 1;
                     self.changed = self.changed.map(|c| c.min(number));
                     // A sample of an earlier step: the other end reads its
@@ -958,7 +989,7 @@ impl<const M: usize> History<M> {
                         let before = self.samples[(number - self.dropped) as usize].a;
                         self.undone = Some((self.step, number, before));
                     }
-                    let back = (first - at) / (position - first);
+                    let back = (solved_for - at) / (position - solved_for);
                     let after = &mut self.samples[(number - self.dropped) as usize].a;
                     for end in 0..2 {
                         for k in 0..n {
@@ -1034,7 +1065,21 @@ impl<const M: usize> History<M> {
         self.at_places_of(step as i64)
     }
 
+    /// The place that the first solution after an action at `at` was solved for,
+    /// in a part that ends at `position`. A part whose matrix is refused is solved
+    /// by one stage of backward Euler with the coefficient of a longer part
+    /// (`Stages::stiff_part`): what it gives lies as far from the action as that
+    /// one is long. Any other first stage reaches `position`.
+    fn solved_for(&self, stage: &Stage, at: f64, position: f64) -> f64 {
+        if self.part.is_some() && stage.time_fraction == 1.0 && stage.c == 0.0 {
+            position.max(at + 1.0 / (stage.alpha * self.step_s))
+        } else {
+            position
+        }
+    }
+
     fn begin_part(&mut self, h: f64, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
+        self.step_s = h;
         self.part = Some((
             t_start / h - self.step as f64,
             (t_end - t_start) / h,
@@ -1054,6 +1099,13 @@ impl<const M: usize> History<M> {
             self.actions,
             self.cell,
         );
+        self.saved_samples = match self.action {
+            Action::Sampled(number, ..) if number >= self.dropped => {
+                let i = (number - self.dropped) as usize;
+                Some((number, [i, i + 1].map(|i| self.samples.get(i).map(|s| s.a))))
+            }
+            _ => None,
+        };
     }
 
     fn restore(&mut self) {
@@ -1067,6 +1119,16 @@ impl<const M: usize> History<M> {
         self.last_act = last_act;
         self.samples
             .truncate(samples.saturating_sub(self.dropped) as usize);
+        // The solution given up may have been the second one after an action.
+        if let Some((number, values)) = self.saved_samples.filter(|s| s.0 >= self.dropped) {
+            let from = (number - self.dropped) as usize;
+            for (sample, a) in self.samples.range_mut(from..).zip(values) {
+                if let Some(a) = a {
+                    sample.a = a;
+                }
+            }
+            self.changed = self.changed.map(|c| c.min(number));
+        }
         let total = self.dropped + self.samples.len() as u64;
         self.changed = self.changed.map(|c| c.min(total));
         self.step = step;
@@ -1480,7 +1542,8 @@ impl<const M: usize> LineConst<M> {
     /// step: the samples up to one that ends a step of the method, marks
     /// left out) that overlaps the cell moved back by the travel time,
     /// weighted by the length of the overlap over that of the cell, with
-    /// its value of the same stage. From a cell of two stages to one of one
+    /// its value of the same stage, nearer to the mean of the two where the cell
+    /// that reads is the shorter (`stage_of_part`). From a cell of two stages to one of one
     /// the weights b of the method, (1 - gamma) and gamma; from one of one
     /// to one of two its value for both stages. The weights are not
     /// negative, the same for every stage, add up to 1 for a cell read, and
@@ -1552,7 +1615,8 @@ impl<const M: usize> LineConst<M> {
             let x = if cell.stages == 1 {
                 (1.0 - GAMMA) * v[0][end][k] + GAMMA * v[1][end][k]
             } else {
-                v[cell.role.min(1)][end][k]
+                let values = [v[0][end][k], v[1][end][k]];
+                stage_of_part(values, cell.role.min(1), length, 1.0)
             };
             let (start, stop) = (step as f64, step as f64 + 1.0);
             let (lo, hi) = (a.max(start), b.min(stop));
@@ -1612,7 +1676,9 @@ impl<const M: usize> LineConst<M> {
                 if hi > lo {
                     let x = match (count, cell.stages) {
                         (2, 1) => (1.0 - GAMMA) * values[0] + GAMMA * values[1],
-                        (2, _) => values[cell.role.min(1)],
+                        (2, _) => {
+                            stage_of_part(values, cell.role.min(1), length, place - cell_start)
+                        }
                         (1, _) => values[0],
                         _ => last,
                     };
@@ -2277,13 +2343,14 @@ impl<const M: usize> BergeronLine<M> {
         }
     }
 
-    /// The place (in time steps from t = 0) of the action and of the first
-    /// solution after it, while the value just after the action waits for
-    /// the second solution (see `record`).
+    /// The places (in time steps from t = 0) of the action, of the first
+    /// solution after it and that this was solved for (`Action::Sampled`),
+    /// while the value just after the action waits for the second solution
+    /// (see `record`).
     #[inline]
-    pub(crate) fn action_sampled(&self) -> Option<(f64, f64)> {
+    pub(crate) fn action_sampled(&self) -> Option<(f64, f64, f64)> {
         match self.hist.action {
-            Action::Sampled(_, at, first) => Some((at, first)),
+            Action::Sampled(_, at, first, solved_for) => Some((at, first, solved_for)),
             _ => None,
         }
     }
@@ -2295,7 +2362,7 @@ impl<const M: usize> BergeronLine<M> {
     /// action back along the straight line through the two solutions. Only
     /// the ends in `ends` (bits as in `Sample::marks`) are replaced.
     pub(crate) fn amend_after_action(&mut self, ends: u8, just_after: Waves<M>, first: Waves<M>) {
-        if let Action::Sampled(number, _, _) = self.hist.action {
+        if let Action::Sampled(number, ..) = self.hist.action {
             self.hist.edits += 1;
             for (k, a) in [(number, just_after), (number + 1, first)] {
                 if k >= self.hist.dropped {
@@ -2563,11 +2630,13 @@ impl<const M: usize> Element for BergeronLine<M> {
             stamp_conductance_matrix(m, nodes, &[None; M], &self.c.g, self.c.n);
         }
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        let j = self.history(stage).j;
-        for (nodes, j) in self.c.ends.iter().zip(&j) {
-            for (node, j) in nodes.iter().zip(j).take(self.c.n) {
-                inject(b, *node, None, -j);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            let j = self.history(stage).j;
+            for (nodes, j) in self.c.ends.iter().zip(&j) {
+                for (node, j) in nodes.iter().zip(j).take(self.c.n) {
+                    inject(b, *node, None, -j);
+                }
             }
         }
     }
@@ -2595,11 +2664,7 @@ impl<const M: usize> Element for BergeronLine<M> {
     }
     fn begin_part(&mut self, t_start: f64, t_end: f64, ends_at_grid_point: bool) {
         let h = self.c.step_s;
-        self.hist.part = Some((
-            t_start / h - self.hist.step as f64,
-            (t_end - t_start) / h,
-            ends_at_grid_point,
-        ));
+        self.hist.begin_part(h, t_start, t_end, ends_at_grid_point);
         if let Some(apart) = &mut self.apart {
             apart.hist.begin_part(h, t_start, t_end, ends_at_grid_point);
             apart.synced_steps = 0;
@@ -3368,6 +3433,112 @@ mod tests {
         assert_eq!(received(&l, &stages.regular[1]), 2.0 * v(7.0));
     }
 
+    /// An action 0.04 of a step before grid point 3, on a line of 2 steps at
+    /// 1 V. The part up to the grid point is solved with the coefficient of one
+    /// of 0.05 and gives 3 V; every step after it, in half steps, `v(place)`.
+    /// The solutions of the first step after it that are in `given_up` come
+    /// before the last one and are taken back.
+    fn after_a_short_part(given_up: &[f64], v: impl Fn(f64) -> f64) -> (BergeronLine, Stages) {
+        after_a_part_solved_as(0.05, given_up, v)
+    }
+
+    /// `after_a_short_part` with the coefficient of a part of `wide` of a step.
+    fn after_a_part_solved_as(
+        wide: f64,
+        given_up: &[f64],
+        v: impl Fn(f64) -> f64,
+    ) -> (BergeronLine, Stages) {
+        let (mut l, stages) = started(2e-5, Method::TwoStageDirk, 1.0);
+        let h = stages.time_step_s;
+        for _ in 0..2 {
+            step(&mut l, &stages.regular, |_| 1.0);
+        }
+        l.begin_part(2.0 * h, 2.96 * h, false);
+        for stage in &stages.regular {
+            let x = solution(&l, stage, 1.0);
+            l.advance(stage, &x);
+        }
+        l.after_action();
+        l.begin_part(2.96 * h, 3.0 * h, true);
+        let wide = Stage {
+            alpha: 1.0 / (wide * h),
+            c: 0.0,
+            time_fraction: 1.0,
+            commit: true,
+        };
+        let x = solution(&l, &wide, 3.0);
+        l.advance(&wide, &x);
+        l.save();
+        for &v in given_up {
+            step(&mut l, &stages.half_steps, |_| v);
+            l.restore();
+        }
+        step(&mut l, &stages.half_steps, &v);
+        (l, stages)
+    }
+
+    #[test]
+    fn a_solution_given_up_after_an_action_leaves_no_trace() {
+        // Bit by bit, whatever was tried before.
+        let samples = |given_up: &[f64]| {
+            let (l, _) = after_a_short_part(given_up, |place| place);
+            let all = l.hist.samples.iter();
+            all.map(|s| (s.fraction, s.marks, s.a.map(|a| a.map(f64::to_bits))))
+                .collect::<Vec<_>>()
+        };
+        let alone = samples(&[]);
+        for given_up in [&[100.0][..], &[100.0, -7.0], &[1e9]] {
+            assert_eq!(samples(given_up), alone, "{given_up:?}");
+        }
+    }
+
+    #[test]
+    fn the_value_after_an_action_is_taken_back_from_where_the_first_solution_belongs() {
+        // The circuit gives 3 V + 2 V per step from 2.96 + 0.05 = 3.01 on: a
+        // straight line that begins at the action with 3 - 2 * 0.05 = 2.9 V. The
+        // wave of an open end is twice its voltage.
+        let (l, _) = after_a_short_part(&[], |place| 3.0 + 2.0 * (place - 3.01));
+        let mark = l.hist.samples.iter().find(|s| s.marks != 0).unwrap();
+        assert!((mark.fraction - 0.96).abs() < 1e-12, "{}", mark.fraction);
+        assert!((mark.a[0][0] - 5.8).abs() < 1e-12, "{}", mark.a[0][0]);
+    }
+
+    #[test]
+    fn a_second_solution_before_the_place_of_the_first_leaves_it() {
+        // The first solution belongs to 2.96 + 0.8 = 3.76, the second one to 3.5:
+        // the straight line through the two does not lead back to the action.
+        let (l, _) = after_a_part_solved_as(0.8, &[], |_| 7.0);
+        let mark = l.hist.samples.iter().find(|s| s.marks != 0).unwrap();
+        assert_eq!(mark.a[0][0], 6.0);
+    }
+
+    #[test]
+    fn restore_takes_back_what_a_frequency_dependent_line_replaced() {
+        // Such a line replaces both samples, the value just after the action and
+        // the first solution (`amend_after_action`), before the second solution.
+        let (mut l, _) = after_a_short_part(&[], |place| place);
+        l.after_action();
+        let h = 1e-5;
+        let part = Stages::new(Method::TwoStageDirk, h);
+        l.begin_part(4.0 * h, 4.3 * h, false);
+        let x = solution(&l, &part.regular[1], 5.0);
+        l.advance(&part.regular[1], &x);
+        l.save();
+        let values = |l: &BergeronLine| l.hist.samples.iter().map(|s| s.a).collect::<Vec<_>>();
+        let before = values(&l);
+        l.amend_after_action(BOTH_ENDS, [[7.0; 3]; 2], [[8.0; 3]; 2]);
+        assert_eq!(
+            values(&l)
+                .iter()
+                .zip(&before)
+                .filter(|(a, b)| a != b)
+                .count(),
+            2
+        );
+        l.restore();
+        assert_eq!(values(&l), before);
+    }
+
     #[test]
     fn an_action_leaves_the_values_before_and_after_it_at_its_grid_point() {
         // tau = 2 steps. 1 V up to grid point 3, where an action takes
@@ -3701,6 +3872,78 @@ mod tests {
             };
             let got = l.c.remap(&l.hist, 0, 0, cell);
             assert!((got - 2.0 * v(12.5)).abs() < 1e-13 * got, "{role}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_cell_sees_its_share_of_the_change_over_the_cell() {
+        // A wave a + b t on regular steps, read by parts within one of them: the
+        // two stages of a part differ by the change over the part, however short it
+        // is (#438), and their mean by the weights b is that of the step. A part as
+        // long as the step reads its values themselves, to the bit.
+        let q = 10.1;
+        let v = |place: f64| 1.0 + 0.25 * place;
+        let (mut l, stages) = started(q * 1e-5, Method::TwoStageDirk, v(0.0));
+        for _ in 0..14 {
+            step(&mut l, &stages.regular, v);
+        }
+        // The whole step 5 one travel time back.
+        let read = |t0: f64, t1: f64| {
+            [0, 1].map(|role| {
+                let cell = ReadCell {
+                    t0: t0 + q,
+                    t1: t1 + q,
+                    role,
+                    stages: 2,
+                };
+                l.c.remap(&l.hist, 0, 0, cell)
+            })
+        };
+        for (t0, length) in [(5.0, 0.6), (5.3, 0.3), (5.3, 1e-3), (5.999, 1e-6)] {
+            let [first, second] = read(t0, t0 + length);
+            let change = 2.0 * 0.25 * (1.0 - GAMMA) * length;
+            assert!(
+                (second - first - change).abs() < 1e-13,
+                "{length}: {first} {second}"
+            );
+            let mean = (1.0 - GAMMA) * first + GAMMA * second;
+            assert!((mean - 2.0 * v(5.5)).abs() < 1e-13, "{length}: {mean}");
+        }
+        let whole = read(5.0, 6.0);
+        assert!((whole[0] - 2.0 * v(5.0 + GAMMA)).abs() < 1e-13);
+        assert!((whole[1] - 2.0 * v(6.0)).abs() < 1e-13);
+        assert_eq!(super::stage_of_part([3.0, 7.0], 0, 0.4, 0.4), 3.0);
+        assert_eq!(super::stage_of_part([3.0, 7.0], 1, 0.9, 0.4), 7.0);
+    }
+
+    #[test]
+    fn no_cut_of_a_cell_reads_more_than_the_cell_holds() {
+        // The norm of the energy bound, |x|^2 = x' M x with M = [[2 g, 1 - 3 g],
+        // [1 - 3 g, 4 g - 1]]: the parts of a cell, weighted by their lengths,
+        // read at most what the cell holds, for any values and any cut.
+        let g = GAMMA;
+        let norm = |x: [f64; 2]| {
+            2.0 * g * x[0] * x[0]
+                + 2.0 * (1.0 - 3.0 * g) * x[0] * x[1]
+                + (4.0 * g - 1.0) * x[1] * x[1]
+        };
+        for k in 0..200 {
+            let angle = 0.0314 * f64::from(k);
+            let values = [angle.cos(), angle.sin()];
+            for cut in [
+                vec![1.0],
+                vec![0.5, 0.5],
+                vec![0.9, 0.1],
+                vec![0.2, 0.7, 0.1],
+            ] {
+                let read: f64 = cut
+                    .iter()
+                    .map(|&r| {
+                        r * norm([0, 1].map(|rank| super::stage_of_part(values, rank, r, 1.0)))
+                    })
+                    .sum();
+                assert!(read <= norm(values) + 1e-14, "{values:?} {cut:?}");
+            }
         }
     }
 

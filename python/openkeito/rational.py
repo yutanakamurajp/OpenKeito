@@ -99,12 +99,22 @@ def _real_rows(a: np.ndarray, b: np.ndarray, w: np.ndarray):
     return np.vstack([a.real, a.imag]), np.concatenate([b.real, b.imag])
 
 
+def _least_squares(a: np.ndarray, b: np.ndarray, rcond: float | None) -> np.ndarray:
+    """numpy's least squares, tried again with the columns in reverse order
+    when its SVD does not converge: the iteration of LAPACK gives up on a
+    rare matrix of finite numbers and full rank (one was seen under Linux),
+    and the same problem with other rounding goes through."""
+    try:
+        return np.linalg.lstsq(a, b, rcond=rcond)[0]
+    except np.linalg.LinAlgError:
+        return np.linalg.lstsq(a[:, ::-1], b, rcond=rcond)[0][::-1]
+
+
 def _lstsq(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Least squares with the columns scaled to length 1."""
     scale = np.linalg.norm(a, axis=0)
     scale[scale == 0.0] = 1.0
-    x, *_ = np.linalg.lstsq(a / scale, b, rcond=None)
-    return x / scale
+    return _least_squares(a / scale, b, None) / scale
 
 
 def _residues(coefficients: np.ndarray, poles: np.ndarray) -> np.ndarray:
@@ -307,8 +317,7 @@ def _scaled_lstsq(a: np.ndarray, b: np.ndarray, rcond: float | None = None) -> n
     below `rcond` times the largest are dropped (None: rounding only)."""
     scale = np.linalg.norm(a, axis=0)
     scale[scale == 0.0] = 1.0
-    x, *_ = np.linalg.lstsq(a / scale, b, rcond=rcond)
-    return (x.T / scale).T
+    return (_least_squares(a / scale, b, rcond).T / scale).T
 
 
 def _stack(a: np.ndarray) -> np.ndarray:

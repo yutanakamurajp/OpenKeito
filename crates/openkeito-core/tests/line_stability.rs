@@ -16,7 +16,11 @@
 //!   straight line of the same place under the trapezoidal rule), and a
 //!   network of lines with diodes whose half steps are cells of one stage,
 //!   stay bounded (docs/adr/0007).
-//! - A circuit that grows by itself completes with W223.
+//! - A circuit that grows by itself completes with W223; a source that
+//!   starts late from 0 has none.
+//! - The current of a diode at the far end of a line does not flow backwards
+//!   while the short parts of a step read the waves of long ones (issue #438,
+//!   docs/adr/0044).
 //! - A `phase_domain_line` of 6 conductors, 2.9 km, whose P_g convolved
 //!   over the whole step grew without bound under 2S-DIRK, stays bounded
 //!   with the convolution per stage.
@@ -455,6 +459,45 @@ fn a_circuit_that_grows_by_itself_completes_with_w223() {
 }
 
 #[test]
+fn a_source_that_starts_late_from_0_has_no_w223() {
+    // A source on a resistor, 0 V until 91 to 99 % of the run: from there on a
+    // constant 100 V, or a straight line up to the end. Neither diverges
+    // (#341), whatever the method and the division of the circuit.
+    for percent in [91, 94, 95, 96, 99] {
+        let start = percent as f64 * 1e-4;
+        for waveform in [
+            json!({"type": "step", "before": 0.0, "after": 100.0, "time_s": start}),
+            json!({"type": "ramp", "peak": 100.0, "front_time_s": 1e-2, "start_time_s": start}),
+        ] {
+            for method in ["2s-dirk", "trapezoidal"] {
+                for partitioning in ["off", "auto", "every_line"] {
+                    let r = run(&json!({
+                        "format": "openkeito-model",
+                        "version": "0.24",
+                        "simulation": {"time_step_s": 1e-5, "end_time_s": 1e-2,
+                            "initialization": "none", "method": method,
+                            "partitioning": partitioning},
+                        "components": [
+                            {"type": "voltage_source", "name": "E", "nodes": ["a", "gnd"],
+                             "waveform": waveform},
+                            {"type": "resistor", "name": "R", "nodes": ["a", "gnd"],
+                             "resistance_ohm": 10.0},
+                        ],
+                    }));
+                    // It did start before the end.
+                    assert!(r.rows.last().unwrap()[r.col("V(a)")] > 0.5);
+                    assert!(
+                        r.stats.warnings.iter().all(|w| w.code != "W223"),
+                        "{waveform} {method} {partitioning}: {:?}",
+                        r.stats.warnings
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_phase_domain_line_that_grew_without_the_convolution_per_stage_stays_bounded() {
     // A fit of a prototype of the line (6 conductors, 2.9 km, rho 3000 ohm m,
     // groups of 10.67 and 9.585 us, under its rule of that time) between
@@ -601,4 +644,71 @@ fn the_trapezoidal_rule_keeps_the_straight_line_of_the_same_place_after_the_lock
     assert!(r.stats.events.len() > 1000);
     assert!(g <= 3.0, "{g}");
     assert!(r.stats.warnings.iter().all(|w| w.code != "W223"));
+}
+
+/// A dc source behind a switch (closed from `close` to `open`) and a diode to gnd
+/// at one end of an overhead line of 3.6 km (1.24 steps), and at the other a diode
+/// that charges a capacitor with a load.
+fn charging_line(close: f64, open: f64, partitioning: &str) -> Value {
+    let step = |name: &str, t: f64| json!({ "type": "step", "name": name, "time_s": t, "before": 0.0, "after": 1.0 });
+    let resistor = |name: &str, a: &str, r: f64| json!({ "type": "resistor", "name": name, "nodes": [a, "gnd"], "resistance_ohm": r });
+    let diode = |name: &str, a: &str, b: &str| {
+        json!({ "type": "diode", "name": name, "nodes": [a, b],
+                "on_resistance_ohm": 0.02, "off_resistance_ohm": 1e8 })
+    };
+    json!({
+        "format": "openkeito-model", "version": "0.24",
+        "simulation": { "time_step_s": 1e-5, "end_time_s": 2e-3, "method": "2s-dirk",
+                        "switching": "interpolated", "initialization": "none",
+                        "partitioning": partitioning },
+        "components": [
+            { "type": "voltage_source", "name": "E", "nodes": ["p", "gnd"],
+              "waveform": { "type": "dc", "value": 20e3 } },
+            { "type": "controlled_switch", "name": "Q", "nodes": ["p", "x"], "gate": "g",
+              "on_resistance_ohm": 0.02, "off_resistance_ohm": 1e8 },
+            diode("DF", "gnd", "x"),
+            { "type": "bergeron_line", "name": "LN", "nodes": [["x"], ["z"]], "length_km": 3.6,
+              "per_km": { "type": "matrix", "resistance_ohm_per_km": [[0.3]],
+                          "inductance_h_per_km": [[1.36e-3]],
+                          "capacitance_f_per_km": [[8.7e-9]] } },
+            diode("DZ", "z", "c"),
+            { "type": "capacitor", "name": "CC", "nodes": ["c", "gnd"],
+              "capacitance_f": 80e-9, "initial_voltage_v": 4500.0 },
+            resistor("RC", "c", 150.0),
+            resistor("RZ", "z", 5000.0),
+        ],
+        "controls": [
+            step("on", close),
+            step("off", open),
+            { "type": "sum", "name": "g", "inputs": ["on", "off"], "signs": [1.0, -1.0] }
+        ],
+        "outputs": [{ "type": "branch_current", "component": "DZ" }]
+    })
+}
+
+#[test]
+fn a_diode_at_the_end_of_a_line_does_not_switch_in_every_short_part_of_a_step() {
+    // The diodes act more than 8 times, so the line reads by the remap of the cells.
+    // Before (docs/adr/0044) both stages of a short part of a step took the values of
+    // a long cell one travel time back, so the wave jumped by as much in every part
+    // however short: DZ was found to cross zero in every one of them, and the rows
+    // held up to 4.8 A backwards through it while it conducted.
+    for (close, open, before) in [
+        (21e-6, 73e-6, 15655),
+        (23.5e-6, 65e-6, 14288),
+        (26e-6, 65e-6, 401),
+    ] {
+        for partitioning in ["off", "every_line"] {
+            let r = run(&charging_line(close, open, partitioning));
+            let what = format!("{close}, {open}, {partitioning}");
+            assert_eq!(r.stats.parts > 1, partitioning != "off", "{what}");
+            assert!(r.stats.events.len() > 8, "{what}: the line is not locked");
+            let backwards = r.rows.iter().fold(0.0_f64, |m, row| m.max(-row[0]));
+            let factorizations = r.stats.factorizations;
+            eprintln!("{what}: {backwards:.2e} A, {factorizations} factorizations ({before})");
+            assert!(backwards < 1e-3, "{what}: {backwards} A backwards");
+            assert!(factorizations < 400, "{what}: {factorizations}");
+            assert!(r.stats.warnings.iter().all(|w| w.code != "W270"), "{what}");
+        }
+    }
 }

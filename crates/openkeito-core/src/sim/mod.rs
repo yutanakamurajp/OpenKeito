@@ -1,14 +1,21 @@
 //! The time loop: builds the circuit of a model and runs it.
 
+mod accept;
 mod alternation;
+mod corners;
 mod dc;
 mod each;
 mod error;
 mod growth;
+mod islands;
+mod moved;
 mod operating_point;
+mod overshoot;
 mod parts;
 mod pool;
 mod report;
+mod segments;
+mod snubbers;
 mod split;
 mod stages;
 mod start;
@@ -22,23 +29,32 @@ use openkeito_model::{self as model, Diagnostic, Method, Model, ValidatedModel};
 
 use crate::PreparedModel;
 
+use corners::{Corners, Follow, Kink};
 pub use error::{Equations, SimError};
+use islands::{alternation_ratios, Islands, Tried};
+pub use moved::MovedInstantsReport;
 pub use operating_point::MAX_OPERATING_POINT_ITERATIONS;
+use overshoot::{Guard, Ladder, Look};
 use parts::{
     eval_terms, solve_and_check, AfterParts, Counts, Entry, Layout, LinkGroup, Lu, Magnitudes,
-    Outputs, PartError, PartGroup, PartRun, Plain,
+    Outputs, PartError, PartGroup, PartLu, PartRun, Plain,
 };
 use pool::Pool;
 use report::push_event;
 pub use report::{
     ArtificialLineReport, Column, PartBalanceReport, PhasorValue, RunStats, SteadyStateReport,
-    SwitchEvent, ThreadChoiceReport, ThreadDecision, Timing,
+    SwitchEvent, ThreadChoiceReport, ThreadDecision, ThreadSearch, Timing,
 };
+use segments::segments_of;
+use stages::Damping;
 pub use stages::Stages;
+use stages::{Part, StepKind};
 use steady::Steady;
+use switching::gaps_last;
+pub(crate) use switching::SHORT_REVERSAL_S;
 
 use crate::control::{ControlError, Controls, MAX_LOOP_ITERATIONS};
-use crate::element::{DefaultStress, Element, Stage, SwitchAction};
+use crate::element::{DefaultStress, Element, Stage, State, SwitchAction, Tolerance};
 use crate::netlist::{self, ElementSignal, Term};
 
 enum Probe {
@@ -86,6 +102,85 @@ const MAX_DAMPING_EXTENSIONS: u32 = 8;
 /// of the method takes the gap through zero by no more than that.
 const DAMPING_FLOOR: f64 = 1e-6;
 
+/// The largest voltage at t = 0+ over the one of a step that a solution by
+/// sums may have (`Simulator::check_impulse`). In random circuits with ratios
+/// above 1e8 the error of the run was at most 22 times 1.1e-16 of the ratio:
+/// 2.4e-5 here. What the rounding of the first step of the trapezoidal rule
+/// moves in the next has the same limit (`Simulator::check_first_step`):
+/// `IMPULSE` times 1.1e-16, about 1e-6, of the largest voltage.
+const IMPULSE: f64 = 1e10;
+
+/// Whether the matrix of an element depends on the coefficient of the stage: so it is for
+/// everything that integrates (an inductance, a capacitance, a machine), and for nothing else.
+fn integrates(e: &dyn Element, stages: &Stages) -> bool {
+    struct Entries(Vec<(usize, usize, f64)>);
+    impl crate::linalg::Stamp for Entries {
+        fn add(&mut self, row: usize, col: usize, value: f64) {
+            self.0.push((row, col, value));
+        }
+    }
+    // Two that every element is prepared for.
+    let [one, _, two] = stages.alphas().map(|alpha| {
+        let mut entries = Entries(Vec::new());
+        e.stamp(alpha, &mut entries);
+        entries.0
+    });
+    one != two
+}
+
+/// What the node voltages `x1` of the first of two `stages` move in the
+/// solution of the second, each by its own size and added up without signs
+/// (`Simulator::check_first_step`), and the solutions it took. `elements` have
+/// saved their states before the first stage; `outside` is what the elements
+/// outside the part add to the right-hand side of the second.
+fn moved_by_rounding(
+    factors: &crate::linalg::Factors<f64>,
+    elements: &mut [Box<dyn Element>],
+    stages: [&Stage; 2],
+    t2: f64,
+    outside: &[f64],
+    x1: &mut [f64],
+    is_voltage: &[bool],
+) -> (Vec<f64>, u64) {
+    /// The part of itself by which a voltage is moved: small enough for the
+    /// elements that are not linear, and far above the rounding of the states.
+    const MOVED: f64 = 1.0 / (1u64 << 20) as f64;
+    let rhs = |elements: &[Box<dyn Element>]| {
+        let mut b = outside.to_vec();
+        for e in elements {
+            e.rhs(t2, stages[1], &mut b);
+        }
+        b
+    };
+    let still = rhs(elements);
+    let (mut sums, mut change) = (vec![0.0; x1.len()], vec![0.0; x1.len()]);
+    let mut solves = 0;
+    for k in 0..x1.len() {
+        let v = x1[k];
+        if !is_voltage[k] || v == 0.0 {
+            continue;
+        }
+        x1[k] = v + MOVED * v;
+        let scale = v / (x1[k] - v);
+        for e in elements.iter_mut() {
+            e.restore();
+            e.save();
+            e.advance(stages[0], x1);
+        }
+        x1[k] = v;
+        let mut b = rhs(elements);
+        for (b, still) in b.iter_mut().zip(&still) {
+            *b = (*b - still) * scale;
+        }
+        factors.solve(&b, &mut change);
+        solves += 1;
+        for (sum, c) in sums.iter_mut().zip(&change) {
+            *sum += c.abs();
+        }
+    }
+    (sums, solves)
+}
+
 /// A gap that sparked over and is followed by `Simulator::damping`.
 #[derive(Clone, Copy)]
 pub(in crate::sim) struct DampWatch {
@@ -102,10 +197,30 @@ pub(in crate::sim) struct DampWatch {
 /// keeps of its first two steps.
 #[derive(Default)]
 pub(in crate::sim) struct StartProbe {
-    /// The largest ratio of the alternation of a value of the first two
-    /// steps to its smooth change (`alternation_ratio`), when they were
-    /// solved.
-    ratio: Option<f64>,
+    /// For every zone, the largest ratio of the alternation of a value of
+    /// the first two steps to its smooth change (`alternation_ratios`), when
+    /// they were solved.
+    ratios: Option<Vec<f64>>,
+    /// The parts that gave no solution: they are left as they are, and their
+    /// islands are not judged by their values; the others are.
+    failed: Vec<Unsolved>,
+    /// The step that is solved, 1 or 2; 0 before them, at t = 0+, where what
+    /// the start of a run does about an error (a wider interval, a shorter
+    /// trial step) stays as in the run.
+    step: usize,
+}
+
+/// A part without a solution in the probe of a start (`StartProbe::failed`).
+struct Unsolved {
+    part: usize,
+    /// The `StartProbe::step` in which it failed.
+    step: usize,
+    /// The error, where its matrix cannot be used; `None` where its operating
+    /// points did not settle.
+    refused: Option<SimError>,
+    /// The ratio that this says by itself (`Simulator::ratio_of_failure`): 0, or
+    /// infinite where an element was in doubt.
+    ratio: f64,
 }
 
 /// The start of a trapezoidal run takes half steps when a value of the
@@ -113,71 +228,6 @@ pub(in crate::sim) struct StartProbe {
 /// start that is consistent has a ratio of at most 1/4 (a value that starts
 /// as t^2 has exactly that).
 const START_TRIAL_RATIO: f64 = 1.0;
-
-/// The part of the largest value of its kind (voltages, currents) that a
-/// change must have to count in the ratio of the probe: a value that stays
-/// near zero has an alternation of rounding in place of a change.
-const START_TRIAL_FLOOR: f64 = 0.05;
-
-/// The largest ratio of the alternation |x2 - 2 x1 + x0| / 4 of a value of
-/// the first two steps (`x0` at t = 0, then `x1`, `x2`) to its smooth change
-/// |x2 - x0| / 2, the change at least `START_TRIAL_FLOOR` of the largest
-/// value of the kind of the value. The kinds are the voltages and currents
-/// among the unknowns (`voltage`, `current`) and, among the output
-/// columns, those named V(..) and I(..) (`rows`, by `kinds`): the currents
-/// of capacitors and inductors, which are not unknowns, show a start that
-/// the unknowns do not, and the columns are those of the whole circuit
-/// also where it is divided.
-fn alternation_ratio(
-    x: [&[f64]; 3],
-    voltage: &[usize],
-    current: &[usize],
-    rows: [&[f64]; 3],
-    kinds: &[char],
-) -> f64 {
-    let [x0, x1, x2] = x;
-    let [r0, r1, r2] = rows;
-    let big_all = (0..x0.len())
-        .map(|i| x0[i].abs().max(x1[i].abs()).max(x2[i].abs()))
-        .fold(0.0, f64::max);
-    let ratio = |a: f64, s: f64, floor: f64| {
-        let d = s.max(floor);
-        if d > 0.0 {
-            a / d
-        } else {
-            0.0
-        }
-    };
-    let mut worst = 0.0f64;
-    for idx in [voltage, current] {
-        let big = idx
-            .iter()
-            .map(|&i| x0[i].abs().max(x1[i].abs()).max(x2[i].abs()))
-            .fold(0.0, f64::max);
-        let floor = (START_TRIAL_FLOOR * big).max(1e-12 * big_all);
-        for &i in idx {
-            let a = (x2[i] - 2.0 * x1[i] + x0[i]).abs() / 4.0;
-            let s = (x2[i] - x0[i]).abs() / 2.0;
-            worst = worst.max(ratio(a, s, floor));
-        }
-    }
-    for kind in ['V', 'I'] {
-        let idx: Vec<usize> = (0..r0.len().min(kinds.len()))
-            .filter(|&k| kinds[k] == kind)
-            .collect();
-        let big = idx
-            .iter()
-            .map(|&i| r0[i].abs().max(r1[i].abs()).max(r2[i].abs()))
-            .fold(0.0, f64::max);
-        let floor = (START_TRIAL_FLOOR * big).max(1e-12 * big_all);
-        for &i in &idx {
-            let a = (r2[i] - 2.0 * r1[i] + r0[i]).abs() / 4.0;
-            let s = (r2[i] - r0[i]).abs() / 2.0;
-            worst = worst.max(ratio(a, s, floor));
-        }
-    }
-    worst
-}
 
 /// Working vectors of a run.
 pub(in crate::sim) struct Work {
@@ -206,6 +256,8 @@ pub(in crate::sim) struct Work {
     /// The solution of the first of two stages of a step whose parts are
     /// solved on their own (`plain_step`).
     x_first: Vec<f64>,
+    /// The solution at the start of a step that can be solved again from there.
+    x_start: Vec<f64>,
     /// The currents of the links at their ports for every stage of such a
     /// step, written when the step before it ended, and whether they are
     /// those of the step to be solved next.
@@ -343,6 +395,13 @@ struct GridPoint {
     changed: bool,
     /// A diode stopped conducting because its current had crossed zero.
     opened_at_zero: bool,
+    /// A diode that conducted when the instant began is open now, for whatever
+    /// reason.
+    opened: bool,
+    /// Something acted besides the diodes that opened: an element that is no
+    /// diode, or a diode or thyristor that closed. A state of it can
+    /// overshoot. Not set where `Guard::late` applies.
+    cut: bool,
     /// The factors already belong to the matrix of the new states (with the
     /// stage coefficient of the regular stages).
     fresh: bool,
@@ -350,6 +409,8 @@ struct GridPoint {
 
 /// A circuit ready to run once.
 pub struct Simulator {
+    /// Takes the switching events during the run (`send_events_to`).
+    event_receiver: Option<report::EventReceiver>,
     elements: Vec<Box<dyn Element>>,
     steady_state_excluded: Vec<bool>,
     /// True for the elements that start from zero state.
@@ -386,6 +447,14 @@ pub struct Simulator {
     measured_signals: Vec<(usize, usize)>,
     /// Elements whose state follows from the solution (diodes).
     diodes: Vec<usize>,
+    /// The capacitor across each of them (`snubbers::snubbers`).
+    snubbers: Vec<snubbers::Snubber>,
+    /// The thyristors that `watch_reversals` tells of every part of a step.
+    reversals: Vec<usize>,
+    /// One of `reversals` may have something to measure (`Element::awaits_reversal`): an
+    /// element changed its state (`touch`) since the last part of a step that was kept, or a
+    /// reversal was not over at its end. Most parts have neither, and cost one comparison.
+    reversals_due: bool,
     /// Every element with two states (diodes, controlled switches and
     /// thyristors).
     two_state: Vec<usize>,
@@ -420,19 +489,52 @@ pub struct Simulator {
     /// and the first of them that is still to come.
     action_times: Vec<f64>,
     next_action: usize,
+    /// The number of elements that act at times of the model
+    /// (`instant_limit`).
+    acting_on_time: usize,
+    /// The share of the part being solved in the longer one whose stage coefficient
+    /// it takes (`Stages::stiff_part`): for the currents of the row (`record`).
+    row_share: Option<f64>,
+    /// The instants moved away from their commands (W276).
+    moved: moved::Moved,
+    /// Grid points after t = 0 at which a resistance that follows a signal changed: under
+    /// the trapezoidal rule the step from there has backward Euler half steps (W279).
+    /// Where the parts take their own actions, each counts its own.
+    restamped: u64,
+    /// The names of the components of the model.
+    component_names: Vec<String>,
+    /// Which commands the instants of the run have taken.
+    taken: split::Taken,
     /// The time up to which the steps are taken with backward Euler after
-    /// a gap sparked over (`damping`), or after t = 0 under the trapezoidal
-    /// rule (`damp_start`).
+    /// a gap sparked over (`damping`), after an instant without an action
+    /// in a step of which a part was taken again from its very start
+    /// (`step_split`), or after t = 0 under the trapezoidal rule
+    /// (`damp_start`). Set by `damp`.
     damp_until: f64,
+    /// The parts of trapezoidal steps that start before this time take the
+    /// three stages after an action within a step. Set by `follow`.
+    follows: Follow,
+    /// The parts whose start needs no half steps when another part takes
+    /// them (`damp_start`), true for each; empty when there are none, or no
+    /// half steps. For the step after t = 0 where the whole circuit takes
+    /// its steps together (`start_step`).
+    undamped_parts: Vec<bool>,
+    /// The same for the voltage of a gap alone (`damping_of_gap`).
+    gap_until: f64,
+    /// The corners of the sources: which steps of a trapezoidal run follow
+    /// one.
+    corners: Corners,
+    /// Both are found in `prepare_each`: they read the travel times in steps.
+    circuit_corners: corners::CircuitCorners,
     /// While the two stages of a widened t = 0+ run under the trapezoidal
     /// rule, the row and the measured quantities (`w.row`, `w.measured`) that
     /// the stage solved before them wrote are kept: the stages record none
     /// (`attempt_initial`).
     keeps_row: bool,
     /// The model, for the probe of the start of a trapezoidal run
-    /// (`start_trial`), kept until the probe has been made. `None` under
-    /// 2S-DIRK, in a model with dll blocks, in the probe itself and once the
-    /// probe has run.
+    /// (`start_trial`) and for a second start from the steady state
+    /// (`built_again`), kept until the start is over. `None` where neither
+    /// can come, in a model with dll blocks and in the probe itself.
     trial_model: Option<Box<ValidatedModel>>,
     /// False when the caller asked for the start of the trapezoidal rule
     /// without the probe (`with_start_trial`).
@@ -445,6 +547,12 @@ pub struct Simulator {
     /// The gaps whose damping after a sparkover reached
     /// `MAX_DAMPING_EXTENSIONS` (element, number of sparkovers), for W263.
     damp_capped: Vec<(usize, u64)>,
+    /// What a stage can overshoot into (`overshoot.rs`), whether the next
+    /// attempt looks for it, and whether it found it (the last stage is then
+    /// not advanced).
+    guard: Guard,
+    look: Look,
+    overshot: bool,
     method: Method,
     h: f64,
     steps: u64,
@@ -473,9 +581,15 @@ pub struct Simulator {
     /// elements with decoupled ends (the lines) their two zones.
     zones: Vec<[u32; 2]>,
     line_zones: Vec<Option<[u32; 2]>>,
+    /// The islands of the circuit (`damp_start`).
+    islands: Islands,
+    /// The zone of every unknown.
+    unknown_zones: Vec<u32>,
     /// The zones in which a switching action took effect at the present
     /// time, collected until the lines are told (`after_action_all`).
     acted: Vec<bool>,
+    /// What `settle` knows of the present instant.
+    instant: switching::SameInstant,
     /// The elements in the order in which the components of the model made
     /// them, when that is not the order of `elements`.
     order: Option<Vec<usize>>,
@@ -484,11 +598,33 @@ pub struct Simulator {
     /// coefficient (half steps or a split part).
     boundary_regular: Vec<Vec<Entry>>,
     boundary_other: (f64, Vec<Vec<Entry>>),
+    /// The parts that a trial of t = 0+ solved by sums (`PartLu::summed`),
+    /// with the largest voltage of the last trial (`PartLu::largest`).
+    summed_at_start: std::collections::BTreeMap<usize, (f64, usize)>,
+    /// This is the second start of a run (`built_again`), and why the first
+    /// was refused. Its phasors are refined (`steady_state`), and no stage at
+    /// t = 0+ ends with a solution that nothing confirms
+    /// (`parts::RunStart::Second`).
+    refused_before: Option<Box<parts::NotUnique>>,
+    /// The phasors are refined: the circuit was built again (`built_anew`).
+    refined: bool,
+    /// The circuit that the run starts again with, because its row of t = 0 is
+    /// not that of the steady state (`departs`): nothing after that row is done
+    /// with this one.
+    again: Option<Box<Simulator>>,
+    /// t = 0+ was refused (E208) where refined phasors allow the sums
+    /// (`PartLu::refused`), and why: the run starts again.
+    start_again: Option<Box<parts::NotUnique>>,
+    /// The controller outside the run has been called for t = 0: a second
+    /// start would call it again.
+    controller_called: bool,
     linear_solver: model::LinearSolver,
     /// Largest number of threads of the run; with `exact_threads`, the
     /// number to use whatever the size of the parts.
     threads: usize,
     exact_threads: bool,
+    /// Whether the run measures how many of them pay off, and how often.
+    thread_search: ThreadSearch,
     /// For a divided circuit: which part or link computes every output and
     /// measured quantity when the parts are solved on their own. `None` for
     /// a circuit that is one part.
@@ -580,6 +716,16 @@ impl Simulator {
     /// t = 0 on. Errors of the building (a measurement that names no current
     /// or voltage of its component) are returned as diagnostics.
     pub fn prepared(prepared: PreparedModel<'_>) -> Result<Simulator, Vec<Diagnostic>> {
+        Self::prepared_with(prepared, false)
+    }
+
+    /// `prepared`; with `every_output`, whatever outputs the model asks for,
+    /// the columns are those of a model that asks for none: every named node,
+    /// every component and every signal (the probe of a start).
+    fn prepared_with(
+        prepared: PreparedModel<'_>,
+        every_output: bool,
+    ) -> Result<Simulator, Vec<Diagnostic>> {
         let (validated, dlls) = prepared.into_parts();
         let m = validated.model();
 
@@ -693,8 +839,8 @@ impl Simulator {
             .collect();
 
         let outputs: Vec<model::Output> = match &m.outputs {
-            Some(o) => o.clone(),
-            None => net
+            Some(o) if !every_output => o.clone(),
+            _ => net
                 .named_nodes
                 .iter()
                 .map(|n| model::Output::NodeVoltage { node: n.clone() })
@@ -819,6 +965,12 @@ impl Simulator {
             .collect();
         let crossings = split::Crossings::of(&net.elements);
         let action_times = split::scheduled_times(&net.elements, h);
+        // With `grid` a current ends, and a voltage is back, up to a step late: too coarse
+        // for a reversal of 5 us.
+        let placed = m.simulation.switching() == model::Switching::Interpolated;
+        let measures = |&e: &usize| placed && net.elements[e].measures_reversals();
+        let reversals = net.diodes.iter().copied().filter(measures).collect();
+        let acting_on_time = split::acting_on_time(&net.elements);
         let line_zones = net
             .elements
             .iter()
@@ -826,18 +978,35 @@ impl Simulator {
             .map(|(e, z)| e.decoupled_ends().map(|_| *z))
             .collect();
         let steppers = in_made_order(net.roles.steppers, order.as_deref());
+        // With `grid` a diode that waits would close up to a step late, and the trapezoidal rule
+        // loses about as much of the current while it waits (#517).
+        let snubbers = if placed && m.simulation.method == Method::TwoStageDirk {
+            snubbers::snubbers(&net.elements, &layout, &net.diodes)
+        } else {
+            vec![Vec::new(); net.diodes.len()]
+        };
         Ok(Simulator {
             versions: vec![parts::Version(0); layout.parts.len()],
             zones: net.zones.clone(),
             line_zones,
+            unknown_zones: net.unknown_zones,
+            islands: Islands::new(net.zone_count, &net.zones),
             acted: vec![false; net.zone_count.max(1)],
+            instant: switching::SameInstant::default(),
             layout,
             order,
             boundary_regular: Vec::new(),
             boundary_other: (f64::NAN, Vec::new()),
+            summed_at_start: std::collections::BTreeMap::new(),
+            refused_before: None,
+            refined: false,
+            again: None,
+            start_again: None,
+            controller_called: false,
             linear_solver: m.simulation.linear_solver,
             threads: m.simulation.threads(),
             exact_threads: false,
+            thread_search: ThreadSearch::Repeat,
             outputs,
             magnitudes,
             pool: None,
@@ -849,6 +1018,7 @@ impl Simulator {
             divide: m.simulation.partitioning() != model::Partitioning::Off,
             simple: !divided && net.roles.operating_points.is_empty(),
             detail_timing: false,
+            event_receiver: None,
             each: None,
             whole_switching: false,
             part_order: 0,
@@ -863,14 +1033,29 @@ impl Simulator {
             regular_condition: std::cell::Cell::new(1.0),
             action_times,
             next_action: 0,
+            acting_on_time,
+            row_share: None,
+            moved: moved::Moved::new(&net.elements, 0, net.component.into(), h),
+            restamped: 0,
+            component_names: m.components.iter().map(|c| c.name().to_string()).collect(),
+            taken: split::Taken::nothing(),
             damp_until: f64::NEG_INFINITY,
+            follows: Follow::nothing(),
+            undamped_parts: Vec::new(),
+            corners: Corners::default(),
+            gap_until: f64::NEG_INFINITY,
+            circuit_corners: corners::CircuitCorners::default(),
             keeps_row: false,
-            trial_model: (m.simulation.method == Method::Trapezoidal && !has_dlls)
+            trial_model: ((m.simulation.method == Method::Trapezoidal || init_frequency.is_some())
+                && !has_dlls)
                 .then(|| Box::new(validated.clone())),
             start_trial_wanted: true,
             probe: None,
             damp_watch: Vec::new(),
             damp_capped: Vec::new(),
+            guard: Guard::default(),
+            look: Look::Nothing,
+            overshot: false,
             elements: net.elements,
             steady_state_excluded: net.excluded_from_steady_state,
             zero_state: net.zero_state,
@@ -891,7 +1076,10 @@ impl Simulator {
             grid_forming_limits,
             measurements,
             measured_signals,
+            snubbers,
             diodes: net.diodes,
+            reversals,
+            reversals_due: true,
             two_state: net.two_state,
             operating_points: net.roles.operating_points,
             signal_readers: net.roles.signal_readers,
@@ -948,6 +1136,20 @@ impl Simulator {
         self.exact_threads = true;
     }
 
+    /// Sets whether the run measures how many of the threads of
+    /// `set_threads` (or of the model) pay off for its steps, and how often.
+    /// Without this call it is `ThreadSearch::Repeat`. It means nothing
+    /// after `use_threads`, which never measures.
+    pub fn set_thread_search(&mut self, search: ThreadSearch) {
+        self.thread_search = search;
+    }
+
+    /// Whether the run solves all steps on the threads of its pool, without
+    /// a search for a better number.
+    fn fixed_threads(&self) -> bool {
+        self.exact_threads || self.thread_search == ThreadSearch::Off
+    }
+
     /// Measures the time spent evaluating control blocks (`Timing::control_s`).
     pub fn with_detail_timing(mut self, enabled: bool) -> Self {
         self.detail_timing = enabled;
@@ -956,7 +1158,9 @@ impl Simulator {
 
     /// Asks for the start of a trapezoidal run with (the default) or without
     /// the trial of its first two steps (`damp_start`): for comparisons and
-    /// tests, which see what a run takes from the trial.
+    /// tests, which see what a run takes from the trial. Without it an impulse
+    /// at t = 0+ stays in every step, and in rare circuits an error above 1e-3
+    /// passes the check of the first step (`check_first_step`).
     pub fn with_start_trial(mut self, wanted: bool) -> Self {
         self.start_trial_wanted = wanted;
         self
@@ -1028,7 +1232,7 @@ impl Simulator {
     /// actions: one when the parts are too small for more to gain
     /// (`THREAD_WORK`).
     fn plain_threads(&self, threads: usize) -> usize {
-        if self.exact_threads || !self.plain {
+        if self.fixed_threads() || !self.plain {
             return threads;
         }
         let work: usize = self.layout.parts.iter().map(parts::work).sum();
@@ -1072,6 +1276,7 @@ impl Simulator {
         if let Some(p) = self.layout.part_of(e) {
             self.versions[p].0 += 1;
         }
+        self.reversals_due = true;
         self.acted_in(e);
     }
 
@@ -1107,6 +1312,7 @@ impl Simulator {
     fn pre_step(&mut self, t: f64, tol: f64, actions: &mut Vec<(String, SwitchAction)>) -> bool {
         #[cfg(debug_assertions)]
         check_quiet_at_steps(&mut self.elements, t, tol);
+        self.taken.times(t, tol);
         if self.layout.is_whole() {
             // One part: every action changes its matrix.
             let mut any_changed = false;
@@ -1115,8 +1321,13 @@ impl Simulator {
                 if self.elements[e].pre_step_changed(t, tol, actions) {
                     any_changed = true;
                     self.acted_in(e);
+                    self.moved.acted.push(e);
+                    self.guard.acts(e);
                 }
             }
+            let elements = &self.elements;
+            self.moved
+                .scheduled(t, tol, |e| elements[e].waiting_for_a_zero());
             if any_changed {
                 self.versions[0].0 += 1;
             }
@@ -1127,9 +1338,14 @@ impl Simulator {
             let e = self.steppers[k];
             if self.elements[e].pre_step_changed(t, tol, actions) {
                 self.touch(e);
+                self.moved.acted.push(e);
+                self.guard.acts(e);
                 any_changed = true;
             }
         }
+        let elements = &self.elements;
+        self.moved
+            .scheduled(t, tol, |e| elements[e].waiting_for_a_zero());
         any_changed
     }
 
@@ -1162,10 +1378,13 @@ impl Simulator {
         self.regular_condition
             .set(self.regular_condition.get().max(counts.regular_condition));
         stats.operating_point_iterations += counts.iterations;
+        stats.overshoots += counts.overshoots;
+        stats.unresolved += counts.unresolved;
         stats.max_operating_point_iterations = stats
             .max_operating_point_iterations
             .max(counts.max_iterations);
         stats.add_doubts(counts.inconclusive, counts.first_inconclusive.as_deref());
+        stats.passed_over.merge(&counts.passed_over);
     }
 
     /// The error of part `p` as an error of the run at time `t`.
@@ -1207,6 +1426,7 @@ impl Simulator {
         } else {
             &self.boundary_regular
         };
+        let together = self.common_search();
         let mut counts = Counts::default();
         let mut failed = None;
         for (p, part) in self.layout.parts.iter().enumerate() {
@@ -1219,6 +1439,7 @@ impl Simulator {
                 alpha_regular: self.alpha_regular,
                 ports: &part.ports,
                 index: p,
+                together,
             };
             if let Err(e) = run.refresh(alpha, t, &mut counts) {
                 failed = Some((p, e));
@@ -1250,6 +1471,16 @@ impl Simulator {
         }
     }
 
+    /// Whether a stage whose operating points do not settle is searched on
+    /// (`segments.rs`) before the run stops with E205. In the probe of a
+    /// start only a stage with an element in doubt is (`Common::Doubtful`):
+    /// E205 there means that the start of the island is not judged
+    /// (`start_trial`), and a search that settles it would take half steps in a
+    /// run that never needed the search.
+    fn common_search(&self) -> bool {
+        self.probe.is_none()
+    }
+
     /// Solves `stage` at time `t` into `w.x`: every part until the
     /// operating points of its elements agree with its solution.
     #[inline]
@@ -1261,10 +1492,24 @@ impl Simulator {
         w: &mut Work,
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
-        if !self.simple || stage.is_initial() {
+        if !self.simple || stage.is_initial() || lu.parts[0].trial {
             return self.solve_parts(lu, stage, t, w, stats);
         }
-        self.solve_whole(lu.parts[0].active(), stage, t, &mut w.b, &mut w.x, stats)
+        let factors = match lu.parts[0].active() {
+            Ok(factors) => factors,
+            Err(e) => return Err(self.part_error(0, e, t)),
+        };
+        debug_assert!(
+            accept::holds_in_use(
+                &self.layout.parts[0].guard,
+                &lu.parts[0],
+                stage.alpha,
+                self.versions[0].0,
+                self.alpha_regular
+            ),
+            "t = {t:e}"
+        );
+        self.solve_whole(factors, stage, t, &mut w.b, &mut w.x, stats)
     }
 
     /// `solve` for a circuit that is one part without elements that
@@ -1311,10 +1556,17 @@ impl Simulator {
         } else {
             &self.boundary_regular
         };
+        let together = self.common_search();
         let mut counts = Counts::default();
         let mut failed = None;
+        // The interval at t = 0+ is one for the whole circuit.
+        let mut widens = initial && lu.parts.iter().any(|p| p.widens);
         for (p, part) in self.layout.parts.iter().enumerate() {
+            if (self.probe.as_ref()).is_some_and(|probe| probe.failed.iter().any(|f| f.part == p)) {
+                continue;
+            }
             let unknowns = part.unknowns.clone();
+            lu.parts[p].widens |= widens;
             let mut run = PartRun {
                 part,
                 elements: &mut self.elements[part.elements.clone()],
@@ -1324,6 +1576,7 @@ impl Simulator {
                 alpha_regular: self.alpha_regular,
                 ports: &part.ports,
                 index: p,
+                together,
             };
             let (b, x) = (&mut w.b[unknowns.clone()], &mut w.x[unknowns]);
             let result = if initial {
@@ -1331,9 +1584,45 @@ impl Simulator {
             } else {
                 run.stage(stage, t, &w.port_b, b, x, &mut counts)
             };
+            widens |= initial && run.lu.widens;
             if let Err(e) = result {
-                failed = Some((p, e));
-                break;
+                let Some(step) = self.probe.as_ref().map(|probe| probe.step) else {
+                    failed = Some((p, e));
+                    break;
+                };
+                let of_part = &lu.parts[p];
+                let passed_over = if step > 0 {
+                    of_part.doubted || !matches!(e, PartError::NonFinite(_))
+                } else {
+                    initial && matches!(e, PartError::NotConverged { .. })
+                };
+                if !passed_over {
+                    failed = Some((p, e));
+                    break;
+                }
+                if matches!(e, PartError::NonFinite(_)) {
+                    // Nothing of it reaches the parts that lines join to it.
+                    w.x[part.unknowns.clone()].fill(0.0);
+                }
+                let own = self.part_error(p, e.clone(), t);
+                // At t = 0+ a doubt says nothing of the steps.
+                let (error, ratio) = if step == 0 {
+                    (own, 0.0)
+                } else {
+                    match self.ratio_of_failure(p, of_part, own, t) {
+                        Ok(ratio) => (self.part_error(p, e, t), ratio),
+                        Err(error) => (error, 0.0),
+                    }
+                };
+                let refused = segments::refused(&error).then_some(error);
+                if let Some(probe) = self.probe.as_mut() {
+                    probe.failed.push(Unsolved {
+                        part: p,
+                        step,
+                        refused,
+                        ratio,
+                    });
+                }
             }
         }
         stats.solves += 1;
@@ -1397,6 +1686,7 @@ impl Simulator {
                 self.port_currents(&stages[k], times[k], &mut w.ahead[k]);
             }
         }
+        let together = self.common_search();
         let layout = &self.layout;
         let outputs = self.outputs.as_ref().expect("a divided circuit");
         let on_threads = self.steps_on_threads();
@@ -1411,6 +1701,7 @@ impl Simulator {
             port_b: [&w.ahead[0], &w.ahead[1]],
             boundary: &self.boundary_regular,
             alpha_regular: self.alpha_regular,
+            together,
             outputs,
             magnitudes: (!self.diodes.is_empty()).then_some(&self.magnitudes[..]),
         };
@@ -1640,7 +1931,20 @@ impl Simulator {
     /// current (`Layout::with`): asked in the innermost loop, it cost 2 % of
     /// the step of a circuit of four unknowns (219 against 215 ns for the
     /// buck converter of `tests/power_electronics.rs`).
+    ///
+    /// The solution of a part that takes the stage coefficient of a longer one lies
+    /// ahead of its time; the currents that are states are given at that time
+    /// (`Element::share_of_current`).
     fn record(&self, t: f64, stage: &Stage, w: &mut Work) {
+        if let Some(share) = self.row_share {
+            self.record_by(w, |e, k, x| {
+                self.layout.with(e, x, |x| {
+                    let of = &self.elements[e];
+                    of.share_of_current(k, of.current(k, t, stage, x), share)
+                })
+            });
+            return;
+        }
         if self.layout.is_whole() {
             self.record_by(w, |e, k, x| self.elements[e].current(k, t, stage, x));
         } else {
@@ -1669,6 +1973,7 @@ impl Simulator {
 
     /// Fills the signal columns, buffers the row, and flushes to the sink in
     /// batches of `OUTPUT_BATCH`.
+    #[inline(always)]
     fn emit<F>(
         &self,
         t: f64,
@@ -1759,8 +2064,43 @@ impl Simulator {
         w: &mut Work,
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
-        self.attempt_located(lu, stages, t0, t1, false, false, None, w, stats)
-            .map(|_| ())
+        debug_assert!(self.look == Look::Nothing);
+        self.crossings.start_valid = false;
+        for (k, stage) in stages.iter().enumerate() {
+            let last = k + 1 == stages.len();
+            let t = if last {
+                t1
+            } else {
+                t0 + stage.time_fraction * (t1 - t0)
+            };
+            self.solve(lu, stage, t, w, stats)?;
+            if last {
+                if !self.keeps_row {
+                    self.record(t, stage, w);
+                }
+                self.keep_peaks(stage, w);
+            }
+            self.advance(stage, w);
+            if last {
+                self.measure_signals(w);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the solution of the last stage of a step in for the thresholds of the
+    /// diodes (`tolerance`).
+    #[inline(always)]
+    fn keep_peaks(&mut self, stage: &Stage, w: &Work) {
+        // The solution at t = 0+ uses a negligible interval eps = 1e-6 h,
+        // where inconsistent initial conditions produce impulse spikes
+        // (L*I/eps, C*dV/eps). Do not let those spikes set the diode /
+        // thyristor thresholds for the rest of the run (#73).
+        // Nor those of the short parts (`Guard::short_parts`).
+        if !self.diodes.is_empty() && !stage.is_initial() && !self.guard.short_parts {
+            let (v, i) = self.magnitudes(&w.x);
+            self.peaks = (self.peaks.0.max(v), self.peaks.1.max(i));
+        }
     }
 
     /// Reads the measured quantities that are signals of elements. They
@@ -1890,11 +2230,13 @@ impl Simulator {
     /// Like `attempt`, for a part of a step in which zero crossings are
     /// placed (`locate`). The zero-crossing functions are evaluated at the
     /// start of the part (when `start_known`: `w.x` is the solution there
-    /// and no action followed it), after the first stage and at the end;
+    /// and no action followed it), after every stage and at the end;
     /// the crossings found are left in `self.located` and the earliest
     /// fraction is returned. When `stop_before` is given and that fraction
     /// lies before it, the last stage is not advanced: the part is to be
-    /// solved again up to the crossing.
+    /// solved again up to the crossing. A value that contradicts the state after a
+    /// stage before the last is a crossing also where the state holds again at the
+    /// end (`Crossings::locate`).
     #[allow(clippy::too_many_arguments)]
     fn attempt_located(
         &mut self,
@@ -1910,7 +2252,8 @@ impl Simulator {
     ) -> Result<Option<f64>, SimError> {
         let locate = locate && self.crossings.any_watching(&self.elements);
         let mut found: Option<f64> = None;
-        let mut stage_fraction = None;
+        let (mut fractions, mut before_last) = ([0.0; 2], 0);
+        let looks = self.look != Look::Nothing;
         if locate {
             self.located.clear();
             if start_known && !self.crossings.start_valid {
@@ -1928,14 +2271,38 @@ impl Simulator {
                 t0 + stage.time_fraction * (t1 - t0)
             };
             self.solve(lu, stage, t, w, stats)?;
-            if locate && k == 0 && !last {
+            if locate && !last {
+                let at = [split::At::Stage, split::At::Second][k];
                 self.crossings
-                    .evaluate(&self.elements, &self.layout, &w.x, None, split::At::Stage);
-                stage_fraction = Some(stage.time_fraction);
+                    .evaluate(&self.elements, &self.layout, &w.x, None, at);
+                if self.crossings.near_action {
+                    self.crossings.note_conducting(&self.elements, 0);
+                }
+                if start_known && self.crossings.turned(at) || self.crossings.against(at) {
+                    let tol = self.tolerance(&w.x, &w.b, lu);
+                    self.crossings
+                        .evaluate(&self.elements, &self.layout, &w.x, Some(&tol), at);
+                }
+                fractions[k] = stage.time_fraction;
+                before_last = k + 1;
             }
-            if last {
+            if !last {
+                if looks {
+                    self.look_at(lu, stage, (k == 0, false), (0.0, 0.0), &mut None, w);
+                }
+            } else {
+                // The largest values of the last solution, and the thresholds that follow
+                // from them: what looks at that solution takes them from here.
+                let watches = !self.diodes.is_empty() && !stage.is_initial();
+                let (mut largest, mut tol) = ((0.0, 0.0), None);
+                if watches || locate || looks {
+                    largest = self.magnitudes(&w.x);
+                }
+                if looks && self.look_at(lu, stage, (k == 0, true), largest, &mut tol, w) {
+                    return Ok(None);
+                }
                 if locate {
-                    let tol = self.tolerance(&w.x, lu);
+                    let tol = tol.unwrap_or_else(|| self.tolerance_from(largest, &w.x, &w.b, lu));
                     self.crossings.evaluate(
                         &self.elements,
                         &self.layout,
@@ -1943,8 +2310,22 @@ impl Simulator {
                         Some(&tol),
                         split::At::End,
                     );
-                    self.crossings
-                        .locate(start_known, stage_fraction, &mut self.located);
+                    self.crossings.locate(
+                        start_known,
+                        &fractions[..before_last],
+                        &mut self.located,
+                    );
+                    if let Some(share) = self.row_share {
+                        let wide = (t1 - t0) / share;
+                        let sooner = !start_known && wide < split::SAFE_PART * self.h;
+                        split::within_part(share, sooner, &mut self.located);
+                    }
+                    if self.guard.excess {
+                        let (crossings, elements) = (&self.crossings, &self.elements);
+                        self.located.retain(|l| {
+                            elements[crossings.function(l.0).0].always_watching_events()
+                        });
+                    }
                     found = self.located.iter().map(|l| l.1).reduce(f64::min);
                     if let (Some(theta), Some(limit)) = (found, stop_before) {
                         if theta < limit {
@@ -1956,12 +2337,9 @@ impl Simulator {
                 if !self.keeps_row {
                     self.record(t, stage, w);
                 }
-                // The solution at t = 0+ uses a negligible interval eps = 1e-6 h,
-                // where inconsistent initial conditions produce impulse spikes
-                // (L*I/eps, C*dV/eps). Do not let those spikes set the diode /
-                // thyristor thresholds for the rest of the run (#73).
-                if !self.diodes.is_empty() && !stage.is_initial() {
-                    let (v, i) = self.magnitudes(&w.x);
+                // As in `keep_peaks`.
+                if watches && !self.guard.short_parts {
+                    let (v, i) = largest;
                     self.peaks = (self.peaks.0.max(v), self.peaks.1.max(i));
                 }
             }
@@ -1971,6 +2349,262 @@ impl Simulator {
             }
         }
         Ok(found)
+    }
+
+    /// Sends the switching events to `receive` during the run, in their order,
+    /// whenever 4,096 of them wait, instead of keeping them all: the memory
+    /// does not grow with the number of actions. [`RunStats::events`] then
+    /// holds the last events, those not sent, also after a failure. An error
+    /// of `receive` ends the run ([`SimError::Output`]).
+    #[doc(hidden)]
+    pub fn send_events_to(
+        &mut self,
+        receive: impl FnMut(Vec<SwitchEvent>) -> std::io::Result<()> + Send + 'static,
+    ) {
+        self.send_events_by(report::EVENT_BUFFER, receive);
+    }
+
+    /// `send_events_to` with the number of waiting events (the tests take a
+    /// small one).
+    fn send_events_by(
+        &mut self,
+        buffer: usize,
+        receive: impl FnMut(Vec<SwitchEvent>) -> std::io::Result<()> + Send + 'static,
+    ) {
+        self.event_receiver = Some(report::EventReceiver {
+            receive: Box::new(receive),
+            buffer,
+        });
+    }
+
+    /// What the attempt looks for (`Look`) in the solution of `stage`, the first or
+    /// the last one of a step: true when the step is to be discarded. `largest`: its
+    /// `magnitudes`; `tol`: its thresholds, where they were needed.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn look_at(
+        &mut self,
+        lu: &Lu,
+        stage: &Stage,
+        (first, last): (bool, bool),
+        largest: (f64, f64),
+        tol: &mut Option<Tolerance>,
+        w: &Work,
+    ) -> bool {
+        let x = &w.x;
+        let looks = matches!(self.look, Look::Overshoot | Look::Trial);
+        if !last {
+            if first && looks {
+                let elements = &self.elements;
+                self.guard
+                    .begin(|i, give| elements[i].starts(give), |i| elements[i].curve());
+            } else if self.look == Look::Overshoot {
+                let elements = &self.elements;
+                self.guard.pass(|i| elements[i].curve());
+            }
+            return false;
+        }
+        if first {
+            self.guard.one_stage();
+        }
+        // What a solution can overshoot into, first: most have not moved, and the
+        // states need not be asked then.
+        let (mut moved_on, mut contradicted) = (false, false);
+        let looks = looks && stage.c != 0.0 && !stage.is_initial();
+        if looks {
+            moved_on = self.guard.moved_on(|i| self.elements[i].curve());
+            contradicted = self.guard.has_diodes() && {
+                let tol = tol.insert(self.tolerance_from(largest, x, &w.b, lu));
+                let bad = |&e: &usize| self.inconsistent(e, x, tol);
+                self.diodes.iter().any(bad)
+            };
+        }
+        let (layout, elements, guard) = (&self.layout, &self.elements, &mut self.guard);
+        let states = |i: usize, give: &mut dyn FnMut(State)| {
+            layout.with(i, x, |x| elements[i].states(stage, x, give));
+        };
+        let mut overshot = false;
+        if moved_on || contradicted || looks && guard.has_passed() {
+            overshot = guard.overshoots(stage, states, moved_on, contradicted);
+        } else if looks {
+            guard.keep_largest(|i, give| elements[i].starts(give));
+        }
+        self.overshot = match self.look {
+            Look::Nothing => false,
+            Look::Overshoot => overshot,
+            Look::Trial => {
+                guard.tried = overshot;
+                true
+            }
+            Look::Rest => guard.rests(stage, states),
+            Look::Error => guard.too_long(stage, states, |i| elements[i].curve()),
+        };
+        self.overshot
+    }
+
+    /// `Guard::note_segments` before a step of the trapezoidal rule, which
+    /// has one stage, and before a short part (`Guard::too_long`).
+    fn note_segments(&mut self, kind: StepKind) {
+        let three = kind == StepKind::AfterCorner;
+        self.guard.three_stages = three;
+        if three
+            || kind == StepKind::Graded
+            || (kind == StepKind::Regular && self.method == Method::Trapezoidal)
+        {
+            let elements = &self.elements;
+            self.guard.note_segments(|i| elements[i].curve());
+        }
+    }
+
+    /// `Element::save` (or with `restore`, `Element::restore`) for every
+    /// element.
+    fn save(&mut self, restore: bool) {
+        for e in self.elements.iter_mut() {
+            if restore {
+                e.restore();
+            } else {
+                e.save();
+            }
+        }
+    }
+
+    /// `attempt_located` for a step or a part of one from `t0` to `t1`, whose factors
+    /// `matrix` holds. With `kind`, the kind of its stages, the last solution is looked
+    /// at. When it overshoots into an element that keeps it (`overshoot.rs`), it is
+    /// discarded, the elements are back at the start and `Guard::divide` asks for short
+    /// parts. `saved` says that the elements were saved at the start, and is set when
+    /// they have been; `start` is the solution there, empty where it is not known.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_guarded(
+        &mut self,
+        matrix: &mut Matrix,
+        stages: &Stages,
+        part: &Part,
+        kind: Option<StepKind>,
+        (t0, t1, at_grid_point): (f64, f64, bool),
+        locate: bool,
+        start_known: bool,
+        stop_before: Option<f64>,
+        (saved, start): (&mut bool, &[f64]),
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<Option<f64>, SimError> {
+        let hidden = kind.is_some_and(|k| k.hides_overshoot(self.method));
+        // Only the first stage of a step may move nothing that the stages read.
+        let (_, before) = part.stages().split_last().expect("a step has stages");
+        let moves = hidden || self.stage_history || before.iter().any(|s| s.commit);
+        if kind.is_some() && moves && !*saved {
+            self.save(false);
+            *saved = true;
+        }
+        self.look = match kind {
+            Some(_) if hidden => Look::Rest,
+            Some(_) => Look::Overshoot,
+            None => Look::Nothing,
+        };
+        let mut attempt = |sim: &mut Self,
+                           matrix: &mut Matrix,
+                           stats: &mut RunStats,
+                           part: &Part,
+                           again: bool| {
+            if again {
+                sim.save(true);
+                if !start.is_empty() {
+                    w.x.copy_from_slice(start);
+                }
+                if stages.fraction(t0, t1) < 1.0 || sim.stage_history {
+                    for e in sim.elements.iter_mut() {
+                        e.begin_part(t0, t1, at_grid_point);
+                    }
+                }
+            }
+            let made = sim.set_matrix(matrix, part.alpha(), false, t0, stages, stats);
+            made.and_then(|()| {
+                sim.attempt_located(
+                    &mut matrix.lu,
+                    part.stages(),
+                    t0,
+                    t1,
+                    locate,
+                    start_known,
+                    stop_before,
+                    w,
+                    stats,
+                )
+            })
+        };
+        let found = attempt(self, matrix, stats, part, false);
+        self.look = Look::Nothing;
+        let found = found?;
+        if !std::mem::take(&mut self.overshot) {
+            return Ok(found);
+        }
+        if !*saved {
+            // The first stage has moved nothing that the stages read.
+            self.save(false);
+            *saved = true;
+        }
+        if hidden {
+            self.look = Look::Trial;
+            let graded = stages.part(StepKind::Graded, stages.fraction(t0, t1));
+            let tried = attempt(self, matrix, stats, &graded, true);
+            self.look = Look::Nothing;
+            self.overshot = false;
+            // Where this trial has no solution the run ends: the half steps can hide
+            // an overshoot, and nothing would tell of it.
+            if let Err(e) = tried {
+                // Under the trapezoidal rule the trial has 1.7 times the stage
+                // coefficient of the step: near the limit of E208 it is refused where
+                // the step is not. The half steps stay, and W226 says so.
+                let stays = self.method == Method::Trapezoidal && e.of_trial();
+                if !stays || !matrix.lu.forget_refusals() {
+                    return Err(e);
+                }
+                matrix.alpha = f64::NAN;
+                self.guard.tried = false;
+                let message = e.to_diagnostic().message;
+                (stats.passed_over).add(parts::WentOn::Unchecked, t0, &message);
+            }
+            if !self.guard.tried {
+                return attempt(self, matrix, stats, part, true);
+            }
+        }
+        self.save(true);
+        self.guard.solve_again(t0, self.h);
+        Ok(None)
+    }
+
+    /// One of the short parts of `ladder`, from `t0` to `t1`, whose factors `lu` holds:
+    /// `None` when its error is too large. The elements, saved before, are then back at
+    /// its start.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_short(
+        &mut self,
+        lu: &mut Lu,
+        stages: &[Stage],
+        ladder: &mut Ladder,
+        (t0, t1, at_grid_point): (f64, f64, bool),
+        locate: bool,
+        start_known: bool,
+        stop_before: f64,
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<Option<Option<f64>>, SimError> {
+        let length = t1 - t0;
+        self.guard.short_part(t0, length, ladder);
+        self.guard.ends_step = at_grid_point;
+        self.look = Look::Error;
+        let stop = Some(stop_before);
+        let found = self.attempt_located(lu, stages, t0, t1, locate, start_known, stop, w, stats);
+        self.look = Look::Nothing;
+        let found = found?;
+        if std::mem::take(&mut self.overshot) {
+            self.save(true);
+            ladder.shorten(length);
+            return Ok(None);
+        }
+        ladder.taken(length, self.guard.error);
+        Ok(Some(found))
     }
 
     /// Runs the simulation. `sink` receives the time and the recorded values
@@ -2069,13 +2703,26 @@ impl Simulator {
     {
         let started = Stopwatch::start();
         let mut stats = RunStats::default();
-        let result = self.run_loop_with_controller_and_observer(
-            &mut sink,
-            interval_steps,
-            &mut controller,
-            &mut observer,
-            &mut stats,
-        );
+        // One call for both starts: a second one here would keep the compiler
+        // from building the time loop into this function.
+        let result = loop {
+            let result = self.run_loop_with_controller_and_observer(
+                &mut sink,
+                interval_steps,
+                &mut controller,
+                &mut observer,
+                &mut stats,
+            );
+            // Nothing has left the run yet: no row, no event, no call of the
+            // controller. A second start is the last.
+            match self.built_again() {
+                Some(again) => {
+                    self = again;
+                    stats = RunStats::default();
+                }
+                None => break result,
+            }
+        };
         // The DLLs end also after a failure.
         self.finish_dlls(&mut stats);
         let t = &mut stats.timing;
@@ -2091,6 +2738,58 @@ impl Simulator {
             LAST_DETAIL_CONTROL_S.with(|c| c.set(t.control_s));
         }
         (stats, result)
+    }
+
+    /// The circuit for a second start from the steady state, with refined
+    /// phasors, after t = 0+ was refused where a set of nodes is weakly held
+    /// (`start_again`). The rounding of the phasors leaves a difference
+    /// between the currents of the inductances around the set, of which t =
+    /// 0+ makes a voltage; refined phasors from the first would change the
+    /// states of runs that need no sums. The circuit is built again from the
+    /// model, so that nothing of the first start (states, operating points,
+    /// controls, counts, events) reaches the second but why it was refused:
+    /// that takes no other path in the second, and only forbids it to end t =
+    /// 0+ with a solution that nothing confirms.
+    ///
+    /// The same, without a refusal, where the row of t = 0 departed from the
+    /// steady state (`departs`). A start that is then refused is made once more.
+    #[cold]
+    fn built_again(&mut self) -> Option<Simulator> {
+        if let Some(again) = self.again.take() {
+            return Some(*again);
+        }
+        let refused = self.start_again.take()?;
+        if self.refused_before.is_some() {
+            return None;
+        }
+        self.built_anew(Some(refused))
+    }
+
+    /// The circuit built again from the model for a start with refined phasors,
+    /// with what the caller set. `None` without the model (`trial_model`).
+    #[cold]
+    fn built_anew(&mut self, refused: Option<Box<parts::NotUnique>>) -> Option<Simulator> {
+        let model = self.trial_model.as_ref()?;
+        let prepared = PreparedModel::new(model, std::path::Path::new("")).ok()?;
+        let mut again = Simulator::prepared(prepared).ok()?;
+        again.refused_before = refused;
+        again.refined = true;
+        again.threads = self.threads;
+        again.exact_threads = self.exact_threads;
+        again.thread_search = self.thread_search;
+        again.plain = self.plain;
+        again.detail_timing = self.detail_timing;
+        again.start_trial_wanted = self.start_trial_wanted;
+        again.whole_switching = self.whole_switching;
+        again.part_order = self.part_order;
+        again.max_chunk = self.max_chunk;
+        again.event_receiver = self.event_receiver.take();
+        #[cfg(test)]
+        {
+            again.disable_part_controls = self.disable_part_controls;
+            start::tests::second_start();
+        }
+        Some(again)
     }
 
     /// Ends the use of the DLLs of the dll blocks: their reports, and W320
@@ -2210,6 +2909,9 @@ impl Simulator {
                 })?;
         }
         self.boundary_regular = self.layout.boundary(&self.elements, stages.alpha());
+        for (part, links) in self.layout.parts.iter_mut().zip(&self.boundary_regular) {
+            part.guard.reset(links.clone());
+        }
         self.prepare_each(stats);
         let mut w = Work {
             b: vec![0.0; n],
@@ -2221,13 +2923,14 @@ impl Simulator {
             growth: growth::Growth::new(1 + self.steps / self.interval.max(1), self.probes.len()),
             // The probe of a start is not watched: it takes two steps.
             alternation: (self.method == model::Method::Trapezoidal && self.probe.is_none())
-                .then(|| alternation::Alternation::new(self.steps, &self.elements)),
+                .then(|| alternation::Alternation::new(self.steps, self.h, &self.elements)),
             actions: Vec::new(),
             preview: vec![0.0; self.controls.values.len()],
             vertices: Vec::new(),
             port_b: vec![0.0; self.layout.port_count],
             port_x: vec![0.0; self.layout.port_count],
             x_first: vec![0.0; if !self.layout.is_whole() { n } else { 0 }],
+            x_start: Vec::new(),
             ahead: [
                 vec![0.0; self.layout.port_count],
                 vec![0.0; self.layout.port_count],
@@ -2251,6 +2954,12 @@ impl Simulator {
         if std::env::var_os("OPENKEITO_EXACT_THREADS").is_some_and(|v| !v.is_empty() && v != "0") {
             self.exact_threads = true;
         }
+        self.guard = Guard::new(
+            &self.elements,
+            0..self.elements.len(),
+            !self.diodes.is_empty(),
+            self.h,
+        );
         self.pool = Pool::new(self.threads_of_run());
         let threads = self.pool.as_ref().map_or(1, Pool::threads);
         let plain_threads = self.plain_threads(threads);
@@ -2277,6 +2986,9 @@ impl Simulator {
             None
         };
 
+        if let Some(a) = w.alternation.as_mut() {
+            a.note_rounding(&self.elements);
+        }
         let run_result = self.run_steps(
             &stages,
             &mut w,
@@ -2294,12 +3006,87 @@ impl Simulator {
         stats.part_balance = self.part_balance_report();
         run_result?;
         flush_result?;
+        if self.again.is_some() {
+            return Ok(());
+        }
         self.growth_warning(&w.growth, stats);
         self.rounding_hold_warning(stats);
-        self.alternation_warning(w.alternation.as_ref(), stats);
+        self.short_reversal_warning(stats);
+        self.alternation_warning(w.alternation.as_mut(), stats);
+        if let Some(a) = w.alternation.as_mut() {
+            a.note_rounding(&self.elements);
+        }
+        self.held_alternation_warning(w.alternation.as_mut(), stats);
+        self.backward_euler_warning(stats);
         self.inconclusive_warning(stats);
+        Self::passed_over_warning(stats);
         self.finish(steady.as_ref(), stats);
         Ok(())
+    }
+
+    /// W226 for the failures that did not end the run (`parts::WentOn`): one
+    /// warning, with the first of each kind.
+    fn passed_over_warning(stats: &mut RunStats) {
+        let mut said = Vec::new();
+        for (how, what, then) in [
+            (
+                parts::WentOn::Unknown,
+                "open gaps and blocking thyristors could not be asked again over a short time \
+                 after an instant of switching",
+                "Whether one of them should have turned on there is not known, and the run went \
+                 on with them open",
+            ),
+            (
+                parts::WentOn::AtOnce,
+                "the states of the diodes and gaps did not hold with the gaps decided last",
+                "They were settled all at once, and a gap sparked over that another element may \
+                 protect",
+            ),
+            (
+                parts::WentOn::Unchecked,
+                "a step after a switching action could not be checked for a current or a \
+                 voltage that it takes beyond its end, which a diode, a gap or a nonlinear \
+                 resistor then keeps",
+                "The run went on with the step as it was. If a matrix was refused, a smaller \
+                 time_step_s makes that more likely",
+            ),
+            (
+                parts::WentOn::Start,
+                "the solution at t = 0+ could not be confirmed by a second one",
+                "The run started from it all the same",
+            ),
+            (
+                parts::WentOn::Signals,
+                "the solution at t = 0+ before the control signals act has no answer",
+                "The controls and the gates of thyristors were given values that rounding had \
+                 fixed, and the circuit was solved again with what they did",
+            ),
+            (
+                parts::WentOn::Stay,
+                "no voltages could be computed in the usual way for the open gaps and blocking \
+                 thyristors at an instant of switching",
+                "Computed from the sums of node equations, they turn none of them on, and the run \
+                 went on",
+            ),
+        ] {
+            if let Some(failed) = stats.passed_over.message(how) {
+                said.push(format!("{what}: {failed}. {then}"));
+            }
+        }
+        if said.is_empty() {
+            return;
+        }
+        let warning = Diagnostic::warning(
+            "W226",
+            "simulation",
+            said.join(". Also, "),
+            "Do not rely on the results before you have compared them: values can be wrong by as \
+             much as the largest voltage of the run, in one row or in all that follow, and \
+             switching instants can have moved. Most often a resistance is far smaller there than \
+             all others around it: make it 100 to 1000 times larger or join its two nodes into one, \
+             run again and compare.",
+        );
+        stats.warnings.push(warning);
     }
 
     /// W224 for the factorizations of the run that the examination for a
@@ -2334,7 +3121,7 @@ impl Simulator {
     /// not that of an index 3 circuit.
     fn alternation_warning(
         &self,
-        alternation: Option<&alternation::Alternation>,
+        alternation: Option<&mut alternation::Alternation>,
         stats: &mut RunStats,
     ) {
         let Some(alternation) = alternation else {
@@ -2389,10 +3176,142 @@ impl Simulator {
         ));
     }
 
+    /// W277 for the derivatives of capacitances and inductances of a
+    /// trapezoidal run that alternated from step to step without growing
+    /// (`alternation`): one warning, of the value with the largest part. Not
+    /// given beside W223 and W225, which say more.
+    fn held_alternation_warning(
+        &self,
+        alternation: Option<&mut alternation::Alternation>,
+        stats: &mut RunStats,
+    ) {
+        let Some(alternation) = alternation else {
+            return;
+        };
+        if stats
+            .warnings
+            .iter()
+            .any(|d| matches!(d.code, "W223" | "W225"))
+        {
+            return;
+        }
+        let found = alternation.held();
+        let Some(worst) = alternation::largest_held(&found) else {
+            return;
+        };
+        let name = self.elements[worst.element].name().to_string();
+        let (what, unit) = if worst.current {
+            ("current C dv/dt", "A")
+        } else {
+            ("voltage L di/dt", "V")
+        };
+        let others = match found.len() - 1 {
+            0 => String::new(),
+            1 => " (1 more value of a capacitance or inductance does the same)".to_string(),
+            n => format!(" ({n} more values of capacitances and inductances do the same)"),
+        };
+        stats.warnings.push(Diagnostic::warning(
+            "W277",
+            name.clone(),
+            format!(
+                "the {what} of {name} alternates from step to step under the trapezoidal rule, \
+                 from about t = {:.6e} s: by +-{:.3e} {unit}, {:.0} % of its largest \
+                 value in the steps watched{others}",
+                (worst.since + 1) as f64 * self.h,
+                worst.amplitude,
+                100.0 * worst.relative,
+            ),
+            "Probably an oscillation of the trapezoidal rule and not of the circuit: the rule \
+             does not damp what is faster than the step (after a switching or a step of a \
+             source, or behind a line). Use \"method\": \"2s-dirk\", the default, which damps \
+             it; a shorter time_step_s alone may not, and can make it larger. A run with 2S-DIRK \
+             never gives this warning, so look at the result: put into \"outputs\" the \
+             \"branch_current\" of the component for a current C dv/dt, and the \"node_voltage\" \
+             of its nodes for a voltage L di/dt. A name such as T1.0, T1:b.1 or T1:c1 is a \
+             part of the component T1: outputs take the name of the component, and show it as \
+             a whole, not the part alone. Where they still alternate from step to step with \
+             2S-DIRK, something in the model changes at every step (a control loop, a PWM \
+             whose period is only a few steps), and time_step_s is too long for that.",
+        ));
+    }
+
+    /// W279 where a resistance that follows a signal changed at more than half of the
+    /// steps of a trapezoidal run, which is then mostly one of backward Euler (#532):
+    /// one warning, with the elements that changed in the parts of the circuit concerned.
+    /// Not where nothing is integrated: the two rules then solve the same equations.
+    fn backward_euler_warning(&self, stats: &mut RunStats) {
+        /// In a shorter run some tens of steps, such as those in which the controls settle
+        /// at the start, are already the half.
+        const LEAST_STEPS: u64 = 100;
+        const LISTED: usize = 6;
+        if self.method != Method::Trapezoidal || stats.steps < LEAST_STEPS {
+            return;
+        }
+        let stages = Stages::new(self.method, self.h);
+        let of_parts: Vec<u64> = self.restamped_of_parts().collect();
+        let mut acting: Vec<(std::ops::Range<usize>, u64)> = if of_parts.is_empty() {
+            vec![(0..self.elements.len(), self.restamped)]
+        } else {
+            let ranges = self.layout.parts.iter().map(|p| p.elements.clone());
+            ranges
+                .zip(of_parts.iter().map(|n| n + self.restamped))
+                .collect()
+        };
+        acting.retain(|(elements, n)| {
+            2 * n > stats.steps
+                && self.elements[elements.clone()]
+                    .iter()
+                    .any(|e| integrates(&**e, &stages))
+        });
+        let Some(most) = acting.iter().map(|&(_, n)| n).max() else {
+            return;
+        };
+        let share = |n: u64| 100.0 * n as f64 / stats.steps as f64;
+        let mut found: Vec<(&str, u64)> = (0..self.elements.len())
+            .map(|k| self.made(k))
+            .filter_map(|i| {
+                let restamped = self.elements[i].limited_signal()?.restamped;
+                let (_, of_part) = acting.iter().find(|(elements, _)| elements.contains(&i))?;
+                // One at t = 0 is not among the steps of the part.
+                (restamped > 0).then(|| (self.elements[i].name(), restamped.min(*of_part)))
+            })
+            .collect();
+        found.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let mut names: Vec<String> = Vec::new();
+        let mut list: Vec<String> = Vec::new();
+        for (name, n) in found.iter().take(LISTED) {
+            names.push(name.to_string());
+            list.push(format!("{name} (in {:.0} % of the steps)", share(*n)));
+        }
+        if found.len() > LISTED {
+            names.push(format!("and {} more", found.len() - LISTED));
+            list.push(format!("and {} more", found.len() - LISTED));
+        }
+        stats.warnings.push(Diagnostic::warning(
+            "W279",
+            names.join(", "),
+            format!(
+                "the trapezoidal rule was backward Euler in {:.0} % of the steps, because a \
+                 resistance that follows a signal changed there: {}",
+                share(most),
+                list.join(", ")
+            ),
+            "A change of the resistance of a controlled_resistor, or of an electrolyzer_stack \
+             with temperature_signal, is handled like a switching action: under the \
+             trapezoidal rule two backward Euler half steps follow it. Backward Euler adds \
+             losses: at the angular frequency w every inductance gets a series resistance of \
+             w * time_step_s / 4 times its reactance, and every capacitance a parallel \
+             conductance in the same proportion. Use \"method\": \"2s-dirk\", the default, which \
+             does not change its stages there. A shorter time_step_s makes the error smaller only \
+             in proportion.",
+        ));
+    }
+
     /// W274 for the diodes and fired thyristors that the rounding part of
     /// their voltage threshold held blocking at `HOLD_GRID_POINTS` grid
-    /// points in a row (`Element::rounding_hold`, #309): one warning, of the
-    /// earliest (then of the first element), and the number of the others.
+    /// points in a row (#309), and for the gaps that it held open or conducting
+    /// (#391; `RoundingWatch`): one warning, of the earliest (then of the first
+    /// element), and the number of the others.
     fn rounding_hold_warning(&self, stats: &mut RunStats) {
         let held: Vec<(usize, crate::element::RoundingHold)> = self
             .elements
@@ -2412,22 +3331,51 @@ impl Simulator {
             2 => " (1 more element was held the same way)".to_string(),
             n => format!(" ({} more elements were held the same way)", n - 1),
         };
+        let rounding = format!(
+            "{:.3e} V, the rounding of the potentials of its terminals ({:.3e} V){others}",
+            h.threshold_v, h.potential_v,
+        );
+        let of_gap = match h.held {
+            crate::element::Held::Blocking => None,
+            crate::element::Held::Open(sparkover) => Some(format!(
+                "the gap of {name} stayed open from t = {:e} s, at {} solutions in all: its \
+                 voltage, {:.6e} V, was above its sparkover voltage, {sparkover:.6e} V, but by \
+                 less than {rounding}",
+                h.time_s, h.grid_points, h.voltage_v,
+            )),
+            crate::element::Held::Conducting => Some(format!(
+                "the gap of {name} went on conducting from t = {:e} s, at {} solutions in all: its \
+                 voltage had changed its sign and was {:.3e} V in reverse, above the threshold of \
+                 the run, {:.3e} V, but not above {rounding}",
+                h.time_s, h.grid_points, h.voltage_v, h.base_v,
+            )),
+        };
+        if let Some(message) = of_gap {
+            stats.warnings.push(Diagnostic::warning(
+                "W274",
+                name,
+                message,
+                "A voltage this close to the one at which the gap changes its state cannot be told \
+                 from one before it, and the gap keeps its state where it may spark over or clear: \
+                 what follows can be wrong. The matrix is badly conditioned, by a part of the \
+                 circuit held to gnd only by small capacitances or large resistances, or by a very \
+                 small resistance beside inductances, which can lie away from the gap. Hold that \
+                 part with a resistance to gnd, raise the small resistance, or shorten time_step_s.",
+            ));
+            return;
+        }
         stats.warnings.push(Diagnostic::warning(
             "W274",
             name.clone(),
             format!(
                 "{name} was held blocking at {} grid points in a row from t = {:e} s ({} in \
                  all): its forward voltage, {:.3e} V, was above the threshold of the run, \
-                 {:.3e} V, but not above {:.3e} V, the rounding of the potentials of its \
-                 terminals ({:.3e} V at a condition estimate of {:.2e}){others}",
+                 {:.3e} V, but not above {rounding}",
                 crate::element::HOLD_GRID_POINTS,
                 h.time_s,
                 h.grid_points,
                 h.voltage_v,
                 h.base_v,
-                h.threshold_v,
-                h.potential_v,
-                h.condition,
             ),
             "The equations fix the potentials of this element only to within their rounding: \
              a part of the circuit held to gnd only by small capacitances (a floating secondary \
@@ -2438,6 +3386,66 @@ impl Simulator {
              blocking where it may conduct. Hold the floating part with a resistance to gnd \
              whose conductance is well above C / time_step_s of the small capacitances, raise \
              those capacitances, or shorten time_step_s.",
+        ));
+    }
+
+    /// W278 for the thyristors that a reversal shorter than
+    /// `switching::SHORT_REVERSAL_S` put out (#487): one warning.
+    fn short_reversal_warning(&self, stats: &mut RunStats) {
+        let found: Vec<(&str, crate::element::ShortReversals)> = (0..self.elements.len())
+            .map(|k| &self.elements[self.made(k)])
+            .map(|e| (e.name(), e.short_reversals()))
+            .filter(|(_, s)| s.count > 0)
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        const LISTED: usize = 6;
+        let mut list: Vec<String> = found
+            .iter()
+            .take(LISTED)
+            .map(|(name, s)| {
+                let times = if s.count == 1 { "time" } else { "times" };
+                format!(
+                    "{name} ({} {times}, first at t = {:.6e} s)",
+                    s.count, s.first_s
+                )
+            })
+            .collect();
+        let mut names: Vec<String> = found
+            .iter()
+            .take(LISTED)
+            .map(|(name, _)| name.to_string())
+            .collect();
+        if found.len() > LISTED {
+            let more = format!("and {} more", found.len() - LISTED);
+            list.push(more.clone());
+            names.push(more);
+        }
+        stats.warnings.push(Diagnostic::warning(
+            "W278",
+            names.join(", "),
+            format!(
+                "{} went out although the current was in reverse for less than {:.0} us, which \
+                 is too short for most real thyristors to turn off: {}",
+                if found.len() == 1 {
+                    "1 thyristor".to_string()
+                } else {
+                    format!("{} thyristors", found.len())
+                },
+                switching::SHORT_REVERSAL_S * 1e6,
+                list.join(", ")
+            ),
+            "Without turn_off_time_s a thyristor is ideal: any reversal of its current puts it \
+             out once its gate is off, also one of some nanoseconds that the snubbers make when \
+             another thyristor is fired. A real one would conduct on, and the currents after \
+             it can then be far off. Set turn_off_time_s (format version \"0.14\" or later) of \
+             these thyristors to the turn-off time in the data sheet of the device, run again and \
+             compare: with 5e-6 or more this warning does not come. Where the result changes, \
+             that with the turn-off time is usually nearer to the device. Where the device turns \
+             off in less than 5 us and its own value is set, the warning can be left as it is. A \
+             smaller time step can make this warning go away, but not its cause. A gate signal \
+             that lasts beyond the commutation also keeps the thyristor conducting.",
         ));
     }
 
@@ -2504,13 +3512,22 @@ impl Simulator {
     {
         let h = self.h;
         self.start(stages, w, steady, controller, stats)?;
+        if self.again.is_some() {
+            return Ok(());
+        }
+        self.trial_model = None;
         let mut matrix = Matrix {
             lu: Lu::new(self.layout.parts.len()),
             alpha: stages.alpha(),
         };
+        for &p in self.summed_at_start.keys() {
+            matrix.lu.parts[p].summed = true;
+        }
         // The matrix of the steps must be regular, and its solution unique to
         // working precision (E200, E208), before a row is written.
         self.refresh(&mut matrix.lu, stages.alpha(), 0.0, stats)?;
+        self.check_impulse(&matrix.lu, stages, stats)?;
+        self.check_first_step(&matrix.lu, stages, stats)?;
         if self.probe.is_some() {
             return self.probe_steps(stages, &mut matrix, w, stats);
         }
@@ -2518,7 +3535,15 @@ impl Simulator {
         let divided = !self.layout.is_whole();
         let mut step = 0u64;
         while step < self.steps {
-            let obs_start = O::ENABLED.then(Stopwatch::start);
+            // The time given to the events before the step is output of its
+            // observation, not computation.
+            let mut obs_start = O::ENABLED.then(|| (Stopwatch::start(), 0));
+            if let Some(receiver) = &mut self.event_receiver {
+                stats.send_events(receiver).map_err(SimError::Output)?;
+                if let Some((start, output_ns)) = &mut obs_start {
+                    *output_ns = Stopwatch::start().since_ns(start);
+                }
+            }
             if self.each.is_some() {
                 if let Some(plan) = self.chunk_plan(step, C::ENABLED, steady, w, stats) {
                     let count = plan.count;
@@ -2582,14 +3607,16 @@ impl Simulator {
                 }
             }
             if O::ENABLED {
-                let start = obs_start.expect("observer enabled");
-                let compute_ns = Stopwatch::start().since_ns(&start);
+                let (start, output_ns) = obs_start.expect("observer enabled");
+                let compute_ns = Stopwatch::start()
+                    .since_ns(&start)
+                    .saturating_sub(output_ns);
                 if (step + 1) % self.interval == 0 {
                     self.emit((step + 1) as f64 * h, w, sink, stats)?;
                     let total_ns = Stopwatch::start().since_ns(&start).max(compute_ns);
                     observer.on_step(step, 1, compute_ns, total_ns);
                 } else {
-                    observer.on_step(step, 1, compute_ns, compute_ns);
+                    observer.on_step(step, 1, compute_ns, compute_ns + output_ns);
                 }
             } else if (step + 1) % self.interval == 0 {
                 self.emit((step + 1) as f64 * h, w, sink, stats)?;
@@ -2627,8 +3654,13 @@ impl Simulator {
             e.save();
         }
         let no_current = vec![0.0; self.diodes.len()];
-        let mut lu = Lu::nodal_start(self.layout.parts.len());
+        let mut lu = Lu::nodal_start(self.layout.parts.len(), &self.run_start());
         let mut widened_initial_eps = None;
+        self.summed_at_start.clear();
+        // Why the first pass has no solution, where the controls can still give the
+        // circuit one: a switch that its signal closes at t = 0 is open in it.
+        let mut refused = None;
+        let before = (self.diode_states(), segments_of(&self.elements));
         for pass in 0..2 {
             if pass == 1 {
                 // An element that reads the signals can be there without
@@ -2637,6 +3669,7 @@ impl Simulator {
                     break;
                 }
                 if C::ENABLED {
+                    self.controller_called = true;
                     self.evaluate_controls_with_controller(0.0, true, w, stats, controller)?;
                 } else if !self.controls.is_empty() {
                     self.evaluate_controls(0.0, &w.measured, stats)?;
@@ -2648,15 +3681,56 @@ impl Simulator {
                 for e in self.elements.iter_mut() {
                     e.restore();
                 }
+                if let Some((e, _)) = refused.take() {
+                    let why = SimError::to_diagnostic(&e).message;
+                    stats.passed_over.add(parts::WentOn::Signals, 0.0, &why);
+                    self.return_to(&before.0);
+                    self.back_to(&before.1);
+                }
             }
             if !self.diodes.is_empty() {
                 let start = self.diode_states();
-                self.settle(&mut lu, &stages.probe, 0.0, w, stats)?;
+                // The second pass settles the same instant again, with the
+                // control signals.
+                self.instant.moves_on();
+                self.instant.jumps = true;
+                let noted = (stats.doubts(), stats.passed_over.clone());
+                match self.settle_start(&mut lu, stages, true, w, stats) {
+                    Ok(widened) => widened_initial_eps = widened,
+                    Err(e @ (SimError::Singular { .. } | SimError::NotUnique { .. }, _))
+                        if pass == 0 && !self.signal_readers.is_empty() =>
+                    {
+                        // The controls need a solution, be it fixed by rounding:
+                        // that with the states of the nodal equations. Nothing else
+                        // is kept of it, and without a second pass the run ends
+                        // with the error.
+                        refused = Some(e);
+                        for e in self.elements.iter_mut() {
+                            e.restore();
+                        }
+                        self.return_to(&before.0);
+                        self.back_to(&before.1);
+                        self.forget_start(&mut lu);
+                        if let Err(e) = self.settle_start(&mut lu, stages, false, w, stats) {
+                            return Err(self.end_at_start(e, &start, stats));
+                        }
+                        self.forget_start(&mut lu);
+                        // Nor do W224 and W226 tell of it.
+                        stats.restore_doubts(noted.0);
+                        stats.passed_over = noted.1;
+                        continue;
+                    }
+                    Err(e) => return Err(self.end_at_start(e, &start, stats)),
+                }
                 self.diode_events(0.0, &start, &no_current, stats);
                 w.instant_time = 0.0;
                 w.instant_states = start;
+            } else {
+                widened_initial_eps = self.solve_initial(&mut lu, stages, w, stats)?;
             }
-            widened_initial_eps = self.solve_initial(&mut lu, stages, w, stats)?;
+        }
+        if let Some(e) = refused {
+            return Err(self.end_at_start(e, &before.0, stats));
         }
         if let Some(eps) = widened_initial_eps {
             let ratio = eps / stages.initial_interval;
@@ -2684,9 +3758,250 @@ impl Simulator {
         }
         if let Some(s) = steady.as_mut() {
             s.check(widened_initial_eps.unwrap_or(0.0), &w.x, &w.row);
+            if self.departs(s) {
+                self.again = self.built_anew(None).map(Box::new);
+                if self.again.is_some() {
+                    return Ok(());
+                }
+            }
         }
-        self.damp_start(widened_initial_eps.is_some(), stats);
+        self.damp_start(widened_initial_eps.is_some(), stats)?;
+        for e in self.elements.iter_mut() {
+            e.started();
+        }
+        if let Some(each) = self.each.as_mut() {
+            each.taken_at_start(self.taken, &self.moved);
+        }
         Ok(())
+    }
+
+    /// Whether the steps resolve the states that t = 0+ left in the parts it
+    /// solved by sums. States that contradict each other (an inductance whose
+    /// current has no way on) give L i / eps at t = 0+, about 1e6 times what
+    /// they give over a step, and the last digits of that voltage stay in the
+    /// states (`IMPULSE`). `lu` holds the matrices of the regular steps,
+    /// already examined. The step it compares with (`Stages::probe`, with the
+    /// sources at the end of the interval of t = 0+) is not kept.
+    fn check_impulse(
+        &self,
+        lu: &Lu,
+        stages: &Stages,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        if self.summed_at_start.is_empty() {
+            return Ok(());
+        }
+        let (probe, t) = (&stages.probe, stages.initial_interval);
+        let mut port_b = vec![0.0; self.layout.port_count];
+        self.port_currents(probe, t, &mut port_b);
+        for (&p, &(voltage_v, unknown)) in &self.summed_at_start {
+            let part = &self.layout.parts[p];
+            let n = part.unknowns.len();
+            let (mut b, mut x) = (vec![0.0; n], vec![0.0; n]);
+            for &(unknown, port) in &part.ports {
+                b[unknown] += port_b[port];
+            }
+            let elements = &self.elements[part.elements.clone()];
+            stats.solves += 1;
+            let factors = lu.parts[p].active().map_err(|e| self.part_error(p, e, t))?;
+            solve_and_check(factors, elements, probe, t, &mut b, &mut x)
+                .map_err(|k| self.part_error(p, PartError::NonFinite(k), t))?;
+            let step_voltage_v = (x.iter().zip(&part.is_voltage))
+                .filter(|(_, voltage)| **voltage)
+                .fold(0.0_f64, |most, (v, _)| most.max(v.abs()));
+            if voltage_v > IMPULSE * step_voltage_v {
+                return Err(SimError::StartImpulse {
+                    unknown: self.labels[part.unknowns.start + unknown].clone(),
+                    voltage_v,
+                    step_voltage_v,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the steps of the trapezoidal rule resolve what the first one
+    /// leaves in the parts that t = 0+ solved by sums. `check_impulse`
+    /// compares t = 0+ with one stage of backward Euler, and that one can be
+    /// an impulse as well: an inductance whose current has no way on, read by
+    /// a controlled source that feeds another inductance, gives 4e23 V at t =
+    /// 0+, 8e17 V in the first half step of a damped start (`damp_start`) and
+    /// 1e8 V in the second. The states that the first leaves come from
+    /// differences of its voltages, right to 1.1e-16 of the voltages and not
+    /// of the differences, and the next stage makes voltages of what is lost.
+    ///
+    /// How much, the elements tell: each node voltage of the first stage is
+    /// moved alone, and the voltages of the next stage that follow are added
+    /// up without their signs, which are not known. That is one solution per
+    /// node, once per run. The stages are those that the run takes (whole
+    /// steps where the start is not damped: they carry the impulse on, with a
+    /// change of sign), the voltage to compare with is that of the second half
+    /// step in both cases: what is there once the impulse is over, in the same
+    /// connected set, so that a line that divides the circuit changes nothing.
+    /// The states are restored after the trials. What stays is the guess of the
+    /// operating point of a machine or a voltage-dependent load, which `save`
+    /// does not keep: the iteration of the first step begins elsewhere, which
+    /// moved results by up to 9.3e-7 of the largest value of their column,
+    /// within the tolerance of the iteration. Runs whose t = 0+ needs no sums
+    /// never come here.
+    fn check_first_step(
+        &mut self,
+        lu: &Lu,
+        stages: &Stages,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        // 2S-DIRK keeps no state of its first stage, and starts from the
+        // states before t = 0. The circuit that is the probe of a start takes
+        // two steps and writes nothing.
+        if self.summed_at_start.is_empty()
+            || self.method != model::Method::Trapezoidal
+            || self.probe.is_some()
+        {
+            return Ok(());
+        }
+        let halves = [&stages.half_steps[0], &stages.half_steps[1]];
+        let taken = if self.damping(0.0) {
+            halves
+        } else {
+            [&stages.regular[0], &stages.regular[0]]
+        };
+        let mut port_b = vec![0.0; self.layout.port_count];
+        for (&p, &(voltage_v, unknown)) in &self.summed_at_start {
+            let part = &self.layout.parts[p];
+            let label = |k: usize| self.labels[part.unknowns.start + k].clone();
+            let factors = lu.parts[p]
+                .active()
+                .map_err(|e| self.part_error(p, e, 0.0))?;
+            let n = part.unknowns.len();
+            let (mut x1, mut x2) = (vec![0.0; n], vec![0.0; n]);
+            let scales = factors
+                .kept()
+                .map(|kept| start::scales(&kept.entries, n, &part.is_voltage));
+            let Some(scales) = scales else {
+                continue;
+            };
+            let mut sums = Vec::new();
+            for (stages, last) in [(halves, false), (taken, true)] {
+                let t1 = stages[0].time_fraction * self.h;
+                let t2 = if stages[0].time_fraction < 1.0 {
+                    self.h
+                } else {
+                    2.0 * self.h
+                };
+                // What the elements outside the part add to its equations.
+                let mut from_ports = |stage: &Stage, t: f64| {
+                    self.port_currents(stage, t, &mut port_b);
+                    let mut b = vec![0.0; n];
+                    for &(unknown, port) in &part.ports {
+                        b[unknown] += port_b[port];
+                    }
+                    b
+                };
+                let (mut b, outside) = (from_ports(stages[0], t1), from_ports(stages[1], t2));
+                let elements = &mut self.elements[part.elements.clone()];
+                let failed = |k: usize, time_s: f64| SimError::NonFinite {
+                    time_s,
+                    unknown: label(k),
+                };
+                solve_and_check(factors, elements, stages[0], t1, &mut b, &mut x1)
+                    .map_err(|k| failed(k, t1))?;
+                stats.solves += 1;
+                for e in elements.iter_mut() {
+                    e.save();
+                    e.advance(stages[0], &x1);
+                }
+                if last {
+                    let (moved, solves) = moved_by_rounding(
+                        factors,
+                        elements,
+                        stages,
+                        t2,
+                        &outside,
+                        &mut x1,
+                        &part.is_voltage,
+                    );
+                    stats.solves += solves;
+                    sums = moved;
+                } else {
+                    let mut b = outside;
+                    let solved = solve_and_check(factors, elements, stages[1], t2, &mut b, &mut x2);
+                    stats.solves += 1;
+                    if let Err(k) = solved {
+                        return Err(failed(k, t2));
+                    }
+                }
+                for e in elements.iter_mut() {
+                    e.restore();
+                }
+            }
+            let largest = scales.largest(&x2);
+            // The node whose voltage is moved most among those above the limit.
+            let mut found: Option<(usize, f64)> = None;
+            for (k, &sum) in sums.iter().enumerate() {
+                if part.is_voltage[k]
+                    && sum > IMPULSE * largest[scales.of(k)]
+                    && found.is_none_or(|(_, most)| sum > most)
+                {
+                    found = Some((k, sum));
+                }
+            }
+            if let Some((moved, sum)) = found {
+                return Err(SimError::StartRounding {
+                    unknown: label(unknown),
+                    voltage_v,
+                    moved: label(moved),
+                    moved_v: 0.5 * f64::EPSILON * sum,
+                    step_voltage_v: largest[scales.of(moved)],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The states of the diodes at t = 0+, and the solution with them
+    /// (`solve_initial`). With `trial`, sums decide where rounding hides the
+    /// solution that the states follow (`PartLu::trial`). An error comes with
+    /// the states if they were found before it.
+    fn settle_start(
+        &mut self,
+        lu: &mut Lu,
+        stages: &Stages,
+        trial: bool,
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<Option<f64>, (SimError, Option<Vec<i8>>)> {
+        lu.set_trial(trial);
+        let settled = self.settle(lu, stages, &stages.probe, 0.0, w, stats);
+        lu.set_trial(false);
+        settled.map_err(|e| (e, None))?;
+        let found = self.diode_states();
+        let solved = self.solve_initial(lu, stages, w, stats);
+        solved.map_err(|e| (e, Some(found)))
+    }
+
+    /// The error of `settle_start` that ends the run. The events up to it stay: the
+    /// states that were `found`, from those in `start`.
+    fn end_at_start(
+        &mut self,
+        (e, found): (SimError, Option<Vec<i8>>),
+        start: &[i8],
+        stats: &mut RunStats,
+    ) -> SimError {
+        if let Some(found) = found {
+            self.return_to(&found);
+            self.diode_events(0.0, start, &vec![0.0; start.len()], stats);
+        }
+        e
+    }
+
+    /// Nothing stays of what `settle_start` noted: the next one is the first at
+    /// t = 0+.
+    fn forget_start(&mut self, lu: &mut Lu) {
+        *lu = Lu::nodal_start(self.layout.parts.len(), &self.run_start());
+        self.summed_at_start.clear();
+        self.start_again = None;
+        self.instant.moves_on();
+        self.instant.jumps = true;
     }
 
     /// Under the trapezoidal rule, the step after t = 0 is taken with two
@@ -2709,57 +4024,163 @@ impl Simulator {
     /// the first two steps show it, the step after t = 0 takes the half
     /// steps too. A start that the trial does not catch stays as it was, to
     /// the last bit.
-    fn damp_start(&mut self, widened: bool, stats: &mut RunStats) {
+    ///
+    /// Each zone of the circuit (what lies between lines) is judged on its
+    /// own, and all that lines join to one that needs the half steps takes
+    /// them, but nothing else: a circuit that nothing connects to another does
+    /// not change the start of the other. (t = 0+ is
+    /// solved over one interval for the whole circuit, so a widened one
+    /// concerns every island; and islands solved as one part, with
+    /// "partitioning": "off", take the half steps together.)
+    fn damp_start(&mut self, widened: bool, stats: &mut RunStats) -> Result<(), SimError> {
         if self.method != model::Method::Trapezoidal {
-            return;
+            return Ok(());
         }
-        if !(widened || self.zero_state.iter().any(|&z| z)) && !self.start_trial(stats) {
-            return;
+        let mut damped = vec![widened; self.islands.count];
+        let of_zone = &self.islands.of_zone;
+        for (zone, &zero) in self.zones.iter().zip(&self.zero_state) {
+            damped[of_zone[zone[0] as usize]] |= zero;
         }
-        self.damp_until = self.damp_until.max(self.h);
+        if damped.contains(&false) {
+            self.start_trial(&mut damped, stats)?;
+        }
+        if !damped.contains(&true) {
+            return Ok(());
+        }
+        let until = self.damp(Damping::Start, 0.0, self.h);
+        let mut undamped = Vec::with_capacity(self.layout.parts.len());
         for p in 0..self.layout.parts.len() {
-            self.damp_part(p, self.h);
+            let takes = self.islands_of_part(p).any(|island| damped[island]);
+            undamped.push(!takes);
+            if takes {
+                self.damp_part(p, Damping::Start, until);
+            }
         }
+        if undamped.contains(&true) {
+            self.undamped_parts = undamped;
+        }
+        Ok(())
     }
 
-    /// The trial of the start of a trapezoidal run (`damp_start`): whether
-    /// the first two steps of the trapezoidal rule from t = 0 alternate more
-    /// than they change (`alternation_ratio` above `START_TRIAL_RATIO`).
+    /// The trial of the start of a trapezoidal run (`damp_start`): sets
+    /// `damped` for every island with a zone in which the first two steps of the
+    /// trapezoidal rule from t = 0 alternate more than they change
+    /// (`alternation_ratios` above `START_TRIAL_RATIO`).
     /// The steps are solved by a second circuit built from the model, the
     /// probe, so that nothing of them reaches this run: its states, the
     /// memory of its machines and controls, its counts and events stay as
     /// they were, and a trial that finds nothing leaves the run as the same
     /// run without it, to the last bit. A model with control DLLs (which
     /// the probe would have to load again) and the circuit that is the probe
-    /// itself are not tried; nor is a run whose probe fails to build or to
-    /// solve (the run then fails or not as it would have).
-    fn start_trial(&mut self, stats: &mut RunStats) -> bool {
+    /// itself are not tried; nor is a run whose probe fails to build. A
+    /// circuit that the probe does not solve is not judged, the others are
+    /// (the run then fails or not as it would have). The probe searches on
+    /// (`common_search`) only in a stage with an element in doubt
+    /// (`OperatingPoint::Doubtful`); where such a stage does not settle, the
+    /// island takes the half steps: without them the run would stop there,
+    /// unless a switching or a breakpoint of a waveform lies in the first two
+    /// steps. Where t = 0+ solved a part of the island by sums, a
+    /// matrix that the probe cannot use, in that part or in one that lines join
+    /// to it, is the error of the run, also beside an element in doubt: without
+    /// the sums the run would have ended before, and no trial says how its first
+    /// step is to be taken. Not where the island takes the half steps anyway: it
+    /// needs no trial, and would make none without the circuits beside it.
+    fn start_trial(&mut self, damped: &mut [bool], stats: &mut RunStats) -> Result<(), SimError> {
         let Some(model) = self.trial_model.take() else {
-            return false;
+            return Ok(());
         };
         if !self.start_trial_wanted {
-            return false;
+            return Ok(());
         }
-        let taken = Self::probe_ratio(&model).is_some_and(|ratio| ratio > START_TRIAL_RATIO);
-        stats.start_trial = Some(taken);
-        taken
+        // Whether the run needs what the trial says of part `p`.
+        let asks = |p: usize| {
+            self.summed_at_start.contains_key(&p)
+                && !self.islands_of_part(p).any(|island| damped[island])
+        };
+        let probe = match Self::probed(&model, self.refused_before.clone(), self.refined) {
+            Ok(probe) => probe,
+            // The start of the probe, which is that of the run.
+            Err(e @ (SimError::NotUnique { .. } | SimError::Singular { .. }))
+                if (0..self.layout.parts.len()).any(asks) =>
+            {
+                return Err(e)
+            }
+            Err(_) => StartProbe::default(),
+        };
+        // A part that fails leaves its whole island without a judgement, so
+        // the first step in which one fails decides, as when the island is the
+        // whole circuit: a refusal in it stops the run where a part of the
+        // island asks, whichever part of the island comes first in the model.
+        let mut first = vec![usize::MAX; self.islands.count];
+        for f in &probe.failed {
+            (self.islands_of_part(f.part)).for_each(|i| first[i] = first[i].min(f.step));
+        }
+        let mut in_doubt = vec![false; self.islands.count];
+        for f in probe.failed {
+            if !self.islands_of_part(f.part).all(|i| first[i] == f.step) {
+                continue;
+            }
+            let mut of_part = vec![false; self.islands.count];
+            self.islands_of_part(f.part).for_each(|i| of_part[i] = true);
+            let asked = |q: usize| asks(q) && self.islands_of_part(q).any(|i| of_part[i]);
+            if let Some(e) = f
+                .refused
+                .filter(|_| (0..self.layout.parts.len()).any(asked))
+            {
+                return Err(e);
+            }
+            if f.ratio > START_TRIAL_RATIO {
+                (in_doubt.iter_mut().zip(of_part)).for_each(|(doubt, of)| *doubt |= of);
+            }
+        }
+        let mut found = false;
+        for (&island, ratio) in (self.islands.of_zone.iter()).zip(probe.ratios.unwrap_or_default())
+        {
+            if !damped[island] && ratio > START_TRIAL_RATIO {
+                damped[island] = true;
+                found = true;
+            }
+        }
+        for (damped, doubt) in damped.iter_mut().zip(in_doubt) {
+            found |= doubt && !*damped;
+            *damped |= doubt;
+        }
+        stats.start_trial = Some(found);
+        Ok(())
     }
 
-    /// The ratio of the probe (`alternation_ratio`) of the circuit of
-    /// `model`, which it solves over the whole circuit with one thread
-    /// (the results do not depend on either); `None` when it cannot.
-    fn probe_ratio(model: &ValidatedModel) -> Option<f64> {
-        let prepared = PreparedModel::new(model, std::path::Path::new("")).ok()?;
-        let mut probe = Simulator::prepared(prepared).ok()?;
+    /// The islands of part `p`: one, unless the circuit is not divided.
+    fn islands_of_part(&self, p: usize) -> impl Iterator<Item = usize> + '_ {
+        let part = &self.layout.parts[p];
+        (self.zones[part.elements.clone()].iter().map(|zone| zone[0]))
+            .chain(self.unknown_zones[part.unknowns.clone()].iter().copied())
+            .map(|zone| self.islands.of_zone[zone as usize])
+    }
+
+    /// What the probe of the circuit of `model` finds: it solves over the
+    /// whole circuit with one thread (the results do not depend on either) and
+    /// with the currents of all components, whatever the model records.
+    /// Nothing when it cannot be built, and the error that ends it. It is the
+    /// start that `refused_before` and `refined` make the run.
+    fn probed(
+        model: &ValidatedModel,
+        refused_before: Option<Box<parts::NotUnique>>,
+        refined: bool,
+    ) -> Result<StartProbe, SimError> {
+        let built = PreparedModel::new(model, std::path::Path::new(""))
+            .map(|prepared| Simulator::prepared_with(prepared, true));
+        let Ok(Ok(mut probe)) = built else {
+            return Ok(StartProbe::default());
+        };
         probe.trial_model = None;
+        probe.refused_before = refused_before;
+        probe.refined = refined;
         probe.probe = Some(StartProbe::default());
         probe.whole_switching = true;
         probe.threads = 1;
         let mut stats = RunStats::default();
-        probe
-            .run_loop_with_controller(&mut |_, _| Ok(()), 1, &mut NoController, &mut stats)
-            .ok()?;
-        probe.probe?.ratio
+        probe.run_loop_with_controller(&mut |_, _| Ok(()), 1, &mut NoController, &mut stats)?;
+        Ok(probe.probe.unwrap_or_default())
     }
 
     /// The probe: the first two steps of the trapezoidal rule from t = 0
@@ -2774,26 +4195,104 @@ impl Simulator {
         stats: &mut RunStats,
     ) -> Result<(), SimError> {
         let h = self.h;
+        if let Some(p) = self.probe.as_mut() {
+            p.step = 1;
+        }
         let (x0, r0) = (w.x.clone(), w.row.clone());
         self.attempt(&mut matrix.lu, &stages.regular, 0.0, h, w, stats)?;
+        if let Some(p) = self.probe.as_mut() {
+            p.step = 2;
+        }
         let (x1, r1) = (w.x.clone(), w.row.clone());
         self.attempt(&mut matrix.lu, &stages.regular, h, 2.0 * h, w, stats)?;
-        let kinds: Vec<char> = self
-            .columns
-            .iter()
-            .map(|c| c.name.chars().next().unwrap_or(' '))
-            .collect();
-        let ratio = alternation_ratio(
-            [&x0, &x1, &w.x],
-            &self.voltage_unknowns,
-            &self.current_unknowns,
-            [&r0, &r1, &w.row],
-            &kinds,
-        );
+        let mut values = Vec::with_capacity(x0.len() + r0.len());
+        for (kind, unknowns) in [&self.voltage_unknowns, &self.current_unknowns]
+            .into_iter()
+            .enumerate()
+        {
+            values.extend(unknowns.iter().map(|&i| Tried {
+                zone: self.unknown_zones[i] as usize,
+                kind,
+                x: [x0[i], x1[i], w.x[i]],
+            }));
+        }
+        // The currents of capacitors and inductors, which are not unknowns,
+        // show a start that the unknowns do not.
+        for (k, column) in self.columns.iter().enumerate() {
+            let kind = match column.kind {
+                "node_voltage" => 2,
+                "branch_current" => 3,
+                _ => continue,
+            };
+            let Probe::Terms(terms) = &self.probes[k] else {
+                continue;
+            };
+            let zone = match terms.first() {
+                Some(&Term::Unknown(i, _)) => self.unknown_zones[i],
+                Some(&Term::Current(e, _, _)) => match self.zones[e] {
+                    [from, to] if from == to => from,
+                    // (the voltages at the ends of a line show what its
+                    // currents do)
+                    _ => continue,
+                },
+                None => continue,
+            };
+            values.push(Tried {
+                zone: zone as usize,
+                kind,
+                x: [r0[k], r1[k], w.row[k]],
+            });
+        }
+        let mut ratios = alternation_ratios(&values, self.islands.of_zone.len());
         if let Some(p) = self.probe.as_mut() {
-            p.ratio = Some(ratio);
+            // What a part without a solution shows is no answer, nor what its
+            // lines bring to the rest of its island.
+            let mut unknown = vec![false; self.islands.count];
+            for f in &p.failed {
+                let part = &self.layout.parts[f.part];
+                let of_elements = self.zones[part.elements.clone()].iter().map(|z| z[0]);
+                let of_unknowns = self.unknown_zones[part.unknowns.clone()].iter().copied();
+                for zone in of_elements.chain(of_unknowns) {
+                    unknown[self.islands.of_zone[zone as usize]] = true;
+                }
+            }
+            for (ratio, &island) in ratios.iter_mut().zip(&self.islands.of_zone) {
+                if unknown[island] {
+                    *ratio = 0.0;
+                }
+            }
+            p.ratios = Some(ratios);
         }
         Ok(())
+    }
+
+    /// What it says of the start of its island that part `p`, with the factors
+    /// `lu`, failed with `error` in a step of the probe at `t`: an error, or a
+    /// ratio for the half steps.
+    ///
+    /// A matrix that a part solved by sums at t = 0+ cannot use is the error
+    /// (`start_trial`), with or without an element in doubt.
+    ///
+    /// Otherwise a stage that did not settle with an element in doubt asks for
+    /// half steps. The run without them takes the same steps and stops
+    /// there, unless a switching or a breakpoint of a waveform falls into
+    /// them, which the probe leaves out. With half steps it takes others, which
+    /// may settle. Neither answer is right for every such run.
+    #[cold]
+    fn ratio_of_failure(
+        &self,
+        p: usize,
+        lu: &PartLu,
+        error: SimError,
+        t: f64,
+    ) -> Result<f64, SimError> {
+        if let Some(refused) = lu.refused_for_good() {
+            return Err(self.part_error(p, refused.clone(), t));
+        }
+        if lu.doubted {
+            return Ok(f64::INFINITY);
+        }
+        Err(error)
     }
 
     /// `attempt` of the stages at t = 0+ over the interval `eps`. Under the
@@ -2803,6 +4302,51 @@ impl Simulator {
     /// no rounding of the large numbers of the jump, which the derivatives of
     /// the second stage would multiply by C / eps or L / eps (#156).
     fn attempt_initial(
+        &mut self,
+        lu: &mut Lu,
+        stages: &[Stage],
+        eps: f64,
+        widened: bool,
+        w: &mut Work,
+        stats: &mut RunStats,
+    ) -> Result<(), SimError> {
+        for part in &mut lu.parts {
+            (part.refused, part.largest) = (None, (0.0, 0));
+        }
+        for largest in self.summed_at_start.values_mut() {
+            *largest = (0.0, 0);
+        }
+        let result = self.attempt_initial_widened(lu, stages, eps, widened, w, stats);
+        // That a trial needed the sums stays, whatever the next one needs:
+        // the refusal would have stopped the run there, and the circuit can
+        // come back to that state. The voltages are those of the last trial.
+        let summed = (lu.parts.iter().enumerate()).filter(|(_, part)| part.summed);
+        self.summed_at_start
+            .extend(summed.map(|(p, part)| (p, part.largest)));
+        let refused =
+            (lu.parts.iter().enumerate()).find_map(|(p, part)| Some((p, part.refused.as_ref()?)));
+        if let Some((p, refused)) = refused.filter(|_| !self.controller_called) {
+            // Any part of the second start may answer with it: the unknown
+            // goes by its name.
+            let mut refused = refused.clone();
+            let unknown = self.layout.parts[p].unknowns.start + refused.unknown;
+            (refused.name).get_or_insert_with(|| self.labels[unknown].clone());
+            self.start_again = Some(refused);
+        }
+        result
+    }
+
+    /// Which start of the run this is, for the factors of t = 0+.
+    fn run_start(&self) -> parts::RunStart {
+        match &self.refused_before {
+            Some(refused) => parts::RunStart::Second(refused.clone()),
+            None if self.init_frequency.is_some() => parts::RunStart::Unrefined,
+            None => parts::RunStart::First,
+        }
+    }
+
+    /// `attempt_initial` without the account of the sums.
+    fn attempt_initial_widened(
         &mut self,
         lu: &mut Lu,
         stages: &[Stage],
@@ -2892,8 +4436,9 @@ impl Simulator {
         }
         match self.refresh(lu, stages.initial[0].alpha, 0.0, stats) {
             Ok(()) => {
-                // A trial that is dropped does not count for W224.
+                // A trial that is dropped does not count for W224 and W226.
                 let doubts = stats.doubts();
+                let passed_over = stats.passed_over.clone();
                 match self.attempt_initial(
                     lu,
                     &stages.initial,
@@ -2905,6 +4450,7 @@ impl Simulator {
                     Ok(()) => return Ok(None),
                     Err(SimError::Singular { .. }) => {
                         stats.restore_doubts(doubts);
+                        stats.passed_over = passed_over;
                         for e in self.elements.iter_mut() {
                             e.restore();
                         }
@@ -2921,6 +4467,9 @@ impl Simulator {
         // immediately.
         let regular_alpha = stages.alpha();
         let mut regular_lu = Lu::new(self.layout.parts.len());
+        for p in regular_lu.parts.iter_mut() {
+            p.confirms = true;
+        }
         let mut probe_stats = RunStats::default();
         let regular_res = self.refresh(&mut regular_lu, regular_alpha, 0.0, &mut probe_stats);
         stats.factorizations += probe_stats.factorizations;
@@ -2949,7 +4498,7 @@ impl Simulator {
                 Err(_) if !is_last => continue,
                 Err(e) => return Err(e),
             }
-            let mut trial_lu = Lu::nodal_start(self.layout.parts.len());
+            let mut trial_lu = lu.another_start();
             let mut trial_stats = RunStats::default();
             let refresh_res = self.refresh(&mut trial_lu, alpha, 0.0, &mut trial_stats);
             stats.factorizations += trial_stats.factorizations;
@@ -2993,6 +4542,7 @@ impl Simulator {
                         .max(trial_stats.max_condition_estimate)
                         .max(attempt_stats.max_condition_estimate);
                     stats.timing.factorize_s += attempt_stats.timing.factorize_s;
+                    stats.passed_over.merge(&attempt_stats.passed_over);
                     // Only the widened interval that was taken counts for W224.
                     for s in [&trial_stats, &attempt_stats] {
                         stats.add_doubts(s.inconclusive, s.first_inconclusive.as_deref());
@@ -3004,6 +4554,7 @@ impl Simulator {
                     stats.solves += attempt_stats.solves;
                     stats.factorizations += attempt_stats.factorizations;
                     stats.timing.factorize_s += attempt_stats.timing.factorize_s;
+                    *lu = trial_lu;
                     for e in self.elements.iter_mut() {
                         e.restore();
                     }
@@ -3015,8 +4566,9 @@ impl Simulator {
     }
 
     /// True when the part of a step from `t` follows a gap that sparked over
-    /// less than a time step before: it is taken with backward-Euler half
-    /// steps, under both methods. The sparkover discharges the capacitances
+    /// less than a time step before, or an instant without an action in a
+    /// step whose states were settled again (`step_split`): it is taken with
+    /// backward-Euler half steps, under both methods. The sparkover discharges the capacitances
     /// beside the gap into its resistor, a mode far faster than the step.
     /// The 2S-DIRK stability function tends to zero from below there, and
     /// the trapezoidal one to -1, so the voltage of the gap would overshoot
@@ -3028,8 +4580,47 @@ impl Simulator {
     /// the step after it (only that step when the sparkover lies on a grid
     /// point), and longer while the voltage of the gap still falls fast, by
     /// at most `MAX_DAMPING_EXTENSIONS` steps (`extend_damping`).
+    /// `Damping::until` says how long each reason lasts.
     pub(super) fn damping(&self, t: f64) -> bool {
         t < self.damp_until - self.action_tolerance(t)
+    }
+
+    /// `damping` because of the voltage of a gap (`Damping::of_gap`).
+    pub(super) fn damping_of_gap(&self, t: f64) -> bool {
+        t < self.gap_until - self.action_tolerance(t)
+    }
+
+    /// Takes the steps with half steps from `t`, in the step that ends at
+    /// `t1`, for as long as `reason` asks for. Returns the time up to which
+    /// that is. The only place in `Simulator` that sets its `damp_until`; the
+    /// parts of a divided circuit have their own (`PartCtx::damp`, `damp_part`).
+    fn damp(&mut self, reason: Damping, t: f64, t1: f64) -> f64 {
+        let until = reason.until(self.method, t, t1, self.h);
+        self.damp_until = self.damp_until.max(until);
+        if reason.of_gap() {
+            self.gap_until = self.gap_until.max(until);
+        }
+        until
+    }
+
+    /// Takes the three stages of `corners.rs` after `kink` at `t`, under the
+    /// trapezoidal rule.
+    fn follow(&mut self, kink: Kink, t: f64) {
+        if self.method == Method::Trapezoidal {
+            self.follows.follow(kink, t, self.h);
+        }
+    }
+
+    /// True when the part of a step from `t` takes the three stages: after a
+    /// corner or an action within a step.
+    fn follows(&self, t: f64) -> bool {
+        self.after_corner(t) || t < self.follows.until - self.action_tolerance(t)
+    }
+
+    /// True when the part of a step from `t` follows a corner of a source
+    /// under the trapezoidal rule (`corners.rs`).
+    fn after_corner(&self, t: f64) -> bool {
+        self.corners.before(t, self.h, self.action_tolerance(t))
     }
 
     /// At the grid point `t0`, with its solution `x` (the end of the step,
@@ -3088,18 +4679,18 @@ impl Simulator {
             }
         }
         if extend {
-            self.damp_until = self.damp_until.max(t0 + self.h);
+            self.damp(Damping::Falling, t0, t0 + self.h);
         }
     }
 
     /// The time by which an action may lie after the instant `t` at which
     /// the elements are asked to act, and still be taken there. With
     /// switching at grid points it only absorbs rounding. With switching
-    /// instants within steps, an instant closer than the shortest part of a
-    /// step (`min_part`) to a grid point is moved to it.
+    /// instants within steps, a command closer than `command_tolerance` to a
+    /// grid point is moved to it.
     fn action_tolerance(&self, t: f64) -> f64 {
         if self.places_instants() {
-            self.min_part(t)
+            split::command_tolerance(self.h, t)
         } else {
             self.time_tolerance(t)
         }
@@ -3123,6 +4714,8 @@ impl Simulator {
         // after it) is not an action now.
         self.acted.fill(false);
         let mut opened_at_zero = false;
+        let mut opened = false;
+        self.guard.excess = false;
         // `matrix.lu` already holds the regular matrix of the present states.
         let mut fresh = false;
         self.set_time(t0);
@@ -3136,9 +4729,12 @@ impl Simulator {
         self.diode_states_into(&mut start);
         self.diode_currents_into(&mut start_current);
         let mut reversed = Vec::new();
+        let mut sparked = false;
+        let mut left = false;
         if !self.diodes.is_empty() {
-            let tol_x = self.tolerance(&w.x, &matrix.lu);
+            let tol_x = self.tolerance(&w.x, &w.b, &matrix.lu);
             let watch = self.rounding_watch || tol_x.rounding != 0.0;
+            let mut bad = Vec::new();
             self.rounding_watch = tol_x.rounding != 0.0;
             for k in 0..self.diodes.len() {
                 let e = self.diodes[k];
@@ -3148,26 +4744,44 @@ impl Simulator {
                         .with(e, &w.x, |x| elements[e].note_rounding_hold(t0, x, &tol_x));
                 }
                 if self.inconsistent(e, &w.x, &tol_x) {
-                    if start[k] != 0 {
-                        reversed.push(k);
-                    }
-                    self.elements[e].flip();
-                    self.touch(e);
-                    changed = true;
+                    sparked |= self.is_open_gap(k);
+                    bad.push(k);
                 }
+            }
+            // The settling below asks the gaps that are left out here again.
+            left = gaps_last(&mut bad, |k| self.sparkover_instant(k, &w.x));
+            for k in bad {
+                if start[k] == 0 {
+                    self.guard.excess = !self.places_instants();
+                } else {
+                    reversed.push(k);
+                }
+                let e = self.diodes[k];
+                self.elements[e].flip();
+                self.touch(e);
+                changed = true;
             }
         }
         let tol = self.action_tolerance(t0);
-        changed |= self.pre_step(t0, tol, &mut w.actions);
+        let elements = &self.elements;
+        self.guard.wait(|e| elements[e].watching_events());
+        let mut cut = self.pre_step(t0, tol, &mut w.actions);
+        let mut acted = cut;
         for (name, action) in w.actions.drain(..) {
-            changed = true;
+            acted = true;
             push_event(stats, t0, &name, action);
         }
         let (switched, value_changed, restamped) = self.read_signals(t0, stats);
+        self.restamped += u64::from(restamped);
         // A changed stamp (a controlled resistor) is handled as a switching
         // action without an event: the diode states are settled and the step
         // after it has the stages that follow an action.
-        changed |= switched || restamped;
+        acted |= switched || restamped;
+        changed |= acted;
+        cut |= switched || restamped;
+        if acted {
+            self.guard.acted(t0);
+        }
         if changed || value_changed {
             // A changed value can be the gate of a thyristor, which changes
             // its zero-crossing function (see `act`).
@@ -3177,31 +4791,44 @@ impl Simulator {
         }
         if changed {
             self.after_action_all();
+            self.guard.watch(t0, self.h);
             if let Some(s) = steady.as_mut() {
                 s.active = false;
             }
         }
         if changed && !self.diodes.is_empty() {
-            self.settle(&mut matrix.lu, &stages.probe, t0, w, stats)?;
+            self.instant.moves_on();
+            self.instant.left = left;
+            self.instant.jumps = acted || sparked;
+            matrix.alpha = self.settle(&mut matrix.lu, stages, &stages.probe, t0, w, stats)?;
             fresh = true;
-            matrix.alpha = stages.probe.alpha;
             self.diode_events(t0, &start, &start_current, stats);
             w.instant_time = t0;
             w.instant_states.clone_from(&start);
             let now = self.diode_states();
             opened_at_zero = reversed.iter().any(|&k| now[k] == 0);
+            opened = split::opened(&start, &now);
+            cut |= overshoot::closed(&start, &now);
         }
         w.diode_states = start;
         w.diode_currents = start_current;
+        if changed {
+            cut &= self.places_instants() || !self.guard.late(t0, opened_at_zero);
+        }
         Ok(GridPoint {
             changed,
             opened_at_zero,
+            opened,
+            cut,
             fresh,
         })
     }
 
     /// One time step, from grid point `step` to the next: the switching
-    /// actions at its start, the stages, and the controls at its end.
+    /// actions at its start, the stages, and the controls at its end. Built into
+    /// the time loop, its only caller, whatever else the loop holds: so are
+    /// `step_split` and `emit`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn step<C: ControllerHook>(
         &mut self,
@@ -3222,10 +4849,19 @@ impl Simulator {
         } else {
             GridPoint::default()
         };
+        if self.guard.ladder.is_some() {
+            // The short parts of the step before go on.
+            let first = split::First::default();
+            let split =
+                self.parts_of_step(step, at, first, false, stages, matrix, w, steady, stats)?;
+            return self.end_of_step(t1, split, call_controller, w, steady, controller, stats);
+        }
         let GridPoint {
             changed,
             opened_at_zero,
+            cut,
             fresh,
+            ..
         } = at;
         // A diode that stops conducting one step after its current crossed
         // zero cuts a small current. If an inductor carried it, the current
@@ -3237,28 +4873,83 @@ impl Simulator {
         // A gap that sparked over discharges the capacitances beside it in
         // a mode far faster than the step: see `damping`.
         let damping = self.damping(t0);
-        let stages_now = if (opened_at_zero && self.method == Method::TwoStageDirk) || damping {
-            self.refresh(&mut matrix.lu, stages.half_steps[0].alpha, t0, stats)?;
-            matrix.alpha = stages.half_steps[0].alpha;
-            &stages.half_steps
+        let after_corner = !changed && !damping && self.follows(t0);
+        let kind = if opened_at_zero || damping {
+            let alpha = stages.half_steps[0].alpha;
+            if damping || (changed && !fresh) || matrix.alpha != alpha {
+                self.refresh(&mut matrix.lu, alpha, t0, stats)?;
+                matrix.alpha = alpha;
+            }
+            self.kind_after(t0, changed, opened_at_zero, cut)
+        } else if after_corner {
+            let alpha = stages.after_corner[0].alpha;
+            self.set_matrix(matrix, alpha, false, t0, stages, stats)?;
+            StepKind::AfterCorner
+        } else if !changed && self.guard.follows(t0, h) {
+            // After an action the half steps go first (`kind_after`).
+            let alpha = stages.graded[0].alpha;
+            self.set_matrix(matrix, alpha, false, t0, stages, stats)?;
+            StepKind::Graded
         } else {
             if (changed && !fresh) || matrix.alpha != stages.alpha() {
                 self.refresh(&mut matrix.lu, stages.alpha(), t0, stats)?;
                 matrix.alpha = stages.alpha();
             }
             if changed {
-                &stages.after_event
+                StepKind::AfterEvent
             } else {
-                &stages.regular
+                StepKind::Regular
             }
         };
-        if !changed && !opened_at_zero && !damping && self.plain && !self.layout.is_whole() {
+        let watched = self.guard.watches(t0, h);
+        let mut split = false;
+        if !changed
+            && !opened_at_zero
+            && !damping
+            && !watched
+            && !after_corner
+            && kind != StepKind::Graded
+            && self.plain
+            && !self.layout.is_whole()
+        {
             let t2 = (step + 2) as f64 * h;
-            self.plain_step(&mut matrix.lu, stages_now, t0, t1, t2, w, stats)?;
+            self.plain_step(&mut matrix.lu, stages.of(kind), t0, t1, t2, w, stats)?;
+        } else if step == 0 && !self.undamped_parts.is_empty() && !self.follows(t0) {
+            self.start_step(&mut matrix.lu, stages, t0, t1, false, w, stats)?;
         } else {
-            self.attempt(&mut matrix.lu, stages_now, t0, t1, w, stats)?;
+            let looks = self.guard.looks(kind, t0, h, 1.0);
+            if looks {
+                self.note_segments(kind);
+                let mut start = std::mem::take(&mut w.x_start);
+                start.clone_from(&w.x);
+                self.attempt_guarded(
+                    matrix,
+                    stages,
+                    &stages.part(kind, 1.0),
+                    Some(kind),
+                    (t0, t1, true),
+                    false,
+                    false,
+                    None,
+                    (&mut false, &start),
+                    w,
+                    stats,
+                )?;
+                let overshot = std::mem::take(&mut self.guard.divide);
+                if overshot {
+                    w.x.copy_from_slice(&start);
+                }
+                w.x_start = start;
+                if overshot {
+                    let first = split::First::default();
+                    split = self
+                        .parts_of_step(step, at, first, true, stages, matrix, w, steady, stats)?;
+                }
+            } else {
+                self.attempt(&mut matrix.lu, stages.of(kind), t0, t1, w, stats)?;
+            }
         }
-        self.end_of_step(t1, false, call_controller, w, steady, controller, stats)
+        self.end_of_step(t1, split, call_controller, w, steady, controller, stats)
     }
 
     /// Updates step counters, steady-state comparison and controls at the end
@@ -3582,6 +5273,25 @@ impl Simulator {
                  as with \"switching\": \"grid\".",
             ));
         }
+        if stats.unresolved > 0 {
+            stats.warnings.push(Diagnostic::warning(
+                "W275",
+                "simulation.time_step_s",
+                format!(
+                    "in {} of the {} time steps that were solved again in short parts after a \
+                     switching action, an oscillation faster than the time step was damped instead \
+                     of followed",
+                    stats.unresolved, stats.overshoots
+                ),
+                "A switch or a diode set off an oscillation that is too fast for the short parts, \
+                 or goes on for too many steps. What is left of a current or a voltage beside a \
+                 diode after such a step can be wrong. Give the oscillation the damping that the \
+                 real circuit has: a resistance in series with the stray capacitance or beside the \
+                 stray inductance, or an RC snubber. A smaller time_step_s helps where a half \
+                 swing is longer than a thousandth of the step.",
+            ));
+        }
+        self.moved_instants_warning(stats);
         // A converter that has lost synchronism or keeps swinging goes in and out
         // of its limit, out of it for a few tenths of a second at a time: the
         // last point alone can fall into such a stretch.
@@ -3672,7 +5382,19 @@ pub fn last_detail_control_s() -> f64 {
 }
 
 #[cfg(test)]
+mod accept_tests;
+#[cfg(test)]
+mod doubt_tests;
+#[cfg(test)]
+mod events_tests;
+#[cfg(test)]
+mod failed_run_tests;
+#[cfg(test)]
+mod part_tests;
+#[cfg(test)]
 mod ports_tests;
+#[cfg(test)]
+mod start_again_tests;
 
 #[cfg(test)]
 mod inconclusive_tests;
@@ -4380,5 +6102,147 @@ mod tests {
         let sim = with_acting(false);
         assert!(sim.steppers.is_empty());
         let _ = sim.run(|_, _| Ok(()));
+    }
+
+    /// 1 ohm to gnd that refuses the parts of a step below about 0.04 of it:
+    /// before anything is solved (`late` is false), or at their last stage, whose
+    /// operating point never agrees with the solution.
+    struct Refusing {
+        a: Node,
+        limit: f64,
+        late: bool,
+        refused: Arc<AtomicU64>,
+    }
+
+    impl Element for Refusing {
+        fn name(&self) -> &str {
+            "RM"
+        }
+        fn stamp(&self, _alpha: f64, m: &mut dyn Stamp) {
+            let i = self.a.unwrap();
+            m.add(i, i, 1.0);
+        }
+        fn current(&self, _k: usize, _t: f64, _stage: &Stage, x: &[f64]) -> f64 {
+            element::volt(x, self.a)
+        }
+        fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
+            element::phasor(x, self.a)
+        }
+        fn acts_at_steps(&self) -> bool {
+            false
+        }
+        fn prepare_alpha(&mut self, alpha: f64) -> Result<(), String> {
+            if !self.late && alpha > self.limit {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return Err("refused".into());
+            }
+            Ok(())
+        }
+        fn has_operating_point(&self) -> bool {
+            true
+        }
+        fn update_operating_point(
+            &mut self,
+            _t: f64,
+            stage: &Stage,
+            _x: &[f64],
+        ) -> element::OperatingPoint {
+            let last = stage.commit && stage.time_fraction == 1.0;
+            if self.late && last && stage.alpha > self.limit {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return element::OperatingPoint::RhsChanged;
+            }
+            element::OperatingPoint::Consistent
+        }
+    }
+
+    /// The first row that an element stamps.
+    struct First(Node);
+
+    impl Stamp for First {
+        fn add(&mut self, row: usize, _col: usize, _value: f64) {
+            self.0.get_or_insert(row);
+        }
+    }
+
+    #[test]
+    fn a_refused_part_leaves_nothing_behind() {
+        // A switch and a diode beside coils and capacitors, with commands 0.02 of
+        // a step before a grid point and after one. The part refused at its last
+        // stage has committed others, set factors and left a solution: the run
+        // must go on to the bit as when nothing of it was solved.
+        let h = 1e-5;
+        for (method, partitioning) in ["2s-dirk", "trapezoidal"]
+            .into_iter()
+            .flat_map(|m| [(m, "off"), (m, "every_line")])
+        {
+            let text = serde_json::json!({
+                "format": "openkeito-model", "version": "0.24",
+                "simulation": {"time_step_s": h, "end_time_s": 30.0 * h, "method": method,
+                    "switching": "interpolated", "partitioning": partitioning},
+                "components": [
+                    {"type": "voltage_source", "name": "E", "nodes": ["s", "gnd"],
+                     "waveform": {"type": "sine", "amplitude": 100.0, "frequency_hz": 4e3}},
+                    {"type": "inductor", "name": "L", "nodes": ["s", "a"], "inductance_h": 1e-5,
+                     "initial_current_a": 0.0},
+                    {"type": "resistor", "name": "RM", "nodes": ["a", "gnd"], "resistance_ohm": 1.0},
+                    {"type": "switch", "name": "S", "nodes": ["a", "b"], "close_time_s": 5.98 * h,
+                     "open_time_s": 12.02 * h, "open_at_current_zero": false},
+                    {"type": "capacitor", "name": "C", "nodes": ["b", "gnd"], "capacitance_f": 3e-6},
+                    {"type": "diode", "name": "D", "nodes": ["b", "d"]},
+                    {"type": "resistor", "name": "RD", "nodes": ["d", "gnd"], "resistance_ohm": 2.0},
+                    // A contact of 0.1 uohm before 10 pF: a short part is one of
+                    // which the solution too can be taken back.
+                    {"type": "resistor", "name": "RW", "nodes": ["a", "w"], "resistance_ohm": 1e12},
+                    {"type": "resistor", "name": "RK", "nodes": ["w", "k"], "resistance_ohm": 1e-7},
+                    {"type": "capacitor", "name": "CK", "nodes": ["k", "gnd"], "capacitance_f": 1e-11},
+                    {"type": "bergeron_line", "name": "LN", "nodes": [["a"], ["e"]], "length_km": 6.0,
+                     "per_km": {"type": "matrix", "resistance_ohm_per_km": [[0.0]],
+                        "inductance_h_per_km": [[1.3e-3]], "capacitance_f_per_km": [[9e-9]]}},
+                    {"type": "resistor", "name": "RE", "nodes": ["e", "gnd"], "resistance_ohm": 100.0}
+                ],
+                "outputs": [{"type": "node_voltage", "node": "b"}, {"type": "node_voltage", "node": "e"},
+                    {"type": "branch_current", "component": "L"}]
+            });
+            let run = |late: bool| {
+                let model = openkeito_model::load_str(&text.to_string()).unwrap().model;
+                let mut sim = Simulator::from_model(&model).unwrap();
+                let k = (0..sim.elements.len())
+                    .find(|&e| sim.elements[e].name() == "RM")
+                    .unwrap();
+                let mut found = First(None);
+                sim.elements[k].stamp(1.0, &mut found);
+                let refused = Arc::new(AtomicU64::new(0));
+                sim.elements[k] = Box::new(Refusing {
+                    a: found.0,
+                    limit: 25.0 / h,
+                    late,
+                    refused: refused.clone(),
+                });
+                sim.refresh_roles();
+                let mut rows: Vec<Vec<u64>> = Vec::new();
+                let stats = sim
+                    .run(|_, row| {
+                        rows.push(row.iter().map(|v| v.to_bits()).collect());
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(refused.load(Ordering::Relaxed) > 0);
+                (rows, stats)
+            };
+            let (none, late) = (run(false), run(true));
+            let what = format!("{method}, {partitioning}");
+            assert_eq!(none.1.parts > 1, partitioning != "off", "{what}");
+            assert!(none.1.max_condition_estimate > 5e9, "{what}");
+            assert_eq!(none.0, late.0, "{what}");
+            let events = |s: &RunStats| {
+                let of = s.events.iter();
+                of.map(|e| (e.time_s.to_bits(), e.component.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(events(&none.1), events(&late.1), "{what}");
+            assert_eq!(none.1.moved_instants, late.1.moved_instants, "{what}");
+            assert_eq!(none.1.moved_instants.unwrap().moved, 2, "{what}");
+        }
     }
 }

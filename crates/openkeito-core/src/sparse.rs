@@ -12,16 +12,17 @@
 //! smallest scaled pivot.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::perm::PermRef;
 use faer::sparse::linalg::colamd;
 use faer::sparse::linalg::lu::simplicial;
-use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::{Argsort, Pair, SparseColMat, SymbolicSparseColMat, Triplet};
 use faer::traits::ComplexField;
 use faer::{Conj, MatMut, Par};
 
-use crate::linalg::{Scalar, Stamp, SINGULAR_THRESHOLD};
+use crate::linalg::{Scalar, Stamp, LANES, SINGULAR_THRESHOLD};
 
 /// Collects the entries of a matrix; duplicates are summed.
 pub struct Triplets<T> {
@@ -35,12 +36,48 @@ impl<T: Scalar> Stamp<T> for Triplets<T> {
 }
 
 /// The column order of a pattern (the symbolic step). Computed once.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SparseSymbolic {
     n: usize,
     col_fwd: Vec<usize>,
     col_inv: Vec<usize>,
+    /// The places that the last factorizations were given their entries in, the one
+    /// used last at the end.
+    layouts: Mutex<Vec<Layout>>,
+    #[cfg(test)]
+    pub(crate) reused: std::sync::Arc<tests::Reused>,
 }
+
+impl Clone for SparseSymbolic {
+    fn clone(&self) -> Self {
+        SparseSymbolic {
+            n: self.n,
+            col_fwd: self.col_fwd.clone(),
+            col_inv: self.col_inv.clone(),
+            layouts: Mutex::default(),
+            #[cfg(test)]
+            reused: Default::default(),
+        }
+    }
+}
+
+/// The places (row, column) of a list of entries, with the columns that faer makes of
+/// them and the order in which it sums the entries of one place.
+struct Layout {
+    places: Vec<(usize, usize)>,
+    /// `None` when the places were met only once: to keep more would not pay in a circuit
+    /// whose elements write into other places every time.
+    columns: Option<(SymbolicSparseColMat<usize>, Argsort<usize>)>,
+}
+
+impl std::fmt::Debug for Layout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Layout of {} entries", self.places.len())
+    }
+}
+
+/// The most `Layout`s of a part.
+const LAYOUTS: usize = 4;
 
 impl SparseSymbolic {
     /// COLAMD order of the pattern (row, column) of an n x n matrix.
@@ -69,7 +106,62 @@ impl SparseSymbolic {
             n,
             col_fwd,
             col_inv,
+            layouts: Mutex::default(),
+            #[cfg(test)]
+            reused: Default::default(),
         }
+    }
+
+    /// The matrix of `entries`, duplicates summed, as `try_new_from_triplets` makes it,
+    /// to the last bit: it sorts the places in the same way, but only once for each list
+    /// of places. The values do not matter for the order.
+    fn matrix<T: Scalar + ComplexField>(
+        &self,
+        entries: &[(usize, usize, T)],
+    ) -> SparseColMat<usize, T> {
+        let n = self.n;
+        let within = "entries are within the matrix";
+        let known = |l: &Layout| {
+            l.places.len() == entries.len()
+                && l.places.iter().zip(entries).all(|(p, e)| *p == (e.0, e.1))
+        };
+        // Taken out while it is used, so that nobody waits for the lock. A thread that
+        // panicked with it leaves nothing half made.
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let found = layouts.iter().rposition(known).map(|k| layouts.remove(k));
+        drop(layouts);
+        let (layout, matrix) = match found {
+            Some(mut layout) => {
+                #[cfg(test)]
+                self.reused.order(layout.columns.is_some());
+                let (columns, order) = layout.columns.get_or_insert_with(|| {
+                    let places = entries.iter().map(|e| Pair { row: e.0, col: e.1 });
+                    let places: Vec<Pair<usize, usize>> = places.collect();
+                    SymbolicSparseColMat::try_new_from_indices(n, n, &places).expect(within)
+                });
+                let values: Vec<T> = entries.iter().map(|e| e.2).collect();
+                let matrix = SparseColMat::new_from_argsort(columns.clone(), order, &values);
+                (layout, matrix.expect(within))
+            }
+            None => {
+                let triplets: Vec<Triplet<usize, usize, T>> = entries
+                    .iter()
+                    .map(|&(r, c, v)| Triplet::new(r, c, v))
+                    .collect();
+                let layout = Layout {
+                    places: entries.iter().map(|e| (e.0, e.1)).collect(),
+                    columns: None,
+                };
+                let matrix = SparseColMat::<usize, T>::try_new_from_triplets(n, n, &triplets);
+                (layout, matrix.expect(within))
+            }
+        };
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.len() >= LAYOUTS {
+            layouts.remove(0);
+        }
+        layouts.push(layout);
+        matrix
     }
 
     pub fn n(&self) -> usize {
@@ -90,11 +182,14 @@ pub struct SparseLu<T: ComplexField> {
     /// |u_jj| of the row-equilibrated matrix, for column `col_fwd[j]`.
     pivots: Vec<f64>,
     min_scaled_pivot: f64,
-    /// Workspace of the solutions.
+    /// The unknowns in the order of the factors, during `solve`.
+    column: RefCell<Vec<[T; 1]>>,
+    /// Workspace of `solve_transpose`.
     work: RefCell<MemBuffer>,
     /// The entries of the matrix as the elements wrote them, kept for the
     /// refinement of the solutions (`Factors::refine_kept`).
     pub(crate) kept: Option<crate::linalg::Kept<T>>,
+    pub(crate) charges: Vec<crate::charge::Charge>,
 }
 
 impl<T: Scalar + ComplexField> SparseLu<T> {
@@ -102,13 +197,36 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
     /// On a singular matrix returns the index of the unknown (column) that
     /// cannot be determined.
     pub fn factor(symbolic: &SparseSymbolic, entries: &[(usize, usize, T)]) -> Result<Self, usize> {
+        Self::factor_reusing(symbolic, entries, None)
+    }
+
+    /// `factor` in the vectors of L and U of `reuse`, factors no longer needed. faer makes
+    /// them longer where they are too short, column by column, and writes every entry that
+    /// it counts: nothing of the old values is read, and the factors are the same to the
+    /// last bit. What lies behind the last column stays, and nobody looks at it. Factors of
+    /// another number of unknowns are dropped: from a larger matrix faer panics.
+    pub(crate) fn factor_reusing(
+        symbolic: &SparseSymbolic,
+        entries: &[(usize, usize, T)],
+        reuse: Option<Self>,
+    ) -> Result<Self, usize> {
+        let reuse = reuse.filter(|old| old.n == symbolic.n);
+        #[cfg(test)]
+        let vectors = reuse.is_some();
+        let made = Self::factor_in(symbolic, entries, reuse.map(|old| old.lu));
+        #[cfg(test)]
+        symbolic.compare_with_new(entries, &made, vectors);
+        made
+    }
+
+    /// `factor` in the vectors of `lu`.
+    fn factor_in(
+        symbolic: &SparseSymbolic,
+        entries: &[(usize, usize, T)],
+        lu: Option<simplicial::SimplicialLu<usize, T>>,
+    ) -> Result<Self, usize> {
         let n = symbolic.n;
-        let triplets: Vec<Triplet<usize, usize, T>> = entries
-            .iter()
-            .map(|&(r, c, v)| Triplet::new(r, c, v))
-            .collect();
-        let mut a = SparseColMat::<usize, T>::try_new_from_triplets(n, n, &triplets)
-            .expect("entries are within the matrix");
+        let mut a = symbolic.matrix(entries);
         // Row equilibration.
         let rows: Vec<usize> = a.symbolic().row_idx().to_vec();
         let mut largest = vec![0.0_f64; n];
@@ -140,10 +258,9 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
 
         let mut row_fwd = vec![0usize; n];
         let mut row_inv = vec![0usize; n];
-        let mut lu = simplicial::SimplicialLu::<usize, T>::new();
+        let mut lu = lu.unwrap_or_default();
         let mut mem = MemBuffer::new(StackReq::any_of(&[
             simplicial::factorize_simplicial_numeric_lu_scratch::<usize, T>(n, n),
-            simplicial::solve_in_place_scratch::<usize, T>(n, 1, Par::Seq),
             simplicial::solve_transpose_in_place_scratch::<usize, T>(n, 1, Par::Seq),
         ]));
         let col_perm = PermRef::<'_, usize>::new_checked(&symbolic.col_fwd, &symbolic.col_inv, n);
@@ -199,8 +316,10 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
             scale,
             pivots,
             min_scaled_pivot,
+            column: RefCell::new(vec![[T::ZERO]; n]),
             work: RefCell::new(mem),
             kept: None,
+            charges: Vec::new(),
         })
     }
 
@@ -215,21 +334,32 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
 
     /// Solves A*x = b.
     pub fn solve(&self, b: &[T], x: &mut [T]) {
-        let mut mem = self.work.borrow_mut();
-        for i in 0..self.n {
-            x[i] = Scalar::scale(b[i], self.scale[i]);
+        let mut column = self.column.borrow_mut();
+        for (v, &row) in column.iter_mut().zip(&self.row_fwd) {
+            *v = [Scalar::scale(b[row], self.scale[row])];
         }
-        let rhs = MatMut::from_column_major_slice_mut(x, self.n, 1);
-        let row_perm = PermRef::<'_, usize>::new_checked(&self.row_fwd, &self.row_inv, self.n);
-        let col_perm = PermRef::<'_, usize>::new_checked(&self.col_fwd, &self.col_inv, self.n);
-        self.lu.solve_in_place_with_conj(
-            row_perm,
-            col_perm,
-            Conj::No,
-            rhs,
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
+        self.substitute(&mut column);
+        for (&[v], &unknown) in column.iter().zip(&self.col_fwd) {
+            x[unknown] = v;
+        }
+    }
+
+    /// The unknown of every row of `solve_units`.
+    pub(crate) fn unknowns(&self) -> &[usize] {
+        &self.col_fwd
+    }
+
+    /// Solves for the unit vectors of `units`, at most `LANES`, together: row j of
+    /// `x` holds the values of the unknown `unknowns()[j]`. Every value is that of
+    /// `solve` to the last bit. Only an infinite scale of a row (its largest entry
+    /// below about 5.6e-309) would tell them apart: `solve` spreads the NaN of 0
+    /// times infinity.
+    pub(crate) fn solve_units(&self, units: &[usize], x: &mut [[T; LANES]]) {
+        x.fill([T::ZERO; LANES]);
+        for (w, &k) in units.iter().enumerate() {
+            x[self.row_inv[k]][w] = Scalar::scale(T::ONE, self.scale[k]);
+        }
+        self.substitute(x);
     }
 
     /// Solves A^T*x = b (the transpose, not conjugated). With the rows
@@ -250,6 +380,37 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
         );
         for i in 0..self.n {
             x[i] = Scalar::scale(x[i], self.scale[i]);
+        }
+    }
+
+    /// Solves with L and then with U, in the order of the factors, for `W` columns
+    /// together: for each the operations of `solve_in_place_with_conj` of faer in the
+    /// same order, so the same bits, without its checks of the permutations at every
+    /// call.
+    fn substitute<const W: usize>(&self, x: &mut [[T; W]]) {
+        let less = |x: &mut [[T; W]], rows: &[usize], values: &[T], xj: &[T; W]| {
+            for (&i, &v) in rows.iter().zip(values) {
+                for (x, xj) in x[i].iter_mut().zip(xj) {
+                    *x -= v * *xj;
+                }
+            }
+        };
+        let (l, u) = (self.lu.l_factor_unsorted(), self.lu.u_factor_unsorted());
+        // The first entry of a column of L is its diagonal, 1.
+        let (ptr, rows, values) = (l.symbolic().col_ptr(), l.symbolic().row_idx(), l.val());
+        for j in 0..self.n {
+            debug_assert_eq!(rows[ptr[j]], j, "L does not begin with its diagonal");
+            let (xj, column) = (x[j], ptr[j] + 1..ptr[j + 1]);
+            less(x, &rows[column.clone()], &values[column], &xj);
+        }
+        // The last entry of a column of U is its diagonal.
+        let (ptr, rows, values) = (u.symbolic().col_ptr(), u.symbolic().row_idx(), u.val());
+        for j in (0..self.n).rev() {
+            debug_assert_eq!(rows[ptr[j + 1] - 1], j, "U does not end with its diagonal");
+            let d = T::recip_impl(&values[ptr[j + 1] - 1]);
+            x[j] = x[j].map(|v| v * d);
+            let (xj, column) = (x[j], ptr[j]..ptr[j + 1] - 1);
+            less(x, &rows[column.clone()], &values[column], &xj);
         }
     }
 
@@ -277,11 +438,232 @@ impl<T: Scalar + ComplexField> SparseLu<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
-    use crate::linalg::{Complex64, DenseMatrix, Lu};
+    use crate::linalg::{Complex64, DenseMatrix, Lu, Solver};
 
     fn pattern(entries: &[(usize, usize, f64)]) -> Vec<(usize, usize)> {
         entries.iter().map(|&(r, c, _)| (r, c)).collect()
+    }
+
+    /// How many factorizations of a solver took the order of its entries from one before,
+    /// and how many the vectors of old factors.
+    #[derive(Debug, Default)]
+    pub(crate) struct Reused {
+        orders: AtomicU64,
+        vectors: AtomicU64,
+    }
+
+    impl Reused {
+        pub fn order(&self, taken: bool) {
+            self.orders.fetch_add(taken.into(), Ordering::Relaxed);
+        }
+
+        pub fn counts(&self) -> (u64, u64) {
+            let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            (of(&self.orders), of(&self.vectors))
+        }
+    }
+
+    impl SparseSymbolic {
+        /// In the tests of this crate every factorization is made again by a solver that has
+        /// seen nothing before and without old vectors: the two are the same to the last
+        /// bit, also the unknown of a singular matrix.
+        pub(super) fn compare_with_new<T: Scalar + ComplexField>(
+            &self,
+            entries: &[(usize, usize, T)],
+            made: &Result<SparseLu<T>, usize>,
+            vectors: bool,
+        ) {
+            self.reused
+                .vectors
+                .fetch_add(vectors.into(), Ordering::Relaxed);
+            let new = SparseLu::factor_in(&self.clone(), entries, None);
+            match (made, &new) {
+                (Ok(made), Ok(new)) => {
+                    let (made, new) = (all_of(made), all_of(new));
+                    assert!(
+                        made == new,
+                        "a factorization that reuses differs:\n{made}\n{new}"
+                    );
+                }
+                (made, new) => assert_eq!(made.as_ref().err(), new.as_ref().err()),
+            }
+        }
+    }
+
+    /// Everything that a solution or an examination reads from the factors. The shortest
+    /// digits that give a number back tell its bits, but for those of a NaN.
+    fn all_of<T: Scalar + ComplexField>(f: &SparseLu<T>) -> String {
+        let of = |m: faer::sparse::SparseColMatRef<'_, usize, T>| {
+            let (ptr, rows) = (m.symbolic().col_ptr(), m.symbolic().row_idx());
+            let used = ptr[f.n];
+            format!("{ptr:?} {:?} {:?}", &rows[..used], &m.val()[..used])
+        };
+        let (l, u) = (f.lu.l_factor_unsorted(), f.lu.u_factor_unsorted());
+        let orders = (&f.row_fwd, &f.row_inv, &f.col_fwd, &f.col_inv);
+        let (l, u, p) = (of(l), of(u), (&f.scale, &f.pivots, f.min_scaled_pivot));
+        format!("{orders:?}\n{l}\n{u}\n{p:?}")
+    }
+
+    /// One symbolic step and the vectors of the last factors serve lists of entries that
+    /// come again and again: other values, other places in lists of one length and with the
+    /// same rows, longer and shorter lists. Every factorization has to be that of a solver
+    /// that has seen nothing before, to the last bit.
+    #[test]
+    fn what_a_solver_keeps_never_changes_the_factors() {
+        let n = 40;
+        let mut seed = 7_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        // Rows and columns of branches, each place written up to three times.
+        let mut lists: Vec<Vec<(usize, usize)>> = Vec::new();
+        for extra in [30, 30, 90] {
+            let mut places: Vec<(usize, usize)> = (0..n).map(|k| (k, k)).collect();
+            for _ in 0..extra {
+                let (a, b) = (next() % n, next() % n);
+                places.extend([(a, a), (a, b), (b, a), (b, b)]);
+            }
+            lists.push(places);
+        }
+        // The rows of the first list, with other columns, and its columns, with other rows.
+        let mut moved = lists[0].clone();
+        let last = moved.len() - 1;
+        (moved[last].1, moved[last - 1].1) = (moved[last - 1].1, moved[last].1);
+        lists.push(moved);
+        let mut moved = lists[0].clone();
+        (moved[last].0, moved[last - 2].0) = (moved[last - 2].0, moved[last].0);
+        assert!(moved != lists[0] && moved != lists[3] && lists[0] != lists[3]);
+        lists.push(moved);
+        let all: Vec<(usize, usize)> = lists.concat();
+        let kept = SparseSymbolic::new(n, &all);
+        let b: Vec<f64> = (0..n).map(|k| 1.0 + k as f64).collect();
+        let mut old: Option<SparseLu<f64>> = None;
+        // More lists than are kept in turn, and some twice in a row.
+        for round in 0..60 {
+            let places = &lists[[0, 3, 4, 0, 2, 1, 1, 4][round % 8]];
+            let value = |k: usize, r: usize, c: usize, v: usize| {
+                let v = 0.1 + v as f64 / 2e9;
+                (
+                    r,
+                    c,
+                    if k < n {
+                        50.0 + v
+                    } else if r == c {
+                        v
+                    } else {
+                        -v
+                    },
+                )
+            };
+            let entries: Vec<(usize, usize, f64)> = (places.iter().enumerate())
+                .map(|(k, &(r, c))| value(k, r, c, next() % 2_000_000_000))
+                .collect();
+            let own = SparseLu::factor(&SparseSymbolic::new(n, &all), &entries).unwrap();
+            let shared = SparseLu::factor_reusing(&kept, &entries, old.take()).unwrap();
+            assert_eq!(
+                (&own.row_fwd, &own.col_fwd),
+                (&shared.row_fwd, &shared.col_fwd)
+            );
+            assert_eq!(
+                own.condition_estimate().to_bits(),
+                shared.condition_estimate().to_bits()
+            );
+            let solve = |lu: &SparseLu<f64>, transposed: bool| {
+                let mut x = vec![0.0; n];
+                match transposed {
+                    false => lu.solve(&b, &mut x),
+                    true => lu.solve_transpose(&b, &mut x),
+                }
+                x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(solve(&own, false), solve(&shared, false), "round {round}");
+            assert_eq!(solve(&own, true), solve(&shared, true), "round {round}");
+            old = Some(shared);
+        }
+        let layouts = kept.layouts.lock().unwrap();
+        assert!(layouts.len() <= LAYOUTS && layouts.iter().any(|l| l.columns.is_some()));
+        // With one list more than are kept, some come back too late to find their order.
+        let (orders, vectors) = kept.reused.counts();
+        assert!((20..50).contains(&orders), "{orders}");
+        assert_eq!(vectors, 59);
+    }
+
+    /// A tridiagonal matrix of `n` unknowns.
+    fn chain<T: Scalar>(n: usize, value: impl Fn(f64) -> T) -> Vec<(usize, usize, T)> {
+        let mut entries: Vec<_> = (0..n)
+            .map(|k| (k, k, value(4.0 + k as f64 / 7.0)))
+            .collect();
+        for k in 1..n {
+            entries.extend([(k - 1, k, value(-1.1)), (k, k - 1, value(-0.9))]);
+        }
+        entries
+    }
+
+    #[test]
+    fn factors_of_another_size_are_dropped() {
+        let (large, small) = (chain(40, |v| v), chain(20, |v| v));
+        let solver = |e: &[_]| SparseSymbolic::new(e.len().div_ceil(3), &pattern(e));
+        let (of_large, of_small) = (solver(&large), solver(&small));
+        assert_eq!((of_large.n(), of_small.n()), (40, 20));
+        // `factor_reusing` compares each with a new one. From large to small faer panics
+        // where the old vectors are taken.
+        let old = SparseLu::factor_reusing(&of_large, &large, None).unwrap();
+        let old = SparseLu::factor_reusing(&of_small, &small, Some(old)).unwrap();
+        let old = SparseLu::factor_reusing(&of_large, &large, Some(old)).unwrap();
+        assert_eq!(
+            (of_large.reused.counts().1, of_small.reused.counts().1),
+            (0, 0)
+        );
+        let old = SparseLu::factor_reusing(&of_large, &large, Some(old)).unwrap();
+        assert_eq!((old.n, of_large.reused.counts().1), (40, 1));
+        // Through the solver of a part, too.
+        let factor = |e: &[(usize, usize, f64)], reuse| {
+            let solver = Solver::new(true, e.len().div_ceil(3), |m| write(e, m));
+            let demand = crate::unique::UNIQUE;
+            let made =
+                solver.factor_unique_reusing(|m| write(e, m), reuse, None, demand, &mut None);
+            made.unwrap()
+        };
+        let old = factor(&large, None);
+        let old = factor(&small, Some(old));
+        factor(&large, Some(old));
+    }
+
+    fn write<T: Scalar>(entries: &[(usize, usize, T)], m: &mut dyn Stamp<T>) {
+        entries.iter().for_each(|&(r, c, v)| m.add(r, c, v));
+    }
+
+    #[test]
+    fn a_singular_matrix_and_complex_numbers_leave_nothing_behind() {
+        let real = chain(30, |v| v);
+        let complex = chain(30, |v| Complex64::new(v, 0.3 * v));
+        // The same places: only the values are those of a singular matrix.
+        let mut singular = real.clone();
+        singular
+            .iter_mut()
+            .filter(|e| e.1 == 11)
+            .for_each(|e| e.2 = 0.0);
+        let solver = SparseSymbolic::new(30, &pattern(&real));
+        let mut old = None;
+        let mut old_complex = None;
+        for round in 0..6 {
+            old = SparseLu::factor_reusing(&solver, &real, old).ok();
+            old_complex = SparseLu::factor_reusing(&solver, &complex, old_complex).ok();
+            assert!(old.is_some() && old_complex.is_some());
+            if round % 2 == 1 {
+                let refused = SparseLu::factor_reusing(&solver, &singular, old.take());
+                assert_eq!(refused.err(), Some(11));
+            }
+        }
+        // 15 factorizations with one list of places: the third is the first that finds
+        // its order made.
+        assert_eq!(solver.reused.counts().0, 13);
     }
 
     #[test]
@@ -372,5 +754,92 @@ mod tests {
         for (a, b) in x.iter().zip(x0) {
             assert!((a - b).norm() < 1e-14, "{x:?}");
         }
+    }
+
+    /// A*x = b as faer solves it.
+    fn solve_by_faer<T: Scalar + ComplexField>(lu: &SparseLu<T>, b: &[T]) -> Vec<T> {
+        let n = lu.n;
+        let mut x: Vec<T> = b
+            .iter()
+            .zip(&lu.scale)
+            .map(|(&b, &s)| Scalar::scale(b, s))
+            .collect();
+        let scratch = simplicial::solve_in_place_scratch::<usize, T>(n, 1, Par::Seq);
+        lu.lu.solve_in_place_with_conj(
+            PermRef::new_checked(&lu.row_fwd, &lu.row_inv, n),
+            PermRef::new_checked(&lu.col_fwd, &lu.col_inv, n),
+            Conj::No,
+            MatMut::from_column_major_slice_mut(&mut x, n, 1),
+            Par::Seq,
+            MemStack::new(&mut MemBuffer::new(scratch)),
+        );
+        x
+    }
+
+    /// `solve` against faer, for a matrix with random entries of very different
+    /// sizes, most of them off the diagonal, and random right-hand sides, every
+    /// other one with a single entry among 0 and -0 (a column of 0 is not left out:
+    /// it can turn a -0 into 0). Then `solve_units` against `solve`.
+    fn solutions_are_those_of_faer<T: Scalar + ComplexField>(
+        n: usize,
+        value: impl Fn(f64, f64) -> T,
+    ) {
+        let mut seed = 444_u64;
+        let mut random = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut e = Vec::new();
+        for k in 0..n {
+            e.push((k, (k + 7) % n, value(1.0 + random(), random())));
+            for _ in 0..3 {
+                let (r, c) = (
+                    (random() * n as f64) as usize,
+                    (random() * n as f64) as usize,
+                );
+                let size = 10_f64.powf(8.0 * random() - 6.0);
+                e.push((r, c, value(size * (random() - 0.5), size * random())));
+            }
+        }
+        let places: Vec<_> = e.iter().map(|&(r, c, _)| (r, c)).collect();
+        let lu = SparseLu::factor(&SparseSymbolic::new(n, &places), &e).unwrap();
+        let mut x = vec![T::ZERO; n];
+        for k in 0..100 {
+            let b: Vec<T> = (0..n)
+                .map(|i| match k % 2 == 0 || i == (7 * k + 3) % n {
+                    true => value(random() - 0.5, random() - 0.5),
+                    false if i % 2 == 0 => T::ZERO,
+                    false => -T::ZERO,
+                })
+                .collect();
+            lu.solve(&b, &mut x);
+            // The text of a number tells its bits, and -0 from 0.
+            assert_eq!(format!("{x:?}"), format!("{:?}", solve_by_faer(&lu, &b)));
+        }
+        // What an earlier batch left is no part of the next one.
+        let (mut b, mut rows) = (vec![T::ZERO; n], vec![[T::ONE; LANES]; n]);
+        let order: Vec<usize> = (0..61).map(|k| (7 * k + 3) % n).collect();
+        for units in order.chunks(LANES).chain(order.chunks(3)) {
+            lu.solve_units(units, &mut rows);
+            for (w, &k) in units.iter().enumerate() {
+                b[k] = T::ONE;
+                lu.solve(&b, &mut x);
+                b[k] = T::ZERO;
+                for (row, &u) in rows.iter().zip(lu.unknowns()) {
+                    assert_eq!(format!("{:?}", row[w]), format!("{:?}", x[u]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solutions_are_those_of_faer_to_the_last_bit() {
+        solutions_are_those_of_faer(61, |re, _| re);
+        solutions_are_those_of_faer(61, Complex64::new);
+        // Large enough to show a way of faer for large matrices.
+        solutions_are_those_of_faer(600, |re, _| re);
+        solutions_are_those_of_faer(600, Complex64::new);
     }
 }

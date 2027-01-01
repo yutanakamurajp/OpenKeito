@@ -6,6 +6,7 @@
 //! time step is one or two solutions of a linear system with a constant
 //! matrix. The matrix is factorized again only when a switch changes state.
 
+mod charge;
 pub mod clock;
 mod control;
 mod cores;
@@ -18,9 +19,12 @@ mod phasor;
 mod prepared;
 mod sim;
 mod sparse;
+mod sums;
 mod unique;
 
 pub use cores::available_threads;
+#[doc(hidden)]
+pub use cores::{current_processor, keep_off_processor};
 pub use element::{Element, Node, OperatingPoint, SignalResponse, Stage, SwitchAction, Tolerance};
 pub use linalg::{Complex64, DenseMatrix, Factors, Lu, Scalar, Solver, Stamp};
 pub use netlist::{component_nodes, ComponentNodes};
@@ -29,8 +33,8 @@ pub use prepared::PreparedModel;
 #[doc(hidden)]
 pub use sim::{last_detail_control_s, StepTimingRecord};
 pub use sim::{
-    ArtificialLineReport, Column, Equations, PartBalanceReport, PhasorValue, RunStats, SimError,
-    Simulator, Stages, SteadyStateReport, SwitchEvent, ThreadChoiceReport, ThreadDecision, Timing,
-    MAX_OPERATING_POINT_ITERATIONS,
+    ArtificialLineReport, Column, Equations, MovedInstantsReport, PartBalanceReport, PhasorValue,
+    RunStats, SimError, Simulator, Stages, SteadyStateReport, SwitchEvent, ThreadChoiceReport,
+    ThreadDecision, ThreadSearch, Timing, MAX_OPERATING_POINT_ITERATIONS,
 };
 pub use sparse::{SparseLu, SparseSymbolic, Triplets};

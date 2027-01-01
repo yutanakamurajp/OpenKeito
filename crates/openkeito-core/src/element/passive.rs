@@ -2,9 +2,10 @@
 //! control signal gives, coupled RL branches and the capacitance matrix.
 
 use super::{
-    branch_voltages, inject, instant, matrix_currents, phasor, stamp_branch_current,
-    stamp_conductance, stamp_conductance_matrix, volt, DcBranch, Element, Followed, LimitedSignal,
-    Node, OperatingPoint, SignalResponse, Stage, SwitchAction,
+    all_part_way, both_rhs, branch_voltages, inject, instant, matrix_currents, part_way, phasor,
+    stamp_branch_current, stamp_conductance, stamp_conductance_matrix, volt, DcBranch, Element,
+    Followed, Hold, LimitedSignal, Node, OperatingPoint, SignalResponse, Stage, State,
+    SwitchAction,
 };
 use crate::linalg::{Complex64, Scalar, Stamp};
 use crate::sim::Stages;
@@ -51,6 +52,9 @@ impl Element for Resistor {
     }
     fn current_phasor(&self, _k: usize, _omega: f64, x: &[Complex64]) -> Complex64 {
         self.g * (phasor(x, self.a) - phasor(x, self.b))
+    }
+    fn holds(&self) -> Option<(Node, Node, Hold)> {
+        Some((self.a, self.b, Hold::Resistor(self.g)))
     }
 }
 
@@ -111,6 +115,7 @@ impl Element for ControlledResistor {
             SignalResponse::Unchanged
         } else {
             self.g = g;
+            self.limited.restamped += 1;
             SignalResponse::Restamped
         }
     }
@@ -173,11 +178,28 @@ impl Element for Inductor {
     fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, 1.0 / (alpha * self.l));
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        inject(b, self.a, self.b, self.history(stage));
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            inject(b, self.a, self.b, self.history(stage));
+        }
     }
     fn current(&self, _k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
         (volt(x, self.a) - volt(x, self.b)) / (stage.alpha * self.l) + self.history(stage)
+    }
+    fn has_states(&self) -> bool {
+        true
+    }
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        give(true, self.i_start, self.f_prev);
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        give(State {
+            is_current: true,
+            start: self.i_start,
+            end: self.current(0, 0.0, stage, x),
+            f_prev: self.f_prev,
+            f: (volt(x, self.a) - volt(x, self.b)) / self.l,
+        });
     }
     fn derivative_count(&self) -> usize {
         1
@@ -185,8 +207,15 @@ impl Element for Inductor {
     fn derivative_is_current(&self) -> bool {
         false
     }
+    fn rounding_terms(&self, out: &mut [f64]) -> f64 {
+        out[0] = self.l;
+        self.i_start.abs()
+    }
     fn derivatives(&self, out: &mut [f64]) {
-        out[0] = self.l * self.f_prev;
+        out[0] = self.derivative();
+    }
+    fn derivative(&self) -> f64 {
+        self.l * self.f_prev
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.current(0, 0.0, stage, x);
@@ -200,6 +229,12 @@ impl Element for Inductor {
     }
     fn restore(&mut self) {
         (self.i_start, self.f_prev) = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        self.i_start = part_way(self.saved.0, self.i_start, share);
+    }
+    fn share_of_current(&self, _k: usize, i: f64, share: f64) -> f64 {
+        part_way(self.i_start, i, share)
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
         stamp_conductance(m, self.a, self.b, 1.0 / Complex64::new(0.0, omega * self.l));
@@ -257,14 +292,22 @@ impl Element for Capacitor {
     fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, alpha * self.c);
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        inject(b, self.a, self.b, -self.equivalent(stage));
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            inject(b, self.a, self.b, -self.equivalent(stage));
+        }
     }
     fn current(&self, _k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
         if let Some(i) = self.i_start.filter(|_| stage.is_initial()) {
             return i;
         }
         stage.alpha * self.c * (volt(x, self.a) - volt(x, self.b)) - self.equivalent(stage)
+    }
+    fn holds(&self) -> Option<(Node, Node, Hold)> {
+        Some((self.a, self.b, Hold::Capacitor))
+    }
+    fn is_capacitive(&self) -> bool {
+        true
     }
     fn capacitances(&self) -> usize {
         1
@@ -277,11 +320,33 @@ impl Element for Capacitor {
     fn set_start_currents(&mut self, i: Option<&[f64]>) {
         self.i_start = i.map(|i| i[0]);
     }
+    fn has_states(&self) -> bool {
+        true
+    }
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        give(false, self.v_start, self.f_prev);
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        give(State {
+            is_current: false,
+            start: self.v_start,
+            end: volt(x, self.a) - volt(x, self.b),
+            f_prev: self.f_prev,
+            f: self.current(0, 0.0, stage, x) / self.c,
+        });
+    }
     fn derivative_count(&self) -> usize {
         1
     }
+    fn rounding_terms(&self, out: &mut [f64]) -> f64 {
+        out[0] = self.c;
+        0.0
+    }
     fn derivatives(&self, out: &mut [f64]) {
-        out[0] = self.c * self.f_prev;
+        out[0] = self.derivative();
+    }
+    fn derivative(&self) -> f64 {
+        self.c * self.f_prev
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.current(0, 0.0, stage, x);
@@ -295,6 +360,9 @@ impl Element for Capacitor {
     }
     fn restore(&mut self) {
         (self.v_start, self.f_prev) = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        self.v_start = part_way(self.saved.0, self.v_start, share);
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
         stamp_conductance(m, self.a, self.b, Complex64::new(0.0, omega * self.c));
@@ -503,8 +571,10 @@ impl Element for ControlledInductor {
     fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, 1.0 / (alpha * self.value.stamped));
     }
-    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
-        inject(b, self.a, self.b, self.known(self.value.value.at(t), stage));
+    both_rhs! {
+        fn rhs(&self, t, stage, b) {
+            inject(b, self.a, self.b, self.known(self.value.value.at(t), stage));
+        }
     }
     fn current(&self, _k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
         self.voltage(x) / (stage.alpha * self.value.stamped)
@@ -519,19 +589,51 @@ impl Element for ControlledInductor {
         self.value
             .update(t, stage, v, i, |l| 1.0 / (stage.alpha * l))
     }
+    fn has_states(&self) -> bool {
+        true
+    }
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        let l = self.value.value.at(self.value.t);
+        let scale = if self.keep_flux { 1.0 / l } else { 1.0 };
+        give(true, scale * self.state, scale * self.f_prev);
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        // The flux mode has the flux as its state: over L, a current.
+        let l = self.value.value.at(self.value.t);
+        let scale = if self.keep_flux { 1.0 / l } else { 1.0 };
+        give(State {
+            is_current: true,
+            start: scale * self.state,
+            end: self.current(0, self.value.t, stage, x),
+            f_prev: scale * self.f_prev,
+            f: self.voltage(x) / l,
+        });
+    }
     fn derivative_count(&self) -> usize {
         1
     }
     fn derivative_is_current(&self) -> bool {
         false
     }
+    fn rounding_terms(&self, out: &mut [f64]) -> f64 {
+        let l = self.value.value.at(self.value.t);
+        out[0] = l;
+        if self.keep_flux {
+            (self.state / l).abs()
+        } else {
+            self.state.abs()
+        }
+    }
     fn derivatives(&self, out: &mut [f64]) {
+        out[0] = self.derivative();
+    }
+    fn derivative(&self) -> f64 {
         // The flux mode carries the voltage itself; the current mode, di/dt.
-        out[0] = if self.keep_flux {
+        if self.keep_flux {
             self.f_prev
         } else {
             self.f_prev * self.value.value.at(self.value.t)
-        };
+        }
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let v = self.voltage(x);
@@ -555,6 +657,18 @@ impl Element for ControlledInductor {
     }
     fn restore(&mut self) {
         (self.state, self.f_prev) = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        self.state = part_way(self.saved.0, self.state, share);
+    }
+    fn share_of_current(&self, _k: usize, i: f64, share: f64) -> f64 {
+        // The state is the current, or the flux of the inductance of this time.
+        let start = if self.keep_flux {
+            self.state / self.value.value.at(self.value.t)
+        } else {
+            self.state
+        };
+        part_way(start, i, share)
     }
     fn reads_signals(&self) -> bool {
         true
@@ -704,13 +818,15 @@ impl Element for ControlledCapacitor {
     fn stamp(&self, alpha: f64, m: &mut dyn Stamp) {
         stamp_conductance(m, self.a, self.b, alpha * self.value.stamped);
     }
-    fn rhs(&self, t: f64, stage: &Stage, b: &mut [f64]) {
-        inject(
-            b,
-            self.a,
-            self.b,
-            -self.equivalent(self.value.value.at(t), stage),
-        );
+    both_rhs! {
+        fn rhs(&self, t, stage, b) {
+            inject(
+                b,
+                self.a,
+                self.b,
+                -self.equivalent(self.value.value.at(t), stage),
+            );
+        }
     }
     fn current(&self, _k: usize, t: f64, stage: &Stage, x: &[f64]) -> f64 {
         if let Some(i) = self.i_start.filter(|_| stage.is_initial()) {
@@ -718,6 +834,12 @@ impl Element for ControlledCapacitor {
         }
         stage.alpha * self.value.stamped * self.voltage(x)
             - self.equivalent(self.value.value.at(t), stage)
+    }
+    fn holds(&self) -> Option<(Node, Node, Hold)> {
+        Some((self.a, self.b, Hold::Capacitor))
+    }
+    fn is_capacitive(&self) -> bool {
+        true
     }
     fn capacitances(&self) -> usize {
         1
@@ -742,16 +864,43 @@ impl Element for ControlledCapacitor {
             stage.alpha * self.value.stamped * v - self.equivalent(self.value.value.at(t), stage);
         self.value.update(t, stage, v, i, |k| stage.alpha * k)
     }
+    fn has_states(&self) -> bool {
+        true
+    }
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        let c = self.value.value.at(self.value.t);
+        let scale = if self.keep_charge { 1.0 / c } else { 1.0 };
+        give(false, scale * self.state, scale * self.f_prev);
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        // The charge mode has the charge as its state: over C, a voltage.
+        let c = self.value.value.at(self.value.t);
+        let scale = if self.keep_charge { 1.0 / c } else { 1.0 };
+        give(State {
+            is_current: false,
+            start: scale * self.state,
+            end: self.voltage(x),
+            f_prev: scale * self.f_prev,
+            f: self.current(0, self.value.t, stage, x) / c,
+        });
+    }
     fn derivative_count(&self) -> usize {
         1
     }
+    fn rounding_terms(&self, out: &mut [f64]) -> f64 {
+        out[0] = self.value.value.at(self.value.t);
+        0.0
+    }
     fn derivatives(&self, out: &mut [f64]) {
+        out[0] = self.derivative();
+    }
+    fn derivative(&self) -> f64 {
         // The charge mode carries the current itself; the voltage mode, dv/dt.
-        out[0] = if self.keep_charge {
+        if self.keep_charge {
             self.f_prev
         } else {
             self.f_prev * self.value.value.at(self.value.t)
-        };
+        }
     }
     fn advance(&mut self, stage: &Stage, x: &[f64]) {
         let i = self.current(0, self.value.t, stage, x);
@@ -775,6 +924,9 @@ impl Element for ControlledCapacitor {
     }
     fn restore(&mut self) {
         (self.state, self.f_prev) = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        self.state = part_way(self.saved.0, self.state, share);
     }
     fn reads_signals(&self) -> bool {
         true
@@ -1142,21 +1294,50 @@ impl<const M: usize> Element for CoupledRl<M> {
         let cd = self.conductance(alpha);
         stamp_conductance_matrix(m, &self.a, &self.b, &cd.g, self.n);
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        let cd = self.conductance(stage.alpha);
-        let h = self.history(&cd, stage);
-        for (k, hk) in h.iter().enumerate().take(self.n) {
-            inject(b, self.a[k], self.b[k], *hk);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            let cd = self.conductance(stage.alpha);
+            let h = self.history(&cd, stage);
+            for (k, hk) in h.iter().enumerate().take(self.n) {
+                inject(b, self.a[k], self.b[k], *hk);
+            }
         }
     }
     fn current(&self, k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
         self.currents(stage, x)[k]
+    }
+    fn has_states(&self) -> bool {
+        true
+    }
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        for k in 0..self.n {
+            give(true, self.i_start[k], self.f_prev[k]);
+        }
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        let i = self.currents(stage, x);
+        for (k, end) in i.into_iter().enumerate().take(self.n) {
+            let (start, f_prev) = (self.i_start[k], self.f_prev[k]);
+            give(State {
+                is_current: true,
+                start,
+                end,
+                f_prev,
+                f: stage.alpha * (end - start) - stage.c * f_prev,
+            });
+        }
     }
     fn derivative_count(&self) -> usize {
         self.n
     }
     fn derivative_is_current(&self) -> bool {
         false
+    }
+    fn rounding_terms(&self, out: &mut [f64]) -> f64 {
+        for (k, o) in out.iter_mut().enumerate().take(self.n) {
+            *o = (0..self.n).map(|j| self.l[k][j].abs()).sum();
+        }
+        (0..self.n).fold(0.0, |m, k| self.i_start[k].abs().max(m))
     }
     fn derivatives(&self, out: &mut [f64]) {
         for (k, o) in out.iter_mut().enumerate().take(self.n) {
@@ -1177,6 +1358,12 @@ impl<const M: usize> Element for CoupledRl<M> {
     }
     fn restore(&mut self) {
         (self.i_start, self.f_prev) = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        all_part_way(&self.saved.0, &mut self.i_start, share);
+    }
+    fn share_of_current(&self, k: usize, i: f64, share: f64) -> f64 {
+        part_way(self.i_start[k], i, share)
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
         stamp_conductance_matrix(m, &self.a, &self.b, &self.admittance(omega), self.n);
@@ -1272,10 +1459,12 @@ impl<const M: usize> Element for CapacitanceMatrix<M> {
         }
         stamp_conductance_matrix(m, &self.a, &self.b, &g, self.n);
     }
-    fn rhs(&self, _t: f64, stage: &Stage, b: &mut [f64]) {
-        let q = self.equivalent(stage);
-        for (k, qk) in q.iter().enumerate().take(self.n) {
-            inject(b, self.a[k], self.b[k], -qk);
+    both_rhs! {
+        fn rhs(&self, _t, stage, b) {
+            let q = self.equivalent(stage);
+            for (k, qk) in q.iter().enumerate().take(self.n) {
+                inject(b, self.a[k], self.b[k], -qk);
+            }
         }
     }
     fn current(&self, k: usize, _t: f64, stage: &Stage, x: &[f64]) -> f64 {
@@ -1283,6 +1472,9 @@ impl<const M: usize> Element for CapacitanceMatrix<M> {
             Some(i) if stage.is_initial() => i[k],
             _ => self.currents(stage, x)[k],
         }
+    }
+    fn is_capacitive(&self) -> bool {
+        true
     }
     fn capacitances(&self) -> usize {
         self.n
@@ -1308,8 +1500,35 @@ impl<const M: usize> Element for CapacitanceMatrix<M> {
             }
         }
     }
+    fn has_states(&self) -> bool {
+        true
+    }
+    fn starts(&self, give: &mut dyn FnMut(bool, f64, f64)) {
+        for k in 0..self.n {
+            give(false, self.v_start[k], self.f_prev[k]);
+        }
+    }
+    fn states(&self, stage: &Stage, x: &[f64], give: &mut dyn FnMut(State)) {
+        let v = branch_voltages(x, &self.a, &self.b, self.n);
+        for (k, end) in v.into_iter().enumerate().take(self.n) {
+            let (start, f_prev) = (self.v_start[k], self.f_prev[k]);
+            give(State {
+                is_current: false,
+                start,
+                end,
+                f_prev,
+                f: stage.alpha * (end - start) - stage.c * f_prev,
+            });
+        }
+    }
     fn derivative_count(&self) -> usize {
         self.n
+    }
+    fn rounding_terms(&self, out: &mut [f64]) -> f64 {
+        for (k, o) in out.iter_mut().enumerate().take(self.n) {
+            *o = (0..self.n).map(|j| self.c[k][j].abs()).sum();
+        }
+        0.0
     }
     fn derivatives(&self, out: &mut [f64]) {
         for (k, o) in out.iter_mut().enumerate().take(self.n) {
@@ -1330,6 +1549,9 @@ impl<const M: usize> Element for CapacitanceMatrix<M> {
     }
     fn restore(&mut self) {
         (self.v_start, self.f_prev) = self.saved;
+    }
+    fn keep_share(&mut self, share: f64) {
+        all_part_way(&self.saved.0, &mut self.v_start, share);
     }
     fn stamp_phasor(&self, omega: f64, m: &mut dyn Stamp<Complex64>) {
         stamp_conductance_matrix(m, &self.a, &self.b, &self.admittance(omega), self.n);

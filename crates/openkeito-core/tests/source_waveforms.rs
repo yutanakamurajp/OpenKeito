@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{diagnostics, run_model, Run};
+use common::{diagnostics, propagate, run_model, Run};
 use serde_json::{json, Value};
 
 const H: f64 = 1e-7;
@@ -138,8 +138,11 @@ fn pair(kind: &str, case: &Case, method: &str, storage: bool) -> Run {
     ];
     components.extend(circuit(""));
     components.extend(circuit("2"));
+    // One part: the steps of the trapezoidal rule after a corner of the source
+    // are then those of both circuits.
     run_model(&json!({"format": "openkeito-model", "version": "0.17",
-    "simulation": {"time_step_s": H, "end_time_s": 3e-5, "method": method},
+    "simulation": {"time_step_s": H, "end_time_s": 3e-5, "method": method,
+        "partitioning": if storage && method == "trapezoidal" { "off" } else { "auto" }},
     "components": components,
     "controls": [
         // The time of the next grid point.
@@ -176,7 +179,10 @@ fn a_controlled_source_one_step_ahead_gives_the_same_rows() {
     // the same rows where only these values count: without storage, under
     // the trapezoidal rule (its stages lie at the grid points), and under
     // 2S-DIRK for waveforms of straight lines. Curved ones differ within the
-    // step by the chord, which the stage of 2S-DIRK at 0.29 h sees.
+    // step by the chord, which the stage of 2S-DIRK at 0.29 h sees, and so do
+    // the stages of the trapezoidal rule after a corner: the double
+    // exponential is left out there, with its corner at the start, and held
+    // against its closed form below.
     let mut rounding = 0.0_f64;
     let mut chord = 0.0_f64;
     for (k, case) in cases().iter().enumerate() {
@@ -187,6 +193,9 @@ fn a_controlled_source_one_step_ahead_gives_the_same_rows() {
                 ("trapezoidal", true),
                 ("2s-dirk", true),
             ] {
+                if storage && method == "trapezoidal" && k == 2 {
+                    continue;
+                }
                 let r = pair(kind, case, method, storage);
                 let mut worst = 0.0_f64;
                 let names = if storage {
@@ -221,6 +230,56 @@ fn a_controlled_source_one_step_ahead_gives_the_same_rows() {
     println!("rows apart by {rounding:e} (rounding), {chord:e} with the chords under 2S-DIRK");
     assert!(rounding < 1e-11, "{rounding:e}");
     assert!(chord > 1e-6 && chord < 2e-2, "{chord:e}");
+}
+
+#[test]
+fn a_double_exponential_on_storage_is_its_closed_form_under_the_trapezoidal_rule() {
+    // x' = A x + b e^(-a t) is z' = (A + a) z + b with z = x e^(a t), for each
+    // of the two exponentials. As a voltage it drives 5 ohm and 2 uH into
+    // 0.2 uF beside 50 ohm (x: current, voltage of the capacitance); as a
+    // current it is the current of the inductance.
+    let (r, l, c, rp) = (5.0, 2e-6, 2e-7, 50.0);
+    let case = &cases()[2];
+    let terms = [(10.4, 1.4e5), (-10.4, 5e6)];
+    let sum = |f: &dyn Fn(f64, f64) -> f64| terms.iter().map(|&(p, a)| f(p, a)).sum::<f64>();
+    for (kind, limit) in [("voltage", 5e-3), ("current", 2e-2)] {
+        let run = pair(kind, case, "trapezoidal", true);
+        let mut worst = 0.0_f64;
+        for (name, of) in [("V(in)", 0), ("V(c)", 1), ("I(L)", 2)] {
+            let exact = |t: f64| {
+                let x = t - 1e-6;
+                if x <= 0.0 {
+                    return 0.0;
+                }
+                let (input, i, v) = if kind == "voltage" {
+                    let state = |k: usize| {
+                        sum(&|p, a| {
+                            let m = [[a - r / l, -1.0 / l], [1.0 / c, a - 1.0 / (rp * c)]];
+                            propagate(m, [p / l, 0.0], [0.0; 2], x)[k] * (-a * x).exp()
+                        })
+                    };
+                    (sum(&|p, a| p * (-a * x).exp()), state(0), state(1))
+                } else {
+                    let d = 1.0 / (rp * c);
+                    let i = sum(&|p, a| p * (-a * x).exp());
+                    let slope = sum(&|p, a| -a * p * (-a * x).exp());
+                    let v = sum(&|p, a| p / c * ((-a * x).exp() - (-d * x).exp()) / (d - a));
+                    (r * i + l * slope + v, i, v)
+                };
+                [input, v, i][of]
+            };
+            let got = column(&run, name);
+            let scale = got.iter().fold(0.0_f64, |s, v| s.max(v.abs()));
+            // The row at the corner itself shows either side of the jump.
+            for (t, v) in run.t.iter().zip(&got) {
+                if (t - 1e-6).abs() > 0.5 * H {
+                    worst = worst.max((v - exact(*t)).abs() / scale);
+                }
+            }
+        }
+        println!("{kind}: {worst:e}");
+        assert!(worst < limit, "{kind}: {worst:e}");
+    }
 }
 
 #[test]

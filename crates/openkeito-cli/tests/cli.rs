@@ -1238,6 +1238,137 @@ fn the_summary_tells_how_the_threads_of_a_divided_run_were_chosen() {
 }
 
 #[test]
+fn the_search_for_the_threads_can_be_made_once_or_not_at_all() {
+    let dir = scratch("thread_search");
+    // 35,000 steps: long enough for a second search after 16,384.
+    let model = dir.join("long.json");
+    let mut m: Value =
+        serde_json::from_str(&std::fs::read_to_string(example("line_areas.json")).unwrap())
+            .unwrap();
+    m["simulation"]["end_time_s"] = 0.7.into();
+    std::fs::write(&model, m.to_string()).unwrap();
+    let run = |search: Option<&str>| {
+        let out = dir.join(search.unwrap_or("default"));
+        let mut args = vec!["run", model.to_str().unwrap(), "--threads", "2"];
+        args.extend(["--out", out.to_str().unwrap()]);
+        args.extend(search.iter().flat_map(|s| ["--thread-search", s]));
+        let (summary, code) = openkeito(&args);
+        assert_eq!(code, 0, "{summary}");
+        let files = ["result.csv", "events.csv"].map(|f| std::fs::read(out.join(f)).unwrap());
+        (summary, files)
+    };
+    let (default, files) = run(None);
+    assert!(default["simulation"].get("thread_search").is_none());
+    let mut counts = default["solver"].clone();
+    counts["threads"] = Value::Null;
+    for search in ["repeat", "once", "off"] {
+        let (summary, same) = run(Some(search));
+        assert!(same == files, "{search}");
+        // The summary says what was asked for, when it is not the default.
+        let asked = summary["simulation"].get("thread_search");
+        assert_eq!(
+            asked.and_then(Value::as_str),
+            Some(search).filter(|s| *s != "repeat")
+        );
+        let mut solver = summary["solver"].clone();
+        solver["threads"] = Value::Null;
+        assert_eq!(solver, counts, "{search}");
+        let searches = summary["timing"]
+            .get("thread_choice")
+            .map(|c| &c["searches"]);
+        if openkeito_core::available_threads() < 2 || search == "off" {
+            assert_eq!(searches, None, "{summary}");
+        } else if search == "once" {
+            assert_eq!(searches, Some(&1.into()), "{summary}");
+        } else {
+            assert!(searches.unwrap().as_u64().unwrap() >= 2, "{summary}");
+        }
+        if search == "off" {
+            let cores = openkeito_core::available_threads();
+            assert_eq!(summary["solver"]["threads"], cores.min(2), "{summary}");
+        }
+    }
+    // Another word is refused by the command line, before anything is made.
+    let out = dir.join("never");
+    let result = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args(["run", model.to_str().unwrap(), "--thread-search", "never"])
+        .args(["--out", out.to_str().unwrap()])
+        .output()
+        .expect("openkeito starts");
+    assert_eq!(result.status.code(), Some(2));
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_run_with_an_output_thread_writes_the_same_files() {
+    let dir = scratch("output_thread");
+    for format in ["csv", "binary"] {
+        let run = |name: &str, more: &[&str]| {
+            let out = dir.join(format!("{name}-{format}"));
+            let mut args = vec!["run".to_string(), example("rectifier.json")];
+            args.extend(["--out".to_string(), out.to_str().unwrap().to_string()]);
+            args.extend(["--result-format".to_string(), format.to_string()]);
+            args.extend(more.iter().map(|a| a.to_string()));
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (summary, code) = openkeito(&args);
+            assert_eq!(code, 0, "{summary}");
+            let file = if format == "csv" {
+                "result.csv"
+            } else {
+                "result.okbin"
+            };
+            let files = [file, "events.csv"].map(|f| std::fs::read(out.join(f)).unwrap());
+            (summary, files)
+        };
+        let (without, files) = run("without", &[]);
+        let (with, same) = run("with", &["--output-thread"]);
+        assert!(files == same, "{format}");
+        assert_eq!(without["result"]["rows"], with["result"]["rows"]);
+        assert_eq!(without["solver"], with["solver"]);
+        assert!(without["timing"].get("output_thread").is_none());
+        let report = with["timing"].get("output_thread");
+        assert_eq!(report.is_some(), openkeito_core::available_threads() > 1);
+        if let Some(report) = report {
+            assert_eq!(report["rows_per_block"], 256);
+            for key in ["waits", "wait_s", "write_s"] {
+                assert!(report[key].as_f64().unwrap() >= 0.0, "{report}");
+            }
+        }
+    }
+}
+
+/// A run that is killed while its output thread writes leaves no
+/// summary.json, so what is there does not pass for a result.
+#[test]
+fn a_killed_run_with_an_output_thread_leaves_no_summary() {
+    let dir = scratch("output_thread_killed");
+    let model = dir.join("long.json");
+    let mut m: Value =
+        serde_json::from_str(&std::fs::read_to_string(example("rlc.json")).unwrap()).unwrap();
+    // Hours of computing.
+    m["simulation"]["end_time_s"] =
+        (m["simulation"]["time_step_s"].as_f64().unwrap() * 1e10).into();
+    std::fs::write(&model, m.to_string()).unwrap();
+    let out = dir.join("out");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_openkeito"))
+        .args(["run", model.to_str().unwrap(), "--output-thread"])
+        .args(["--out", out.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("openkeito starts");
+    let started = std::time::Instant::now();
+    let written = || std::fs::metadata(out.join("result.csv")).map_or(0, |f| f.len());
+    while written() < 100_000 && started.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let bytes = written();
+    child.kill().expect("the run is still going on");
+    child.wait().unwrap();
+    assert!(bytes >= 100_000, "{bytes} bytes");
+    assert!(!out.join("summary.json").exists());
+}
+
+#[test]
 fn the_log_of_the_thread_choice_does_not_stop_a_run_whose_stderr_is_closed() {
     let dir = scratch("thread_log");
     // On the standard error stream while it is read.
